@@ -126,6 +126,8 @@ macro_rules! test_ptx_warp {
     };
 }
 
+test_ptx!(legacy_f64_cvt);
+
 test_ptx!(ld_st, [1u64], [1u64]);
 test_ptx!(ld_st_implicit, [0.5f32, 0.25f32], [0.5f32]);
 test_ptx!(mov, [1u64], [1u64]);
@@ -1427,7 +1429,40 @@ fn test_llvm_assert(
     Ok(())
 }
 
+// New fixtures can describe the Windows-only scalar-cache prelude explicitly.
+// Render only their expected text; compare the actual compiler IR exactly.
+fn render_llvm_golden(expected: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    const PREFIX: &str = "; Windows-only:";
+    if !expected.split('\n').any(|line| line.starts_with(PREFIX)) {
+        return std::borrow::Cow::Borrowed(expected);
+    }
+    let rendered = expected
+        .split('\n')
+        .filter_map(|line| match line.strip_prefix(PREFIX) {
+            Some(line) => windows.then(|| line.strip_prefix(' ').unwrap_or(line)),
+            None => Some(line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::borrow::Cow::Owned(rendered)
+}
+
+#[test]
+fn windows_only_golden_lines() {
+    let expected = "kernel:\n; Windows-only:   call void @llvm.amdgcn.s.dcache.inv()\n  ret void\n; Windows-only:\n; Windows-only: declare void @llvm.amdgcn.s.dcache.inv() #1";
+    assert_eq!(render_llvm_golden(expected, false), "kernel:\n  ret void");
+    assert_eq!(
+        render_llvm_golden(expected, true),
+        "kernel:\n  call void @llvm.amdgcn.s.dcache.inv()\n  ret void\n\ndeclare void @llvm.amdgcn.s.dcache.inv() #1"
+    );
+    let ordinary = "kernel:\n  ret void";
+    assert_eq!(render_llvm_golden(ordinary, true), ordinary);
+    assert_eq!(render_llvm_golden(ordinary, false), ordinary);
+}
+
 fn compare_llvm(name: &str, actual_ll: &str, expected_ll: &str) {
+    let expected = render_llvm_golden(expected_ll, cfg!(windows));
+    let expected_ll = expected.as_ref();
     if actual_ll != expected_ll {
         let output_dir = env::var("TEST_PTX_LLVM_FAIL_DIR");
         if let Ok(output_dir) = output_dir {
