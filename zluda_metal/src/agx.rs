@@ -439,10 +439,12 @@ pub fn compile_metallib(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .arg("--output-dir")
         .arg(&out_dir);
     // PTX's NaN results are the canonical 0x7fffffff (AGXUsage.rst, canonical-nan)
-    // (strict floating point mode only; fast keeps the hardware's NaN bits)
+    // (strict floating point mode only; fast keeps the hardware's NaN bits).
+    // Wide constants go in uniform registers, which the launcher fills from the
+    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels.
     let flags = std::env::var("ZLUDA_AGX_FLAGS").unwrap_or_else(|_| match crate::compile::FpMode::from_env() {
-        crate::compile::FpMode::Strict => "-mattr=+canonical-nan".into(),
-        _ => String::new(),
+        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants".into(),
+        _ => "-agx-uniform-constants".into(),
     });
     cmd.args(flags.split_whitespace());
     let out = cmd

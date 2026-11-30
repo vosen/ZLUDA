@@ -154,7 +154,7 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
 ```
 
 * `src/agx.rs` compiles each module's `.metallib` with the LLVM fork's `llvm-air2agx`
-  (`ZLUDA_AGX_AIR2AGX`, `-mcpu=agx-g14c`, `ZLUDA_AGX_FLAGS`, default `-mattr=+canonical-nan` in the strict floating point mode), fills
+  (`ZLUDA_AGX_AIR2AGX`, `-mcpu=agx-g14c`, `ZLUDA_AGX_FLAGS`, default `-agx-uniform-constants`, plus `-mattr=+canonical-nan` in the strict floating point mode), fills
   the launch's uniforms from the `.agx.kernels` record (buffer table, threadgroups per grid, global
   data buffer, extensions 4 / 6 / 7 / 8 / 9, clusters) and runs it on the AGX Performance
   Simulator's functional model (`agx_sim`, linked in). Device memory is below 4 GiB, so
