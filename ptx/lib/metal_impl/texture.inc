@@ -24,6 +24,13 @@
                : n == 4 ? *(const TX_GLOBAL tx_u32a1 *)(uintptr_t)a
                         : *(const TX_GLOBAL tx_u64a1 *)(uintptr_t)a;
     }
+    // a texel channel: n in {1, 2, 4} (txEbOf)
+    static inline uint64_t tx_rd124(uint64_t a, int n)
+    {
+        return n == 1   ? *(const TX_GLOBAL uint8_t *)(uintptr_t)a
+               : n == 2 ? *(const TX_GLOBAL tx_u16a1 *)(uintptr_t)a
+                        : *(const TX_GLOBAL tx_u32a1 *)(uintptr_t)a;
+    }
     static inline void tx_wr(uint64_t a, int n, uint64_t v)
     {
         volatile TX_GLOBAL uint8_t *p = (volatile TX_GLOBAL uint8_t *)(uintptr_t)a;

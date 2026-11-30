@@ -367,7 +367,13 @@
             return b;
         if (nb)
             return a;
-        double x = ff_to_d(a, f), y = ff_to_d(b, f);
+        // (not NaN: the order of the values is that of the sign-magnitude integers, -0 equal to +0)
+        uint32_t w = ff_e(f) + ff_m(f);
+        int64_t x = (int64_t)(a & ((1ull << w) - 1)), y = (int64_t)(b & ((1ull << w) - 1));
+        if ((a >> w) & 1)
+            x = -x;
+        if ((b >> w) & 1)
+            y = -y;
         if (x < y)
             return isMin ? a : b;
         if (y < x)

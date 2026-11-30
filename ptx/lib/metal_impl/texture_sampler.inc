@@ -103,16 +103,17 @@
         uint64_t code = t.hw[2];
         int eb = txEbOf(code);
         if (c < txCh(t))
-            return convF(code, tx_rd(a + (uint64_t)c * eb, eb), t.hw[7]);
+            return convF(code, tx_rd124(a + (uint64_t)c * eb, eb), t.hw[7]);
         return c == 3 ? TXR(1.0) : TXR(0.0);
     }
-    // Q: level, offsets x y z, depth compare, reference bits, sample
+    // Q: level, offsets x y z, depth compare, reference bits, sample, and the level's first texel lvOff(lv) (set by
+    // sample, once for its texels: a loop over the levels)
     struct TxQ
     {
         int64_t lv, o[3];
         bool dc;
         uint32_t ref;
-        int64_t smp;
+        int64_t smp, off;
     };
     struct V4
     {
@@ -123,7 +124,7 @@
         V4 r = {{0, 0, 0, 0}};
         if (!(i < 0 || j < 0 || k < 0))
         {
-            int64_t ti = lvOff(t, q.lv) + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
+            int64_t ti = q.off + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
             int eb = txEbOf(t.hw[2]);
             uint64_t a = t.hw[1] + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
             for (int c = 0; c < 4; c++)
@@ -152,6 +153,7 @@
     static inline TXR tW(TxD t, TxQ q, int64_t nm, TXR x, int dim) { return tx_qw(posF(x, lvD(t, q.lv, dim), nm) - TXR(0.5)); }
     static inline V4 sample(TxD t, TxQ q, int64_t f, int64_t am, int64_t nm, TXR x, TXR y, TXR z, int64_t l, int r)
     {
+        q.off = lvOff(t, q.lv);
         if (f == 1)
         {
             int64_t ix0 = tIdx(t, q, am, nm, x, 0, 0, 1), ix1 = tIdx(t, q, am, nm, x, 1, 0, 1);
@@ -250,7 +252,7 @@
         TxD t = txD(ts.x, ts.y);
         uint32_t geom = ctrl & 15, nl = (ctrl >> 4) & 3;
         bool cf32 = (ctrl >> 6) & 1;
-        TxQ q = {0, {0, 0, 0}, false, 0, 0};
+        TxQ q = {0, {0, 0, 0}, false, 0, 0, 0};
         if ((ctrl >> 8) & 1)
         {
             q.o[0] = (int32_t)C.x;
@@ -303,7 +305,7 @@
             int64_t smp = (int64_t)c[o];
             if (cf32 || nl || q.dc || txSamples(t) <= 0 || smp >= txSamples(t))
                 return z4;
-            TxQ q2 = {0, {q.o[0], q.o[1], q.o[2]}, false, 0, smp};
+            TxQ q2 = {0, {q.o[0], q.o[1], q.o[2]}, false, 0, smp, 0};
             return sample(t, q2, 0, effAddr(t), effNorm(t), coordF(c[o + 1], false), coordF(c[o + 2], false), TXR(0.0),
                           ar ? tx_min64((int64_t)c.x, txLayers(t) - 1) : 0, 2);
         }
