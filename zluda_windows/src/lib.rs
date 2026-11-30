@@ -56,6 +56,7 @@ pub const NVCUDA: LibraryInfo = LibraryInfo {
         zluda_dll_name: "nvcuda.dll",
         zluda_dll_name_utf16: u16str!("nvcuda.dll"),
         trace_env_var: "ZLUDA_CUDA_LIB",
+        facades: &[],
     }),
     in_system32: true,
 };
@@ -68,6 +69,7 @@ pub const NVCUDA32: LibraryInfo = LibraryInfo {
         zluda_dll_name: "nvcuda32.dll",
         zluda_dll_name_utf16: u16str!("nvcuda32.dll"),
         trace_env_var: "ZLUDA_CUDA32_LIB",
+        facades: &[],
     }),
     in_system32: true,
 };
@@ -80,6 +82,7 @@ pub const NVML: LibraryInfo = LibraryInfo {
         zluda_dll_name: "nvml.dll",
         zluda_dll_name_utf16: u16str!("nvml.dll"),
         trace_env_var: "ZLUDA_ML_LIB",
+        facades: &[],
     }),
     in_system32: true,
 };
@@ -92,6 +95,7 @@ pub const DNN8: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cudnn64_8.dll",
         zluda_dll_name_utf16: u16str!("cudnn64_8.dll"),
         trace_env_var: "ZLUDA_DNN8_LIB",
+        facades: &[],
     }),
     in_system32: false,
 };
@@ -104,6 +108,7 @@ pub const DNN9: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cudnn64_9.dll",
         zluda_dll_name_utf16: u16str!("cudnn64_9.dll"),
         trace_env_var: "ZLUDA_DNN9_LIB",
+        facades: &[],
     }),
     in_system32: false,
 };
@@ -116,6 +121,12 @@ pub const BLAS: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cublas.dll",
         zluda_dll_name_utf16: u16str!("cublas.dll"),
         trace_env_var: "ZLUDA_BLAS_LIB",
+        facades: &[
+            u16str!("cublas64_10.dll"),
+            u16str!("cublas64_11.dll"),
+            u16str!("cublas64_12.dll"),
+            u16str!("cublas64_13.dll"),
+        ],
     }),
     in_system32: false,
 };
@@ -128,6 +139,12 @@ pub const BLASLT: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cublaslt.dll",
         zluda_dll_name_utf16: u16str!("cublaslt.dll"),
         trace_env_var: "ZLUDA_BLASLT_LIB",
+        facades: &[
+            u16str!("cublaslt64_10.dll"),
+            u16str!("cublaslt64_11.dll"),
+            u16str!("cublaslt64_12.dll"),
+            u16str!("cublaslt64_13.dll"),
+        ],
     }),
     in_system32: false,
 };
@@ -140,6 +157,12 @@ pub const SPARSE: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cusparse.dll",
         zluda_dll_name_utf16: u16str!("cusparse.dll"),
         trace_env_var: "ZLUDA_SPARSE_LIB",
+        facades: &[
+            u16str!("cusparse64_9.dll"),
+            u16str!("cusparse64_10.dll"),
+            u16str!("cusparse64_11.dll"),
+            u16str!("cusparse64_12.dll"),
+        ],
     }),
     in_system32: false,
 };
@@ -152,6 +175,12 @@ pub const FFT: LibraryInfo = LibraryInfo {
         zluda_dll_name: "cufft.dll",
         zluda_dll_name_utf16: u16str!("cufft.dll"),
         trace_env_var: "ZLUDA_FFT_LIB",
+        facades: &[
+            u16str!("cufft64_9.dll"),
+            u16str!("cufft64_10.dll"),
+            u16str!("cufft64_11.dll"),
+            u16str!("cufft64_12.dll"),
+        ],
     }),
     in_system32: false,
 };
@@ -164,6 +193,7 @@ pub const NVAPI: LibraryInfo = LibraryInfo {
         zluda_dll_name: "nvapi64.dll",
         zluda_dll_name_utf16: u16str!("nvapi64.dll"),
         trace_env_var: "ZLUDA_NVAPI_LIB",
+        facades: &[],
     }),
     in_system32: true,
 };
@@ -176,6 +206,7 @@ pub const NVAPI32: LibraryInfo = LibraryInfo {
         zluda_dll_name: "nvapi.dll",
         zluda_dll_name_utf16: u16str!("nvapi.dll"),
         trace_env_var: "ZLUDA_NVAPI32_LIB",
+        facades: &[],
     }),
     in_system32: true,
 };
@@ -202,6 +233,7 @@ pub struct LibraryRedirectInfo {
     pub zluda_dll_name: &'static str,
     pub zluda_dll_name_utf16: &'static U16Str,
     pub trace_env_var: &'static str,
+    pub facades: &'static [&'static U16Str],
 }
 
 impl LibraryInfo {
