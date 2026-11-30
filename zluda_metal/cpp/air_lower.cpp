@@ -3940,6 +3940,12 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         // address space while the pointers are recovered). The library's own must stay while it is read lazily (its
         // allocas are in its alloca address space), and the linker gives a module without one the library's: the
         // module's are restored after linking.
+        // Fast mode: texture fetches use the library's float sampler (texture.inc: the _fast entry points), within a
+        // few ulp of the strict one's binary64 filtering and a fraction of its size.
+        if (g_fp_fast)
+            for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2"})
+                if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
+                    f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();
         if (Linker::linkModules(*main, std::move(impl), Linker::LinkOnlyNeeded))
             fail("failed to link Metal implementation library");

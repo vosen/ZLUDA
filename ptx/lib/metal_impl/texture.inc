@@ -151,332 +151,110 @@
         return (double)k + 2.0 * s * 1.4426950408889634;
     }
 
-    // ---------------------------------------------------------------- texture fields
-    struct TxD
-    {
-        uint64_t h, s; // texture and sampler handles (s == 0: none)
-    };
-    static inline int64_t txCh(TxD t) { return (int64_t)tdW(t.h, 3); }
-    static inline int64_t txLayers(TxD t) { return tx_max64(1, (int64_t)tdW(t.h, 8)); }
-    static inline int64_t txDim(TxD t, int i) { return tx_max64(1, (int64_t)tdW(t.h, 9 + i)); }
-    static inline int64_t txLevels(TxD t) { return tx_max64(1, (int64_t)tdW(t.h, 12)); }
-    static inline int64_t lvD(TxD t, int64_t lv, int i) { return tx_max64(1, txDim(t, i) >> lv); }
-    static inline int64_t lvTexels(TxD t, int64_t lv) { return txLayers(t) * lvD(t, lv, 0) * lvD(t, lv, 1) * lvD(t, lv, 2); }
-    static inline int64_t txSamples(TxD t) { return (int64_t)tdW(t.h, 14); }
-    static inline int64_t lvOff(TxD t, int64_t lv)
-    {
-        int64_t o = 0;
-        for (int64_t l = 0; l < lv && l < 16; l++)
-            o += lvTexels(t, l);
-        return o;
-    }
-    static inline int64_t effMip(TxD t) { return (int64_t)(t.s ? tdW(t.s, 4) : tdW(t.h, 15)); }
-    static inline int64_t minLodW(TxD t) { return t.s ? (int64_t)tdW(t.s, 5) : 0; }
-    static inline int64_t maxLodW(TxD t) { return t.s ? (int64_t)tdW(t.s, 6) : 1048576; }
-    static inline int txEbOf(uint64_t c) { return (c == 0 || c == 20) ? 1 : (c == 1 || c == 21 || c == 6) ? 2 : 4; }
-    static inline int64_t effFilter(TxD t) { return (int64_t)(t.s ? tdW(t.s, 1) : tdW(t.h, 4)); }
-    static inline int64_t effAddr(TxD t) { return (int64_t)(t.s ? tdW(t.s, 2) : tdW(t.h, 5)); }
-    static inline int64_t effNorm(TxD t) { return (t.s && tdW(t.s, 3) == 0) ? 0 : (int64_t)tdW(t.h, 6); }
-
-    static inline int64_t adIdx(int64_t md, int64_t i, int64_t n)
-    {
-        switch (md)
-        {
-        case 0: return ((i % n) + n) % n;
-        case 3:
-        {
-            int64_t m = ((i % (2 * n)) + 2 * n) % (2 * n);
-            return m < n ? m : 2 * n - m - 1;
-        }
-        case 2: return (i >= 0 && i < n) ? i : -1;
-        default: return tx_min64(tx_max64(i, 0), n - 1);
-        }
-    }
-    static inline int64_t amEff(int64_t am, int64_t nm) { return (nm != 1 && (am == 0 || am == 3)) ? 1 : am; }
-    static inline int codeBits(uint64_t c) { return (c == 0 || c == 20) ? 8 : (c == 1 || c == 21) ? 16 : 32; }
-    static inline int64_t codeVal(uint64_t c, uint64_t v)
-    {
-        int b = codeBits(c);
-        if (c == 20 || c == 21 || c == 3 || c == 5)
-            return (int64_t)(v << (64 - b)) >> (64 - b);
-        return (int64_t)v;
-    }
-    static inline int64_t codeMax(uint64_t c)
-    {
-        int b = codeBits(c);
-        return (c == 0 || c == 1 || c == 2 || c == 4) ? (int64_t)((1ull << b) - 1) : (int64_t)((1ull << (b - 1)) - 1);
-    }
-    static inline double convF(uint64_t c, uint64_t v, uint64_t n)
-    {
-        if (c == 6)
-            return tx_dec(v, 11, 5);
-        if (c == 7)
-            return f32d((uint32_t)v);
-        if (n == 0)
-            return (double)codeVal(c, v);
-        double r = (double)codeVal(c, v) / (double)codeMax(c);
-        return r >= -1.0 ? r : -1.0;
-    }
-    static inline double texC(TxD t, uint64_t a, int c)
-    {
-        uint64_t code = tdW(t.h, 2);
-        int eb = txEbOf(code);
-        if (c < txCh(t))
-            return convF(code, tx_rd(a + (uint64_t)c * eb, eb), tdW(t.h, 7));
-        return c == 3 ? 1.0 : 0.0;
-    }
-    // Q: level, offsets x y z, depth compare, reference bits, sample
-    struct TxQ
-    {
-        int64_t lv, o[3];
-        bool dc;
-        uint32_t ref;
-        int64_t smp;
-    };
-    struct V4
-    {
-        double v[4];
-    };
-    static inline V4 texel(TxD t, TxQ q, int64_t i, int64_t j, int64_t k, int64_t l)
-    {
-        V4 r = {{0, 0, 0, 0}};
-        if (!(i < 0 || j < 0 || k < 0))
-        {
-            int64_t ti = lvOff(t, q.lv) + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
-            int eb = txEbOf(tdW(t.h, 2));
-            uint64_t a = tdW(t.h, 1) + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
-            for (int c = 0; c < 4; c++)
-                r.v[c] = texC(t, a, c);
-        }
-        if (!q.dc)
-            return r;
-        double ref = f32d(q.ref);
-        V4 d = {{(ref <= r.v[0]) ? 1.0 : 0.0, 0, 0, 1.0}};
-        return d;
-    }
-    static inline double lerpF(double a, double b, double w) { return (1.0 - w) * a + w * b; }
-    static inline V4 lerp4(V4 a, V4 b, double w)
-    {
-        V4 r;
-        for (int c = 0; c < 4; c++)
-            r.v[c] = lerpF(a.v[c], b.v[c], w);
-        return r;
-    }
-    static inline double posF(double x, int64_t n, int64_t nm) { return nm == 1 ? x * (double)n : x; }
-    static inline int64_t tIdx(TxD t, TxQ q, int64_t am, int64_t nm, double x, int64_t d, int dim, int lin)
-    {
-        double p = posF(x, lvD(t, q.lv, dim), nm);
-        return adIdx(amEff(am, nm), tx_flo(lin ? p - 0.5 : p) + d + q.o[dim], lvD(t, q.lv, dim));
-    }
-    static inline double tW(TxD t, TxQ q, int64_t nm, double x, int dim) { return tx_qw(posF(x, lvD(t, q.lv, dim), nm) - 0.5); }
-    static inline V4 sample(TxD t, TxQ q, int64_t f, int64_t am, int64_t nm, double x, double y, double z, int64_t l, int r)
-    {
-        if (f == 1)
-        {
-            int64_t ix0 = tIdx(t, q, am, nm, x, 0, 0, 1), ix1 = tIdx(t, q, am, nm, x, 1, 0, 1);
-            int64_t jy0 = r >= 2 ? tIdx(t, q, am, nm, y, 0, 1, 1) : 0, jy1 = r >= 2 ? tIdx(t, q, am, nm, y, 1, 1, 1) : 0;
-            int64_t kz0 = r >= 3 ? tIdx(t, q, am, nm, z, 0, 2, 1) : 0, kz1 = r >= 3 ? tIdx(t, q, am, nm, z, 1, 2, 1) : 0;
-            double wx = tW(t, q, nm, x, 0), wy = r >= 2 ? tW(t, q, nm, y, 1) : 0.0, wz = r >= 3 ? tW(t, q, nm, z, 2) : 0.0;
-            V4 a = lerp4(lerp4(texel(t, q, ix0, jy0, kz0, l), texel(t, q, ix1, jy0, kz0, l), wx),
-                         lerp4(texel(t, q, ix0, jy1, kz0, l), texel(t, q, ix1, jy1, kz0, l), wx), wy);
-            if (r < 3)
-                return lerp4(a, a, 0.0);
-            V4 b = lerp4(lerp4(texel(t, q, ix0, jy0, kz1, l), texel(t, q, ix1, jy0, kz1, l), wx),
-                         lerp4(texel(t, q, ix0, jy1, kz1, l), texel(t, q, ix1, jy1, kz1, l), wx), wy);
-            return lerp4(a, b, wz);
-        }
-        return texel(t, q, tIdx(t, q, am, nm, x, 0, 0, 0), r >= 2 ? tIdx(t, q, am, nm, y, 0, 1, 0) : 0,
-                     r >= 3 ? tIdx(t, q, am, nm, z, 0, 2, 0) : 0, l);
-    }
-    static inline double tx_minF(double a, double b) { return a <= b ? a : b; }
-    static inline double tx_maxF(double a, double b) { return a >= b ? a : b; }
-    static inline double lamClamp(TxD t, double lam)
-    {
-        return tx_minF(tx_maxF(tx_maxF(lam, (double)minLodW(t) / 256.0), 0.0),
-                       tx_minF((double)maxLodW(t) / 256.0, (double)(txLevels(t) - 1)));
-    }
-    static inline V4 mipSample(TxD t, bool uselod, double lam, TxQ q, int64_t f, int64_t am, int64_t nm, double x, double y,
-                               double z, int64_t l, int r)
-    {
-        if (!uselod)
-            return sample(t, q, f, am, nm, x, y, z, l, r);
-        double lc = lamClamp(t, lam);
-        if (effMip(t) == 1)
-        {
-            TxQ q0 = q, q1 = q;
-            q0.lv = tx_flo(lc);
-            q1.lv = tx_min64(tx_flo(lc) + 1, txLevels(t) - 1);
-            return lerp4(sample(t, q0, f, am, nm, x, y, z, l, r), sample(t, q1, f, am, nm, x, y, z, l, r), tx_qw(lc));
-        }
-        TxQ q0 = q;
-        q0.lv = tx_min64(tx_flo(lc + 0.5), txLevels(t) - 1);
-        return sample(t, q0, f, am, nm, x, y, z, l, r);
-    }
-    static inline double lamLog(double s) { return s > 0 ? tx_log2(s) / 2.0 : -1000.0; }
-    static inline double gradLam(TxD t, int64_t nm, int r, const double *dx, const double *dy, double sd)
-    {
-        double lx = 0, ly = 0;
-        for (int i = r - 1; i >= 0; i--)
-        {
-            double sc = nm == 1 ? (double)txDim(t, i) / sd : 1.0 / sd;
-            double tx = dx[i] * sc, ty = dy[i] * sc;
-            lx = tx * tx + lx;
-            ly = ty * ty + ly;
-        }
-        return lamLog(tx_maxF(lx, ly));
-    }
-    static inline int cubeFace(double x, double y, double z)
-    {
-        double ax = tx_abs(x), ay = tx_abs(y), az = tx_abs(z);
-        if (ax >= ay && ax >= az)
-            return x >= 0 ? 0 : 1;
-        if (ax < ay && ay >= az)
-            return y >= 0 ? 2 : 3;
-        return z >= 0 ? 4 : 5;
-    }
-    static inline double cubeMa(double x, double y, double z)
-    {
-        int f = cubeFace(x, y, z);
-        return f < 2 ? tx_abs(x) : f < 4 ? tx_abs(y) : tx_abs(z);
-    }
-    static inline double cubeSC(double x, double y, double z)
-    {
-        switch (cubeFace(x, y, z))
-        {
-        case 0: return -z;
-        case 1: return z;
-        case 5: return -x;
-        default: return x;
-        }
-    }
-    static inline double cubeTC(double x, double y, double z)
-    {
-        switch (cubeFace(x, y, z))
-        {
-        case 2: return z;
-        case 3: return -z;
-        default: return -y;
-        }
-    }
-    static inline double cubeNorm(double s, double ma) { return ma > 0 ? (s / ma + 1.0) * 0.5 : 0.5; }
-
+    // ---------------------------------------------------------------- the sampler, strict and fast
     typedef uint32_t TxU4 __attribute__((ext_vector_type(4)));
     typedef uint64_t TxH2 __attribute__((ext_vector_type(2)));
     typedef uint16_t TxS4 __attribute__((ext_vector_type(4)));
     typedef uint32_t TxU2 __attribute__((ext_vector_type(2)));
     typedef uint64_t TxL4 __attribute__((ext_vector_type(4)));
     typedef uint64_t TxL2 __attribute__((ext_vector_type(2)));
-    // ctrl: 0-3 geometry (1 1d, 2 2d, 3 3d, 4 a1d, 5 a2d, 6 cube, 7 acube, 8 2dms, 9 a2dms), 4-5 lod (1 level, 2 grad),
-    // 6 .ctype .f32, 8 offsets, 9 depth compare, 10-12 result (0 f32, 1 s32, 2 u32, 3 f16, 4 f16x2), 13-14 tld4
-    // component, 15 tld4
-    static inline double coordF(uint32_t v, bool f32) { return f32 ? f32d(v) : (double)(int32_t)v; }
-    static inline V4 tex_core(TxH2 ts, TxU4 c, TxU4 A, TxU4 B, TxU4 C, uint32_t ctrl)
+#define TXR double
+#define TXF(N) FUNC(N)
+#include "texture_sampler.inc"
+#undef TXR
+#undef TXF
+    namespace tx_fast
     {
-        TxD t = {ts.x, ts.y};
-        uint32_t geom = ctrl & 15, nl = (ctrl >> 4) & 3;
-        bool cf32 = (ctrl >> 6) & 1;
-        TxQ q = {0, {0, 0, 0}, false, 0, 0};
-        if ((ctrl >> 8) & 1)
+    // float forms of the bit-level helpers (texture formats are f32, f16 or integers: exact in float)
+    static inline float fbits(uint32_t b) { return __builtin_bit_cast(float, b); }
+    static inline uint32_t bitsf(float f) { return __builtin_bit_cast(uint32_t, f); }
+    // f32 (p 24, eb 8) or f16 (p 11, eb 5) bits -> float
+    static inline float tx_dec(uint64_t b, int p, int eb)
+    {
+        if (p == 24)
+            return fbits((uint32_t)b);
+        uint32_t s = (uint32_t)(b >> 15) & 1, e = (uint32_t)(b >> 10) & 31, f = (uint32_t)b & 1023;
+        if (e == 31)
+            return fbits((s << 31) | (255u << 23) | (f ? (1u << 22) | (f << 13) : 0));
+        if (e == 0)
         {
-            q.o[0] = (int32_t)C.x;
-            q.o[1] = (int32_t)C.y;
-            q.o[2] = (int32_t)C.z;
+            float m = (float)f * 0x1p-24f;
+            return s ? -m : m;
         }
-        if ((ctrl >> 9) & 1)
+        return fbits((s << 31) | ((e - 15 + 127) << 23) | (f << 13));
+    }
+    static inline float f32d(uint32_t b) { return fbits(b); }
+    // float -> f32 bits (identity) or f16 bits (nearest even, subnormals, overflow to infinity)
+    static inline uint64_t tx_enc(float x, int p, int eb)
+    {
+        uint32_t b = bitsf(x);
+        if (p == 24)
+            return b;
+        uint32_t s = (b >> 31) << 15;
+        int de = (int)((b >> 23) & 255);
+        uint32_t df = b & ((1u << 23) - 1);
+        if (de == 255)
+            return s | (31u << 10) | (df ? (1u << 9) | (df >> 13) : 0);
+        if (de == 0)
+            return s;
+        int e = de - 127;
+        uint32_t m = (1u << 23) | df;
+        int sh = e >= -14 ? 13 : 13 + (-14 - e);
+        if (sh > 25)
+            return s;
+        uint32_t q = m >> sh, rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (q & 1)))
+            q++;
+        if (e >= -14)
         {
-            q.dc = true;
-            q.ref = C.w;
-        }
-        V4 z4 = {{0, 0, 0, 0}};
-        bool arr = geom == 4 || geom == 5 || geom == 7;
-        int rank = (geom == 1 || geom == 4) ? 1 : geom == 3 ? 3 : 2;
-        if ((ctrl >> 15) & 1)
-        {
-            // tld4: the four texels of the bilinear footprint, one component
-            double x, y;
-            int64_t l, nm;
-            if (geom == 6 || geom == 7)
+            int be = e + 15;
+            if (q >> 11)
             {
-                int o = geom == 7 ? 1 : 0;
-                double cx = f32d(c[o]), cy = f32d(c[o + 1]), cz = f32d(c[o + 2]);
-                double ma = cubeMa(cx, cy, cz);
-                x = cubeNorm(cubeSC(cx, cy, cz), ma);
-                y = cubeNorm(cubeTC(cx, cy, cz), ma);
-                l = 6 * tx_min64(geom == 7 ? (int64_t)c.x : 0, tx_max64(txLayers(t) / 6 - 1, 0)) + cubeFace(cx, cy, cz);
-                nm = 1;
+                q >>= 1;
+                be++;
             }
-            else
-            {
-                int o = arr ? 1 : 0;
-                x = f32d(c[o]);
-                y = f32d(c[o + 1]);
-                l = arr ? tx_min64((int64_t)c.x, txLayers(t) - 1) : 0;
-                nm = effNorm(t);
-            }
-            int64_t am = effAddr(t);
-            int cc = (ctrl >> 13) & 3;
-            int64_t i0 = tIdx(t, q, am, nm, x, 0, 0, 1), i1 = tIdx(t, q, am, nm, x, 1, 0, 1);
-            int64_t j0 = tIdx(t, q, am, nm, y, 0, 1, 1), j1 = tIdx(t, q, am, nm, y, 1, 1, 1);
-            V4 r = {{texel(t, q, i0, j1, 0, l).v[cc], texel(t, q, i1, j1, 0, l).v[cc], texel(t, q, i1, j0, 0, l).v[cc],
-                     texel(t, q, i0, j0, 0, l).v[cc]}};
-            return r;
+            if (be >= 31)
+                return s | (31u << 10);
+            return s | ((uint32_t)be << 10) | (q & 1023);
         }
-        if (geom == 8 || geom == 9)
+        return s | q;
+    }
+    static inline float tx_floor(float x) { return __builtin_floorf(x); }
+    static inline int64_t tx_flo(float x) { return (int64_t)tx_floor(x); }
+    static inline int64_t tx_trunc(float x) { return (int64_t)x; }
+    static inline float tx_qw(float xb) { return (float)tx_flo((xb - tx_floor(xb)) * 256.0f + 0.5f) / 256.0f; }
+    static inline float tx_abs(float x) { return x < 0 ? -x : x; }
+    // log2 of a positive finite float (exact for powers of two)
+    static inline float tx_log2(float x)
+    {
+        int sub = 0;
+        if (x < 0x1p-126f)
         {
-            bool ar = geom == 9;
-            int o = ar ? 1 : 0;
-            int64_t smp = (int64_t)c[o];
-            if (cf32 || nl || q.dc || txSamples(t) <= 0 || smp >= txSamples(t))
-                return z4;
-            TxQ q2 = {0, {q.o[0], q.o[1], q.o[2]}, false, 0, smp};
-            return sample(t, q2, 0, effAddr(t), effNorm(t), coordF(c[o + 1], false), coordF(c[o + 2], false), 0.0,
-                          ar ? tx_min64((int64_t)c.x, txLayers(t) - 1) : 0, 2);
+            x *= 0x1p23f; // a subnormal, scaled exactly into the normal range
+            sub = 23;
         }
-        double dx[4] = {f32d(A.x), f32d(A.y), f32d(A.z), f32d(A.w)};
-        double dy[4] = {f32d(B.x), f32d(B.y), f32d(B.z), f32d(B.w)};
-        if (geom == 6 || geom == 7)
+        uint32_t b = bitsf(x);
+        int k = (int)((b >> 23) & 255) - 127 - sub;
+        float m = fbits((b & ((1u << 23) - 1)) | (127u << 23));
+        if (m > 1.41421356f)
         {
-            int o = geom == 7 ? 1 : 0;
-            double x = f32d(c[o]), y = f32d(c[o + 1]), z = f32d(c[o + 2]);
-            double ma = cubeMa(x, y, z);
-            double lam = nl == 0 ? 0.0 : nl == 1 ? coordF(A.x, cf32) : gradLam(t, 1, 3, dx, dy, ma * 2.0);
-            return mipSample(t, nl > 0, lam, q, effFilter(t), 1, 1, cubeNorm(cubeSC(x, y, z), ma), cubeNorm(cubeTC(x, y, z), ma),
-                             0.0, 6 * tx_min64(geom == 7 ? (int64_t)c.x : 0, tx_max64(txLayers(t) / 6 - 1, 0)) + cubeFace(x, y, z), 2);
+            m = m * 0.5f;
+            k++;
         }
-        int o = arr ? 1 : 0;
-        double lam = nl == 0 ? 0.0 : nl == 1 ? coordF(A.x, cf32) : gradLam(t, effNorm(t), rank, dx, dy, 1.0);
-        return mipSample(t, nl > 0, lam, q, cf32 ? effFilter(t) : 0, effAddr(t), effNorm(t), coordF(c[o], cf32),
-                         o + 1 < 4 ? coordF(c[o + 1], cf32) : 0.0, o + 2 < 4 ? coordF(c[o + 2], cf32) : 0.0,
-                         arr ? tx_min64((int64_t)c.x, txLayers(t) - 1) : 0, rank);
-    }
-    static inline uint32_t tx_out(double f, uint32_t kind)
-    {
-        switch (kind)
+        float t = (m - 1.0f) / (m + 1.0f), t2 = t * t, sum = 0, pw = t;
+        for (int i = 1; i <= 11; i += 2)
         {
-        case 1:
-        case 2: return (uint32_t)(int64_t)f;
-        case 3:
-        case 4: return (uint32_t)tx_enc(f, 11, 5);
-        default: return (uint32_t)tx_enc(f, 24, 8);
+            sum += pw / (float)i;
+            pw *= t2;
         }
+        return (float)k + 2.0f * sum * 1.44269504f;
     }
-    TxU4 FUNC(tex_v4_32)(TxH2 ts, TxU4 c, TxU4 A, TxU4 B, TxU4 C, uint32_t ctrl)
-    {
-        V4 r = tex_core(ts, c, A, B, C, ctrl);
-        uint32_t k = (ctrl >> 10) & 7;
-        return TxU4{tx_out(r.v[0], k), tx_out(r.v[1], k), tx_out(r.v[2], k), tx_out(r.v[3], k)};
-    }
-    TxS4 FUNC(tex_v4_16)(TxH2 ts, TxU4 c, TxU4 A, TxU4 B, TxU4 C, uint32_t ctrl)
-    {
-        V4 r = tex_core(ts, c, A, B, C, ctrl);
-        return TxS4{(uint16_t)tx_out(r.v[0], 3), (uint16_t)tx_out(r.v[1], 3), (uint16_t)tx_out(r.v[2], 3), (uint16_t)tx_out(r.v[3], 3)};
-    }
-    TxU2 FUNC(tex_v2_f16x2)(TxH2 ts, TxU4 c, TxU4 A, TxU4 B, TxU4 C, uint32_t ctrl)
-    {
-        V4 r = tex_core(ts, c, A, B, C, ctrl);
-        return TxU2{tx_out(r.v[0], 3) | (tx_out(r.v[1], 3) << 16), tx_out(r.v[2], 3) | (tx_out(r.v[3], 3) << 16)};
-    }
-
+#define TXR float
+#define TXF(N) FUNC(N##_fast)
+#include "texture_sampler.inc"
+#undef TXR
+#undef TXF
+    } // namespace tx_fast
     // ---------------------------------------------------------------- txq
     static inline uint32_t amEnum(uint64_t c) { return c == 0 ? 0 : c == 1 ? 3 : c == 2 ? 4 : c == 3 ? 1 : (uint32_t)c; }
     // attr: 0 width 1 height 2 depth 3 array_size 4 normalized_coords 5 filter_mode 6 addr_mode 7 num_mipmap_levels
