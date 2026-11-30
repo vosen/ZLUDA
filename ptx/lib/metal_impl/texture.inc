@@ -12,13 +12,17 @@
         SF_MAGIC = 1398035526u
     };
     static inline uint64_t tdW(uint64_t h, int i) { return ((const TX_GLOBAL uint64_t *)(uintptr_t)h)[i]; }
+    // n bytes, n in {1, 2, 4, 8} (anything else is taken as 8): one access of the width at byte alignment (the AGX
+    // lowering splits it where the address is not aligned), not a byte loop
+    typedef uint16_t tx_u16a1 __attribute__((aligned(1)));
+    typedef uint32_t tx_u32a1 __attribute__((aligned(1)));
+    typedef uint64_t tx_u64a1 __attribute__((aligned(1)));
     static inline uint64_t tx_rd(uint64_t a, int n)
     {
-        const TX_GLOBAL uint8_t *p = (const TX_GLOBAL uint8_t *)(uintptr_t)a;
-        uint64_t v = 0;
-        for (int i = 0; i < n; i++)
-            v |= (uint64_t)p[i] << (8 * i);
-        return v;
+        return n == 1   ? *(const TX_GLOBAL uint8_t *)(uintptr_t)a
+               : n == 2 ? *(const TX_GLOBAL tx_u16a1 *)(uintptr_t)a
+               : n == 4 ? *(const TX_GLOBAL tx_u32a1 *)(uintptr_t)a
+                        : *(const TX_GLOBAL tx_u64a1 *)(uintptr_t)a;
     }
     static inline void tx_wr(uint64_t a, int n, uint64_t v)
     {
@@ -44,12 +48,8 @@
         {
             if (f == 0)
                 return dbits(s << 63);
-            int k = 0;
-            while (!((f >> (p - 1)) & 1))
-            {
-                f <<= 1;
-                k++;
-            }
+            int k = __builtin_clzll(f) - (64 - p); // (the shift putting the leading one at bit p - 1)
+            f <<= k;
             e = 1 - k;
             f &= (1ull << (p - 1)) - 1;
             return dbits((s << 63) | ((uint64_t)((int64_t)e - bias + 1023) << 52) | (f << (53 - p)));
@@ -261,7 +261,7 @@
     // 8 num_samples 9 force_unnormalized_coords 10 channel_data_type 11 channel_order 12 memory_layout
     uint32_t FUNC(txq)(uint64_t h, uint32_t lod, uint32_t attr)
     {
-        TxD t = {h, 0};
+        TxD t = txD(h, 0);
         if (tdW(h, 0) == SM_MAGIC)
         {
             if (attr == 5)

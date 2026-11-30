@@ -50,7 +50,9 @@
     static inline uint32_t mb_key(SHARED_SPACE uint64_t *a) { return (uint32_t)(uintptr_t)a + 1u; }
     static inline volatile SHARED_SPACE MbSlot *mb_find(uint32_t key)
     {
-        for (int i = 0; i < MB_SLOTS; i++)
+        // (a loop, not unrolled: every mbarrier operation scans the table, and 32 copies of the scan made most of the
+        // code of a kernel with a few of them)
+        _Pragma("clang loop unroll(disable)") for (int i = 0; i < MB_SLOTS; i++)
             if (((volatile SHARED_SPACE MbSlot *)&__zluda_cluster_mb_words[8 * i])->key == key)
                 return (volatile SHARED_SPACE MbSlot *)&__zluda_cluster_mb_words[8 * i];
         return nullptr;
@@ -238,32 +240,31 @@
 
     // ---------------------------------------------------------------- global byte access, element arithmetic
 #define GLOBAL_SPACE __attribute__((address_space(1)))
-    static inline uint64_t g_rd(uint64_t a, uint32_t n)
-    {
-        volatile GLOBAL_SPACE uint8_t *p = (volatile GLOBAL_SPACE uint8_t *)a;
-        uint64_t v = 0;
-        for (uint32_t i = 0; i < n; i++)
-            v |= (uint64_t)p[i] << (8 * i);
-        return v;
+    // n-byte little-endian accesses, n in {1, 2, 4, 8} (anything else is taken as 8): one access of the width at
+    // byte alignment (the AGX lowering splits it where the address is not aligned), not a byte loop
+    typedef uint16_t mem_u16a1 __attribute__((aligned(1)));
+    typedef uint32_t mem_u32a1 __attribute__((aligned(1)));
+    typedef uint64_t mem_u64a1 __attribute__((aligned(1)));
+#define MEM_RD(P, SPACE)                                         \
+    (n == 1   ? (uint64_t) * (volatile SPACE uint8_t *)(P)       \
+     : n == 2 ? (uint64_t) * (volatile SPACE mem_u16a1 *)(P)     \
+     : n == 4 ? (uint64_t) * (volatile SPACE mem_u32a1 *)(P)     \
+              : (uint64_t) * (volatile SPACE mem_u64a1 *)(P))
+#define MEM_WR(P, SPACE)                                         \
+    {                                                            \
+        if (n == 1)                                              \
+            *(volatile SPACE uint8_t *)(P) = (uint8_t)v;         \
+        else if (n == 2)                                         \
+            *(volatile SPACE mem_u16a1 *)(P) = (uint16_t)v;      \
+        else if (n == 4)                                         \
+            *(volatile SPACE mem_u32a1 *)(P) = (uint32_t)v;      \
+        else                                                     \
+            *(volatile SPACE mem_u64a1 *)(P) = v;                \
     }
-    static inline void g_wr(uint64_t a, uint32_t n, uint64_t v)
-    {
-        volatile GLOBAL_SPACE uint8_t *p = (volatile GLOBAL_SPACE uint8_t *)a;
-        for (uint32_t i = 0; i < n; i++)
-            p[i] = (uint8_t)(v >> (8 * i));
-    }
-    static inline uint64_t s_rd(volatile SHARED_SPACE uint8_t *p, uint32_t n)
-    {
-        uint64_t v = 0;
-        for (uint32_t i = 0; i < n; i++)
-            v |= (uint64_t)p[i] << (8 * i);
-        return v;
-    }
-    static inline void s_wr(volatile SHARED_SPACE uint8_t *p, uint32_t n, uint64_t v)
-    {
-        for (uint32_t i = 0; i < n; i++)
-            p[i] = (uint8_t)(v >> (8 * i));
-    }
+    static inline uint64_t g_rd(uint64_t a, uint32_t n) { return MEM_RD(a, GLOBAL_SPACE); }
+    static inline void g_wr(uint64_t a, uint32_t n, uint64_t v) MEM_WR(a, GLOBAL_SPACE)
+    static inline uint64_t s_rd(volatile SHARED_SPACE uint8_t *p, uint32_t n) { return MEM_RD(p, SHARED_SPACE); }
+    static inline void s_wr(volatile SHARED_SPACE uint8_t *p, uint32_t n, uint64_t v) MEM_WR(p, SHARED_SPACE)
 
     // float formats: 0 f32, 1 f16, 2 bf16 (exponent bits, mantissa bits)
     static inline uint32_t ff_e(int f) { return f == 1 ? 5 : 8; }
@@ -290,10 +291,8 @@
                 r = 0;
             else
             {
-                int sh = 0;
-                while (!(mant & (1ull << m)))
-                    mant <<= 1, sh++;
-                mant &= (1ull << m) - 1;
+                int sh = __builtin_clzll(mant) - (63 - (int)m); // (the shift putting the leading one at bit m)
+                mant = (mant << sh) & ((1ull << m) - 1);
                 r = ((uint64_t)(1 - bias - sh + 1023) << 52) | (mant << (52 - m));
             }
         }
@@ -440,8 +439,9 @@
     };
     static inline void tm_read(uint64_t a, Tm *t)
     {
+        // (a tensor map is 64-byte aligned and does not change during a kernel: plain loads)
         for (int i = 0; i < 16; i++)
-            t->w[i] = g_rd(a + 8 * i, 8);
+            t->w[i] = ((const GLOBAL_SPACE uint64_t *)(uintptr_t)a)[i];
     }
     static inline uint32_t tm_rank(const Tm *t) { return (uint32_t)(t->w[2] & 255); }
     // (selects rather than dynamically indexed stack accesses)
@@ -536,29 +536,54 @@
             e = 1;
         return tdiv(tm_box(t, i) + e - 1, e);
     }
-    static inline int64_t tm_count(const Tm *t, bool g)
+    // the global address of element e of the box at coordinates cs, -1 when out of bounds. The elements are visited in
+    // order: an iterator keeps e's digits in the mixed radix of the box's per-dimension counts tm_n (the top digit
+    // wrapping, as e mod the count), so no element divides
+    struct TmIt
+    {
+        int64_t c[5], n[5];
+    };
+    static inline void tm_it_init(const Tm *t, TmIt *it)
+    {
+        _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++)
+        {
+            it->c[i] = 0;
+            it->n[i] = tm_n(t, i);
+        }
+    }
+    // the elements of the box (gather4 / scatter4: four rows), from the iterator's counts
+    static inline int64_t tm_count(const Tm *t, bool g, const TmIt *it)
     {
         if (g)
             return 4 * tm_box(t, 0);
         int64_t a = 1;
         _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++)
             if (i < tm_rank(t))
-                a *= tm_n(t, i);
+                a *= it->n[i];
         return a;
     }
-    // the global address of element e of the box at coordinates cs, -1 when out of bounds
-    static inline int64_t tm_addr_t(const Tm *t, I32x8 cs, int64_t e)
+    static inline void tm_it_next(const Tm *t, TmIt *it)
     {
-        int64_t dv = 1, acc = 0;
         _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++)
         {
             if (i >= tm_rank(t))
                 break;
-            int64_t g = (int64_t)cs[i] + tmod(tdiv(e, dv), tm_n(t, i)) * tm_est(t, i);
+            if (++it->c[i] < it->n[i])
+                break;
+            it->c[i] = 0;
+        }
+    }
+    static inline int64_t tm_addr_t(const Tm *t, I32x8 cs, const TmIt *it)
+    {
+        int64_t acc = 0;
+        _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++)
+        {
+            if (i >= tm_rank(t))
+                break;
+            int64_t g = (int64_t)cs[i] + it->c[i] * tm_est(t, i);
             if (g < 0 || g >= tm_dim(t, i))
                 return -1;
             acc += i == 0 ? g * tm_eb(t) : g * tm_stride(t, i);
-            dv *= tm_n(t, i);
         }
         return (int64_t)t->w[3] + acc;
     }
@@ -728,7 +753,9 @@
             __zluda_ptx_impl_mbar_tx(mb, (uint32_t)(groups * sb), 1);
             return;
         }
-        int64_t cnt = i2c ? tm_pix(t, inf, (int)imd) * tm_box(t, 0) : tm_count(t, g);
+        TmIt it;
+        tm_it_init(t, &it);
+        int64_t cnt = i2c ? tm_pix(t, inf, (int)imd) * tm_box(t, 0) : tm_count(t, g, &it);
         int64_t per = 16 / eb;
         bool hit = false;
         for (int64_t k = 0; k * 16 < cnt * (int64_t)eb; k++)
@@ -739,7 +766,9 @@
             for (int64_t j = 0; j < per; j++)
             {
                 int64_t e = k * per + j;
-                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_t(t, cs, e);
+                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_t(t, cs, &it);
+                if (!i2c && !g)
+                    tm_it_next(t, &it);
                 uint64_t v = ga < 0 ? fill : g_rd((uint64_t)ga, eb);
                 if (ga >= 0 && e < cnt && rep && !hit)
                 {
@@ -795,6 +824,8 @@
             I32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};
             int64_t cnt, bad = 0;
             bool i2c = mode >= 2;
+            TmIt it;
+            tm_it_init(&t, &it);
             if (i2c)
             {
                 bool w = mode == 3;
@@ -810,7 +841,7 @@
                 cnt = b1 * tm_box(&t, 0);
             }
             else
-                cnt = tm_count(&t, mode == 1);
+                cnt = tm_count(&t, mode == 1, &it);
             for (int64_t e = 0; e < cnt; e++)
             {
                 int64_t ga;
@@ -821,7 +852,11 @@
                     ga = tm_addr_i(&t, cs, z, mode == 3 ? 3 : 0, e);
                 }
                 else
-                    ga = mode == 1 ? tm_addr_g(&t, cs, e) : tm_addr_t(&t, cs, e);
+                {
+                    ga = mode == 1 ? tm_addr_g(&t, cs, e) : tm_addr_t(&t, cs, &it);
+                    if (mode != 1)
+                        tm_it_next(&t, &it);
+                }
                 if (ga < 0)
                     continue;
                 uint32_t sa = tm_swizzle(md, base + (uint32_t)e * eb);

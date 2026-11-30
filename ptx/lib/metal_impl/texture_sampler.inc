@@ -3,17 +3,47 @@
 // (ZLUDA_FP_MODE fast, air_lower.cpp renames the module's tex entry points to their _fast forms): TXR float, inside
 // namespace tx_fast, with float forms of the bit-level helpers: results within a few ulp, as a hardware sampler's.
     // ---------------------------------------------------------------- texture fields
+    // the texture's descriptor words hw and the fields the sampler (when there is one) overrides, read once by a fetch
+    // (txD): a fetch uses most of them many times, on paths no load of one dominates the others' on
     struct TxD
     {
         uint64_t h, s; // texture and sampler handles (s == 0: none)
+        uint64_t hw[16];
+        int64_t mip, minLod, maxLod, filter, addr, norm;
     };
-    static inline int64_t txCh(TxD t) { return (int64_t)tdW(t.h, 3); }
-    static inline int64_t txLayers(TxD t) { return tx_max64(1, (int64_t)tdW(t.h, 8)); }
-    static inline int64_t txDim(TxD t, int i) { return tx_max64(1, (int64_t)tdW(t.h, 9 + i)); }
-    static inline int64_t txLevels(TxD t) { return tx_max64(1, (int64_t)tdW(t.h, 12)); }
+    static inline TxD txD(uint64_t h, uint64_t s)
+    {
+        TxD t;
+        t.h = h;
+        t.s = s;
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < 16; i++) t.hw[i] = tdW(h, i);
+        if (s)
+        {
+            t.mip = (int64_t)tdW(s, 4);
+            t.minLod = (int64_t)tdW(s, 5);
+            t.maxLod = (int64_t)tdW(s, 6);
+            t.filter = (int64_t)tdW(s, 1);
+            t.addr = (int64_t)tdW(s, 2);
+            t.norm = tdW(s, 3) == 0 ? 0 : (int64_t)t.hw[6];
+        }
+        else
+        {
+            t.mip = (int64_t)t.hw[15];
+            t.minLod = 0;
+            t.maxLod = 1048576;
+            t.filter = (int64_t)t.hw[4];
+            t.addr = (int64_t)t.hw[5];
+            t.norm = (int64_t)t.hw[6];
+        }
+        return t;
+    }
+    static inline int64_t txCh(TxD t) { return (int64_t)t.hw[3]; }
+    static inline int64_t txLayers(TxD t) { return tx_max64(1, (int64_t)t.hw[8]); }
+    static inline int64_t txDim(TxD t, int i) { return tx_max64(1, (int64_t)t.hw[9 + i]); }
+    static inline int64_t txLevels(TxD t) { return tx_max64(1, (int64_t)t.hw[12]); }
     static inline int64_t lvD(TxD t, int64_t lv, int i) { return tx_max64(1, txDim(t, i) >> lv); }
     static inline int64_t lvTexels(TxD t, int64_t lv) { return txLayers(t) * lvD(t, lv, 0) * lvD(t, lv, 1) * lvD(t, lv, 2); }
-    static inline int64_t txSamples(TxD t) { return (int64_t)tdW(t.h, 14); }
+    static inline int64_t txSamples(TxD t) { return (int64_t)t.hw[14]; }
     static inline int64_t lvOff(TxD t, int64_t lv)
     {
         int64_t o = 0;
@@ -21,13 +51,13 @@
             o += lvTexels(t, l);
         return o;
     }
-    static inline int64_t effMip(TxD t) { return (int64_t)(t.s ? tdW(t.s, 4) : tdW(t.h, 15)); }
-    static inline int64_t minLodW(TxD t) { return t.s ? (int64_t)tdW(t.s, 5) : 0; }
-    static inline int64_t maxLodW(TxD t) { return t.s ? (int64_t)tdW(t.s, 6) : 1048576; }
+    static inline int64_t effMip(TxD t) { return t.mip; }
+    static inline int64_t minLodW(TxD t) { return t.minLod; }
+    static inline int64_t maxLodW(TxD t) { return t.maxLod; }
     static inline int txEbOf(uint64_t c) { return (c == 0 || c == 20) ? 1 : (c == 1 || c == 21 || c == 6) ? 2 : 4; }
-    static inline int64_t effFilter(TxD t) { return (int64_t)(t.s ? tdW(t.s, 1) : tdW(t.h, 4)); }
-    static inline int64_t effAddr(TxD t) { return (int64_t)(t.s ? tdW(t.s, 2) : tdW(t.h, 5)); }
-    static inline int64_t effNorm(TxD t) { return (t.s && tdW(t.s, 3) == 0) ? 0 : (int64_t)tdW(t.h, 6); }
+    static inline int64_t effFilter(TxD t) { return t.filter; }
+    static inline int64_t effAddr(TxD t) { return t.addr; }
+    static inline int64_t effNorm(TxD t) { return t.norm; }
 
     static inline int64_t adIdx(int64_t md, int64_t i, int64_t n)
     {
@@ -70,10 +100,10 @@
     }
     static inline TXR texC(TxD t, uint64_t a, int c)
     {
-        uint64_t code = tdW(t.h, 2);
+        uint64_t code = t.hw[2];
         int eb = txEbOf(code);
         if (c < txCh(t))
-            return convF(code, tx_rd(a + (uint64_t)c * eb, eb), tdW(t.h, 7));
+            return convF(code, tx_rd(a + (uint64_t)c * eb, eb), t.hw[7]);
         return c == 3 ? TXR(1.0) : TXR(0.0);
     }
     // Q: level, offsets x y z, depth compare, reference bits, sample
@@ -94,8 +124,8 @@
         if (!(i < 0 || j < 0 || k < 0))
         {
             int64_t ti = lvOff(t, q.lv) + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
-            int eb = txEbOf(tdW(t.h, 2));
-            uint64_t a = tdW(t.h, 1) + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
+            int eb = txEbOf(t.hw[2]);
+            uint64_t a = t.hw[1] + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
             for (int c = 0; c < 4; c++)
                 r.v[c] = texC(t, a, c);
         }
@@ -217,7 +247,7 @@
     static inline TXR coordF(uint32_t v, bool f32) { return f32 ? f32d(v) : (TXR)(int32_t)v; }
     static inline V4 tex_core(TxH2 ts, TxU4 c, TxU4 A, TxU4 B, TxU4 C, uint32_t ctrl)
     {
-        TxD t = {ts.x, ts.y};
+        TxD t = txD(ts.x, ts.y);
         uint32_t geom = ctrl & 15, nl = (ctrl >> 4) & 3;
         bool cf32 = (ctrl >> 6) & 1;
         TxQ q = {0, {0, 0, 0}, false, 0, 0};

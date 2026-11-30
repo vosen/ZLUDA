@@ -88,7 +88,8 @@
         for (uint32_t j = 0; j < lanes; j++)
         {
             uint64_t acc = 0;
-            for (uint64_t i = 0; i < w.n; i++)
+            // (a loop over the few devices, not unrolled at run time)
+            _Pragma("clang loop unroll(disable)") for (uint64_t i = 0; i < w.n; i++)
             {
                 uint64_t v = (tx_rd(mm_dev(w, i, h), (int)eb) >> (lw * j)) & lm;
                 uint64_t x = mm_to(l, a, v);
@@ -181,7 +182,8 @@
     };
     static inline FbEp fb_find(uint64_t le)
     {
-        for (int i = 0; i < 16; i++)
+        // (a loop, not unrolled: as mb_find)
+        _Pragma("clang loop unroll(disable)") for (int i = 0; i < 16; i++)
             if (((volatile TX_GLOBAL uint64_t *)__zluda_fabric_tab)[8 * i] == le + 1)
                 return FbEp{i, ((volatile TX_GLOBAL uint64_t *)__zluda_fabric_tab)[8 * i + 1],
                             ((volatile TX_GLOBAL uint64_t *)__zluda_fabric_tab)[8 * i + 2]};
@@ -365,10 +367,13 @@
                 fb_tm(&t, tmap, ga, v, n, &cs);
                 uint32_t eb = tm_eb(&t), c = tm_etc(&t), md = tm_effmode(&t);
                 uint32_t base = (uint32_t)(uintptr_t)src;
-                int64_t cnt = tm_count(&t, false);
+                TmIt it;
+                tm_it_init(&t, &it);
+                int64_t cnt = tm_count(&t, false, &it);
                 for (int64_t i = 0; i < cnt; i++)
                 {
-                    int64_t a = tm_addr_t(&t, cs, i);
+                    int64_t a = tm_addr_t(&t, cs, &it);
+                    tm_it_next(&t, &it);
                     if (a < 0)
                         continue;
                     uint32_t sa = tm_swizzle(md, base + (uint32_t)i * eb);
