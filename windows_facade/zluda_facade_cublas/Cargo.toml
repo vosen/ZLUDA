@@ -1,0 +1,30 @@
+[package]
+name = "zluda_facade_cublas"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+name = "cublas64"
+
+[dependencies]
+zluda_facade_common = { path = "../zluda_facade_common" }
+cuda_macros = { path = "../../cuda_macros" }
+cuda_types = { path = "../../cuda_types" }
+zluda_common = { path = "../../zluda_common" }
+libloading = "0.9"
+once_cell = "1.21.4" # for get_or_try_init()
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemServices",
+    "Win32_System_Diagnostics_Debug",
+] }
+
+[package.metadata.zluda]
+windows_only = true
+windows_paths = [
+    "cublas64_10.dll",
+    "cublas64_11.dll",
+    "cublas64_12.dll",
+    "cublas64_13.dll",
+]

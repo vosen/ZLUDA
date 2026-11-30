@@ -29,4 +29,3 @@ paste = "1.0"
 
 [package.metadata.zluda]
 linux_symlinks = ["libcufft.so.10", "libcufft.so.11", "libcufft.so.12"]
-windows_paths = ["cufft64_10.dll", "cufft64_11.dll", "cufft64_12.dll"]

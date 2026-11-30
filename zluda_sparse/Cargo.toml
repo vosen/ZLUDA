@@ -16,7 +16,6 @@ unwrap_or = "1.0.1"
 
 [package.metadata.zluda]
 linux_symlinks = ["libcusparse.so.10", "libcusparse.so.11", "libcusparse.so.12"]
-windows_paths = ["cusparse64_10.dll", "cusparse64_11.dll", "cusparse64_12.dll"]
 
 [target.'cfg(windows)'.dependencies]
 zluda_windows = { path = "../zluda_windows" }
