@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 crate-type = ["cdylib"]
-name = "cusparse64"
+name = "cusparse_facade"
 
 [dependencies]
 zluda_facade_common = { path = "../zluda_facade_common" }
@@ -27,4 +27,8 @@ windows_paths = [
     "cusparse64_10.dll",
     "cusparse64_11.dll",
     "cusparse64_12.dll",
+    "trace/cusparse64_9.dll",
+    "trace/cusparse64_10.dll",
+    "trace/cusparse64_11.dll",
+    "trace/cusparse64_12.dll",
 ]

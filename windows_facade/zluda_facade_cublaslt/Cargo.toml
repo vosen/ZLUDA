@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 crate-type = ["cdylib"]
-name = "cublaslt64"
+name = "cublaslt_facade"
 
 [dependencies]
 zluda_facade_common = { path = "../zluda_facade_common" }
@@ -27,4 +27,8 @@ windows_paths = [
     "cublasLt64_11.dll",
     "cublasLt64_12.dll",
     "cublasLt64_13.dll",
+    "trace/cublasLt64_10.dll",
+    "trace/cublasLt64_11.dll",
+    "trace/cublasLt64_12.dll",
+    "trace/cublasLt64_13.dll",
 ]

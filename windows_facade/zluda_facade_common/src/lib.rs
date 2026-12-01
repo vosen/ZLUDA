@@ -31,10 +31,7 @@ macro_rules! forward {
             #[allow(improper_ctypes)]
             #[allow(improper_ctypes_definitions)]
             #[allow(unused_variables)]
-            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
-                fn vcpp_exception(severity: u32, err: u32) -> u32 {
-                    severity | (windows_sys::Win32::System::Diagnostics::Debug::FACILITY_VISUALCPP << 16) | err
-                }
+            pub unsafe extern "system-unwind" fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
                 let mut error_code = windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND;
                 {
                     if let Ok(mutex) = FACADE.get_or_try_init(|| Ok::<_, libloading::Error>(std::sync::Mutex::new(Facade::new()?))) {
@@ -65,5 +62,9 @@ macro_rules! forward {
                 std::hint::unreachable_unchecked()
             }
         )*
+
+        fn vcpp_exception(severity: u32, err: u32) -> u32 {
+            severity | (windows_sys::Win32::System::Diagnostics::Debug::FACILITY_VISUALCPP << 16) | err
+        }
     };
 }
