@@ -158,7 +158,11 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
   the launch's uniforms from the `.agx.kernels` record (buffer table, threadgroups per grid, global
   data buffer, extensions 4 / 6 / 7 / 8 / 9, clusters) and runs it on the AGX Performance
   Simulator's functional model (`agx_sim`, linked in). Device memory is below 4 GiB, so
-  `.address_size 32` modules work too.
+  `.address_size 32` modules work too. With `ZLUDA_AGX_CACHE` set to a directory, compiled
+  objects are kept there and reused for an identical metallib, CPU, flags and `llvm-air2agx`
+  binary (its path, size and modification time). An entry holds the metallib and key in full and
+  is compared on every hit. Repeated test runs skip recompiling: tex-mip and fabric went from 85 s
+  to 4 s.
 * Portable AIR (`air_lower.cpp`, `portable_air`): doubles and directed-rounding constrained
   intrinsics are kept for the fork's `air-emulate-f64`; a dataflow over ZLUDA's mode-register writes
   gives each operation its PTX rounding and denormal mode (`!agx.keep-denormals` for IEEE binary32

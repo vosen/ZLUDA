@@ -421,8 +421,106 @@ pub fn mcpu() -> String {
     std::env::var("ZLUDA_AGX_MCPU").unwrap_or_else(|_| "agx-g14c".into())
 }
 
-/// Compiles a metallib with llvm-air2agx; returns one ELF object per AIR module.
+/// The flags compile_metallib passes llvm-air2agx after -mcpu.
+fn air2agx_flags() -> String {
+    // PTX's NaN results are the canonical 0x7fffffff (AGXUsage.rst, canonical-nan)
+    // (strict floating point mode only; fast keeps the hardware's NaN bits).
+    // Wide constants go in uniform registers, which the launcher fills from the
+    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels.
+    std::env::var("ZLUDA_AGX_FLAGS").unwrap_or_else(|_| match crate::compile::FpMode::from_env() {
+        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants".into(),
+        _ => "-agx-uniform-constants".into(),
+    })
+}
+
+/// What else determines llvm-air2agx's objects for a metallib: the CPU, the flags and the compiler binary (its
+/// canonical path, size and modification time).
+fn cache_key() -> Option<String> {
+    let bin = air2agx();
+    let path = if bin.contains('/') {
+        std::path::PathBuf::from(&bin)
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join(&bin)).find(|c| c.is_file()))?
+    };
+    let path = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!(
+        "mcpu {}\nflags {}\nbinary {} {} {}\n",
+        mcpu(),
+        air2agx_flags(),
+        path.display(),
+        meta.len(),
+        mtime.as_nanos()
+    ))
+}
+
+/// The cache entry directory for a metallib and key (ZLUDA_AGX_CACHE, off when unset). An entry holds the
+/// metallib and the key themselves, compared in full on a hit, so a hash collision cannot give wrong objects.
+fn cache_entry(metallib: &[u8], key: &str) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let root = std::env::var_os("ZLUDA_AGX_CACHE")?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    metallib.hash(&mut h);
+    key.hash(&mut h);
+    Some(std::path::PathBuf::from(root).join(format!("{:016x}-{}", h.finish(), metallib.len())))
+}
+
+fn cache_load(entry: &std::path::Path, metallib: &[u8], key: &str) -> Option<Vec<Vec<u8>>> {
+    if std::fs::read(entry.join("key")).ok()? != key.as_bytes()
+        || std::fs::read(entry.join("m.metallib")).ok()? != metallib
+    {
+        return None;
+    }
+    let n: usize = std::fs::read_to_string(entry.join("count")).ok()?.trim().parse().ok()?;
+    (0..n).map(|i| std::fs::read(entry.join(format!("{i}.o"))).ok()).collect()
+}
+
+fn cache_store(entry: &std::path::Path, metallib: &[u8], key: &str, objs: &[Vec<u8>]) {
+    // (written aside and renamed into place: concurrent compiles of the same metallib keep one whole entry)
+    let tmp = entry.with_extension(format!(
+        "tmp{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let ok = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&tmp)?;
+        for (i, o) in objs.iter().enumerate() {
+            std::fs::write(tmp.join(format!("{i}.o")), o)?;
+        }
+        std::fs::write(tmp.join("m.metallib"), metallib)?;
+        std::fs::write(tmp.join("key"), key)?;
+        std::fs::write(tmp.join("count"), objs.len().to_string())?;
+        std::fs::rename(&tmp, entry)
+    })();
+    if ok.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// Compiles a metallib with llvm-air2agx; returns one ELF object per AIR module. With ZLUDA_AGX_CACHE set to a
+/// directory, the objects of a metallib compiled before with the same CPU, flags and compiler binary are reused.
 pub fn compile_metallib(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let cached = std::env::var_os("ZLUDA_AGX_CACHE")
+        .and_then(|_| cache_key())
+        .and_then(|k| cache_entry(metallib, &k).map(|e| (e, k)));
+    if let Some((e, k)) = &cached {
+        if let Some(objs) = cache_load(e, metallib, k) {
+            return Ok(objs);
+        }
+    }
+    let res = compile_metallib_uncached(metallib);
+    if let (Some((e, k)), Ok(objs)) = (&cached, &res) {
+        if let Some(parent) = e.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        cache_store(e, metallib, k, objs);
+    }
+    res
+}
+
+fn compile_metallib_uncached(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let dir = std::env::temp_dir().join(format!(
         "zluda-agx-{}-{}",
         std::process::id(),
@@ -438,15 +536,7 @@ pub fn compile_metallib(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .arg("--emit=obj")
         .arg("--output-dir")
         .arg(&out_dir);
-    // PTX's NaN results are the canonical 0x7fffffff (AGXUsage.rst, canonical-nan)
-    // (strict floating point mode only; fast keeps the hardware's NaN bits).
-    // Wide constants go in uniform registers, which the launcher fills from the
-    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels.
-    let flags = std::env::var("ZLUDA_AGX_FLAGS").unwrap_or_else(|_| match crate::compile::FpMode::from_env() {
-        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants".into(),
-        _ => "-agx-uniform-constants".into(),
-    });
-    cmd.args(flags.split_whitespace());
+    cmd.args(air2agx_flags().split_whitespace());
     let out = cmd
         .output()
         .map_err(|e| format!("cannot run {} (set ZLUDA_AGX_AIR2AGX): {e}", air2agx()))?;
