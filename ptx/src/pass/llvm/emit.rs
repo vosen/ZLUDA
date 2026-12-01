@@ -873,6 +873,20 @@ impl<'a> MethodEmitContext<'a> {
         let src = self.resolver.value(arguments.src)?;
         let load = unsafe { LLVMBuildLoad2(builder, op_type, src, LLVM_UNNAMED.as_ptr()) };
         apply_qualifier(load, data.qualifier)?;
+        // ld.global.nc: the data is read-only for the kernel's lifetime (PTX ISA), an invariant load, which later
+        // passes may move past stores and atomics (that cannot write it)
+        if data.non_coherent
+            && matches!(data.qualifier, ast::LdStQualifier::Weak)
+            && matches!(data.state_space, ast::StateSpace::Global)
+        {
+            let kind = b"invariant.load";
+            unsafe {
+                let node = LLVMMDNodeInContext2(self.context, ptr::null_mut(), 0);
+                let kind_id =
+                    LLVMGetMDKindIDInContext(self.context, kind.as_ptr().cast(), kind.len() as u32);
+                LLVMSetMetadata(load, kind_id, LLVMMetadataAsValue(self.context, node));
+            }
+        }
         unsafe {
             LLVMSetAlignment(
                 load,
