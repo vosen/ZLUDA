@@ -1,15 +1,5 @@
-#[macro_use]
-#[cfg(target_os = "windows")]
-mod win;
-#[cfg(target_os = "windows")]
-mod args;
-#[cfg(target_os = "windows")]
-mod bin;
+use bpaf::Parser;
 
-#[cfg(target_os = "windows")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    bin::main_impl()
+fn main() {
+    zluda_inject::run(zluda_inject::args::arguments().to_options().run(), false).unwrap();
 }
-
-#[cfg(not(target_os = "windows"))]
-fn main() {}

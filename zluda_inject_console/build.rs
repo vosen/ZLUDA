@@ -17,32 +17,25 @@ fn main() -> Result<(), VarError> {
     let rustc_exe = env::var("RUSTC")?;
     let out_dir = env::var("OUT_DIR")?;
     let target = env::var("TARGET")?;
-    let is_msvc = env::var("CARGO_CFG_TARGET_ENV")? == "msvc";
     let opt_level = env::var("OPT_LEVEL")?;
-    let debug = str::parse::<bool>(env::var("DEBUG")?.as_str()).unwrap();
     let mut helpers_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     helpers_dir.push("tests");
     helpers_dir.push("helpers");
     let helpers_dir_as_string = helpers_dir.to_string_lossy();
     println!("cargo:rerun-if-changed={}", helpers_dir_as_string);
     for rust_file in fs::read_dir(&helpers_dir).unwrap().filter_map(rust_file) {
-        let full_file_path = format!(
+        let full_file_path = PathBuf::from(format!(
             "{}{}{}",
             helpers_dir_as_string,
             path::MAIN_SEPARATOR,
             rust_file
-        );
+        ));
         let mut rustc_cmd = Command::new(&*rustc_exe);
-        if debug {
-            rustc_cmd.arg("-g");
-        }
-        rustc_cmd.arg(format!("-Lnative={}", helpers_dir_as_string));
-        if !is_msvc {
-            // HACK ALERT
-            // I have no idea why the extra library below have to be linked
-            rustc_cmd.arg(r"-lucrt");
-        }
         rustc_cmd
+            .arg(format!("-Lnative={}", helpers_dir_as_string))
+            .arg("-g")
+            .arg("--edition")
+            .arg("2021")
             .arg("-C")
             .arg(format!("opt-level={}", opt_level))
             .arg("-L")
@@ -54,15 +47,6 @@ fn main() -> Result<(), VarError> {
             .arg(full_file_path);
         assert!(rustc_cmd.status().unwrap().success());
     }
-    std::fs::copy(
-        format!(
-            "{}{}do_cuinit_late_clr.exe",
-            helpers_dir_as_string,
-            path::MAIN_SEPARATOR
-        ),
-        format!("{}{}do_cuinit_late_clr.exe", out_dir, path::MAIN_SEPARATOR),
-    )
-    .unwrap();
     println!("cargo:rustc-env=HELPERS_OUT_DIR={}", &out_dir);
     Ok(())
 }
@@ -72,7 +56,9 @@ fn rust_file(entry: io::Result<DirEntry>) -> Option<String> {
         let os_file_name = e.file_name();
         let file_name = os_file_name.to_string_lossy();
         let is_file = e.file_type().ok().map(|t| t.is_file()).unwrap_or(false);
-        if is_file && file_name.ends_with(".rs") {
+        let is_exe = file_name.starts_with("exe_");
+        let is_lib = file_name.starts_with("lib_");
+        if is_file && (is_exe || is_lib) && file_name.ends_with(".rs") {
             Some(file_name.to_string())
         } else {
             None
