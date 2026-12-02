@@ -98,7 +98,10 @@ STRIP = lambda text: re.sub(r"\bmemory\([^)]*\)", "", text)
 def check_per_pass(path, a, lib, t):
     """every module-changing pass of -O3, checked against the module before it"""
     r = subprocess.run([a.air2agx, "-mcpu=agx-g14c", "-mattr=+canonical-nan", "-O3", "--emit=llvm", lib,
-                        "--output-dir", os.path.join(t, "pp"), "-print-changed=quiet", "-print-module-scope"],
+                        "--output-dir", os.path.join(t, "pp"), "-print-changed=quiet", "-print-module-scope",
+                        # one job: the dumps of a metallib's modules compiled in parallel would interleave on stderr,
+                        # and the split below would pair one module's dump with another's
+                        "-j", "1"],
                        capture_output=True, text=True, timeout=600)
     if r.returncode:
         return [{"program": path, "kernel": "*", "status": "skip", "detail": "air2agx: " + r.stderr[-200:]}]
