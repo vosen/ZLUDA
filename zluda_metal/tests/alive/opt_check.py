@@ -121,6 +121,8 @@ def check_per_pass(path, a, lib, t):
         worst = {k: ("correct", "") for k in kernels}
         for j in range(1, len(chain)):
             pname = chain[j][0]
+            if a.pass_re and not re.search(a.pass_re, pname):
+                continue
             fn = re.search(r" on (\S+)$", pname)
             src, tgt = os.path.join(t, "s%d.ll" % n), os.path.join(t, "t%d.ll" % n)
             n += 1
@@ -219,6 +221,7 @@ def main():
     ap.add_argument("-k", action="append")
     ap.add_argument("--exact", action="store_true")
     ap.add_argument("--per-pass", dest="per_pass", action="store_true")
+    ap.add_argument("--pass", dest="pass_re", help="with --per-pass: check only the passes whose name matches this regex")
     ap.add_argument("--unroll", type=int, default=0)
     ap.add_argument("-v", action="store_true", help="print every per-pass result")
     ap.add_argument("--src", choices=["o0", "air"], default="o0",
