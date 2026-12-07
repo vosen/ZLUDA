@@ -1,6 +1,7 @@
 use crate::args;
 use crate::args::{Arguments, LibraryWithPath};
 use rustc_hash::FxHashSet;
+use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{CString, OsStr};
 use std::path::PathBuf;
@@ -189,8 +190,8 @@ impl InjectionConfig {
 
     fn zluda() -> Result<Self, Box<dyn Error>> {
         let current_exe_dir = Self::current_exe_dir()?;
-        let dll_paths32 = Self::get_paths(&current_exe_dir, &zluda_windows::LIBRARIES32[..]);
-        let dll_paths64 = Self::get_paths(&current_exe_dir, &zluda_windows::LIBRARIES64[..]);
+        let dll_paths32 = Self::get_paths(&current_exe_dir, true, &zluda_windows::LIBRARIES32[..]);
+        let dll_paths64 = Self::get_paths(&current_exe_dir, false, &zluda_windows::LIBRARIES64[..]);
         Ok(Self {
             dll_paths32,
             dll_paths64,
@@ -201,12 +202,13 @@ impl InjectionConfig {
 
     fn zluda_trace() -> Result<Self, Box<dyn Error>> {
         let current_exe_dir = Self::current_exe_dir()?;
-        let trace_dir = Self::trace_dir()?;
+        let trace_dir32 = current_exe_dir.join("32/trace");
+        let trace_dir64 = current_exe_dir.join("trace");
         let libraries = zluda_windows::LIBRARIES32
             .iter()
             .chain(zluda_windows::LIBRARIES64.iter());
-        let dll_paths32 = Self::get_paths(&trace_dir, &zluda_windows::LIBRARIES32[..]);
-        let dll_paths64 = Self::get_paths(&trace_dir, &zluda_windows::LIBRARIES64[..]);
+        let dll_paths32 = Self::get_paths(&trace_dir32, true, &zluda_windows::LIBRARIES32[..]);
+        let dll_paths64 = Self::get_paths(&trace_dir64, false, &zluda_windows::LIBRARIES64[..]);
         let mut env_vars = libraries
             .filter_map(|lib| {
                 let redirect = lib.detour.as_ref()?;
@@ -227,7 +229,9 @@ impl InjectionConfig {
     }
 
     fn nvidia_trace() -> Result<Self, Box<dyn Error>> {
-        let trace_dir = Self::trace_dir()?;
+        let current_exe_dir = Self::current_exe_dir()?;
+        let trace_dir32 = current_exe_dir.join("32/trace");
+        let trace_dir64 = current_exe_dir.join("trace");
         let cuda_install_lib_path =
             std::env::var("CUDA_PATH")
                 .ok()
@@ -239,12 +243,12 @@ impl InjectionConfig {
                 });
         let (dll_paths32, env_vars32) = Self::collect_nvidia_libraries(
             &zluda_windows::LIBRARIES32[..],
-            &trace_dir,
+            &trace_dir32,
             &cuda_install_lib_path,
         )?;
         let (dll_paths64, env_vars64) = Self::collect_nvidia_libraries(
             &zluda_windows::LIBRARIES64[..],
-            &trace_dir,
+            &trace_dir64,
             &cuda_install_lib_path,
         )?;
         let mut temp_dir = std::env::temp_dir();
@@ -276,17 +280,16 @@ impl InjectionConfig {
         Ok((redirect32, redirect64))
     }
 
-    fn trace_dir() -> Result<PathBuf, Box<dyn Error>> {
-        let mut trace_dir = env::current_exe()?;
-        trace_dir.pop();
-        trace_dir.push("trace");
-        Ok(trace_dir)
-    }
-
     fn get_paths(
         base_dir: &PathBuf,
+        is_32bit: bool,
         libraries: &'static [LibraryInfo],
     ) -> Vec<Option<LibraryWithPath>> {
+        let base_dir = if is_32bit {
+            Cow::Owned(base_dir.join("32"))
+        } else {
+            Cow::Borrowed(base_dir.as_path())
+        };
         libraries
             .iter()
             .map(|lib| {
