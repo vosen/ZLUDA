@@ -2,13 +2,16 @@ use crate::args;
 use crate::args::{Arguments, LibraryWithPath};
 use rustc_hash::FxHashSet;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::path::PathBuf;
-use std::{env, mem, process, ptr};
-use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
+use std::{env, mem, process};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Threading::{
-    self, GetExitCodeProcess, ResumeThread, WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, PROCESS_CREATION_FLAGS,
+    self, CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_DEFAULT_ERROR_MODE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use zluda_windows::LibraryInfo;
 
@@ -35,37 +38,119 @@ macro_rules! os_call {
     };
 }
 
+// This is DetourCreateProcessWithDllsW, but modified to pass a different 32bit
+// and 64bit injection dlls set
+unsafe fn create_process_with_dlls_w(
+    lp_application_name: Option<&PCWSTR>,
+    lp_command_line: Option<PWSTR>,
+    lp_process_attributes: Option<*const SECURITY_ATTRIBUTES>,
+    lp_thread_attributes: Option<*const SECURITY_ATTRIBUTES>,
+    b_inherit_handles: bool,
+    dw_creation_flags: PROCESS_CREATION_FLAGS,
+    lp_environment: Option<*const std::ffi::c_void>,
+    lp_current_directory: Option<&PCWSTR>,
+    lp_startup_info: *const STARTUPINFOW,
+    lp_process_information: *mut PROCESS_INFORMATION,
+    rlp_dlls_32: &[CString],
+    rlp_dlls_64: &[CString],
+) -> bool {
+    let use_backup = lp_process_information.is_null();
+    let mut backup: PROCESS_INFORMATION = mem::zeroed();
+    let lp_process_information: &mut PROCESS_INFORMATION = if use_backup {
+        &mut backup
+    } else {
+        &mut *lp_process_information
+    };
+    if CreateProcessW(
+        lp_application_name,
+        lp_command_line,
+        lp_process_attributes,
+        lp_thread_attributes,
+        b_inherit_handles,
+        dw_creation_flags | CREATE_SUSPENDED,
+        lp_environment,
+        lp_current_directory,
+        lp_startup_info,
+        lp_process_information,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut rlp_dlls_32: Vec<detours_sys::LPCSTR> =
+        rlp_dlls_32.iter().map(|dll| dll.as_ptr()).collect();
+    let mut rlp_dlls_64: Vec<detours_sys::LPCSTR> =
+        rlp_dlls_64.iter().map(|dll| dll.as_ptr()).collect();
+    if detours_sys::DetourUpdateProcessWithDll(
+        lp_process_information.hProcess.0,
+        rlp_dlls_64.as_mut_ptr(),
+        rlp_dlls_64.len() as detours_sys::DWORD,
+    ) == 0
+        && detours_sys::DetourProcessViaHelperDllsW(
+            lp_process_information.dwProcessId,
+            rlp_dlls_32.len() as detours_sys::DWORD,
+            rlp_dlls_32.as_mut_ptr(),
+            Some(mem::transmute(
+                windows_sys::Win32::System::Threading::CreateProcessW as *const (),
+            )),
+        ) == 0
+    {
+        let _ = TerminateProcess(HANDLE(lp_process_information.hProcess.0), !0u32);
+        let _ = CloseHandle(HANDLE(lp_process_information.hProcess.0));
+        let _ = CloseHandle(HANDLE(lp_process_information.hThread.0));
+        return false;
+    }
+    if dw_creation_flags.0 & CREATE_SUSPENDED.0 == 0 {
+        let _ = ResumeThread(HANDLE(lp_process_information.hThread.0));
+    }
+    if use_backup {
+        let _ = CloseHandle(HANDLE(lp_process_information.hProcess.0));
+        let _ = CloseHandle(HANDLE(lp_process_information.hThread.0));
+    }
+    true
+}
+
 pub fn main_impl(args: args::Arguments, detached: bool) -> Result<(), Box<dyn Error>> {
     let mut command_line = args.command_line_zero_terminated();
     let injection_env = InjectionConfig::new(args)?;
-    let mut startup_info = unsafe { mem::zeroed::<detours_sys::_STARTUPINFOW>() };
-    let mut proc_info = unsafe { mem::zeroed::<detours_sys::_PROCESS_INFORMATION>() };
+    let mut startup_info = STARTUPINFOW::default();
+    let mut proc_info = PROCESS_INFORMATION::default();
     let mut env_vars_block = injection_env.get_env_variables_block()?;
-    let mut redirect_dll_path_ptr = injection_env.redirect_dll_path.as_ptr().cast::<i8>();
+    let (inject_paths32, inject_paths64) = injection_env.get_inject_paths()?;
+    let inject_paths32 = inject_paths32
+        .into_iter()
+        .map(|path| CString::new(&*path.to_string_lossy()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to convert path to CString: {}", e))?;
+    let inject_paths64 = inject_paths64
+        .into_iter()
+        .map(|path| CString::new(&*path.to_string_lossy()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to convert path to CString: {}", e))?;
     os_call! {
-        detours_sys::DetourCreateProcessWithDllsW(
-            ptr::null_mut(),
-            command_line.as_mut_ptr(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            (!detached) as i32,
+        create_process_with_dlls_w(
+            None,
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            !detached,
             // Without DETACHED_PROCESS blender pops up a console window
-            (CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE | if detached { DETACHED_PROCESS } else { PROCESS_CREATION_FLAGS(0) }).0,
-            env_vars_block.as_mut_ptr().cast(),
-            ptr::null(),
-            std::ptr::from_mut(&mut startup_info),
-            std::ptr::from_mut(&mut proc_info),
-            1,
-            &mut redirect_dll_path_ptr,
-            Option::None
-        )
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE | if detached { DETACHED_PROCESS } else { PROCESS_CREATION_FLAGS(0) },
+            Some(env_vars_block.as_mut_ptr().cast()),
+            None,
+            &mut startup_info,
+            &mut proc_info,
+            &inject_paths32,
+            &inject_paths64
+        ),
+        |x: bool| !x
     };
-    zluda_windows::kill_child_on_process_exit(HANDLE(proc_info.hProcess))?;
+    zluda_windows::kill_child_on_process_exit(proc_info.hProcess)?;
     injection_env.copy_payloads_to_process(proc_info.hProcess)?;
-    os_call! { ResumeThread(HANDLE(proc_info.hThread)), |x| x == -1i32 as u32 };
-    os_call! { WaitForSingleObject(HANDLE(proc_info.hProcess), Threading::INFINITE), |x| x == WAIT_FAILED };
+    os_call! { ResumeThread(proc_info.hThread), |x| x == -1i32 as u32 };
+    os_call! { WaitForSingleObject(proc_info.hProcess, Threading::INFINITE), |x| x == WAIT_FAILED };
     let mut child_exit_code: u32 = 0;
-    unsafe { GetExitCodeProcess(HANDLE(proc_info.hProcess), &mut child_exit_code as *mut _) }?;
+    unsafe { GetExitCodeProcess(proc_info.hProcess, &mut child_exit_code as *mut _) }?;
     process::exit(child_exit_code as i32)
 }
 
@@ -73,7 +158,7 @@ pub fn main_impl(args: args::Arguments, detached: bool) -> Result<(), Box<dyn Er
 struct InjectionConfig {
     dll_paths32: Vec<Option<LibraryWithPath>>,
     dll_paths64: Vec<Option<LibraryWithPath>>,
-    redirect_dll_path: String,
+    redirect_dlls: (PathBuf, PathBuf),
     env_vars: Vec<(&'static str, PathBuf)>,
 }
 
@@ -95,9 +180,9 @@ impl InjectionConfig {
         dll_paths64: Vec<Option<LibraryWithPath>>,
     ) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            redirect_dll_path: Self::redirect_dll_path(Self::current_exe_dir()?),
             dll_paths32,
             dll_paths64,
+            redirect_dlls: Self::redirect_dlls()?,
             env_vars: Vec::new(),
         })
     }
@@ -107,9 +192,9 @@ impl InjectionConfig {
         let dll_paths32 = Self::get_paths(&current_exe_dir, &zluda_windows::LIBRARIES32[..]);
         let dll_paths64 = Self::get_paths(&current_exe_dir, &zluda_windows::LIBRARIES64[..]);
         Ok(Self {
-            redirect_dll_path: Self::redirect_dll_path(current_exe_dir),
             dll_paths32,
             dll_paths64,
+            redirect_dlls: Self::redirect_dlls()?,
             env_vars: Vec::new(),
         })
     }
@@ -124,9 +209,9 @@ impl InjectionConfig {
         let dll_paths64 = Self::get_paths(&trace_dir, &zluda_windows::LIBRARIES64[..]);
         let mut env_vars = libraries
             .filter_map(|lib| {
-                let redirect = lib.redirect.as_ref()?;
+                let redirect = lib.detour.as_ref()?;
                 let mut path = current_exe_dir.clone();
-                path.push(redirect.zluda_dll_name);
+                path.push(redirect.redirect_name);
                 Some((redirect.trace_env_var, path))
             })
             .collect::<Vec<_>>();
@@ -134,9 +219,9 @@ impl InjectionConfig {
         temp_dir.push("zluda");
         env_vars.push(("ZLUDA_LOG_DIR", temp_dir));
         Ok(Self {
-            redirect_dll_path: Self::redirect_dll_path(current_exe_dir),
             dll_paths32,
             dll_paths64,
+            redirect_dlls: Self::redirect_dlls()?,
             env_vars,
         })
     }
@@ -169,9 +254,9 @@ impl InjectionConfig {
         env_vars.extend(env_vars64);
         env_vars.push(("ZLUDA_LOG_DIR", temp_dir));
         Ok(Self {
-            redirect_dll_path: Self::redirect_dll_path(Self::current_exe_dir()?),
             dll_paths32,
             dll_paths64,
+            redirect_dlls: Self::redirect_dlls()?,
             env_vars,
         })
     }
@@ -182,16 +267,20 @@ impl InjectionConfig {
         Ok(current_exe_dir)
     }
 
+    fn redirect_dlls() -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+        let current_exe_dir = Self::current_exe_dir()?;
+        let mut redirect32 = current_exe_dir.clone();
+        redirect32.push("32/zluda_redirect.dll");
+        let mut redirect64 = current_exe_dir;
+        redirect64.push("zluda_redirect.dll");
+        Ok((redirect32, redirect64))
+    }
+
     fn trace_dir() -> Result<PathBuf, Box<dyn Error>> {
         let mut trace_dir = env::current_exe()?;
         trace_dir.pop();
         trace_dir.push("trace");
         Ok(trace_dir)
-    }
-
-    fn redirect_dll_path(mut current_exe_dir: PathBuf) -> String {
-        current_exe_dir.push("zluda_redirect.dll\0");
-        current_exe_dir.to_string_lossy().into_owned()
     }
 
     fn get_paths(
@@ -201,37 +290,66 @@ impl InjectionConfig {
         libraries
             .iter()
             .map(|lib| {
-                let zluda_name = lib.redirect.as_ref()?.zluda_dll_name;
-                let mut path = base_dir.clone();
-                path.push(zluda_name);
-                Some(LibraryWithPath { library: lib, path })
+                let detour = lib.detour.as_ref()?;
+                let redirect_path = base_dir.join(detour.redirect_name);
+                let injections_paths = detour
+                    .inject_name
+                    .iter()
+                    .map(|dll| base_dir.join(dll))
+                    .collect::<Vec<_>>();
+                Some(LibraryWithPath {
+                    library: lib,
+                    redirect_path,
+                    injections_paths,
+                })
             })
             .collect()
     }
 
-    fn copy_payloads_to_process(
-        self,
-        h_process: *mut std::ffi::c_void,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut path_block = zluda_windows::detours::pack_paths(
+    fn copy_payloads_to_process(self, h_process: HANDLE) -> Result<(), Box<dyn Error>> {
+        let (inject32, inject64) = self.get_inject_paths()?;
+        let mut detours_block = zluda_windows::detours::pack(
             self.dll_paths32
                 .iter()
-                .map(|library| Some(library.as_ref()?.path.as_os_str())),
+                .map(|library| Some(library.as_ref()?.redirect_path.as_os_str())),
             self.dll_paths64
                 .iter()
-                .map(|library| Some(library.as_ref()?.path.as_os_str())),
-            &self.redirect_dll_path,
+                .map(|library| Some(library.as_ref()?.redirect_path.as_os_str())),
+            inject32.collect::<Vec<_>>().into_iter(),
+            inject64.collect::<Vec<_>>().into_iter(),
         );
-        let path_block = bytemuck::cast_slice_mut::<_, u8>(&mut path_block[..]);
+        let detours_block = bytemuck::cast_slice_mut::<_, u8>(&mut detours_block[..]);
         os_call! {
             detours_sys::DetourCopyPayloadToProcess(
-                h_process,
+                h_process.0,
                 &mem::transmute(zluda_windows::detours::GUID),
-                path_block.as_mut_ptr().cast(),
-                path_block.len() as u32
+                detours_block.as_mut_ptr().cast(),
+                detours_block.len() as u32
             )
         };
         Ok(())
+    }
+
+    fn get_inject_paths(
+        &self,
+    ) -> Result<
+        (
+            impl Iterator<Item = &PathBuf>,
+            impl Iterator<Item = &PathBuf>,
+        ),
+        Box<dyn Error + 'static>,
+    > {
+        let inject32 = std::iter::once(&self.redirect_dlls.0).chain(
+            self.dll_paths32
+                .iter()
+                .flat_map(|library| library.iter().flat_map(|path| path.injections_paths.iter())),
+        );
+        let inject64 = std::iter::once(&self.redirect_dlls.1).chain(
+            self.dll_paths64
+                .iter()
+                .flat_map(|library| library.iter().flat_map(|path| path.injections_paths.iter())),
+        );
+        Ok((inject32, inject64))
     }
 
     fn get_env_variables_block(&self) -> Result<Vec<u16>, Box<dyn Error>> {
@@ -270,17 +388,17 @@ impl InjectionConfig {
             cuda_install_lib_path: &Option<PathBuf>,
             lib: &'static LibraryInfo,
         ) -> Result<Option<(LibraryWithPath, &'static str, PathBuf)>, Box<dyn Error>> {
-            let Some(redirect) = lib.redirect.as_ref() else {
+            let Some(redirect) = lib.detour.as_ref() else {
                 return Ok(None);
             };
             let path = if lib.in_system32 {
                 Some((
-                    PathBuf::from_iter(["C:\\Windows", "System32", redirect.zluda_dll_name]),
+                    PathBuf::from_iter(["C:\\Windows", "System32", redirect.redirect_name]),
                     true,
                 ))
             } else {
                 cuda_install_lib_path.clone().map(|mut path| {
-                    path.push(redirect.zluda_dll_name);
+                    path.push(redirect.redirect_name);
                     (path, false)
                 })
             };
@@ -290,7 +408,7 @@ impl InjectionConfig {
                         if mandatory {
                             return Err(format!(
                                 "DLL {} not found at path {:?}",
-                                redirect.zluda_dll_name, path
+                                redirect.redirect_name, path
                             )
                             .into());
                         } else {
@@ -303,11 +421,17 @@ impl InjectionConfig {
                 _ => return Ok(None),
             };
             let mut trace_path = trace_dir.clone();
-            trace_path.push(redirect.zluda_dll_name);
+            trace_path.push(redirect.redirect_name);
+            let injections_paths = redirect
+                .inject_name
+                .iter()
+                .map(|dll| trace_dir.join(dll))
+                .collect::<Vec<_>>();
             Ok(Some((
                 LibraryWithPath {
                     library: lib,
-                    path: trace_path,
+                    redirect_path: trace_path,
+                    injections_paths,
                 },
                 redirect.trace_env_var,
                 dll_path,

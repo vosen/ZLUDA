@@ -47,7 +47,8 @@ pub enum ConfigSet {
 #[derive(Clone, Debug)]
 pub struct LibraryWithPath {
     pub library: &'static zluda_windows::LibraryInfo,
-    pub path: PathBuf,
+    pub redirect_path: PathBuf,
+    pub injections_paths: Vec<PathBuf>,
 }
 
 pub fn config_set() -> impl Parser<ConfigSet> {
@@ -101,7 +102,13 @@ pub fn custom_args() -> impl Parser<(Vec<Option<LibraryWithPath>>, Vec<Option<Li
                     .argument::<PathBuf>("PATH")
                     .optional()
                     .hide()
-                    .map(|path| path.map(|path| LibraryWithPath { library, path }));
+                    .map(|path| {
+                        path.map(|path| LibraryWithPath {
+                            library,
+                            redirect_path: path.clone(),
+                            injections_paths: vec![path],
+                        })
+                    });
                 construct!(parser, arg)
                     .map(|(mut acc, cur)| {
                         acc.push(cur);

@@ -5428,6 +5428,7 @@ dependencies = [
  "widestring",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
  "zluda_ml",
  "zluda_redirect",
  "zluda_trace",

@@ -52,11 +52,11 @@ pub const NVCUDA: LibraryInfo = LibraryInfo {
     short_name: "nvcuda",
     name: u16str!("nvcuda.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "nvcuda.dll",
-        zluda_dll_name_utf16: u16str!("nvcuda.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "nvcuda.dll",
+        redirect_name_utf16: u16str!("nvcuda.dll"),
         trace_env_var: "ZLUDA_CUDA_LIB",
-        facades: &[],
+        inject_name: &["nvcuda.dll"],
     }),
     in_system32: true,
 };
@@ -65,11 +65,11 @@ pub const NVCUDA32: LibraryInfo = LibraryInfo {
     short_name: "nvcuda",
     name: u16str!("nvcuda.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "nvcuda32.dll",
-        zluda_dll_name_utf16: u16str!("nvcuda32.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "nvcuda32.dll",
+        redirect_name_utf16: u16str!("nvcuda32.dll"),
         trace_env_var: "ZLUDA_CUDA32_LIB",
-        facades: &[],
+        inject_name: &["nvcuda.dll"],
     }),
     in_system32: true,
 };
@@ -78,11 +78,11 @@ pub const NVML: LibraryInfo = LibraryInfo {
     short_name: "nvml",
     name: u16str!("nvml.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "nvml.dll",
-        zluda_dll_name_utf16: u16str!("nvml.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "nvml.dll",
+        redirect_name_utf16: u16str!("nvml.dll"),
         trace_env_var: "ZLUDA_ML_LIB",
-        facades: &[],
+        inject_name: &["nvml.dll"],
     }),
     in_system32: true,
 };
@@ -91,11 +91,11 @@ pub const DNN8: LibraryInfo = LibraryInfo {
     short_name: "cudnn8",
     name: u16str!("cudnn64_8.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cudnn64_8.dll",
-        zluda_dll_name_utf16: u16str!("cudnn64_8.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cudnn64_8.dll",
+        redirect_name_utf16: u16str!("cudnn64_8.dll"),
         trace_env_var: "ZLUDA_DNN8_LIB",
-        facades: &[],
+        inject_name: &["cudnn64_8.dll"],
     }),
     in_system32: false,
 };
@@ -104,11 +104,11 @@ pub const DNN9: LibraryInfo = LibraryInfo {
     short_name: "cudnn9",
     name: u16str!("cudnn64_9.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cudnn64_9.dll",
-        zluda_dll_name_utf16: u16str!("cudnn64_9.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cudnn64_9.dll",
+        redirect_name_utf16: u16str!("cudnn64_9.dll"),
         trace_env_var: "ZLUDA_DNN9_LIB",
-        facades: &[],
+        inject_name: &["cudnn64_9.dll"],
     }),
     in_system32: false,
 };
@@ -117,15 +117,15 @@ pub const BLAS: LibraryInfo = LibraryInfo {
     short_name: "cublas",
     name: u16str!("cublas64_"),
     name_kind: LibraryNameKind::Versioned,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cublas.dll",
-        zluda_dll_name_utf16: u16str!("cublas.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cublas.dll",
+        redirect_name_utf16: u16str!("cublas.dll"),
         trace_env_var: "ZLUDA_BLAS_LIB",
-        facades: &[
-            u16str!("cublas64_10.dll"),
-            u16str!("cublas64_11.dll"),
-            u16str!("cublas64_12.dll"),
-            u16str!("cublas64_13.dll"),
+        inject_name: &[
+            "cublas64_10.dll",
+            "cublas64_11.dll",
+            "cublas64_12.dll",
+            "cublas64_13.dll",
         ],
     }),
     in_system32: false,
@@ -135,15 +135,15 @@ pub const BLASLT: LibraryInfo = LibraryInfo {
     short_name: "cublaslt",
     name: u16str!("cublaslt64_"),
     name_kind: LibraryNameKind::Versioned,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cublaslt.dll",
-        zluda_dll_name_utf16: u16str!("cublaslt.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cublaslt.dll",
+        redirect_name_utf16: u16str!("cublaslt.dll"),
         trace_env_var: "ZLUDA_BLASLT_LIB",
-        facades: &[
-            u16str!("cublaslt64_10.dll"),
-            u16str!("cublaslt64_11.dll"),
-            u16str!("cublaslt64_12.dll"),
-            u16str!("cublaslt64_13.dll"),
+        inject_name: &[
+            "cublaslt64_10.dll",
+            "cublaslt64_11.dll",
+            "cublaslt64_12.dll",
+            "cublaslt64_13.dll",
         ],
     }),
     in_system32: false,
@@ -153,15 +153,15 @@ pub const SPARSE: LibraryInfo = LibraryInfo {
     short_name: "cusparse",
     name: u16str!("cusparse64_"),
     name_kind: LibraryNameKind::Versioned,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cusparse.dll",
-        zluda_dll_name_utf16: u16str!("cusparse.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cusparse.dll",
+        redirect_name_utf16: u16str!("cusparse.dll"),
         trace_env_var: "ZLUDA_SPARSE_LIB",
-        facades: &[
-            u16str!("cusparse64_9.dll"),
-            u16str!("cusparse64_10.dll"),
-            u16str!("cusparse64_11.dll"),
-            u16str!("cusparse64_12.dll"),
+        inject_name: &[
+            "cusparse64_9.dll",
+            "cusparse64_10.dll",
+            "cusparse64_11.dll",
+            "cusparse64_12.dll",
         ],
     }),
     in_system32: false,
@@ -171,15 +171,15 @@ pub const FFT: LibraryInfo = LibraryInfo {
     short_name: "cufft",
     name: u16str!("cufft64_"),
     name_kind: LibraryNameKind::Versioned,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "cufft.dll",
-        zluda_dll_name_utf16: u16str!("cufft.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cufft.dll",
+        redirect_name_utf16: u16str!("cufft.dll"),
         trace_env_var: "ZLUDA_FFT_LIB",
-        facades: &[
-            u16str!("cufft64_9.dll"),
-            u16str!("cufft64_10.dll"),
-            u16str!("cufft64_11.dll"),
-            u16str!("cufft64_12.dll"),
+        inject_name: &[
+            "cufft64_9.dll",
+            "cufft64_10.dll",
+            "cufft64_11.dll",
+            "cufft64_12.dll",
         ],
     }),
     in_system32: false,
@@ -189,11 +189,11 @@ pub const NVAPI: LibraryInfo = LibraryInfo {
     short_name: "nvapi",
     name: u16str!("nvapi64.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "nvapi64.dll",
-        zluda_dll_name_utf16: u16str!("nvapi64.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "nvapi64.dll",
+        redirect_name_utf16: u16str!("nvapi64.dll"),
         trace_env_var: "ZLUDA_NVAPI_LIB",
-        facades: &[],
+        inject_name: &["nvapi64.dll"],
     }),
     in_system32: true,
 };
@@ -202,11 +202,11 @@ pub const NVAPI32: LibraryInfo = LibraryInfo {
     short_name: "nvapi32",
     name: u16str!("nvapi.dll"),
     name_kind: LibraryNameKind::Exact,
-    redirect: Some(LibraryRedirectInfo {
-        zluda_dll_name: "nvapi.dll",
-        zluda_dll_name_utf16: u16str!("nvapi.dll"),
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "nvapi.dll",
+        redirect_name_utf16: u16str!("nvapi.dll"),
         trace_env_var: "ZLUDA_NVAPI32_LIB",
-        facades: &[],
+        inject_name: &["nvapi.dll"],
     }),
     in_system32: true,
 };
@@ -215,7 +215,7 @@ pub const NVRTC: LibraryInfo = LibraryInfo {
     short_name: "nvrtc",
     name: u16str!("nvrtc64_"),
     name_kind: LibraryNameKind::Versioned,
-    redirect: None,
+    detour: None,
     in_system32: false,
 };
 
@@ -224,16 +224,16 @@ pub struct LibraryInfo {
     pub short_name: &'static str,
     pub name: &'static U16Str,
     name_kind: LibraryNameKind,
-    pub redirect: Option<LibraryRedirectInfo>,
+    pub detour: Option<LibraryDetourInfo>,
     pub in_system32: bool,
 }
 
 #[derive(Debug)]
-pub struct LibraryRedirectInfo {
-    pub zluda_dll_name: &'static str,
-    pub zluda_dll_name_utf16: &'static U16Str,
+pub struct LibraryDetourInfo {
+    pub redirect_name: &'static str,
+    pub redirect_name_utf16: &'static U16Str,
     pub trace_env_var: &'static str,
-    pub facades: &'static [&'static U16Str],
+    pub inject_name: &'static [&'static str],
 }
 
 impl LibraryInfo {
@@ -777,8 +777,10 @@ mod tests {
         assert_eq!(
             u16str!("nvml.dll"),
             LIBRARIES64[lookup.lookup(path.as_slice()).unwrap()]
-                .zluda_name_utf16
+                .detour
+                .as_ref()
                 .unwrap()
+                .redirect_name_utf16
         );
     }
 
@@ -789,8 +791,10 @@ mod tests {
         assert_eq!(
             u16str!("cusparse.dll"),
             LIBRARIES64[lookup.lookup(path.as_slice()).unwrap()]
-                .zluda_name_utf16
+                .detour
+                .as_ref()
                 .unwrap()
+                .redirect_name_utf16
         );
     }
 
@@ -801,8 +805,10 @@ mod tests {
         assert_eq!(
             u16str!("cublaslt.dll"),
             LIBRARIES64[lookup.lookup(path.as_slice()).unwrap()]
-                .zluda_name_utf16
+                .detour
+                .as_ref()
                 .unwrap()
+                .redirect_name_utf16
         );
     }
 
@@ -813,8 +819,10 @@ mod tests {
         assert_eq!(
             u16str!("cublaslt.dll"),
             LIBRARIES64[lookup.lookup(path.as_slice()).unwrap()]
-                .zluda_name_utf16
+                .detour
+                .as_ref()
                 .unwrap()
+                .redirect_name_utf16
         );
     }
 

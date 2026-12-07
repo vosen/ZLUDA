@@ -19,6 +19,11 @@ windows = { version = "0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Controls_Dialogs",
 ] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
 windows-core = { version = "0.62.2" }
 zluda_windows = { path = "../zluda_windows" }
 tempfile = "3"

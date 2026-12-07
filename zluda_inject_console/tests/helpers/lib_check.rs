@@ -33,6 +33,7 @@ pub extern "system" fn run(
     cu_init: unsafe extern "system" fn(u32) -> u32,
     cu_device_get_name: unsafe extern "system" fn(*mut i8, i32, i32) -> u32,
     cublas_create: unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> u32,
+    cublas_destroy: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
 ) {
-    check::run(cu_init, cu_device_get_name, cublas_create);
+    check::run(cu_init, cu_device_get_name, cublas_create, cublas_destroy);
 }

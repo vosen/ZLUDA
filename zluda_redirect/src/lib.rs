@@ -38,25 +38,29 @@ type DllLookup = zluda_windows::DllLookup<{ LIBRARIES.len() }>;
 
 struct DetourPaths {
     lookup: DllLookup,
+    detours_payload: &'static [u8],
     override_paths: [Option<&'static [u16]>; LIBRARIES.len()],
-    redirect_dll: &'static [u8],
-    payload: &'static [u8],
+    inject_paths32: Vec<*const i8>,
+    inject_paths64: Vec<*const i8>,
 }
 
 impl DetourPaths {
     fn new() -> Option<Self> {
         let lookup = DllLookup::new(LIBRARIES);
-        let payload = get_payload(&unsafe { mem::transmute(zluda_windows::detours::GUID) })?;
-        let all_override_paths = zluda_windows::detours::unpack_paths(payload)?;
+        let detours_payload =
+            get_payload(&unsafe { mem::transmute(zluda_windows::detours::GUID) })?;
+        let (_override_paths32, _override_paths64, inject_paths32, inject_paths64) =
+            zluda_windows::detours::unpack(detours_payload)?;
         #[cfg(target_pointer_width = "32")]
-        let override_paths = all_override_paths.0;
+        let override_paths = _override_paths32;
         #[cfg(target_pointer_width = "64")]
-        let override_paths = all_override_paths.1;
+        let override_paths = _override_paths64;
         Some(DetourPaths {
             lookup,
+            detours_payload,
             override_paths,
-            redirect_dll: all_override_paths.2,
-            payload,
+            inject_paths32,
+            inject_paths64,
         })
     }
 
@@ -67,13 +71,11 @@ impl DetourPaths {
         }
         let override_paths = &this.override_paths;
         let library_index = this.lookup.lookup(path)?;
-        Some(
-            if let Some(_) = LIBRARIES[library_index].redirect.as_ref() {
-                PathOverride::Library(override_paths[library_index]?)
-            } else {
-                PathOverride::Nvrtc
-            },
-        )
+        Some(if let Some(_) = LIBRARIES[library_index].detour.as_ref() {
+            PathOverride::Library(override_paths[library_index]?)
+        } else {
+            PathOverride::Nvrtc
+        })
     }
 }
 
@@ -241,23 +243,44 @@ unsafe extern "system" fn ZludaNtCreateUserProcess(
         return status;
     }
     let process_handle = *ProcessHandle;
-    DetourCopyPayloadToProcess(
+    if DetourCopyPayloadToProcess(
         process_handle.cast(),
         ptr::from_ref(&unsafe {
             mem::transmute::<_, detours_sys::GUID>(zluda_windows::detours::GUID)
         })
         .cast_mut(),
-        detour_paths.payload.as_ptr().cast_mut().cast(),
-        detour_paths.payload.len() as u32,
-    );
-    let mut redirect_dll = detour_paths.redirect_dll.as_ptr().cast::<i8>();
-    if DetourUpdateProcessWithDll(process_handle.cast(), &mut redirect_dll, 1) == 0 {
+        detour_paths.detours_payload.as_ptr().cast_mut().cast(),
+        detour_paths.detours_payload.len() as u32,
+    ) == 0
+    {
+        if !suspend_requested {
+            NtResumeThread(*ThreadHandle, ptr::null_mut());
+        }
+        return status;
+    }
+    let (same_bitness_redirect, other_bitness_redirect) = if cfg!(target_pointer_width = "32") {
+        (
+            &detour_paths.inject_paths32[..],
+            &detour_paths.inject_paths64[..],
+        )
+    } else {
+        (
+            &detour_paths.inject_paths64[..],
+            &detour_paths.inject_paths32[..],
+        )
+    };
+    if DetourUpdateProcessWithDll(
+        process_handle.cast(),
+        same_bitness_redirect.as_ptr().cast_mut(),
+        same_bitness_redirect.len() as u32,
+    ) == 0
+    {
         if let Some(process_id) = get_process_id(process_handle, AttributeList) {
             NESTED_CREATE_PROCESS.set(true);
             DetourProcessViaHelperDllsW(
                 process_id,
-                1,
-                &mut redirect_dll,
+                other_bitness_redirect.len() as u32,
+                other_bitness_redirect.as_ptr().cast_mut(),
                 Some(mem::transmute(
                     windows_sys::Win32::System::Threading::CreateProcessW as *const (),
                 )),
@@ -429,9 +452,11 @@ impl DetourDetachGuard {
             (&raw mut NT_CREATE_USER_PROCESS).cast(),
             ZludaNtCreateUserProcess as _,
         ));
-        if let Some((original_fn, new_fn)) = result.ldr_load_dll {
-            if DetourAttach(original_fn, new_fn) != NO_ERROR as i32 {
-                return None;
+        for detour in [result.ldr_load_dll, result.nt_create_user_process] {
+            if let Some((original_fn, new_fn)) = detour {
+                if DetourAttach(original_fn, new_fn) != NO_ERROR as i32 {
+                    return None;
+                }
             }
         }
         if DetourTransactionCommit() != NO_ERROR as i32 {
