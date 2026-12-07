@@ -15,5 +15,10 @@ pub(crate) unsafe fn get_device(device: &mut CUdevice, adapter: &IDXGIAdapter) -
             return Ok(());
         }
     }
+    // Diagnostic fallback: only one HIP device is available.
+    if device_count == 1 {
+        *device = 0;
+        return Ok(());
+    }
     Err(CUerror::NOT_FOUND)
 }
