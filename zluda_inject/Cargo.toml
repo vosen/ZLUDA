@@ -27,7 +27,6 @@ windows-sys = { version = "0.61.2", features = [
 windows-core = { version = "0.62.2" }
 zluda_windows = { path = "../zluda_windows" }
 tempfile = "3"
-argh = "0.1"
 bpaf = { version = "0.9.19", features = ["derive", "bright-color"] }
 detours-sys = { path = "../detours-sys" }
 rustc-hash = "2.0.0"

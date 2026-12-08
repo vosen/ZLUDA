@@ -1,5 +1,5 @@
 use bpaf::{choice, construct, pure, Bpaf, Parser};
-use std::{ffi::OsString, iter, os::windows::ffi::OsStrExt, path::PathBuf};
+use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::PathBuf};
 
 /// Launch an application and redirect its CUDA calls
 #[derive(Debug, Clone, Bpaf)]
@@ -18,18 +18,54 @@ pub struct Arguments {
 }
 
 impl Arguments {
+    // Copied from Rust std library:
+    // https://github.com/rust-lang/rust/blob/e8852e0ace4e6b5605b942195e6369f1a1c52963/library/std/src/sys/process/windows.rs#L894
+    // https://github.com/rust-lang/rust/blob/e8852e0ace4e6b5605b942195e6369f1a1c52963/library/std/src/sys/args/windows.rs#L173
     pub fn command_line_zero_terminated(&self) -> Vec<u16> {
-        let mut result = iter::once(self.exe.encode_wide())
-            .chain(self.args.iter().map(|s| s.encode_wide()))
-            .fold(Vec::new(), |mut acc, cur| {
-                if !acc.is_empty() {
-                    acc.push(b' ' as u16);
+        fn append_arg(cmd: &mut Vec<u16>, arg: &OsString) {
+            let arg_bytes = arg.as_encoded_bytes();
+            let (quote, escape) = (
+                arg_bytes.iter().any(|c| *c == b' ' || *c == b'\t') || arg_bytes.is_empty(),
+                true,
+            );
+            if quote {
+                cmd.push('"' as u16);
+            }
+
+            let mut backslashes: usize = 0;
+            for x in arg.encode_wide() {
+                if escape {
+                    if x == '\\' as u16 {
+                        backslashes += 1;
+                    } else {
+                        if x == '"' as u16 {
+                            // Add n+1 backslashes to total 2n+1 before internal '"'.
+                            cmd.extend((0..=backslashes).map(|_| '\\' as u16));
+                        }
+                        backslashes = 0;
+                    }
                 }
-                acc.extend(cur);
-                acc
-            });
-        result.push(0);
-        result
+                cmd.push(x);
+            }
+
+            if quote {
+                // Add n backslashes to total 2n before ending '"'.
+                cmd.extend((0..backslashes).map(|_| '\\' as u16));
+                cmd.push('"' as u16);
+            }
+        }
+        let mut cmd: Vec<u16> = Vec::new();
+        cmd.push(b'"' as u16);
+        cmd.extend(self.exe.encode_wide());
+        cmd.push(b'"' as u16);
+        for (i, arg) in self.args.iter().enumerate() {
+            if i > 0 {
+                cmd.push(b' ' as u16);
+            }
+            append_arg(&mut cmd, arg);
+        }
+        cmd.push(0);
+        cmd
     }
 }
 

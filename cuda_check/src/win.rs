@@ -82,6 +82,7 @@ unsafe fn try_load_library(lib: &LibraryInfo) -> Result<Option<OsString>, Error>
         "cublaslt" => ("cublaslt64_13.dll", check_cublaslt as _),
         "cusparse" => ("cusparse64_12.dll", check_cusparse as _),
         "cufft" => ("cufft64_12.dll", check_cufft as _),
+        "nvrtc" => ("nvrtc64_130_0.dll", check_nvrtc as _),
         _ => {
             return Err(Error::Initialization(
                 format!("Library check not implemented for {}", lib.short_name),
@@ -265,6 +266,23 @@ unsafe fn check_cudnn9(library: libloading::Library) -> Result<Option<OsString>,
     cudnn_destroy(handle)
         .map_err(|err| Error::Initialization("cudnnDestroy".to_string(), err.0.get() as usize))?;
     Ok(result)
+}
+
+unsafe fn check_nvrtc(library: libloading::Library) -> Result<Option<OsString>, Error> {
+    let nvrtc_version = library
+        .get::<extern "system" fn(major: *mut i32, minor: *mut i32) -> u32>(b"nvrtcVersion\0")?;
+    let mut major = 0;
+    let mut minor = 0;
+    match nvrtc_version(&mut major, &mut minor) {
+        0 => {}
+        err => {
+            return Err(Error::Initialization(
+                "nvrtcVersion".to_string(),
+                err as usize,
+            ));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug)]

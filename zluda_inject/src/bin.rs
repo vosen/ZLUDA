@@ -206,13 +206,17 @@ impl InjectionConfig {
         let trace_dir64 = current_exe_dir.join("trace");
         let libraries = zluda_windows::LIBRARIES32
             .iter()
-            .chain(zluda_windows::LIBRARIES64.iter());
+            .map(|lib| (lib, true))
+            .chain(zluda_windows::LIBRARIES64.iter().map(|lib| (lib, false)));
         let dll_paths32 = Self::get_paths(&trace_dir32, &zluda_windows::LIBRARIES32[..]);
         let dll_paths64 = Self::get_paths(&trace_dir64, &zluda_windows::LIBRARIES64[..]);
         let mut env_vars = libraries
-            .filter_map(|lib| {
+            .filter_map(|(lib, is_32)| {
                 let redirect = lib.detour.as_ref()?;
                 let mut path = current_exe_dir.clone();
+                if is_32 {
+                    path.push("32");
+                }
                 path.push(redirect.redirect_name);
                 Some((redirect.trace_env_var, path))
             })
