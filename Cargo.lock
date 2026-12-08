@@ -5402,14 +5402,10 @@ dependencies = [
  "detours-sys",
  "itertools 0.15.0",
  "rustc-hash 2.1.2",
- "tempfile",
  "widestring",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
- "zluda_ml",
- "zluda_redirect",
- "zluda_trace",
  "zluda_windows",
 ]
 
@@ -5468,7 +5464,6 @@ dependencies = [
  "ntapi",
  "rustc-hash 2.1.2",
  "unwrap_or",
- "widestring",
  "winapi",
  "windows",
  "windows-sys 0.61.2",
