@@ -297,6 +297,8 @@ from_cuda_transmute!(
     CUstreamCaptureMode => hipStreamCaptureMode,
     CUgraphNode => hipGraphNode_t,
     CUgraphExec => hipGraphExec_t,
+    CUmemoryPool => hipMemPool_t,
+    CUmemPool_attribute => hipMemPoolAttr,
     cublasLtMatmulDesc_t => hipblasLtMatmulDesc_t,
     cublasLtMatmulPreference_t => hipblasLtMatmulPreference_t,
     cublasLtMatrixLayout_t => hipblasLtMatrixLayout_t,
