@@ -389,13 +389,6 @@ unsafe fn apply_detours(
         return false;
     }
     if DetourAttach(
-        std::ptr::from_mut(&mut get_cubin_size).cast(),
-        get_ptx_size as _,
-    ) != NO_ERROR as i32
-    {
-        return false;
-    }
-    if DetourAttach(
         std::ptr::from_mut(&mut nvrtc_compile_program).cast(),
         Zluda_nvrtcCompileProgram as _,
     ) != NO_ERROR as i32

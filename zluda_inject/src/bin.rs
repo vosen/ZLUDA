@@ -4,7 +4,7 @@ use rustc_hash::FxHashSet;
 use std::error::Error;
 use std::ffi::{CString, OsStr};
 use std::path::PathBuf;
-use std::{env, mem, process};
+use std::{env, iter, mem, process};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
     CREATE_DEFAULT_ERROR_MODE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use zluda_windows::LibraryInfo;
+use zluda_windows::{LibraryDetourInfo, LibraryInfo};
 
 macro_rules! os_call {
     ($($path:ident)::+ ($($args:expr),*)) => {
@@ -245,11 +245,13 @@ impl InjectionConfig {
             &zluda_windows::LIBRARIES32[..],
             &trace_dir32,
             &cuda_install_lib_path,
+            true,
         )?;
         let (dll_paths64, env_vars64) = Self::collect_nvidia_libraries(
             &zluda_windows::LIBRARIES64[..],
             &trace_dir64,
             &cuda_install_lib_path,
+            false,
         )?;
         let mut temp_dir = std::env::temp_dir();
         temp_dir.push("zluda");
@@ -355,7 +357,7 @@ impl InjectionConfig {
         let mut known_vars = FxHashSet::default();
         for (var, value) in env::vars_os() {
             write!(&mut result, "{}={}\0", var.display(), value.display())?;
-            known_vars.insert(value);
+            known_vars.insert(var);
         }
         if !known_vars.contains(OsStr::new("TORCH_CUDNN_V8_API_DISABLED")) {
             write!(&mut result, "TORCH_CUDNN_V8_API_DISABLED=1\0")?;
@@ -376,6 +378,7 @@ impl InjectionConfig {
         libraries: &'static [LibraryInfo],
         trace_dir: &PathBuf,
         cuda_install_lib_path: &Option<PathBuf>,
+        is_32bit: bool,
     ) -> Result<
         (Vec<Option<LibraryWithPath>>, Vec<(&'static str, PathBuf)>),
         Box<dyn Error + 'static>,
@@ -384,38 +387,24 @@ impl InjectionConfig {
             trace_dir: &PathBuf,
             cuda_install_lib_path: &Option<PathBuf>,
             lib: &'static LibraryInfo,
+            is_32bit: bool,
         ) -> Result<Option<(LibraryWithPath, &'static str, PathBuf)>, Box<dyn Error>> {
             let Some(redirect) = lib.detour.as_ref() else {
                 return Ok(None);
             };
-            let path = if lib.in_system32 {
-                Some((
-                    PathBuf::from_iter(["C:\\Windows", "System32", redirect.redirect_name]),
-                    true,
-                ))
-            } else {
-                cuda_install_lib_path.clone().map(|mut path| {
-                    path.push(redirect.redirect_name);
-                    (path, false)
-                })
-            };
-            let dll_path = match path {
-                Some((path, mandatory)) => {
-                    if !path.exists() {
-                        if mandatory {
-                            return Err(format!(
-                                "DLL {} not found at path {:?}",
-                                redirect.redirect_name, path
-                            )
-                            .into());
-                        } else {
-                            return Ok(None);
-                        }
-                    } else {
-                        path
-                    }
+            let (mut lib_candidates, mandatory) = InjectionConfig::nvidia_path_candidates(
+                cuda_install_lib_path,
+                redirect,
+                lib,
+                is_32bit,
+            );
+            let path = lib_candidates.find(|p| p.exists());
+            let dll_path = match (path, mandatory) {
+                (None, true) => {
+                    return Err(format!("DLLs {:?} not found", redirect.inject_name).into());
                 }
-                _ => return Ok(None),
+                (None, false) => return Ok(None),
+                (Some(path), _) => path,
             };
             let mut trace_path = trace_dir.clone();
             trace_path.push(redirect.redirect_name);
@@ -438,7 +427,7 @@ impl InjectionConfig {
             (Vec::new(), Vec::new()),
             |(mut dll_paths, mut env_vars), lib| {
                 Ok::<_, Box<dyn Error>>(
-                    match check_single_library(&trace_dir, &cuda_install_lib_path, lib)? {
+                    match check_single_library(&trace_dir, &cuda_install_lib_path, lib, is_32bit)? {
                         Some((dll_path, env_var, trace_path)) => (
                             {
                                 dll_paths.push(Some(dll_path));
@@ -457,5 +446,41 @@ impl InjectionConfig {
                 )
             },
         )
+    }
+
+    fn nvidia_path_candidates<'a>(
+        cuda_install_lib_path: &'a Option<PathBuf>,
+        detour: &'static LibraryDetourInfo,
+        lib: &'static LibraryInfo,
+        is_32bit: bool,
+    ) -> (impl Iterator<Item = PathBuf> + use<'a>, bool) {
+        if lib.in_system32 {
+            (
+                itertools::Either::Left(if is_32bit {
+                    iter::once(PathBuf::from_iter([
+                        "C:\\Windows",
+                        "SysWOW64",
+                        detour.inject_name[0],
+                    ]))
+                } else {
+                    iter::once(PathBuf::from_iter([
+                        "C:\\Windows",
+                        "System32",
+                        detour.inject_name[0],
+                    ]))
+                }),
+                true,
+            )
+        } else {
+            (
+                itertools::Either::Right(
+                    cuda_install_lib_path
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|root| detour.inject_name.iter().map(|dll| root.join(dll))),
+                ),
+                false,
+            )
+        }
     }
 }

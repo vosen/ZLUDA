@@ -80,8 +80,8 @@ unsafe fn try_load_library(lib: &LibraryInfo) -> Result<Option<OsString>, Error>
         "cudnn9" => ("cudnn64_9.dll", check_cudnn9 as _),
         "cublas" => ("cublas64_13.dll", check_cublas as _),
         "cublaslt" => ("cublaslt64_13.dll", check_cublaslt as _),
-        "cusparse" => ("cusparse64_13.dll", check_cusparse as _),
-        "cufft" => ("cufft64_13.dll", check_cufft as _),
+        "cusparse" => ("cusparse64_12.dll", check_cusparse as _),
+        "cufft" => ("cufft64_12.dll", check_cufft as _),
         _ => {
             return Err(Error::Initialization(
                 format!("Library check not implemented for {}", lib.short_name),
