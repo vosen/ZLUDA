@@ -6,8 +6,9 @@ edition = "2021"
 
 [lib]
 path = "src/lib.rs"
-# Dependants fail with weird errors if it's "dylib" only
-crate-type = ["dylib", "rlib"]
+# I would prefer dylib, but that'd require us to also ship Rust std-*.dll,
+# which is its own problem
+crate-type = ["rlib"]
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -30,6 +31,3 @@ rustc-hash = "2.0.0"
 widestring = "1.2.1"
 bytemuck = "1.25.2"
 itertools = "0.15.0"
-
-[package.metadata.zluda]
-windows_only = true
