@@ -143,7 +143,7 @@ def run_one(src, lib, clang):
     os.unlink(stats)
     l = launches[-1]
     return {"time_us": l["time_us"], "instructions": l["instructions"], "gprs": l["gprs"],
-            "code_bytes": l["code_bytes"], "hash": h.hexdigest()[:16], "grid": grid, "wg": wg,
+            "code_bytes": l["code_bytes"], "code_lines": l.get("code_lines"), "hash": h.hexdigest()[:16], "grid": grid, "wg": wg,
             "timing_error": l["timing_error"]}
 
 

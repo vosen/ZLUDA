@@ -157,6 +157,7 @@ for dt, fn, lfn in ((np.float32, "curandGenerateNormal", "curandGenerateLogNorma
         # mean / stddev, and continuing the stream after an offset
         z = r.run(g, fn, 1000, dt, False, 3.0, 0.5)
         e += float(abs(z.mean() - 3.0) > 0.1)
+        e += float(np.max(np.abs(z.astype(np.float64) - r.run(h, fn, 1000, dt, True, 3.0, 0.5))) > 4 * tol)
         lg = r.run(g, lfn, 20000, dt, False, 0.0, 0.25)
         e += float(lg.min() <= 0) + float(abs(np.log(lg).std() - 0.25) > 0.01)
         r.l.curandDestroyGenerator(g)

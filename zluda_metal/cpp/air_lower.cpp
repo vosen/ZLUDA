@@ -178,8 +178,66 @@ static void lap(const char *what)
 // ---------------------------------------------------------------------------
 // Pass pipeline helpers
 // ---------------------------------------------------------------------------
+// Inlining from the kernels down, simplifying between levels (ZLUDA_AIR_TOPDOWN_INLINE=0: off): AlwaysInliner works
+// bottom-up, so the helper library's generic fallbacks (cvt.inc's xcvt, 3400 instructions) were first inlined into
+// every cvt_* wrapper and those into every call site, then the constant control word folded all but one path away
+// (27 conversions: ~110k instructions cloned, 63 of the module's 117 ms). Here a kernel's direct calls are inlined, the
+// kernel is simplified (SROA, EarlyCSE, InstCombine, SimplifyCFG), and the calls that remain are inlined in the next
+// round; dead helpers then go before the module's cleanup. Whatever is left after the rounds (recursion) goes to
+// AlwaysInliner as before.
+static void topDownInline(Module &m)
+{
+    const char *e = getenv("ZLUDA_AIR_TOPDOWN_INLINE");
+    if (e && *e == '0')
+        return;
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    fpm.addPass(InstCombinePass());
+    fpm.addPass(SimplifyCFGPass());
+    std::vector<Function *> kernels;
+    for (Function &f : m)
+        if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
+            kernels.push_back(&f);
+    for (Function *k : kernels)
+        for (int round = 0; round < 16; round++)
+        {
+            std::vector<CallBase *> calls;
+            for (Instruction &i : instructions(*k))
+                if (auto *cb = dyn_cast<CallBase>(&i))
+                    if (Function *callee = cb->getCalledFunction();
+                        callee && callee != k && !callee->isDeclaration() && callee->hasFnAttribute(Attribute::AlwaysInline))
+                        calls.push_back(cb);
+            if (calls.empty())
+                break;
+            bool any = false;
+            for (CallBase *cb : calls)
+            {
+                InlineFunctionInfo ifi;
+                any |= InlineFunction(*cb, ifi).isSuccess();
+            }
+            if (!any)
+                break;
+            fam.invalidate(*k, PreservedAnalyses::none());
+            fpm.run(*k, fam);
+        }
+    GlobalDCEPass().run(m, mam);
+}
+
 void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 {
+    if (inlineAll)
+        topDownInline(m);
     LoopAnalysisManager lam;
     FunctionAnalysisManager fam;
     CGSCCAnalysisManager cgam;
@@ -447,6 +505,90 @@ static void canonicalizeFoldedNaNs(Module &m)
         }
         if (fn->use_empty())
             fn->eraseFromParent();
+    }
+}
+
+// Strict mode on the AGX backend (+canonical-nan, AGXUsage.rst): the backend gives every NaN result of a conversion
+// the canonical NaN of its type itself (and leaves the check out where every use canonicalizes its own NaN results,
+// -agx-canonical-nan-at-uses). The helper library's own canonicalization of a conversion, x != x ? canonical : x
+// (cvt.inc cvt_fast: cvt.f32.f16, cvt.rn.f16.f32), is then the same value, and as a select of a constant it hides
+// the conversion from the backend's analysis: an fma of a converted half kept a compare-select for each operand.
+// The select is dropped where its condition is x's NaN test, or the NaN test of the conversion's operand (a
+// conversion's result is NaN exactly where its operand is). Fast mode drops them too: its NaN results keep the
+// hardware's bit patterns (compile.rs FpMode), so the select only costs a compare-select per converted value.
+// (ZLUDA_AIR_KEEP_CVT_NAN=1 keeps them.)
+static void dropBackendCanonicalNaNs(Module &m)
+{
+    if (getenv("ZLUDA_AIR_KEEP_CVT_NAN"))
+        return;
+    auto isCanonical = [](Value *v, Type *t) {
+        unsigned w = t->getPrimitiveSizeInBits();
+        if (auto *cf = dyn_cast<ConstantFP>(v))
+            return cf->getType() == t && cf->getValueAPF().bitcastToAPInt() == APInt::getSignedMaxValue(w);
+        if (auto *ci = dyn_cast<ConstantInt>(v))
+            return ci->getBitWidth() == w && ci->getValue() == APInt::getSignedMaxValue(w);
+        return false;
+    };
+    // the NaN test of a (true where a is NaN: uno a, a or uno a, k with k not a NaN; false there: ord / oeq a, a);
+    // returns a, and whether the condition is true on NaN
+    auto nanTest = [](Value *c, bool *onNaN) -> Value * {
+        auto *fc = dyn_cast<FCmpInst>(c);
+        if (!fc)
+            return nullptr;
+        Value *a = fc->getOperand(0), *b = fc->getOperand(1);
+        auto *kb = dyn_cast<ConstantFP>(b);
+        bool same = a == b || (kb && !kb->isNaN());
+        if (!same)
+            return nullptr;
+        switch (fc->getPredicate())
+        {
+        case FCmpInst::FCMP_UNO:
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_UNE:
+            if (a != b)
+                return nullptr;
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_ORD:
+            *onNaN = false;
+            return a;
+        case FCmpInst::FCMP_OEQ:
+            if (a != b)
+                return nullptr;
+            *onNaN = false;
+            return a;
+        default:
+            return nullptr;
+        }
+    };
+    std::vector<SelectInst *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *sel = dyn_cast<SelectInst>(&i))
+                work.push_back(sel);
+    for (SelectInst *sel : work)
+    {
+        bool onNaN = false;
+        Value *tested = nanTest(sel->getCondition(), &onNaN);
+        if (!tested)
+            continue;
+        Value *k = onNaN ? sel->getTrueValue() : sel->getFalseValue();
+        Value *x = onNaN ? sel->getFalseValue() : sel->getTrueValue();
+        Value *conv = x;
+        if (auto *bc = dyn_cast<BitCastInst>(x); bc && x->getType()->isIntegerTy())
+            conv = bc->getOperand(0);
+        auto *ci = dyn_cast<CastInst>(conv);
+        if (!ci || (!isa<FPExtInst>(ci) && !isa<FPTruncInst>(ci)) || ci->getType()->isVectorTy())
+            continue;
+        if (!ci->getType()->isFloatTy() && !ci->getType()->isHalfTy())
+            continue;
+        if (!isCanonical(k, ci->getType()))
+            continue;
+        if (tested != ci && tested != ci->getOperand(0))
+            continue;
+        sel->replaceAllUsesWith(x);
+        sel->eraseFromParent();
     }
 }
 
@@ -2326,6 +2468,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         info.dynSmemParamOffset = offset;
         offset += 4;
     }
+    // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
+    // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
+    // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
+    // an 8-byte block is padded to 16.
+    if (offset == 8)
+        offset = 16;
     info.paramsSize = offset;
 
     // Does the kernel use dynamic shared memory?
@@ -2571,9 +2719,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     std::vector<Metadata *> argMd;
     argMd.push_back(MDNode::get(
         c, {mdi(c, 0), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1), mds(c, "air.read"),
-            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"), mdi(c, 1),
-            mds(c, "air.arg_type_align_size"), mdi(c, 1), mds(c, "air.arg_type_name"), mds(c, "uchar"),
-            mds(c, "air.arg_name"), mds(c, "zluda_params")}));
+            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"),
+            mdi(c, (uint32_t)std::max<uint64_t>(info.paramsSize, 1)), mds(c, "air.arg_type_align_size"), mdi(c, 1),
+            mds(c, "air.arg_type_name"), mds(c, "zluda_params_t"), mds(c, "air.arg_name"), mds(c, "zluda_params")}));
     const char *builtinMd[] = {"air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
                                "air.threads_per_threadgroup", "air.threadgroups_per_grid"};
     for (unsigned i = 0; i < 4; i++)
@@ -3250,6 +3398,31 @@ static bool resolveFPModes(Function &f)
                     pendingErase.push_back({bo, nv});
                 }
             }
+            // and so do square roots and fused multiply-adds, which ZLUDA emits as the plain intrinsics where the
+            // instruction's rounding is the region's (sqrt.rz.f64 in a kernel whose mode is rz was rounded to
+            // nearest)
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && !isa<ConstrainedFPIntrinsic>(ci))
+            {
+                Intrinsic::ID id = ci->getIntrinsicID(), cid = Intrinsic::not_intrinsic;
+                if (id == Intrinsic::sqrt)
+                    cid = Intrinsic::experimental_constrained_sqrt;
+                else if (id == Intrinsic::fma || id == Intrinsic::fmuladd)
+                    cid = Intrinsic::experimental_constrained_fma;
+                Type *t = ci->getType()->getScalarType();
+                int r = t->isFloatTy() ? m.r32 : m.r16;
+                if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !ci->getType()->isVectorTy())
+                {
+                    IRBuilder<> b(ci);
+                    Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {ci->getType()});
+                    SmallVector<Value *, 5> args(ci->args());
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, roundingName(r))));
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore")));
+                    Value *nv = b.CreateCall(cf, args);
+                    if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
+                        cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    pendingErase.push_back({ci, nv});
+                }
+            }
         }
         for (BasicBlock *s : successors(bb))
             if (!in.count(s))
@@ -3757,6 +3930,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
     lap("pointer-recovery");
     canonicalizeFoldedNaNs(m);
+    if (g_portable_air)
+        dropBackendCanonicalNaNs(m);
     if (getenv("ZLUDA_AIR_DEBUG_RECOVERED"))
         m.print(errs(), nullptr);
     scanGenericWindows(m);
@@ -3902,7 +4077,13 @@ std::string writeBitcode(const Module &m)
 std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
 {
     ValueToValueMapTy vmap;
-    std::unique_ptr<Module> copy = CloneModule(m, vmap);
+    // only this kernel's body is copied (the other kernels become declarations, removed below): after inlining the
+    // kernels are the only definitions, and copying all of them for each kernel made writing K kernels O(K^2)
+    // (ZLUDA_AIR_CLONE_ALL=1: the full copy)
+    static const bool cloneAll = getenv("ZLUDA_AIR_CLONE_ALL") != nullptr;
+    std::unique_ptr<Module> copy = CloneModule(m, vmap, [&](const GlobalValue *gv) {
+        return cloneAll || !isa<Function>(gv) || gv->getName() == name;
+    });
     for (Function &f : *copy)
         if (!f.isDeclaration() && f.getName() != name)
             f.setLinkage(GlobalValue::InternalLinkage);
@@ -3927,6 +4108,14 @@ std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
         f->replaceAllUsesWith(PoisonValue::get(f->getType()));
         f->eraseFromParent();
     }
+    // (the other kernels' declarations, now unreferenced)
+    std::vector<Function *> unused;
+    for (Function &f : *copy)
+        if (f.isDeclaration() && f.use_empty() && f.getName() != name)
+            if (const Function *src = m.getFunction(f.getName()); src && !src->isDeclaration())
+            unused.push_back(&f);
+    for (Function *f : unused)
+        f->eraseFromParent();
     ModuleAnalysisManager mam;
     PassBuilder pb;
     pb.registerModuleAnalyses(mam);

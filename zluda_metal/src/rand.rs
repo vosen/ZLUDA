@@ -165,19 +165,25 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
         let blocks = (start + n as u64).div_ceil(per) - start / per;
         let mut args = vec![u32v(n as u32), u32v(start as u32), u32v((start >> 32) as u32), u32v(g.seed as u32),
                             u32v((g.seed >> 32) as u32)];
-        let name = match kind {
-            Out::U32 => "rand_u32",
+        let suf = ["u", "n", "ln"][(mode as usize).min(2)];
+        let name = &*match kind {
+            Out::U32 => "rand_u32".to_string(),
             Out::F32 => {
                 args.extend([u32v(mode), Arg::Value((mean as f32).to_le_bytes().to_vec()),
                              Arg::Value((sd as f32).to_le_bytes().to_vec())]);
-                "rand_f32"
+                format!("rand_f32_{suf}")
             }
             Out::F64 => {
-                args.extend([u32v(mode), Arg::Value(mean.to_le_bytes().to_vec()), Arg::Value(sd.to_le_bytes().to_vec())]);
-                "rand_f64"
+                // mode 3: the standard normal (mean +0, sd 1), z itself (gen_kernels.py dist)
+                let km = if mode == 1 && mean.to_bits() == 0 && sd == 1.0 { 3 } else { mode };
+                args.extend([u32v(km), Arg::Value(mean.to_le_bytes().to_vec()), Arg::Value(sd.to_le_bytes().to_vec())]);
+                format!("rand_f64_{suf}")
             }
         };
         args.push(Arg::Addr(out as u64));
+        if kind == Out::F64 {
+            args.push(Arg::Addr(log_table()?));
+        }
         if std::env::var_os("ZLUDA_RAND_TRACE").is_some() {
             eprintln!("[zluda rand] {name} n {n} start {start} blocks {blocks} out {:#x} range {:?}", out as u64,
                       agx::range(out as u64));
@@ -187,6 +193,44 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
     // the next call continues the stream, as cuRAND's (normal values in whole pairs)
     g.offset = start + n as u64;
     Ok(())
+}
+
+/// The f64 kernels' table, uploaded once: for log (gen_kernels.py log64t) (1 / c, -log(1 / c)) at the centre c of each
+/// of the 16384 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 16384 (box_muller64); then k ln 2;
+/// then 2^(j / 8192) (exp64t)
+fn log_table() -> Result<u64, curandStatus_t> {
+    static T: OnceLock<Option<u64>> = OnceLock::new();
+    T.get_or_init(|| unsafe {
+        const OFF: u64 = 0x3fe6000000000000;
+        let mut b = Vec::with_capacity((16384 + 16384) * 16);
+        for i in 0..16384u64 {
+            let c = f64::from_bits(OFF + (i << 38) + (1 << 37));
+            let invc = 1.0 / c;
+            b.extend_from_slice(&invc.to_le_bytes());
+            b.extend_from_slice(&(-invc.ln()).to_le_bytes());
+        }
+        // then (cos, sin) of 2 pi j / 16384 (box_muller64's angles)
+        for j in 0..16384 {
+            let (sn, cs) = (std::f64::consts::TAU * j as f64 / 16384.0).sin_cos();
+            b.extend_from_slice(&cs.to_le_bytes());
+            b.extend_from_slice(&sn.to_le_bytes());
+        }
+        // then k ln 2 for k in [-64, 63] (log64t's k, its f64 product as the kernel rounded it)
+        for k in -64..64i32 {
+            b.extend_from_slice(&(k as f64 * std::f64::consts::LN_2).to_le_bytes());
+        }
+        // then 2^(j / 8192) (gen_kernels.py exp64t)
+        for j in 0..8192 {
+            b.extend_from_slice(&(j as f64 / 8192.0).exp2().to_le_bytes());
+        }
+        let p = agx::alloc(b.len() as u64).ok()?;
+        let (h, n) = agx::host_pointer(p)?;
+        if (n as usize) < b.len() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), h, b.len());
+        Some(p)
+    }).ok_or(CURAND_STATUS_ALLOCATION_FAILED)
 }
 
 unsafe fn host_generate(seed: u64, start: u64, out: *mut c_void, n: usize, kind: Out, mode: u32, mean: f64, sd: f64) {

@@ -296,6 +296,36 @@ unsafe fn view(a: &SpMat, op: c_int) -> Result<View, cusparseStatus_t> {
     Ok(View { rows, cols, rowptr: rp.0, colind: ci.0, perm: pm.0, usep: true, base: 0, _keep: vec![rp, ci, pm] })
 }
 
+/// The values of a permuted view gathered in its order (the host reads them as it built the structure: the device then
+/// reads them contiguously, not through the permutation: transposed CSR SpMV, 65536^2 16 / row, 60.9 -> 37.4 us, CSC 61.1 -> 37.0, COO 36.8 -> 33.8);
+/// None for a direct view or ZLUDA_SPARSE_PERM_VALS=1
+unsafe fn gathered_vals(v: &View, vals: u64, nnz: i64, e: u64) -> Result<Option<Tmp>, cusparseStatus_t> {
+    if !v.usep || nnz == 0 || std::env::var("ZLUDA_SPARSE_PERM_VALS").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    let (pp, pn) = agx::host_pointer(v.perm).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    let (vp, vn) = agx::host_pointer(vals).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let n = nnz as usize;
+    if (pn as usize) < n * 4 || (vn as usize) < n * e as usize {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let perm = std::slice::from_raw_parts(pp as *const i32, n);
+    let t = Tmp::new(nnz as u64 * e)?;
+    let (tp, _) = agx::host_pointer(t.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    if e == 4 {
+        let (src, dst) = (vp as *const u32, tp as *mut u32);
+        for (k, &q) in perm.iter().enumerate() {
+            *dst.add(k) = *src.add(q as usize);
+        }
+    } else {
+        let (src, dst) = (vp as *const u64, tp as *mut u64);
+        for (k, &q) in perm.iter().enumerate() {
+            *dst.add(k) = *src.add(q as usize);
+        }
+    }
+    Ok(Some(t))
+}
+
 unsafe fn scalar(h: &Handle, p: *const c_void, e: u64) -> Result<Vec<u8>, cusparseStatus_t> {
     if p.is_null() {
         return Err(CUSPARSE_STATUS_INVALID_VALUE);
@@ -327,19 +357,79 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
     if x.vtype != a.vtype || y.vtype != a.vtype || compute != a.vtype {
         return Err(fail("cuSPARSE SpMV: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
     }
-    let v = view(a, op)?;
+    let mut v = view(a, op)?;
     if x.size != v.cols || y.size != v.rows {
         return Err(CUSPARSE_STATUS_INVALID_VALUE);
     }
+    let gv = gathered_vals(&v, a.vals, a.nnz, e)?;
+    let avals = match &gv {
+        Some(t) => {
+            v.usep = false;
+            t.0
+        }
+        None => a.vals,
+    };
     let (al, be) = (scalar(h, alpha, e)?, scalar(h, beta, e)?);
     if v.rows == 0 {
         return Ok(());
     }
-    launch(&format!("{p}csrmv"), v.rows as u64, &[
-        i32v(v.rows), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind), Arg::Addr(a.vals),
-        Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1),
-        Arg::Addr(y.values), i32v(0), i32v(1),
-    ])
+    // a cluster of lanes per row (1: one thread per row) from the average row length: rows under 8 entries the power
+    // of two above it, longer ones half the one below it, at most 32 (simulated: ~3 entries 4 lanes, ~8 4 or 8,
+    // ~32 16, ~128 32); ZLUDA_SPMV_LANES overrides
+    let lanes_of = |avg: i64| std::env::var("ZLUDA_SPMV_LANES").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(match avg {
+        0 | 1 => 1,
+        2..=7 => (avg as u64).next_power_of_two() as i64,
+        _ => ((1i64 << (63 - avg.leading_zeros())) / 2).min(32),
+    });
+    let csrmv = |rows: i64, avg: i64, al: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
+                 xv: u64, yv: u64| {
+        let lanes = lanes_of(avg);
+        let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+        launch(&name, (rows * lanes) as u64, &[
+            i32v(rows), Arg::Value(al.to_vec()), Arg::Value(be.clone()), Arg::Addr(rowptr), Arg::Addr(colind),
+            Arg::Addr(vals), Arg::Addr(perm), i32v(usep as i64), i32v(base), Arg::Addr(xv), i32v(0), i32v(1), Arg::Addr(yv),
+            i32v(0), i32v(1),
+        ])
+    };
+    let avg = a.nnz / v.rows.max(1);
+    // few long rows (a cluster of at most 32 lanes each): each row cut into S virtual rows (a new row pointer over the
+    // same entries) into a scratch P, then y = alpha (P summed by S) + beta y as a CSR of ones over P
+    // (ZLUDA_SPMV_SPLIT=0 disables)
+    if v.rows < 2048 && avg >= 4096 && std::env::var("ZLUDA_SPMV_SPLIT").as_deref() != Ok("0") {
+        let s_ = (4096 / v.rows).clamp(2, avg / 1024);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let mut vr = Vec::with_capacity((v.rows * s_ + 1) as usize);
+        for r in 0..v.rows as usize {
+            let (b, e) = (ptr[r], ptr[r + 1]);
+            for q in 0..s_ {
+                vr.push((b + (e - b) * q / s_) as i32);
+            }
+        }
+        vr.push(ptr[v.rows as usize] as i32);
+        let vrp = Tmp::from_i32(&vr)?;
+        let np = v.rows * s_;
+        let pbuf = Tmp::new(np as u64 * e)?;
+        let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+        // the slices: alpha A x, beta 0
+        let lanes = lanes_of(avg / s_);
+        let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+        launch(&name, (np * lanes) as u64, &[
+            i32v(np), Arg::Value(al.clone()), Arg::Value(zero), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
+            Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1), Arg::Addr(pbuf.0),
+            i32v(0), i32v(1),
+        ])?;
+        // the sums: rows of S ones over P
+        let srp: Vec<i32> = (0..=v.rows).map(|r| (r * s_) as i32).collect();
+        let sci: Vec<i32> = (0..np as i32).collect();
+        let ones: Vec<i32> = if e == 4 {
+            vec![1f32.to_bits() as i32; np as usize]
+        } else {
+            (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+        };
+        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+        return csrmv(v.rows, s_, &one, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, y.values);
+    }
+    csrmv(v.rows, avg, &al, v.rowptr, v.colind, avals, v.perm, v.usep, v.base, x.values, y.values)
 }
 
 /// (row stride, column stride) of a dense matrix, of its transpose for op != N
@@ -364,7 +454,15 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     if b.vtype != a.vtype || c.vtype != a.vtype || compute != a.vtype {
         return Err(fail("cuSPARSE SpMM: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
     }
-    let v = view(a, opa)?;
+    let mut v = view(a, opa)?;
+    let gv = gathered_vals(&v, a.vals, a.nnz, e)?;
+    let avals = match &gv {
+        Some(t) => {
+            v.usep = false;
+            t.0
+        }
+        None => a.vals,
+    };
     let (bk, bn, brs, bcs) = dn_strides(b, opb);
     let (cm, cn, crs, ccs) = dn_strides(c, OP_N);
     if bk != v.cols || cm != v.rows || cn != bn {
@@ -374,10 +472,67 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     if v.rows == 0 || cn == 0 {
         return Ok(());
     }
+    // column-major B goes through a row-major work copy: the kernel's adjacent threads walk a row of C and read a
+    // row of B, so one dense transpose beats the strided gathers (4000 x 4000 ~16/row x 64: 100.1 -> 59.0 us).
+    // C is written in place whatever its layout (a work copy of column-major C measured 70.2, the strided stores
+    // cost nothing extra)
+    let tr = std::env::var("ZLUDA_SPMM_TRANSPOSE").map(|v| v != "0").unwrap_or(true) && cn > 1;
+    let copy = |rows: i64, cols: i64, x: u64, xrs: i64, xcs: i64, y: u64, yrs: i64, ycs: i64| {
+        launch(&format!("{p}dcopy"), (rows * cols) as u64, &[i32v(rows), i32v(cols), Arg::Addr(x), i32v(xrs),
+               i32v(xcs), Arg::Addr(y), i32v(yrs), i32v(ycs)])
+    };
+    let tb = if tr && bcs != 1 && bk > 0 {
+        let t = Tmp::new((bk * bn) as u64 * e)?;
+        copy(bk, bn, b.values, brs, bcs, t.0, bn, 1)?;
+        Some(t)
+    } else {
+        None
+    };
+    let (bv, brs, bcs) = tb.as_ref().map_or((b.values, brs, bcs), |t| (t.0, bn, 1));
+    let cf = std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+    let csrmm = |rows: i64, al: &[u8], be: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
+                 bv: u64, brs: i64, bcs: i64, cv: u64, crs: i64, ccs: i64| {
+        launch(&format!("{p}csrmm"), (rows * cn) as u64, &[
+            i32v(rows), i32v(cn), Arg::Value(al.to_vec()), Arg::Value(be.to_vec()), Arg::Addr(rowptr), Arg::Addr(colind),
+            Arg::Addr(vals), Arg::Addr(perm), i32v(usep as i64), i32v(base), Arg::Addr(bv), i32v(brs), i32v(bcs),
+            Arg::Addr(cv), i32v(crs), i32v(ccs), i32v(cf),
+        ])
+    };
+    // few long rows and few columns (a thread per element of C): rows cut into S virtual rows into a row-major
+    // scratch P (beta 0), then C = (P summed by S) + beta C as a CSR of ones over P (ZLUDA_SPMV_SPLIT=0 disables)
+    let avg = a.nnz / v.rows.max(1);
+    if v.rows * cn < 4096 && avg >= 2048 && std::env::var("ZLUDA_SPMV_SPLIT").as_deref() != Ok("0") {
+        let s_ = (8192 / (v.rows * cn)).clamp(2, avg / 256);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let mut vr = Vec::with_capacity((v.rows * s_ + 1) as usize);
+        for r in 0..v.rows as usize {
+            let (b0, e0) = (ptr[r], ptr[r + 1]);
+            for q in 0..s_ {
+                vr.push((b0 + (e0 - b0) * q / s_) as i32);
+            }
+        }
+        vr.push(ptr[v.rows as usize] as i32);
+        let vrp = Tmp::from_i32(&vr)?;
+        let np = v.rows * s_;
+        let pbuf = Tmp::new((np * cn) as u64 * e)?;
+        let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+        csrmm(np, &al, &zero, vrp.0, v.colind, avals, v.perm, v.usep, v.base, bv, brs, bcs, pbuf.0, cn, 1)?;
+        let srp: Vec<i32> = (0..=v.rows).map(|r| (r * s_) as i32).collect();
+        let sci: Vec<i32> = (0..np as i32).collect();
+        let ones: Vec<i32> = if e == 4 {
+            vec![1f32.to_bits() as i32; np as usize]
+        } else {
+            (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+        };
+        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+        return csrmm(v.rows, &one, &be, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, cn, 1, c.values, crs, ccs);
+    }
     launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
         i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
-        Arg::Addr(a.vals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(b.values), i32v(brs),
-        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs),
+        Arg::Addr(avals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(bv), i32v(brs),
+        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs), // adjacent threads along a row of C (sharing the row of A; simulated 4000 x 4000 ~16/row times 64
+        // columns: 272 -> 47 us with B row-major, 282 -> 100 column-major); ZLUDA_SPMM_CF=0 the other way
+        i32v(std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1)),
     ])
 }
 

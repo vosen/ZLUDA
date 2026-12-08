@@ -682,10 +682,11 @@
             return true;
         }
         if (((c & ~(31u | 3u << 10)) == (T_F32 << 5 | C_IRND) || (c & ~(31u | 3u << 10)) == (T_F16 << 5 | C_IRND)) &&
-            ((c & 31) == T_S32 || (c & 31) == T_U32 || (c & 31) == T_S64 || (c & 31) == T_U64))
+            t_int(c & 31))
         {
-            // cvt.{rni,rzi,rmi,rpi}.{s32,u32,s64,u64}.{f32,f16}: rounded to an integral float (rint, trunc, floor, ceil),
-            // then converted saturating, NaN -> 0 (64-bit destinations: 2^63, as xf2i). Zeros and subnormals on the bits (the ALU may flush them): 0,
+            // cvt.{rni,rzi,rmi,rpi}.{s8,u8,s16,u16,s32,u32,s64,u64}.{f32,f16}: rounded to an integral float (rint, trunc,
+            // floor, ceil), then converted saturating, NaN -> 0 (64-bit destinations: 2^63, as xf2i); 8- and 16-bit
+            // results are their low bits, as xf2i's. Zeros and subnormals on the bits (the ALU may flush them): 0,
             // except a subnormal without .ftz rounded down (negative: -1) or up (positive: 1)
             // (a half source widened first, exactly: its subnormals are normal floats)
             uint32_t u = ((c >> 5) & 31) == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)a)) : (uint32_t)a;
@@ -703,6 +704,18 @@
             uint64_t v;
             if (f != f)
                 v = (dt == T_S64 || dt == T_U64) ? 0x8000000000000000ull : 0;
+            else if (dt == T_S8 || dt == T_S16)
+            {
+                // (f is integral or beyond the range: the bounds are exact floats)
+                float hi = dt == T_S8 ? 127.0f : 32767.0f, lo = dt == T_S8 ? -128.0f : -32768.0f;
+                uint32_t m = dt == T_S8 ? 0xFFu : 0xFFFFu;
+                v = (f >= hi ? (uint32_t)(int32_t)hi : f <= lo ? (uint32_t)(int32_t)lo : (uint32_t)(int32_t)f) & m;
+            }
+            else if (dt == T_U8 || dt == T_U16)
+            {
+                float hi = dt == T_U8 ? 255.0f : 65535.0f;
+                v = f >= hi ? (uint32_t)hi : !(f > 0.0f) ? 0u : (uint32_t)f;
+            }
             else if (dt == T_S32)
                 v = f >= 2147483648.0f ? 0x7FFFFFFFu : f <= -2147483648.0f ? 0x80000000u : (uint32_t)(int32_t)f;
             else if (dt == T_U32)
