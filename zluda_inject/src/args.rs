@@ -58,10 +58,8 @@ impl Arguments {
         cmd.push(b'"' as u16);
         cmd.extend(self.exe.encode_wide());
         cmd.push(b'"' as u16);
-        for (i, arg) in self.args.iter().enumerate() {
-            if i > 0 {
-                cmd.push(b' ' as u16);
-            }
+        for arg in self.args.iter() {
+            cmd.push(b' ' as u16);
             append_arg(&mut cmd, arg);
         }
         cmd.push(0);
