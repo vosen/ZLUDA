@@ -1,7 +1,6 @@
 use crate::args;
 use crate::args::{Arguments, LibraryWithPath};
 use rustc_hash::FxHashSet;
-use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{CString, OsStr};
 use std::path::PathBuf;
@@ -189,9 +188,10 @@ impl InjectionConfig {
     }
 
     fn zluda() -> Result<Self, Box<dyn Error>> {
-        let current_exe_dir = Self::current_exe_dir()?;
-        let dll_paths32 = Self::get_paths(&current_exe_dir, true, &zluda_windows::LIBRARIES32[..]);
-        let dll_paths64 = Self::get_paths(&current_exe_dir, false, &zluda_windows::LIBRARIES64[..]);
+        let dir64 = Self::current_exe_dir()?;
+        let dir32 = dir64.join("32");
+        let dll_paths32 = Self::get_paths(&dir32, &zluda_windows::LIBRARIES32[..]);
+        let dll_paths64 = Self::get_paths(&dir64, &zluda_windows::LIBRARIES64[..]);
         Ok(Self {
             dll_paths32,
             dll_paths64,
@@ -207,8 +207,8 @@ impl InjectionConfig {
         let libraries = zluda_windows::LIBRARIES32
             .iter()
             .chain(zluda_windows::LIBRARIES64.iter());
-        let dll_paths32 = Self::get_paths(&trace_dir32, true, &zluda_windows::LIBRARIES32[..]);
-        let dll_paths64 = Self::get_paths(&trace_dir64, false, &zluda_windows::LIBRARIES64[..]);
+        let dll_paths32 = Self::get_paths(&trace_dir32, &zluda_windows::LIBRARIES32[..]);
+        let dll_paths64 = Self::get_paths(&trace_dir64, &zluda_windows::LIBRARIES64[..]);
         let mut env_vars = libraries
             .filter_map(|lib| {
                 let redirect = lib.detour.as_ref()?;
@@ -282,14 +282,8 @@ impl InjectionConfig {
 
     fn get_paths(
         base_dir: &PathBuf,
-        is_32bit: bool,
         libraries: &'static [LibraryInfo],
     ) -> Vec<Option<LibraryWithPath>> {
-        let base_dir = if is_32bit {
-            Cow::Owned(base_dir.join("32"))
-        } else {
-            Cow::Borrowed(base_dir.as_path())
-        };
         libraries
             .iter()
             .map(|lib| {

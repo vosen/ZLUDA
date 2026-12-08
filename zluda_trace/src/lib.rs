@@ -1305,7 +1305,11 @@ impl Settings {
                 None
             }
         };
-        let libcuda_path = match env::var("ZLUDA_CUDA_LIB") {
+        #[cfg(target_pointer_width = "64")]
+        const ZLUDA_CUDA_LIB: &'static str = "ZLUDA_CUDA_LIB";
+        #[cfg(target_pointer_width = "32")]
+        const ZLUDA_CUDA_LIB: &'static str = "ZLUDA_CUDA32_LIB";
+        let libcuda_path = match env::var(ZLUDA_CUDA_LIB) {
             Err(env::VarError::NotPresent) => os::LIBCUDA_DEFAULT_PATH.to_string(),
             Err(e) => {
                 logger.log(log::ErrorEntry::ErrorBox(Box::new(e) as _));

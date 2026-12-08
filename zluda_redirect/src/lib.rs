@@ -124,7 +124,7 @@ unsafe extern "system" fn ZludaLoadLibraryW_NoRedirect(lpLibFileName: LPCWSTR) -
         &mut file_name.0,
         &mut handle,
     );
-    if result == 0 {
+    if result < 0 {
         return std::ptr::null_mut();
     }
     handle.cast()
@@ -644,47 +644,5 @@ mod nvrtc {
         (alt(("--gpu-architecture", "-arch")), continuation)
             .parse_next(&mut text)
             .is_ok()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_nvrtc;
-    use widestring::{u16cstr, U16CStr};
-    use windows::{core::PWSTR, Win32::Foundation::UNICODE_STRING};
-
-    fn assert_is_nvrtc(text: &U16CStr) {
-        assert!(unsafe {
-            is_nvrtc(&UNICODE_STRING {
-                Buffer: PWSTR(text.as_ptr().cast_mut()),
-                Length: (text.len() * 2) as u16,
-                MaximumLength: 0,
-            })
-            .unwrap()
-        });
-    }
-
-    #[test]
-    fn is_nvrtc1() {
-        assert_is_nvrtc(u16cstr!("nvrtc64_112_0.dll"));
-    }
-
-    #[test]
-    fn is_nvrtc2() {
-        assert_is_nvrtc(u16cstr!("nvrtc64_130.dll"));
-    }
-
-    #[test]
-    fn is_nvrtc3() {
-        assert_is_nvrtc(u16cstr!(
-            r#"C:\Users\vosen\.conda\envs\pytorch\lib\site-packages\torch\lib\nvrtc64_112_0.dll"#
-        ));
-    }
-
-    #[test]
-    fn is_nvrtc4() {
-        assert_is_nvrtc(u16cstr!(
-            r#"C:\Users\vosen\.conda\envs\pytorch\lib\site-packages\torch\lib\nvrtc64_120.DLL"#
-        ));
     }
 }

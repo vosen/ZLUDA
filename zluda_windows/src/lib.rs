@@ -66,8 +66,8 @@ pub const NVCUDA32: LibraryInfo = LibraryInfo {
     name: u16str!("nvcuda.dll"),
     name_kind: LibraryNameKind::Exact,
     detour: Some(LibraryDetourInfo {
-        redirect_name: "nvcuda32.dll",
-        redirect_name_utf16: u16str!("nvcuda32.dll"),
+        redirect_name: "nvcuda.dll",
+        redirect_name_utf16: u16str!("nvcuda.dll"),
         trace_env_var: "ZLUDA_CUDA32_LIB",
         inject_name: &["nvcuda.dll"],
     }),
