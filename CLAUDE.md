@@ -26,7 +26,7 @@ code tuned to Geekbench's nvcc-compiled PTX. It was merged in by mistake on 2026
   for p in zluda_agx agx_runtime agx_libs zluda-geekbench zluda_tensorrt_agx docs/src/agx.md; do
     git cat-file -e HEAD:$p 2>/dev/null && echo "old line present: $p"
   done
-  git grep -i -l geekbench HEAD
+  git grep -i -l geekbench HEAD -- . ':!CLAUDE.md'
   ```
 
   Any output means stop: do not push, and fix it first.
