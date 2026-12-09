@@ -4,12 +4,14 @@
 
 #[link(name = "lib_check", kind = "raw-dylib")]
 unsafe extern "system" {
+    #[no_mangle]
     fn get_fn_ptr(library: *const i8, dll: *const i8) -> *mut std::ffi::c_void;
+    #[no_mangle]
     fn run(
         cu_init: unsafe extern "system" fn(u32) -> u32,
         cu_device_get_name: unsafe extern "system" fn(*mut i8, i32, i32) -> u32,
-        cublas_create_v2: unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> u32,
-        cublas_destroy_v2: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        cublas_create_v2: Option<unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> u32>,
+        cublas_destroy_v2: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> u32>,
     );
 }
 
@@ -38,8 +40,8 @@ fn main() {
         run(
             std::mem::transmute(cu_init),
             std::mem::transmute(cu_device_get_name),
-            std::mem::transmute(cublas_create_v2),
-            std::mem::transmute(cublas_destroy_v2),
+            Some(std::mem::transmute(cublas_create_v2)),
+            Some(std::mem::transmute(cublas_destroy_v2)),
         );
     }
 }

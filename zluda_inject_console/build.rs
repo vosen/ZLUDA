@@ -6,6 +6,8 @@ use std::{
     process::Command,
 };
 
+const TARGET_32BIT: &str = "i686-pc-windows-msvc";
+
 fn main() -> Result<(), VarError> {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return Ok(());
@@ -16,23 +18,49 @@ fn main() -> Result<(), VarError> {
     }
     let rustc_exe = env::var("RUSTC")?;
     let out_dir = env::var("OUT_DIR")?;
-    let target = env::var("TARGET")?;
     let opt_level = env::var("OPT_LEVEL")?;
     let mut helpers_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     helpers_dir.push("tests");
     helpers_dir.push("helpers");
     let helpers_dir_as_string = helpers_dir.to_string_lossy();
     println!("cargo:rerun-if-changed={}", helpers_dir_as_string);
-    for rust_file in fs::read_dir(&helpers_dir).unwrap().filter_map(rust_file) {
-        let full_file_path = PathBuf::from(format!(
-            "{}{}{}",
-            helpers_dir_as_string,
-            path::MAIN_SEPARATOR,
-            rust_file
-        ));
-        let mut rustc_cmd = Command::new(&*rustc_exe);
+    let target = env::var("TARGET")?;
+    compile_helpers(
+        &rustc_exe,
+        &target,
+        &opt_level,
+        &helpers_dir_as_string,
+        &out_dir,
+    );
+    let out_dir_32 = PathBuf::from(&out_dir).join("32");
+    let out_dir_32 = out_dir_32.to_string_lossy().to_string();
+    compile_helpers(
+        &rustc_exe,
+        TARGET_32BIT,
+        &opt_level,
+        &helpers_dir_as_string,
+        &out_dir_32,
+    );
+    println!("cargo:rustc-env=HELPERS_OUT_DIR={}", &out_dir);
+    println!("cargo:rustc-env=HELPERS_OUT_DIR32={}", &out_dir_32);
+    Ok(())
+}
+
+fn compile_helpers(
+    rustc_exe: &str,
+    target: &str,
+    opt_level: &str,
+    helpers_dir: &str,
+    out_dir: &str,
+) {
+    for rust_file in fs::read_dir(helpers_dir)
+        .unwrap()
+        .filter_map(|entry| rust_file(entry))
+    {
+        let full_file_path = format!("{}{}{}", helpers_dir, path::MAIN_SEPARATOR, rust_file);
+        let mut rustc_cmd = Command::new(rustc_exe);
         rustc_cmd
-            .arg(format!("-Lnative={}", helpers_dir_as_string))
+            .arg(format!("-Lnative={}", helpers_dir))
             .arg("-g")
             .arg("--edition")
             .arg("2021")
@@ -45,10 +73,17 @@ fn main() -> Result<(), VarError> {
             .arg("--target")
             .arg(format!("{}", target))
             .arg(full_file_path);
-        assert!(rustc_cmd.status().unwrap().success());
+        if !rustc_cmd.status().unwrap().success() {
+            if target == TARGET_32BIT {
+                println!(
+                    "cargo::warning=Failed to compile {} for {}. This will make some tests fail. Try: `rustup target add {}`",
+                    rust_file, target, target
+                );
+            } else {
+                panic!("Failed to compile {}", rust_file);
+            }
+        }
     }
-    println!("cargo:rustc-env=HELPERS_OUT_DIR={}", &out_dir);
-    Ok(())
 }
 
 fn rust_file(entry: io::Result<DirEntry>) -> Option<String> {

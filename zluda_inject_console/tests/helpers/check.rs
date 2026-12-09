@@ -3,8 +3,8 @@
 pub fn run(
     cu_init: unsafe extern "system" fn(u32) -> u32,
     cu_device_get_name: unsafe extern "system" fn(*mut i8, i32, i32) -> u32,
-    cu_blas_create: unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> u32,
-    cu_blas_destroy: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    cu_blas_create: Option<unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> u32>,
+    cu_blas_destroy: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> u32>,
 ) {
     if unsafe { cu_init(0) } != 0 {
         eprintln!("Failed to initialize CUDA");
@@ -21,14 +21,16 @@ pub fn run(
         eprintln!("Device name does not contain [ZLUDA]");
         std::process::exit(1);
     }
-    let mut handle = std::ptr::null_mut();
-    if unsafe { cu_blas_create(&mut handle) } != 0 {
-        eprintln!("Failed to create cuBLAS handle");
-        std::process::exit(1);
-    }
-    if unsafe { cu_blas_destroy(handle) } != 0 {
-        eprintln!("Failed to destroy cuBLAS handle");
-        std::process::exit(1);
+    if let (Some(cu_blas_create), Some(cu_blas_destroy)) = (cu_blas_create, cu_blas_destroy) {
+        let mut handle = std::ptr::null_mut();
+        if unsafe { cu_blas_create(&mut handle) } != 0 {
+            eprintln!("Failed to create cuBLAS handle");
+            std::process::exit(1);
+        }
+        if unsafe { cu_blas_destroy(handle) } != 0 {
+            eprintln!("Failed to destroy cuBLAS handle");
+            std::process::exit(1);
+        }
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let Some((next_exe, rest)) = args.split_first() else {
