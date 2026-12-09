@@ -121,7 +121,13 @@ fn try_get_build_profile_name() -> String {
     path.pop();
     path.pop();
     path.pop();
-    let name = path.file_name().unwrap().to_str().unwrap();
+    let mut name = path.file_name().unwrap().to_str().unwrap();
+    // changed in Rust 1.100:
+    // https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/#reducing-cargo-cache-collisions
+    if name == "build" {
+        path.pop();
+        name = path.file_name().unwrap().to_str().unwrap();
+    }
     if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
         panic!("Unknown build profile: {}", name);
     }
