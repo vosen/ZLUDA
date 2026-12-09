@@ -19,6 +19,8 @@ typedef struct ZludaAirInput
     int portable_air; // keep doubles and directed roundings (for llvm-air2agx's air-emulate-f64)
     int fp_fast;      // floating point within a few ulp (ZLUDA_FP_MODE, compile.rs): hardware operations
     int fp_ftz;       // and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
+    int keep_f64;     // Metal AIR keeping doubles: 1 (the Linux shim runs them), 2 (the AIR writer's air-emulate-f64
+                      // makes them soft-f64, and computes the directed roundings, kept as constrained intrinsics)
 } ZludaAirInput;
 
 typedef struct ZludaAirKernel
@@ -37,6 +39,10 @@ typedef struct ZludaAirKernel
     uint64_t globals_param_offset;
     // Offset in the parameter buffer of a u32 the launch sets to its dynamic shared memory size, or UINT64_MAX
     uint64_t dyn_smem_param_offset;
+    // Offset in the parameter buffer of the 64-bit address of the launch's per-CTA global memory (percta_bytes for
+    // each CTA, CTA x + nx (y + ny z) first), or UINT64_MAX
+    uint64_t percta_param_offset;
+    uint64_t percta_bytes;
 } ZludaAirKernel;
 
 // A writable module-scope `.global` variable, emulated as a slice of a

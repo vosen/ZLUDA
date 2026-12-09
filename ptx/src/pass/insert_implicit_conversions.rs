@@ -106,11 +106,28 @@ fn insert_implicit_conversions_impl<'input>(
             } else {
                 default_implicit_conversion
             };
-            let conv = conversion_fn(
-                (*operand_space, &operand_type),
-                (instruction_space, instr_type),
-                is_32bit,
-            );
+            // a helper's operand in a register of another width: the relaxed rules first (without an error, which
+            // panics in debug builds)
+            let early = if is_helper && !relaxed_type_check && *operand_space == instruction_space
+                && operand_type != instr_type
+                && !should_bitcast(instr_type, operand_type)
+            {
+                let c = if is_dst {
+                    should_convert_relaxed_dst(operand_type, instr_type)
+                } else {
+                    should_convert_relaxed_src(operand_type, instr_type)
+                };
+                c.map(|k| match k {
+                    ConversionKind::SignExtend if is_mov => ConversionKind::Default,
+                    k => k,
+                })
+            } else {
+                None
+            };
+            let conv = match early {
+                Some(k) => Ok(Some(k)),
+                None => conversion_fn((*operand_space, &operand_type), (instruction_space, instr_type), is_32bit),
+            };
             let conv = match conv {
                 Err(_) if is_helper && !relaxed_type_check => {
                     let relaxed = if is_dst {

@@ -914,7 +914,15 @@ fn join_modes(
                 kernel_attributes: None,
                 ..
             }) => {
-                let ret_bb = cfg.functions_rets.get(name).unwrap();
+                // a function without `ret` (its paths end in exit or trap) never returns to a caller: as for a
+                // declaration in fixup_function_calls, its entry block stands in for the return block
+                let ret_bb = match cfg.functions_rets.get(name) {
+                    Some(bb) => bb,
+                    None => match cfg.basic_blocks.get(name) {
+                        Some(bb) => bb,
+                        None => return Some(Err(error_unreachable())),
+                    },
+                };
                 let weights = cfg.graph.node_weight(*ret_bb).unwrap();
                 let modes = ResolvedInstructionModes {
                     denormal_f32: weights.denormal_f32.exit.map(DenormalMode::to_ftz),

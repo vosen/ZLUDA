@@ -256,9 +256,20 @@ fn system_llvm_main(llvm_config_path: PathBuf) {
     let cxxflags = run(&["--cxxflags"]);
     println!("cargo:rustc-cfg=zluda_system_llvm");
     println!("cargo:rustc-link-search=native={libdir}");
-    // The distribution ships one shared libLLVM; link to it dynamically.
-    println!("cargo:rustc-link-lib=dylib=LLVM");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
+    if run(&["--shared-mode"]) == "static" {
+        // A release tarball (static component libraries only): link them all, then LLVM's system libraries.
+        for lib in run(&["--link-static", "--libs"]).split_whitespace() {
+            println!("cargo:rustc-link-lib=static:-bundle={}", lib.trim_start_matches("-l"));
+        }
+        for lib in run(&["--link-static", "--system-libs"]).split_whitespace() {
+            println!("cargo:rustc-link-lib={}", lib.trim_start_matches("-l"));
+        }
+        println!("cargo:rustc-link-lib=stdc++");
+    } else {
+        // The distribution ships one shared libLLVM; link to it dynamically.
+        println!("cargo:rustc-link-lib=dylib=LLVM");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
+    }
     println!("cargo:build-path={}", run(&["--prefix"]));
     let mut cc = cc::Build::new();
     for flag in cxxflags.split_whitespace() {

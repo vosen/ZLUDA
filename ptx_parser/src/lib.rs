@@ -5035,6 +5035,23 @@ mod tests {
     }
 
     #[test]
+    fn helper_instruction_without_space_before_vector_operand() {
+        // PTX needs no whitespace between the opcode and a `{` operand (tinygrad's inline asm writes it so)
+        let text = "
+            .version 7.4
+            .target sm_80
+            .address_size 64
+
+            .visible .entry k()
+            {
+                .reg .b32 %r<11>;
+                mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32{%r1, %r2, %r3, %r4}, {%r5, %r6, %r7, %r8},{%r9, %r10}, {%r1, %r2, %r3, %r4};
+                ret;
+            }";
+        assert!(parse_module_checked(text).is_ok());
+    }
+
+    #[test]
     fn report_unknown_directive() {
         let text = "
             .version 6.5

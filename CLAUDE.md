@@ -14,10 +14,11 @@
 
 ## Only the zluda_metal line
 
-This branch is the `zluda_metal` route only. An older line (`zluda_agx`, `agx_runtime`, `agx_libs`, the
+This repository is the `zluda_metal` route only. An older line (`zluda_agx`, `agx_runtime`, `agx_libs`, the
 `zluda_*_agx` crates, `zluda_tensorrt_agx`, `zluda-geekbench`, `docs/src/agx.md`, llvm_zluda's AIR route) contained
-code tuned to Geekbench's nvcc-compiled PTX. It was merged in by mistake on 2026-12-06 and removed again in
-856d18b5. Its branches have been deleted from GitHub.
+code tuned to Geekbench's nvcc-compiled PTX. It was never part of `master`; it was merged into
+`claude/kind-hawking-rtjnti` by mistake on 2026-12-06 and removed again there in 856d18b5. Its branches have been
+deleted from GitHub.
 
 - Never merge, cherry-pick or restore anything from that line, including from old local branches or PR refs.
 - Before every merge or push, check that the result has none of it:

@@ -180,7 +180,9 @@
         uint32_t limit = (ctrl & 2) ? MB_TIMEOUT_ROUNDS : 1;
         while ((uint32_t)air_simd_ballot(!done) != 0 && rounds < limit)
         {
-            air_wg_barrier(3, 1);
+            // (a SIMD-group barrier with a threadgroup and device memory fence: the waiting SIMD-groups alone run
+            // this loop, and a threadgroup barrier that the others never reach is undefined on Metal and deadlocks)
+            air_simdgroup_barrier(3, 1);
             if (!done)
                 done = mb_done(a, v, ctrl, &rp);
             uint32_t e = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch;

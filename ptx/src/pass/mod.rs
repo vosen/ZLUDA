@@ -600,8 +600,10 @@ fn error_todo() -> TranslateError {
 }
 
 #[cfg(not(debug_assertions))]
+#[track_caller]
 fn error_todo() -> TranslateError {
-    TranslateError::Todo("".to_string())
+    // the source location, so that a release build still says which unsupported case it met
+    TranslateError::Todo(format!("unsupported case at {}", std::panic::Location::caller()))
 }
 
 #[cfg(debug_assertions)]

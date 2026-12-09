@@ -49,6 +49,8 @@
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
@@ -173,6 +175,25 @@ static void lap(const char *what)
         errs() << "zluda-compile-time air:" << what << " "
                << format("%.2f", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_t0).count())
                << " ms\n";
+}
+
+// SIMD-group operations (ballot, shuffle, barriers) see which lanes execute them: like CUDA's clang, every function
+// and call that may reach one is convergent, so that no pass merges the copies on the two sides of a divergent branch
+// (activemask after `@p bra` gives each side's lanes) or moves them across control flow.
+static void markConvergent(Module &m)
+{
+    auto simd = [](StringRef n) {
+        return n.starts_with("air.simd") || n.starts_with("air.quad") || n.starts_with("air.wg.barrier") ||
+               n.starts_with("air.simdgroup") || n.starts_with("llvm.amdgcn.") || n.starts_with("__zluda_metal_");
+    };
+    for (Function &f : m)
+        if (!f.isDeclaration() || simd(f.getName()))
+            f.addFnAttr(Attribute::Convergent);
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *cb = dyn_cast<CallBase>(&i))
+                if (Function *callee = cb->getCalledFunction(); !callee || callee->isConvergent())
+                    cb->addFnAttr(Attribute::Convergent);
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,8 +1465,6 @@ unsigned atomicScope(unsigned as) { return as == air::Threadgroup ? SCOPE_THREAD
 // CAS-based emulation of an atomic read-modify-write that AIR has no intrinsic for
 Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *(IRBuilder<> &, Value *)> op);
 
-Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *(IRBuilder<> &, Value *)> op);
-
 Value *emitCmpXchgStrong(IRBuilder<> &b, Value *ptr, Value *cmp, Value *desired, Value **successOut)
 {
     if (cmp->getType()->isIntegerTy(8) || cmp->getType()->isIntegerTy(16))
@@ -1469,42 +1488,22 @@ Value *emitCmpXchgStrong(IRBuilder<> &b, Value *ptr, Value *cmp, Value *desired,
     }
     // air.atomic.*.cmpxchg.weak.iN(ptr object, ptr(thread) expected, iN desired,
     //                               i32 order_success, i32 order_failure, i32 scope, i1 volatile)
-    // returns i1 and writes the observed value to *expected. Wrap it into a
-    // strong compare-exchange loop.
+    // returns the value it found (as the open floor library declares it; declared returning i1 instead, Metal's
+    // compiler crashes on an M2 Max) and leaves it in *expected. It has not been seen to fail spuriously on Apple
+    // GPUs (and a spurious failure, reading the expected value, cannot be told from a success through this form):
+    // one call is the strong compare-exchange.
     Function *f = b.GetInsertBlock()->getParent();
-    LLVMContext &ctx = f->getContext();
     Type *t = cmp->getType();
     unsigned as = ptr->getType()->getPointerAddressSpace();
     IRBuilder<> entryB(&*f->getEntryBlock().getFirstInsertionPt());
     AllocaInst *expected = entryB.CreateAlloca(t, nullptr, "cmpxchg.expected");
-    BasicBlock *pre = b.GetInsertBlock();
-    BasicBlock *rest;
-    if (b.GetInsertPoint() == pre->end())
-    {
-        // a block under construction (emitCasLoop's loop): nothing to split off
-        rest = BasicBlock::Create(ctx, "cmpxchg.end", f, pre->getNextNode());
-    }
-    else
-    {
-        rest = pre->splitBasicBlock(b.GetInsertPoint(), "cmpxchg.end");
-        pre->getTerminator()->eraseFromParent();
-    }
-    BasicBlock *loop = BasicBlock::Create(ctx, "cmpxchg.loop", f, rest);
-    b.SetInsertPoint(pre);
-    b.CreateBr(loop);
-    b.SetInsertPoint(loop);
     b.CreateStore(cmp, expected);
     std::string name = std::string("air.atomic.") + atomicSpace(as) + ".cmpxchg.weak." + airTypeSuffix(t);
-    Value *ok = callAir(b, name, b.getInt1Ty(),
-                        {ptr, expected, desired, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(MEMORY_ORDER_RELAXED),
-                         b.getInt32(atomicScope(as)), b.getTrue()});
-    Value *observed = b.CreateLoad(t, expected);
-    // retry only on a spurious failure (observed value equals the expected one)
-    Value *spurious = b.CreateAnd(b.CreateNot(ok), b.CreateICmpEQ(observed, cmp));
-    b.CreateCondBr(spurious, loop, rest);
-    b.SetInsertPoint(rest, rest->begin());
+    Value *observed = callAir(b, name, t,
+                              {ptr, expected, desired, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(MEMORY_ORDER_RELAXED),
+                               b.getInt32(atomicScope(as)), b.getTrue()});
     if (successOut)
-        *successOut = ok;
+        *successOut = b.CreateICmpEQ(observed, cmp);
     return observed;
 }
 
@@ -1755,6 +1754,10 @@ void lowerAtomicLoadStore(Instruction *i)
 // Portable AIR for llvm-air2agx: doubles and directed-rounding constrained intrinsics are
 // kept (the AIR target's air-emulate-f64 lowers them), instead of rejected / rounded to nearest.
 static bool g_portable_air = false;
+// Metal AIR keeping doubles: the AIR writer (llc -air-prelowered) emulates them, and with g_keep_directed the
+// directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
+static bool g_keep_f64 = false;
+static bool g_keep_directed = false;
 // floating point mode fast (ZLUDA_FP_MODE, compile.rs FpMode): the hardware's operations, within a few ulp
 static bool g_fp_fast = false;
 // and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
@@ -1982,11 +1985,32 @@ bool lowerIntrinsic(CallInst *ci)
     {
         // Portable AIR (for llvm-air2agx): directed roundings stay constrained intrinsics,
         // which the AIR target's air-emulate-f64 computes exactly.
-        if (g_portable_air)
+        if (g_portable_air || g_keep_directed)
         {
             auto rm = cfp->getRoundingMode();
             if (rm && *rm != RoundingMode::NearestTiesToEven && *rm != RoundingMode::Dynamic)
+            {
+                // Metal (soft-f64 of the writer): an invalid operation gives PTX's canonical NaN (all ones but the
+                // sign), not the library's default one; a NaN operand's payload propagates
+                Type *t = ci->getType();
+                if (g_keep_directed && !g_portable_air && t->isFloatingPointTy() &&
+                    cfp->getIntrinsicID() != Intrinsic::experimental_constrained_fcmp &&
+                    cfp->getIntrinsicID() != Intrinsic::experimental_constrained_fcmps)
+                {
+                    IRBuilder<> ab(ci->getNextNode());
+                    Value *anyNaN = ab.getFalse();
+                    for (unsigned k = 0; k < ci->arg_size(); k++)
+                        if (ci->getArgOperand(k)->getType() == t)
+                            anyNaN = ab.CreateOr(anyNaN, ab.CreateFCmpUNO(ci->getArgOperand(k), ci->getArgOperand(k)));
+                    unsigned w = t->getPrimitiveSizeInBits();
+                    Constant *canon = ConstantExpr::getBitCast(
+                        ConstantInt::get(IntegerType::get(ci->getContext(), w), APInt::getSignedMaxValue(w)), t);
+                    Value *isNaN = ab.CreateFCmpUNO(ci, ci);
+                    Value *r = ab.CreateSelect(ab.CreateAnd(isNaN, ab.CreateNot(anyNaN)), canon, ci);
+                    ci->replaceUsesWithIf(r, [&](Use &u) { return u.getUser() != r && u.getUser() != isNaN; });
+                }
                 return true;
+            }
         }
         Value *res = nullptr;
         switch (cfp->getIntrinsicID())
@@ -2164,6 +2188,9 @@ struct KernelInfo
     uint64_t globalsParamOffset = UINT64_MAX;
     // offset of the hidden u32 holding the launch's dynamic shared memory size (%dynamic_smem_size), or UINT64_MAX
     uint64_t dynSmemParamOffset = UINT64_MAX;
+    // Metal: the address of the per-CTA global memory in the parameters (perCtaBytes each), or UINT64_MAX
+    uint64_t perCtaParamOffset = UINT64_MAX;
+    uint64_t perCtaBytes = 0;
 };
 
 // names of the PTX module's .shared variables (before the helper library is linked): the static shared memory of
@@ -2468,6 +2495,16 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         info.dynSmemParamOffset = offset;
         offset += 4;
     }
+    // Metal: per-CTA global memory, a buffer the launch allocates, its address among the parameters
+    if (!g_portable_air)
+        if (Function *pf = m.getFunction("__zluda_metal_percta_memory"))
+            for (User *u : pf->users())
+                if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body && info.perCtaParamOffset == UINT64_MAX)
+                {
+                    offset = alignTo(offset, 8);
+                    info.perCtaParamOffset = offset;
+                    offset += 8;
+                }
     // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
     // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
     // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
@@ -2505,8 +2542,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 perCtaCalls.push_back(ci);
             }
     perCtaBytes = alignTo(perCtaBytes, 1024);
-    if (!perCtaCalls.empty() && !g_portable_air)
-        fail("kernel " + info.name + " needs per-CTA global memory, which only the AGX backend provides");
+    info.perCtaBytes = perCtaBytes;
+    // portable AIR: llvm-air2agx's hidden argument; Metal: the parameter
+    const bool perCtaArgument = !perCtaCalls.empty() && g_portable_air;
 
     Type *i32 = Type::getInt32Ty(c);
     Type *v3 = FixedVectorType::get(i32, 3);
@@ -2516,7 +2554,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     if (dynShared)
         wrapperParams.push_back(tgPtr);
     const unsigned perCtaArg = wrapperParams.size();
-    if (!perCtaCalls.empty())
+    if (perCtaArgument)
         wrapperParams.push_back(PointerType::get(c, air::Device));
     Function *w = Function::Create(FunctionType::get(Type::getVoidTy(c), wrapperParams, false),
                                    GlobalValue::ExternalLinkage, info.name, &m);
@@ -2537,7 +2575,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     const char *argNames[] = {"zluda_params", "tid", "ctaid", "ntid", "nctaid", "laneid", "zluda_dynamic_shared"};
     for (unsigned i = 0; i < w->arg_size() && i < 7; i++)
         w->getArg(i)->setName(argNames[i]);
-    if (!perCtaCalls.empty())
+    if (perCtaArgument)
     {
         w->getArg(perCtaArg)->setName("zluda_percta");
         w->addParamAttr(perCtaArg, Attribute::get(c, "agx-hidden", "perctamemory:" + std::to_string(perCtaBytes)));
@@ -2548,6 +2586,53 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     SmallVector<Value *, 8> args;
     for (unsigned i = 0; i < info.params.size(); i++)
         args.push_back(b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), w->getArg(0), info.params[i].offset));
+    // The helper library's threadgroup state (the mbarrier table, the named barriers, bar.red's scratch) starts zeroed
+    // in the AGX model; Metal leaves threadgroup memory undefined, and a garbage mbarrier table never completes a
+    // wait (the kernel spins until the GPU is reset). The threads zero it together before the kernel body, then meet
+    // at a barrier every thread reaches. The PTX program's own .shared variables stay undefined, as in CUDA.
+    if (!g_portable_air && !getenv("ZLUDA_METAL_NO_TG_ZERO"))
+    {
+        SmallVector<GlobalVariable *, 4> state;
+        for (GlobalVariable &gv : m.globals())
+            if (gv.getAddressSpace() == air::Threadgroup && !isDynamicSharedGlobal(gv) &&
+                !g_ptxShared.count(gv.getName().str()) && gv.getName() != "__zluda_cta_shared")
+                for (User *u : gv.users())
+                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body)
+                    {
+                        state.push_back(&gv);
+                        break;
+                    }
+        if (!state.empty())
+        {
+            const DataLayout &sdl = m.getDataLayout();
+            Value *tid = w->getArg(1), *ntid = w->getArg(3);
+            auto el = [&](Value *v, unsigned k) { return b.CreateExtractElement(v, (uint64_t)k); };
+            Value *flat = b.CreateAdd(el(tid, 0), b.CreateMul(el(ntid, 0), b.CreateAdd(el(tid, 1), b.CreateMul(el(ntid, 1), el(tid, 2)))));
+            Value *count = b.CreateMul(el(ntid, 0), b.CreateMul(el(ntid, 1), el(ntid, 2)));
+            for (GlobalVariable *gv : state)
+            {
+                uint64_t bytes = sdl.getTypeAllocSize(gv->getValueType());
+                bool words = bytes % 4 == 0 && gv->getAlign().valueOrOne().value() >= 4;
+                Type *et = words ? b.getInt32Ty() : b.getInt8Ty();
+                uint64_t n = words ? bytes / 4 : bytes;
+                BasicBlock *pre = b.GetInsertBlock();
+                BasicBlock *loop = BasicBlock::Create(c, "zero.tg", w), *next = BasicBlock::Create(c, "zero.tg.done", w);
+                b.CreateCondBr(b.CreateICmpULT(flat, b.getInt32((uint32_t)n)), loop, next);
+                b.SetInsertPoint(loop);
+                PHINode *i = b.CreatePHI(b.getInt32Ty(), 2);
+                i->addIncoming(flat, pre);
+                b.CreateStore(ConstantInt::get(et, 0), b.CreateGEP(et, gv, b.CreateZExt(i, b.getInt64Ty())));
+                Value *in = b.CreateAdd(i, count);
+                i->addIncoming(in, loop);
+                b.CreateCondBr(b.CreateICmpULT(in, b.getInt32((uint32_t)n)), loop, next);
+                b.SetInsertPoint(next);
+            }
+            FunctionCallee bar = m.getOrInsertFunction("air.wg.barrier", FunctionType::get(b.getVoidTy(), {b.getInt32Ty(), b.getInt32Ty()}, false));
+            if (auto *bf = dyn_cast<Function>(bar.getCallee()))
+                bf->addFnAttr(Attribute::Convergent);
+            b.CreateCall(bar, {b.getInt32(2), b.getInt32(1)})->addFnAttr(Attribute::Convergent);
+        }
+    }
     CallInst *call = b.CreateCall(body, args);
     b.CreateRetVoid();
     InlineFunctionInfo ifi;
@@ -2695,7 +2780,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                                                pb.CreateAdd(pb.CreateExtractElement(ct, 1),
                                                             pb.CreateMul(pb.CreateExtractElement(nct, 1),
                                                                          pb.CreateExtractElement(ct, 2)))));
-        Value *base = pb.CreateAdd(pb.CreatePtrToInt(w->getArg(perCtaArg), pb.getInt64Ty()),
+        Value *region = perCtaArgument
+                            ? pb.CreatePtrToInt(w->getArg(perCtaArg), pb.getInt64Ty())
+                            : (Value *)pb.CreateLoad(pb.getInt64Ty(),
+                                                     pb.CreateConstInBoundsGEP1_64(pb.getInt8Ty(), w->getArg(0),
+                                                                                   info.perCtaParamOffset));
+        Value *base = pb.CreateAdd(region,
                                    pb.CreateMul(pb.CreateZExt(lin, pb.getInt64Ty()), pb.getInt64(perCtaBytes)),
                                    "zluda_percta_base");
         for (CallInst *ci : pc)
@@ -2733,12 +2823,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     {
         uint64_t align = std::max<uint64_t>(16, dynShared->getAlign().valueOrOne().value());
         argMd.push_back(MDNode::get(
-            c, {mdi(c, 6), mds(c, "air.threadgroup"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1),
+            c, {mdi(c, 6), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1),
                 mds(c, "air.read_write"), mds(c, "air.address_space"), mdi(c, air::Threadgroup),
                 mds(c, "air.arg_type_size"), mdi(c, 1), mds(c, "air.arg_type_align_size"), mdi(c, (uint32_t)align),
                 mds(c, "air.arg_type_name"), mds(c, "uchar"), mds(c, "air.arg_name"), mds(c, argNames[6])}));
     }
-    if (!perCtaCalls.empty())
+    if (perCtaArgument)
         argMd.push_back(MDNode::get(
             c, {mdi(c, perCtaArg), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 1), mdi(c, 1),
                 mds(c, "air.read_write"), mds(c, "air.address_space"), mdi(c, air::Device), mds(c, "air.arg_type_size"),
@@ -3840,6 +3930,269 @@ static void faultReporting(Module &m)
     }
 }
 
+// PTX `exit` in a .func (ptx/src/pass/llvm/emit.rs: a call of the marker __zluda_ptx_exit, then unreachable) ends
+// the thread. Once every function is inlined into its kernel, each call becomes the kernel's return: the block is
+// cut at the call and returns there. A call left in a function that could not be inlined (recursion) has no
+// kernel to return from; it stays unreachable, as it was.
+static void lowerThreadExit(Module &m)
+{
+    Function *marker = m.getFunction("__zluda_ptx_exit");
+    if (!marker)
+        return;
+    std::vector<CallInst *> calls;
+    for (User *u : marker->users())
+        if (auto *ci = dyn_cast<CallInst>(u))
+            calls.push_back(ci);
+    for (CallInst *ci : calls)
+    {
+        Function *f = ci->getFunction();
+        BasicBlock *bb = ci->getParent();
+        // everything from the call to the block's end (the unreachable, or code after an inlined call) goes
+        while (&bb->back() != ci)
+        {
+            Instruction *last = &bb->back();
+            for (BasicBlock *succ : successors(last->getParent()))
+                if (last->isTerminator())
+                    succ->removePredecessor(bb);
+            last->replaceAllUsesWith(PoisonValue::get(last->getType()));
+            last->eraseFromParent();
+        }
+        ci->eraseFromParent();
+        IRBuilder<> b(bb);
+        if (f->getCallingConv() == CallingConv::AMDGPU_KERNEL && f->getReturnType()->isVoidTy())
+            b.CreateRetVoid();
+        else
+            b.CreateUnreachable();
+    }
+    if (marker->use_empty())
+        marker->eraseFromParent();
+}
+
+// The instructions Metal's AIR reader (LLVM-5-era bitcode, as the AIR writer of the LLVM fork emits it) has no
+// encoding for: switch becomes a chain of compares and branches, fneg x becomes fsub -0.0, x (Metal's own form)
+static void legalizeForAirReader(Module &m)
+{
+    bool hasSwitch = false;
+    for (Function &f : m)
+        for (BasicBlock &bb : f)
+            hasSwitch |= isa<SwitchInst>(bb.getTerminator());
+    if (hasSwitch)
+    {
+        legacy::PassManager pm;
+        pm.add(createLowerSwitchPass());
+        pm.run(m);
+    }
+    for (Function &f : m)
+        for (Instruction &i : make_early_inc_range(instructions(f)))
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getCalledFunction() &&
+                                                   ci->getCalledFunction()->getName().starts_with("air.atomic.") &&
+                                                   ci->arg_size() && ci->getArgOperand(0)->getType()->isPointerTy() &&
+                                                   !isa<IntToPtrInst>(ci->getArgOperand(0)) &&
+                                                   !isa<GlobalVariable>(ci->getArgOperand(0)))
+            {
+                // the writer types pointers: the atomic's object gets a pointer of its own (from its address), so
+                // that a pointer also used as bytes or as another width (a GEP of i8, a 32-bit atomic beside a
+                // 64-bit one) is not given two types
+                IRBuilder<> b(ci);
+                Value *p = ci->getArgOperand(0);
+                ci->setArgOperand(0, b.CreateIntToPtr(b.CreatePtrToInt(p, b.getInt64Ty()), p->getType()));
+            }
+            else if (auto *fr = dyn_cast<FreezeInst>(&i))
+            {
+                // the AIR format predates freeze: an undefined operand stays some value of its type
+                Value *v = fr->getOperand(0);
+                if (isa<UndefValue>(v))
+                    v = Constant::getNullValue(v->getType());
+                fr->replaceAllUsesWith(v);
+                fr->eraseFromParent();
+            }
+            else if (i.getOpcode() == Instruction::FNeg)
+            {
+                IRBuilder<> b(&i);
+                b.setFastMathFlags(i.getFastMathFlags());
+                Value *v = b.CreateFSub(ConstantFP::getNegativeZero(i.getType()), i.getOperand(0));
+                v->takeName(&i);
+                i.replaceAllUsesWith(v);
+                i.eraseFromParent();
+            }
+}
+
+
+// ---- 64-bit atomics ----
+// Metal's atomics on Apple GPUs (M2) are 32-bit: a 64-bit atomic (or one of a double) runs under a spin lock, one
+// 32-bit word of a zeroed table in device memory (a device global, so in the module's globals buffer) picked by the
+// address. A thread that does not get the lock leaves the loop iteration without waiting, and the one holding it does
+// its operation and releases it in the same iteration, so threads of one SIMD-group spinning on a lock held by another
+// of the group cannot keep it from running. The value's words are read and written with 32-bit atomics, coherent
+// across threadgroups. Plain (non-atomic) accesses of the value are not ordered with the lock.
+static const char *ATOMIC_LOCKS = "__zluda_atomic_locks";
+constexpr unsigned ATOMIC_LOCK_COUNT = 1024;
+
+static bool isWideAtomic(Instruction &i)
+{
+    Type *t = nullptr;
+    if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+        t = rmw->getValOperand()->getType();
+    else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i))
+        t = cx->getNewValOperand()->getType();
+    else if (auto *ld = dyn_cast<LoadInst>(&i); ld && ld->isAtomic())
+        t = ld->getType();
+    else if (auto *st = dyn_cast<StoreInst>(&i); st && st->isAtomic())
+        t = st->getValueOperand()->getType();
+    return t && t->getPrimitiveSizeInBits() == 64;
+}
+
+// After linking (before a module is split into passes): the lock table, kept like the PTX variables so that every
+// pass lays out the same globals buffer
+static void addAtomicLockTable(Module &m)
+{
+    bool wide = false;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            wide |= isWideAtomic(i);
+    if (!wide || m.getNamedGlobal(ATOMIC_LOCKS))
+        return;
+    auto *t = ArrayType::get(Type::getInt32Ty(m.getContext()), ATOMIC_LOCK_COUNT);
+    auto *gv = new GlobalVariable(m, t, false, GlobalValue::ExternalLinkage, Constant::getNullValue(t), ATOMIC_LOCKS,
+                                  nullptr, GlobalValue::NotThreadLocal, amd::Global);
+    gv->setAlignment(Align(16));
+    g_ptxVars.insert(ATOMIC_LOCKS);
+}
+
+// After the address spaces are AIR's, before the device globals are laid out: every 64-bit atomic as 32-bit atomics
+// under its lock (which phase 4 lowers like any other)
+static void lowerWideAtomics(Module &m)
+{
+    GlobalVariable *table = m.getNamedGlobal(ATOMIC_LOCKS);
+    for (Function &f : m)
+    {
+        SmallVector<Instruction *, 8> work;
+        for (Instruction &i : instructions(f))
+            if (isWideAtomic(i))
+                work.push_back(&i);
+        for (Instruction *i : work)
+        {
+            if (!table)
+                fail("64-bit atomic without the lock table");
+            LLVMContext &c = m.getContext();
+            Type *i32 = Type::getInt32Ty(c), *i64 = Type::getInt64Ty(c);
+            Value *ptr = getLoadStorePointerOperand(i);
+            if (!ptr)
+                ptr = isa<AtomicRMWInst>(i) ? cast<AtomicRMWInst>(i)->getPointerOperand()
+                                            : cast<AtomicCmpXchgInst>(i)->getPointerOperand();
+            unsigned as = ptr->getType()->getPointerAddressSpace();
+            if (as != air::Device && as != air::Threadgroup)
+            {
+                // private memory: nothing else sees it
+                if (auto *ld = dyn_cast<LoadInst>(i))
+                    ld->setAtomic(AtomicOrdering::NotAtomic);
+                else if (auto *st = dyn_cast<StoreInst>(i))
+                    st->setAtomic(AtomicOrdering::NotAtomic);
+                else
+                    fail("64-bit atomic outside device and threadgroup memory");
+                continue;
+            }
+            Type *vt = isa<LoadInst>(i) ? i->getType()
+                       : isa<StoreInst>(i) ? cast<StoreInst>(i)->getValueOperand()->getType()
+                       : isa<AtomicRMWInst>(i) ? cast<AtomicRMWInst>(i)->getValOperand()->getType()
+                                               : cast<AtomicCmpXchgInst>(i)->getNewValOperand()->getType();
+            BasicBlock *pre = i->getParent();
+            BasicBlock *exit = pre->splitBasicBlock(i->getIterator(), "wide.atomic.end");
+            pre->getTerminator()->eraseFromParent();
+            BasicBlock *loop = BasicBlock::Create(c, "wide.atomic.try", &f, exit);
+            BasicBlock *crit = BasicBlock::Create(c, "wide.atomic.locked", &f, exit);
+            BasicBlock *latch = BasicBlock::Create(c, "wide.atomic.next", &f, exit);
+            IRBuilder<> b(pre);
+            Value *slot = b.CreateAnd(b.CreateLShr(b.CreatePtrToInt(ptr, i64), 3), ATOMIC_LOCK_COUNT - 1);
+            Value *lock = b.CreateGEP(table->getValueType(), table, {b.getInt64(0), slot});
+            Value *lo = b.CreateGEP(i32, ptr, b.getInt64(0)), *hi = b.CreateGEP(i32, ptr, b.getInt64(1));
+            b.CreateBr(loop);
+            b.SetInsertPoint(loop);
+            auto *got = b.CreateAtomicCmpXchg(lock, b.getInt32(0), b.getInt32(1), MaybeAlign(4),
+                                              AtomicOrdering::Acquire, AtomicOrdering::Monotonic);
+            Value *ok = b.CreateExtractValue(got, 1);
+            b.CreateCondBr(ok, crit, latch);
+            b.SetInsertPoint(crit);
+            b.CreateFence(AtomicOrdering::Acquire);
+            auto word = [&](Value *p) {
+                return b.CreateAtomicRMW(AtomicRMWInst::Or, p, b.getInt32(0), MaybeAlign(4), AtomicOrdering::Monotonic);
+            };
+            Value *oldBits = b.CreateOr(b.CreateZExt(word(lo), i64), b.CreateShl(b.CreateZExt(word(hi), i64), 32));
+            Value *old = vt->isIntegerTy() ? oldBits : b.CreateBitCast(oldBits, vt);
+            Value *nv = nullptr, *success = nullptr;
+            if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
+            {
+                Value *v = rmw->getValOperand();
+                switch (rmw->getOperation())
+                {
+                case AtomicRMWInst::Xchg: nv = v; break;
+                case AtomicRMWInst::Add: nv = b.CreateAdd(old, v); break;
+                case AtomicRMWInst::Sub: nv = b.CreateSub(old, v); break;
+                case AtomicRMWInst::And: nv = b.CreateAnd(old, v); break;
+                case AtomicRMWInst::Nand: nv = b.CreateNot(b.CreateAnd(old, v)); break;
+                case AtomicRMWInst::Or: nv = b.CreateOr(old, v); break;
+                case AtomicRMWInst::Xor: nv = b.CreateXor(old, v); break;
+                case AtomicRMWInst::Max: nv = b.CreateSelect(b.CreateICmpSGT(old, v), old, v); break;
+                case AtomicRMWInst::Min: nv = b.CreateSelect(b.CreateICmpSLT(old, v), old, v); break;
+                case AtomicRMWInst::UMax: nv = b.CreateSelect(b.CreateICmpUGT(old, v), old, v); break;
+                case AtomicRMWInst::UMin: nv = b.CreateSelect(b.CreateICmpULT(old, v), old, v); break;
+                case AtomicRMWInst::FAdd: nv = b.CreateFAdd(old, v); break;
+                case AtomicRMWInst::FSub: nv = b.CreateFSub(old, v); break;
+                case AtomicRMWInst::FMax: nv = b.CreateMaxNum(old, v); break;
+                case AtomicRMWInst::FMin: nv = b.CreateMinNum(old, v); break;
+                case AtomicRMWInst::UIncWrap:
+                    nv = b.CreateSelect(b.CreateICmpUGE(old, v), ConstantInt::get(vt, 0), b.CreateAdd(old, ConstantInt::get(vt, 1)));
+                    break;
+                case AtomicRMWInst::UDecWrap:
+                    nv = b.CreateSelect(b.CreateOr(b.CreateICmpEQ(old, ConstantInt::get(vt, 0)), b.CreateICmpUGT(old, v)), v,
+                                        b.CreateSub(old, ConstantInt::get(vt, 1)));
+                    break;
+                default:
+                    fail("unsupported 64-bit atomicrmw operation");
+                }
+            }
+            else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
+            {
+                success = b.CreateICmpEQ(old, cx->getCompareOperand());
+                nv = b.CreateSelect(success, cx->getNewValOperand(), old);
+            }
+            else if (auto *st = dyn_cast<StoreInst>(i))
+                nv = st->getValueOperand();
+            if (nv)
+            {
+                Value *bits = vt->isIntegerTy() ? nv : b.CreateBitCast(nv, i64);
+                b.CreateAtomicRMW(AtomicRMWInst::Xchg, lo, b.CreateTrunc(bits, i32), MaybeAlign(4), AtomicOrdering::Monotonic);
+                b.CreateAtomicRMW(AtomicRMWInst::Xchg, hi, b.CreateTrunc(b.CreateLShr(bits, 32), i32), MaybeAlign(4),
+                                  AtomicOrdering::Monotonic);
+            }
+            b.CreateFence(AtomicOrdering::Release);
+            b.CreateAtomicRMW(AtomicRMWInst::Xchg, lock, b.getInt32(0), MaybeAlign(4), AtomicOrdering::Monotonic);
+            b.CreateBr(latch);
+            b.SetInsertPoint(latch);
+            PHINode *res = b.CreatePHI(vt, 2);
+            res->addIncoming(old, crit);
+            res->addIncoming(PoisonValue::get(vt), loop);
+            PHINode *succ = nullptr;
+            if (success)
+            {
+                succ = b.CreatePHI(b.getInt1Ty(), 2);
+                succ->addIncoming(success, crit);
+                succ->addIncoming(b.getFalse(), loop);
+            }
+            b.CreateCondBr(ok, exit, loop);
+            b.SetInsertPoint(i);
+            if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
+            {
+                Value *r = b.CreateInsertValue(PoisonValue::get(cx->getType()), res, 0);
+                i->replaceAllUsesWith(b.CreateInsertValue(r, succ, 1));
+            }
+            else if (!isa<StoreInst>(i))
+                i->replaceAllUsesWith(res);
+            i->eraseFromParent();
+        }
+    }
+}
+
 void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals &globals)
 {
     lowerIEEEHelperCalls(m);
@@ -3854,9 +4207,9 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
                 else
                     rb.CreateUnreachable();
             }
-    // portable AIR: strictfp would keep the helpers from inlining before the modes are resolved
-    if (g_portable_air)
-        for (Function &f : m)
+    // strictfp would keep the helpers from inlining before the modes are resolved (Metal: the constraints are
+    // dropped, or kept on the intrinsics alone for the writer)
+    for (Function &f : m)
         {
             f.removeFnAttr(Attribute::StrictFP);
             for (Instruction &i : instructions(f))
@@ -3904,6 +4257,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
+    lowerThreadExit(m);
     resolveCluster(m);
     // the per-thread stack before PointerRecovery: alloca's integer results keep their local provenance (isspacep)
     resolveLocalStack(m);
@@ -3957,6 +4311,18 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     exposeThreadgroupGlobals(m);
     if (g_portable_air)
         portableFPModes(m);
+    else if (g_keep_directed)
+    {
+        // Metal through the AIR writer: the directed roundings as constrained intrinsics, which its air-emulate-f64
+        // computes exactly; the denormal tags are the AGX backend's
+        unsigned keepKind = m.getContext().getMDKindID("agx.keep-denormals");
+        for (Function &f : m)
+        {
+            resolveFPModes(f);
+            for (Instruction &i : instructions(f))
+                i.setMetadata(keepKind, nullptr);
+        }
+    }
     lowerNoDenormalHelperCalls(m);
     lap("fp-modes");
 
@@ -3968,6 +4334,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     for (Function &f : m)
         if (f.getCallingConv() == CallingConv::AMDGPU_KERNEL && !f.isDeclaration())
             bodies.push_back(&f);
+    if (!g_portable_air)
+        lowerWideAtomics(m);
     globals = collectDeviceGlobals(m);
     for (Function *f : bodies)
         kernels.push_back(buildKernelWrapper(m, f, globals));
@@ -4013,8 +4381,10 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             fail("unresolved external function: " + f.getName());
     for (Function &f : m)
         f.setCallingConv(CallingConv::C);
+    if (!g_portable_air)
+        legalizeForAirReader(m);
     // Metal GPUs have no double precision arithmetic (portable AIR keeps it: air-emulate-f64)
-    if (!getenv("ZLUDA_METAL_ALLOW_F64") && !g_portable_air)
+    if (!getenv("ZLUDA_METAL_ALLOW_F64") && !g_portable_air && !g_keep_f64)
         for (Function &f : m)
             for (Instruction &i : instructions(f))
             {
@@ -4143,6 +4513,8 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         g_times = getenv("ZLUDA_COMPILE_TIMES") != nullptr;
         g_t0 = std::chrono::steady_clock::now();
         g_portable_air = input->portable_air != 0;
+        g_keep_f64 = input->keep_f64 != 0;
+        g_keep_directed = input->keep_f64 == 2;
         g_fp_fast = input->fp_fast != 0;
         g_fp_ftz = input->fp_ftz != 0;
         std::unique_ptr<Module> main = parse(ctx, input->main_bc, input->main_len, "main");
@@ -4206,31 +4578,114 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         main->setTargetTriple(mainTriple);
         lap("link-impl");
         adaptHelperCalls(*main);
+        markConvergent(*main);
+        if (!g_portable_air)
+            addAtomicLockTable(*main);
         faultReporting(*main);
         if (g_fp_fast)
             fastFPHelpers(*main);
         if (getenv("ZLUDA_AIR_DEBUG"))
             main->print(errs(), nullptr);
+        // Every kernel gets all of its callees inlined, so a module of many large kernels (Blender Cycles: 78, each
+        // with the whole shading library) would hold every inlined copy at once. Modules of more than
+        // ZLUDA_AIR_KERNELS_PER_PASS kernels (default 8) are lowered in passes over copies of the linked module that
+        // keep only those kernels. The device-globals layout is the module's PTX variables (external, so in every
+        // copy) and must come out the same from each pass.
+        std::vector<std::string> kernelNames;
+        for (Function &f : *main)
+            if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
+                kernelNames.push_back(f.getName().str());
+        size_t perPass = 8;
+        if (const char *e = getenv("ZLUDA_AIR_KERNELS_PER_PASS"))
+            perPass = (size_t)std::max(1L, atol(e));
+        const bool onePass = kernelNames.size() <= perPass;
+        // A pass would internalize (and drop) the helper library's device globals that its kernels do not use
+        // (device printf, __zluda_fault): kept like the PTX variables, every pass lays out the same buffer.
+        if (!onePass)
+            for (GlobalVariable &gv : main->globals())
+                if (gv.getAddressSpace() == amd::Global && !gv.isDeclaration() && gv.hasName())
+                    g_ptxVars.insert(gv.getName().str());
         std::vector<KernelInfo> kernels;
+        std::vector<std::string> kernelAir;
         DeviceGlobals globals;
-        lowerModuleToAir(*main, kernels, globals);
-        lap("lower");
-        std::string verifyErrors;
-        raw_string_ostream vos(verifyErrors);
-        if (verifyModule(*main, &vos))
+        std::string moduleText;
+        auto sameLayout = [](const DeviceGlobals &a, const DeviceGlobals &b) {
+            if (a.vars.size() != b.vars.size() || a.relocs.size() != b.relocs.size() || a.init != b.init ||
+                a.constStart != b.constStart || a.constEnd != b.constEnd)
+                return false;
+            for (size_t i = 0; i < a.vars.size(); i++)
+                if (a.vars[i].name != b.vars[i].name || a.vars[i].offset != b.vars[i].offset ||
+                    a.vars[i].size != b.vars[i].size)
+                    return false;
+            for (size_t i = 0; i < a.relocs.size(); i++)
+                if (a.relocs[i].at != b.relocs[i].at || a.relocs[i].size != b.relocs[i].size ||
+                    a.relocs[i].addend != b.relocs[i].addend || a.relocs[i].mask != b.relocs[i].mask)
+                    return false;
+            return true;
+        };
+        for (size_t first = 0; first == 0 || first < kernelNames.size(); first += perPass)
         {
-            std::string ir;
-            raw_string_ostream irs(ir);
-            main->print(irs, nullptr);
-            fail("AIR module failed verification: " + vos.str() + "\n" + irs.str());
+            std::unique_ptr<Module> piece;
+            Module *pm = main.get();
+            if (!onePass)
+            {
+                ValueToValueMapTy vmap;
+                piece = CloneModule(*main, vmap);
+                std::set<std::string> keep(kernelNames.begin() + first,
+                                           kernelNames.begin() + std::min(first + perPass, kernelNames.size()));
+                std::vector<Function *> drop;
+                for (Function &f : *piece)
+                    if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL &&
+                        !keep.count(f.getName().str()))
+                        drop.push_back(&f);
+                for (Function *f : drop)
+                {
+                    f->replaceAllUsesWith(PoisonValue::get(f->getType()));
+                    f->eraseFromParent();
+                }
+                pm = piece.get();
+            }
+            std::vector<KernelInfo> passKernels;
+            DeviceGlobals passGlobals;
+            lowerModuleToAir(*pm, passKernels, passGlobals);
+            lap("lower");
+            std::string verifyErrors;
+            raw_string_ostream vos(verifyErrors);
+            if (verifyModule(*pm, &vos))
+            {
+                std::string ir;
+                raw_string_ostream irs(ir);
+                pm->print(irs, nullptr);
+                fail("AIR module failed verification: " + vos.str() + "\n" + irs.str());
+            }
+            if (input->want_text)
+            {
+                raw_string_ostream irs(moduleText);
+                pm->print(irs, nullptr);
+            }
+            if (first == 0)
+                globals = std::move(passGlobals);
+            else if (!sameLayout(globals, passGlobals))
+            {
+                auto list = [](const DeviceGlobals &g) {
+                    std::string r;
+                    for (auto &v : g.vars)
+                        r += " " + v.name + "@" + std::to_string(v.offset) + "+" + std::to_string(v.size);
+                    return r + " (" + std::to_string(g.relocs.size()) + " relocations)";
+                };
+                fail("device globals laid out differently in the lowering passes of one module (set "
+                     "ZLUDA_AIR_KERNELS_PER_PASS to the module's kernel count): first pass" +
+                     list(globals) + "; pass at kernel " + std::to_string(first) + list(passGlobals));
+            }
+            for (KernelInfo &k : passKernels)
+            {
+                kernelAir.push_back(writeBitcode(*extractKernel(*pm, k.name)));
+                kernels.push_back(std::move(k));
+            }
+            lap("write-kernels");
         }
         if (input->want_text)
-        {
-            std::string ir;
-            raw_string_ostream irs(ir);
-            main->print(irs, nullptr);
-            output->module_text = dupString(irs.str());
-        }
+            output->module_text = dupString(moduleText);
         output->kernel_count = kernels.size();
         output->kernels = (ZludaAirKernel *)calloc(kernels.size() ? kernels.size() : 1, sizeof(ZludaAirKernel));
         for (size_t i = 0; i < kernels.size(); i++)
@@ -4250,12 +4705,13 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             k.static_shared = kernels[i].staticShared;
             k.globals_param_offset = kernels[i].globalsParamOffset;
             k.dyn_smem_param_offset = kernels[i].dynSmemParamOffset;
-            std::string bc = writeBitcode(*extractKernel(*main, kernels[i].name));
+            k.percta_param_offset = kernels[i].perCtaParamOffset;
+            k.percta_bytes = kernels[i].perCtaBytes;
+            const std::string &bc = kernelAir[i];
             k.air_len = bc.size();
             k.air = (uint8_t *)malloc(bc.size());
             memcpy(k.air, bc.data(), bc.size());
         }
-        lap("write-kernels");
         output->global_count = globals.vars.size();
         output->globals = (ZludaAirGlobal *)calloc(globals.vars.size() + 1, sizeof(ZludaAirGlobal));
         for (size_t i = 0; i < globals.vars.size(); i++)

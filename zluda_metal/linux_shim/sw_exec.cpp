@@ -403,13 +403,13 @@ void defineAirFunction(Function &f)
         }
         if (op == "cmpxchg")
         {
-            // (ptr object, ptr expected, T desired, order_s, order_f, scope, volatile) -> i1
+            // (ptr object, ptr expected, T desired, order_s, order_f, scope, volatile) -> T found (or i1 success)
             Type *t = arg(2)->getType();
             Value *expected = b.CreateLoad(t, arg(1));
             auto *cx = b.CreateAtomicCmpXchg(ptr, expected, arg(2), MaybeAlign(), AtomicOrdering::Monotonic,
                                              AtomicOrdering::Monotonic);
             b.CreateStore(b.CreateExtractValue(cx, 0), arg(1));
-            return ret(b.CreateExtractValue(cx, 1));
+            return ret(rt->isIntegerTy(1) ? b.CreateExtractValue(cx, 1) : b.CreateExtractValue(cx, 0));
         }
         AtomicRMWInst::BinOp bop;
         bool fp = rt->isFloatingPointTy();
@@ -533,6 +533,96 @@ struct ArgBinding
     unsigned index; // location index or builtin slot
 };
 
+// The host's code generator may not select bfloat arithmetic (AArch64 without +bf16): every bfloat operation is done
+// in float, with the conversions on the bits (round to nearest even, NaN kept quiet). Rounding a binary32 result of a
+// bfloat addition, multiplication or division again to bfloat is exact (binary32 has more than 2p + 2 bits).
+void promoteBFloat(Module &m)
+{
+    LLVMContext &c = m.getContext();
+    auto isBF = [](Type *t) { return t->getScalarType()->isBFloatTy(); };
+    auto shape = [](Type *like, Type *scalar) -> Type * {
+        if (auto *vt = dyn_cast<VectorType>(like))
+            return VectorType::get(scalar, vt->getElementCount());
+        return scalar;
+    };
+    auto ext = [&](IRBuilder<> &b, Value *v) -> Value * {
+        Type *t = v->getType();
+        Value *bits = b.CreateZExt(b.CreateBitCast(v, shape(t, b.getInt16Ty())), shape(t, b.getInt32Ty()));
+        return b.CreateBitCast(b.CreateShl(bits, 16), shape(t, b.getFloatTy()));
+    };
+    auto trunc = [&](IRBuilder<> &b, Value *f, Type *to) -> Value * {
+        Type *t = f->getType();
+        if (!t->getScalarType()->isFloatTy())
+            f = b.CreateFPTrunc(f, shape(t, b.getFloatTy()));
+        Type *i32 = shape(f->getType(), b.getInt32Ty());
+        auto k = [&](uint32_t x) { return ConstantInt::get(i32, x); };
+        Value *bits = b.CreateBitCast(f, i32);
+        Value *lsb = b.CreateAnd(b.CreateLShr(bits, k(16)), k(1));
+        Value *rounded = b.CreateLShr(b.CreateAdd(bits, b.CreateAdd(lsb, k(0x7fff))), k(16));
+        Value *nan = b.CreateOr(b.CreateLShr(bits, k(16)), k(0x40));
+        Value *r = b.CreateSelect(b.CreateFCmpUNO(f, f), nan, rounded);
+        return b.CreateBitCast(b.CreateTrunc(r, shape(i32, b.getInt16Ty())), to);
+    };
+    for (Function &f : m)
+        for (Instruction &i : make_early_inc_range(instructions(f)))
+        {
+            IRBuilder<> b(&i);
+            Value *r = nullptr;
+            if (auto *ce = dyn_cast<CastInst>(&i); ce && (ce->getOpcode() == Instruction::FPExt ||
+                                                          ce->getOpcode() == Instruction::FPTrunc))
+            {
+                bool fromBF = isBF(ce->getSrcTy()), toBF = isBF(ce->getDestTy());
+                if (!fromBF && !toBF)
+                    continue;
+                Value *v = fromBF ? ext(b, ce->getOperand(0)) : ce->getOperand(0);
+                if (toBF)
+                    r = trunc(b, v, ce->getDestTy());
+                else
+                    r = v->getType() == ce->getDestTy() ? v : b.CreateFPExt(v, ce->getDestTy());
+            }
+            else if (auto *ce = dyn_cast<CastInst>(&i); ce && (isBF(ce->getSrcTy()) || isBF(ce->getDestTy())) &&
+                                                         ce->getOpcode() != Instruction::BitCast)
+            {
+                // int <-> bfloat conversions through float
+                if (isBF(ce->getSrcTy()))
+                    r = b.CreateCast(ce->getOpcode(), ext(b, ce->getOperand(0)), ce->getDestTy());
+                else
+                    r = trunc(b, b.CreateCast(ce->getOpcode(), ce->getOperand(0), shape(ce->getDestTy(), b.getFloatTy())),
+                              ce->getDestTy());
+            }
+            else if (auto *cmp = dyn_cast<FCmpInst>(&i); cmp && isBF(cmp->getOperand(0)->getType()))
+                r = b.CreateFCmp(cmp->getPredicate(), ext(b, cmp->getOperand(0)), ext(b, cmp->getOperand(1)));
+            else if ((isa<BinaryOperator>(i) || isa<UnaryOperator>(i)) && isBF(i.getType()))
+            {
+                auto *n = i.clone();
+                for (unsigned k = 0; k < n->getNumOperands(); k++)
+                    n->setOperand(k, ext(b, n->getOperand(k)));
+                n->mutateType(shape(i.getType(), b.getFloatTy()));
+                b.Insert(n);
+                r = trunc(b, n, i.getType());
+            }
+            else if (auto *ii = dyn_cast<IntrinsicInst>(&i); ii && (isBF(i.getType()) ||
+                                                              (ii->arg_size() && isBF(ii->getArgOperand(0)->getType()))))
+            {
+                SmallVector<Value *, 4> args;
+                for (Value *a : ii->args())
+                    args.push_back(isBF(a->getType()) ? ext(b, a) : a);
+                SmallVector<Type *, 2> tys;
+                Type *ft = shape(isBF(i.getType()) ? i.getType() : ii->getArgOperand(0)->getType(), b.getFloatTy());
+                Value *n = b.CreateIntrinsic(ft, ii->getIntrinsicID(), args);
+                if (!Intrinsic::isOverloaded(ii->getIntrinsicID()))
+                    continue;
+                r = isBF(i.getType()) ? trunc(b, n, i.getType()) : n;
+                (void)tys;
+            }
+            if (r)
+            {
+                i.replaceAllUsesWith(r);
+                i.eraseFromParent();
+            }
+        }
+}
+
 std::string mdString(const MDOperand &op)
 {
     if (auto *s = dyn_cast<MDString>(op.get()))
@@ -546,6 +636,9 @@ struct CompiledKernel
 {
     std::string name;
     void (*entry)(void **bindings, const uint32_t *builtins) = nullptr;
+    // ZLUDA_SW_POISON_TG=1: fills the static threadgroup memory with 0xA5 before each threadgroup (Metal leaves it
+    // undefined), so that a kernel relying on zeroed threadgroup memory fails here instead of hanging a GPU
+    void (*poison)() = nullptr;
     uint64_t staticThreadgroup = 0;
 };
 
@@ -631,7 +724,12 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
                 unsigned loc = mdconst::extract<ConstantInt>(a->getOperand(3))->getZExtValue();
                 if (loc >= MAX_BUFFERS)
                     fail("buffer location index out of range");
-                bindings[idx] = {kind == "air.buffer" ? ArgBinding::Buffer : ArgBinding::Threadgroup, loc};
+                // threadgroup memory: Metal's air.buffer with air.address_space 3 (or the older air.threadgroup)
+                bool tg = kind == "air.threadgroup";
+                for (unsigned k = 2; k + 1 < a->getNumOperands(); k++)
+                    if (isa<MDString>(a->getOperand(k)) && mdString(a->getOperand(k)) == "air.address_space")
+                        tg |= mdconst::extract<ConstantInt>(a->getOperand(k + 1))->getZExtValue() == 3;
+                bindings[idx] = {tg ? ArgBinding::Threadgroup : ArgBinding::Buffer, loc};
             }
             else if (builtinSlots.count(kind))
                 bindings[idx] = {ArgBinding::Builtin, builtinSlots.at(kind)};
@@ -644,13 +742,17 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
 
         auto result = std::make_shared<CompiledKernel>();
         result->name = fn.name;
+        const bool poisonTG = getenv("ZLUDA_SW_POISON_TG") && *getenv("ZLUDA_SW_POISON_TG") == '1';
+        std::vector<std::string> tgGlobals;
         for (GlobalVariable &gv : m->globals())
             if (gv.getAddressSpace() == 3)
             {
                 result->staticThreadgroup += m->getDataLayout().getTypeAllocSize(gv.getValueType());
                 if (!gv.hasInitializer() || isa<UndefValue>(gv.getInitializer()))
                     gv.setInitializer(Constant::getNullValue(gv.getValueType()));
+                tgGlobals.push_back(gv.getName().str());
             }
+        std::string poisonName;
 
         // Host retargeting
         auto jtmb = orc::JITTargetMachineBuilder::detectHost();
@@ -669,9 +771,23 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
                 airDecls.push_back(&f);
         for (Function *f : airDecls)
             defineAirFunction(*f);
+        promoteBFloat(*m);
         for (Function &f : *m)
             if (f.isDeclaration() && !f.isIntrinsic() && !f.use_empty() && !f.getName().starts_with("zsw_"))
                 fail("AIR module references unknown external function " + f.getName());
+        if (poisonTG && !tgGlobals.empty())
+        {
+            // (after the address spaces are the host's)
+            poisonName = "zsw_tg_poison_" + std::to_string(g_kernelCounter);
+            Function *pf = Function::Create(FunctionType::get(Type::getVoidTy(c), false), GlobalValue::ExternalLinkage,
+                                            poisonName, m.get());
+            IRBuilder<> pb(BasicBlock::Create(c, "entry", pf));
+            for (const std::string &n : tgGlobals)
+                if (GlobalVariable *gv = m->getNamedGlobal(n))
+                    pb.CreateMemSet(gv, pb.getInt8(0xA5), m->getDataLayout().getTypeAllocSize(gv->getValueType()),
+                                    MaybeAlign(1), /*volatile*/ true);
+            pb.CreateRetVoid();
+        }
 
         // Entry trampoline: void entry(void **bindings, const uint32_t *builtins)
         unsigned id = g_kernelCounter++;
@@ -754,6 +870,13 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         if (!sym)
             fail(toString(sym.takeError()));
         result->entry = sym->toPtr<void (*)(void **, const uint32_t *)>();
+        if (!poisonName.empty())
+        {
+            auto ps = J.lookup(jd, poisonName);
+            if (!ps)
+                fail(toString(ps.takeError()));
+            result->poison = ps->toPtr<void (*)()>();
+        }
         return result;
     }
     catch (const std::exception &e)
@@ -804,6 +927,10 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
     unsigned endArrived = 0;
     uint64_t endGeneration = 0;
     auto rearm = [&]() {
+        if (k.poison)
+            k.poison();
+        for (auto &m : tgMemory)
+            std::fill(m.begin(), m.end(), k.poison ? 0xA5 : 0);
         state.tgBarrier.reset(unsigned(threads));
         for (auto &sg : state.simds)
         {

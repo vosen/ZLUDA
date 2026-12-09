@@ -215,18 +215,30 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let p = m.contains(&"p");
     let mut ctrl = g | n << 4 | eb << 8 | mode << 12 | (p as u64) << 14 | (is_signed(t) as u64) << 20;
     let wide = eb == 8;
-    let et = if wide { ScalarType::B64 } else { ScalarType::B32 };
+    // 8- and 16-bit data travel in u16 slots: .b16 registers match them and wider registers convert under the
+    // relaxed operand rules (clang keeps b8 / b16 surface data in .b16 registers)
+    let narrow = eb <= 2;
+    let et = if wide {
+        ScalarType::B64
+    } else if narrow {
+        ScalarType::U16
+    } else {
+        ScalarType::B32
+    };
     match base {
         "suld" => {
             let [d, a] = ops else { return err("suld operands") };
             let [c] = &a.items[..] else { return err("suld address") };
-            let name = match (n, wide) {
-                (1, false) => "suld_v1_32",
-                (2, false) => "suld_v2_32",
-                (_, false) => "suld_v_32",
-                (1, true) => "suld_v1_64",
-                (2, true) => "suld_v2_64",
-                (_, true) => "suld_v4_64",
+            let name = match (n, wide, narrow) {
+                (1, false, true) => "suld_v1_16",
+                (2, false, true) => "suld_v2_16",
+                (_, false, true) => "suld_v_16",
+                (1, false, false) => "suld_v1_32",
+                (2, false, false) => "suld_v2_32",
+                (_, false, false) => "suld_v_32",
+                (1, true, _) => "suld_v1_64",
+                (2, true, _) => "suld_v2_64",
+                (_, true, _) => "suld_v4_64",
             };
             let call = Call::new(name);
             let call = match (&d.op, n) {
@@ -253,10 +265,19 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
             if p {
                 ctrl = (ctrl & !(0xF << 4)) | (vec_len(&v.op) as u64) << 4;
             }
-            Call::new(if wide { "sust_64" } else { "sust_32" })
+            let (name, vt) = if p {
+                ("sust_32", ScalarType::B32)
+            } else if wide {
+                ("sust_64", et)
+            } else if narrow {
+                ("sust_16", et)
+            } else {
+                ("sust_32", et)
+            };
+            Call::new(name)
                 .src(a.op.clone(), ScalarType::B64)
                 .src_vec(vec4(c), 4, ScalarType::B32)
-                .src_vec(vec4(&v.op), 4, if p { ScalarType::B32 } else { et })
+                .src_vec(vec4(&v.op), 4, vt)
                 .imm(ctrl)
                 .build()
         }

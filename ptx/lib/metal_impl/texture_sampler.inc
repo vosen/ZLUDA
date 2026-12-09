@@ -127,6 +127,10 @@
             int64_t ti = q.off + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
             int eb = txEbOf(t.hw[2]);
             uint64_t a = t.hw[1] + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
+            // pitched linear memory (cuTexObjectCreate, CU_RESOURCE_TYPE_PITCH2D): row pitch in bytes in the high
+            // half of word 13, one level, one layer, one sample
+            if (int64_t pitch = (int64_t)(t.hw[13] >> 32))
+                a = t.hw[1] + (uint64_t)((k * lvD(t, q.lv, 1) + j) * pitch + i * txCh(t) * eb);
             for (int c = 0; c < 4; c++)
                 r.v[c] = texC(t, a, c);
         }

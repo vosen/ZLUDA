@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# zcc: compile CUDA programs with clang alone (no nvcc, no ptxas, no fatbinary, no NVIDIA header or library).
+#
+#   .cu  -> device: clang -x cuda --cuda-device-only -> PTX (+ our libdevice, zl_libdevice.bc)
+#           host:   clang -x cuda --cuda-host-only, the PTX embedded as the registered GPU binary
+#           (both run in parallel)
+#   .c / .cpp / .cc -> host compile (as nvcc does)
+#   link    -> libzcudart.so (runtime API) + libcuda.so.1 (libzluda_metal.so, driver API)
+#
+# Accepts the common nvcc options (-arch, -gencode, -Xcompiler, --use_fast_math, -lineinfo, -rdc=false, ...).
+# Environment: ZCC_CLANG (clang++), ZCC_HOME (cudart dir), ZCC_LIB (dir with libzcudart.so and libcuda.so.1),
+# ZCC_LIBDEVICE (bitcode), ZCC_ARCH (sm_80), ZCC_KEEP=dir keeps the PTX, ZCC_VERBOSE=1 prints commands,
+# ZCC_TIMES=file appends per-step compile times.
+set -o pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ZCC_HOME="${ZCC_HOME:-$here}"
+FEDORA=/scratch/fedora-clang
+if [ -z "$ZCC_CLANG" ]; then
+  if [ -x "$FEDORA/usr/bin/clang++" ]; then
+    ZCC_CLANG="$FEDORA/usr/bin/clang++"
+    export LD_LIBRARY_PATH="$FEDORA/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  else
+    ZCC_CLANG=clang++
+  fi
+fi
+ZCC_LIB="${ZCC_LIB:-/scratch/cudart-build}"
+ZCC_LIBDEVICE="${ZCC_LIBDEVICE:-$ZCC_LIB/zl_libdevice.bc}"
+ZCC_ARCH="${ZCC_ARCH:-sm_80}"
+inc="$ZCC_HOME/include"
+
+srcs=() objs=() common=() hostonly=() devonly=() linkargs=()
+out="" compile_only=0 fast=0 opt="-O3" std="" dep=()
+while [ $# -gt 0 ]; do
+  a="$1"
+  case "$a" in
+  -c | --compile) compile_only=1 ;;
+  -o) out="$2"; shift ;;
+  -o*) out="${a#-o}" ;;
+  -I | -D | -U | -include | -isystem) common+=("$a" "$2"); shift ;;
+  -I* | -D* | -U* | -isystem*) common+=("$a") ;;
+  -std=* | --std=*) std="-std=${a#*=}" ;;
+  --std) std="-std=$2"; shift ;;
+  -O | -O[0-9s] | -Ofast) opt="$a"; [ "$a" = -Ofast ] && fast=1 ;;
+  -g | -G | --device-debug | -lineinfo | --generate-line-info) ;;
+  -use_fast_math | --use_fast_math) fast=1 ;;
+  -arch | --gpu-architecture | -code | --gpu-code | -gencode | --generate-code | -ccbin | --compiler-bindir | \
+    -Xptxas | --ptxas-options | -Xnvlink | --nvlink-options | -maxrregcount | --maxrregcount | -Xcudafe | \
+    --default-stream | -t | --threads | -diag-suppress | --diag-suppress | -Xfatbin)
+    shift ;;
+  -arch=* | --gpu-architecture=* | -code=* | --gpu-code=* | -gencode=* | --generate-code=* | -ccbin=* | \
+    --compiler-bindir=* | -Xptxas=* | --ptxas-options=* | -maxrregcount=* | --maxrregcount=* | -t=* | \
+    --threads=* | --default-stream=* | -diag-suppress=* | --diag-suppress=* | -arch* | -rdc=false | \
+    --relocatable-device-code=false | -dlto) ;;
+  -rdc=true | -rdc | --relocatable-device-code=true | -dc | --device-c)
+    echo "zcc: separate compilation of device code (-rdc) is not supported" >&2; exit 1 ;;
+  --expt-extended-lambda | --extended-lambda | --expt-relaxed-constexpr | -extended-lambda | \
+    -expt-extended-lambda | -expt-relaxed-constexpr | --keep | -keep | -m64 | -cudart=* | --cudart=* | \
+    -cudart | --cudart | -Wno-deprecated-gpu-targets | --resource-usage | -res-usage | -Xptxas=-v | \
+    --ftz=* | -ftz=* | --prec-div=* | -prec-div=* | --prec-sqrt=* | -prec-sqrt=* | --fmad=* | -fmad=* | -v)
+    [ "$a" = -cudart ] || [ "$a" = --cudart ] && shift ;;
+  -Xcompiler | --compiler-options) IFS=, read -ra xs <<<"$2"; common+=("${xs[@]}"); shift ;;
+  -Xcompiler=* | --compiler-options=*) IFS=, read -ra xs <<<"${a#*=}"; common+=("${xs[@]}") ;;
+  -Xlinker | --linker-options) IFS=, read -ra xs <<<"$2"; for x in "${xs[@]}"; do linkargs+=("-Wl,$x"); done; shift ;;
+  -Xlinker=* | --linker-options=*) IFS=, read -ra xs <<<"${a#*=}"; for x in "${xs[@]}"; do linkargs+=("-Wl,$x"); done ;;
+  -l | -L) linkargs+=("$a" "$2"); shift ;;
+  -lcudart | -lcudart_static | -lcuda) ;;
+  -l* | -L* | -Wl,* | -pthread | -shared | -rdynamic | -static-libstdc++) linkargs+=("$a") ;;
+  -fopenmp* | -march=* | -mcpu=* | -mtune=*) hostonly+=("$a") ;;
+  -x) shift ;; # source type comes from the extension
+  -M | -MM | -MD | -MMD) dep+=("$a") ;;
+  -MF | -MT | -MQ) dep+=("$a" "$2"); shift ;;
+  *.cu | *.c | *.cpp | *.cc | *.cxx | *.C) srcs+=("$a") ;;
+  *.o | *.a | *.so) objs+=("$a") ;;
+  -*) common+=("$a") ;;
+  *) srcs+=("$a") ;;
+  esac
+  shift
+done
+[ -n "$std" ] || std="-std=c++17"
+case "$std" in -std=c++03 | -std=c++98 | -std=c++11) std="-std=c++14" ;; esac # clang's CUDA headers need C++14
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/zcc.XXXXXX")" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+now() { date +%s.%N; }
+run() {
+  [ -n "$ZCC_VERBOSE" ] && echo "+ $*" >&2
+  "$@"
+}
+log_time() { [ -n "$ZCC_TIMES" ] && awk -v a="$(now)" -v b="$3" -v k="$1" -v f="$2" 'BEGIN{printf "%s %s %.3f\n", k, f, a-b}' >>"$ZCC_TIMES"; return 0; }
+
+cuda_flags=(-x cuda -nocudainc -nocudalib --cuda-gpu-arch="$ZCC_ARCH" -Xclang -target-sdk-version=12.0
+  -I"$inc" -include cuda_runtime.h -Wno-unknown-cuda-version -Wno-c++11-narrowing -Wno-deprecated-declarations
+  -Wno-unused-command-line-argument "$std" "$opt")
+dev_flags=(--cuda-device-only -Xclang -target-feature -Xclang +ptx70 -S)
+[ -f "$ZCC_LIBDEVICE" ] && dev_flags+=(-Xclang -mlink-builtin-bitcode -Xclang "$ZCC_LIBDEVICE")
+if [ "$fast" = 1 ]; then
+  dev_flags+=(-fcuda-approx-transcendentals -ffp-contract=fast -fgpu-flush-denormals-to-zero)
+  common+=(-D__USE_FAST_MATH__=1)
+fi
+
+compile_cu() { # src obj
+  # The device side (-> PTX) and the host side run in parallel: the host object registers the key
+  # "ZLPTX:<id>" as its GPU binary, and the PTX is linked in next to it as the symbol __zl_ptx_<id>
+  # (cuda_runtime.h's constructor pairs them for the runtime).
+  local src="$1" obj="$2" base id ptx t0 pid
+  base="$(basename "${src%.*}")"
+  id="$(printf '%s' "$base" | tr -c 'A-Za-z0-9_' _)_$(date +%s%N)_$$_$RANDOM"
+  ptx="$tmp/$base.ptx"
+  t0=$(now)
+  ( run "$ZCC_CLANG" "${cuda_flags[@]}" "${dev_flags[@]}" "${common[@]}" "$src" -o "$ptx" &&
+    log_time device "$src" "$t0" ) &
+  pid=$!
+  printf 'ZLPTX:%s\0' "$id" >"$tmp/$base.key"
+  run "$ZCC_CLANG" "${cuda_flags[@]}" --cuda-host-only -Xclang -fcuda-include-gpubinary -Xclang "$tmp/$base.key" \
+    -D__ZL_PTX_SYM=__zl_ptx_"$id" -D__ZL_PTX_KEY="\"$id\"" \
+    -fPIC "${common[@]}" "${hostonly[@]}" "${dep[@]}" -c "$src" -o "$tmp/$base.host.o" || { wait $pid; return 1; }
+  log_time host "$src" "$t0"
+  wait $pid || return 1
+  [ -n "$ZCC_KEEP" ] && mkdir -p "$ZCC_KEEP" && cp "$ptx" "$ZCC_KEEP/$base.ptx"
+  printf '\t.section .rodata.zl_ptx,"a"\n\t.globl __zl_ptx_%s\n\t.hidden __zl_ptx_%s\n__zl_ptx_%s:\n\t.incbin "%s"\n\t.byte 0\n' \
+    "$id" "$id" "$id" "$ptx" >"$tmp/$base.ptx.s"
+  run "$ZCC_CLANG" -c "$tmp/$base.ptx.s" -o "$tmp/$base.ptx.o" || return 1
+  run ld -r "$tmp/$base.host.o" "$tmp/$base.ptx.o" -o "$obj"
+}
+compile_host() { # src obj
+  local src="$1" obj="$2" lang=c++ s="$std"
+  case "$src" in *.c) lang=c; s="" ;; esac
+  run "$ZCC_CLANG" -x $lang $s "$opt" -fPIC -I"$inc" "${common[@]}" "${hostonly[@]}" "${dep[@]}" -c "$src" -o "$obj"
+}
+
+newobjs=()
+for s in "${srcs[@]}"; do
+  if [ "$compile_only" = 1 ] && [ -n "$out" ] && [ "${#srcs[@]}" = 1 ]; then
+    o="$out"
+  elif [ "$compile_only" = 1 ]; then
+    o="$(basename "${s%.*}").o"
+  else
+    o="$tmp/$(basename "${s%.*}").$RANDOM.o"
+  fi
+  case "$s" in
+  *.cu) compile_cu "$s" "$o" || exit 1 ;;
+  *) compile_host "$s" "$o" || exit 1 ;;
+  esac
+  newobjs+=("$o")
+done
+[ "$compile_only" = 1 ] && exit 0
+
+[ -n "$out" ] || out=a.out
+run "$ZCC_CLANG" -fPIC "${hostonly[@]}" "${newobjs[@]}" "${objs[@]}" -o "$out" -L"$ZCC_LIB" -lzcudart -lcuda \
+  -Wl,-rpath,"$ZCC_LIB" -Wl,--allow-shlib-undefined "${linkargs[@]}" -lm -lpthread

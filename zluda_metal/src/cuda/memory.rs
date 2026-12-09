@@ -902,6 +902,10 @@ impl Set2D {
 }
 
 /// Submit a copy: on `stream` (async), or on the legacy stream, waiting for it (the synchronous forms)
+pub(crate) unsafe fn run_copy(c: Copy3D, stream: Option<*mut Stream>) -> CUresult {
+    copy(c, stream)
+}
+
 unsafe fn copy(c: Copy3D, stream: Option<*mut Stream>) -> CUresult {
     tri!(context::current());
     tri!(c.validate());
@@ -1042,14 +1046,24 @@ pub struct CUDA_MEMCPY3D {
     depth: usize,
 }
 
-/// One side of a 2D / 3D copy: its memory type selects the host pointer or the device pointer (UNIFIED: the
-/// pointer's own kind); arrays are not supported (CUDA_ERROR_NOT_SUPPORTED: no array can be created)
-fn copy_end(ty: c_uint, host: u64, device: CUdeviceptr, offset: usize) -> Result<End, CUresult> {
+/// One side of a 2D / 3D copy: its memory type selects the host pointer, the device pointer (UNIFIED: the
+/// pointer's own kind) or a CUDA array; (end, pitch, slice height), the array's own pitch and height for an array
+#[allow(clippy::too_many_arguments)]
+fn copy_end(
+    ty: c_uint,
+    host: u64,
+    device: CUdeviceptr,
+    array: *mut c_void,
+    (x, y, z): (usize, usize, usize),
+    pitch: usize,
+    height: usize,
+) -> Result<(End, usize, usize), CUresult> {
+    let offset = (z * height + y) * pitch + x;
     match ty {
-        CU_MEMORYTYPE_HOST => Ok(end(host + offset as u64, HOST)),
-        CU_MEMORYTYPE_DEVICE => Ok(end(device + offset as u64, DEV)),
-        CU_MEMORYTYPE_UNIFIED => Ok(unified(device + offset as u64)),
-        CU_MEMORYTYPE_ARRAY => Err(CUDA_ERROR_NOT_SUPPORTED),
+        CU_MEMORYTYPE_HOST => Ok((end(host + offset as u64, HOST), pitch, height)),
+        CU_MEMORYTYPE_DEVICE => Ok((end(device + offset as u64, DEV), pitch, height)),
+        CU_MEMORYTYPE_UNIFIED => Ok((unified(device + offset as u64), pitch, height)),
+        CU_MEMORYTYPE_ARRAY => super::texture::array_end(array, x, y, z),
         _ => Err(CUDA_ERROR_INVALID_VALUE),
     }
 }
@@ -1058,31 +1072,40 @@ pub(crate) unsafe fn copy3d_from(p: &CUDA_MEMCPY3D) -> Result<Copy3D, CUresult> 
     if p.src_lod != 0 || p.dst_lod != 0 {
         return Err(CUDA_ERROR_INVALID_VALUE);
     }
-    let so = (p.src_z * p.src_height + p.src_y) * p.src_pitch + p.src_x;
-    let dof = (p.dst_z * p.dst_height + p.dst_y) * p.dst_pitch + p.dst_x;
+    let multi = p.height > 1 || p.depth > 1;
+    let (src, sp, sh) = copy_end(p.src_type, p.src_host as u64, p.src_device, p.src_array,
+                                 (p.src_x, p.src_y, p.src_z), p.src_pitch, p.src_height)?;
+    let (dst, dp, dh) = copy_end(p.dst_type, p.dst_host as u64, p.dst_device, p.dst_array,
+                                 (p.dst_x, p.dst_y, p.dst_z), p.dst_pitch, p.dst_height)?;
+    let arr = |t: c_uint| t == CU_MEMORYTYPE_ARRAY;
     Ok(Copy3D {
-        src: copy_end(p.src_type, p.src_host as u64, p.src_device, so)?,
-        dst: copy_end(p.dst_type, p.dst_host as u64, p.dst_device, dof)?,
+        src,
+        dst,
         width: p.width,
         height: p.height,
         depth: p.depth,
-        src_pitch: if p.height > 1 || p.depth > 1 { p.src_pitch } else { p.width },
-        src_height: p.src_height.max(1),
-        dst_pitch: if p.height > 1 || p.depth > 1 { p.dst_pitch } else { p.width },
-        dst_height: p.dst_height.max(1),
+        src_pitch: if multi || arr(p.src_type) { sp } else { p.width },
+        src_height: sh.max(1),
+        dst_pitch: if multi || arr(p.dst_type) { dp } else { p.width },
+        dst_height: dh.max(1),
     })
 }
 
 unsafe fn copy2d_from(p: &CUDA_MEMCPY2D) -> Result<Copy3D, CUresult> {
+    let (src, sp, _) = copy_end(p.src_type, p.src_host as u64, p.src_device, p.src_array, (p.src_x, p.src_y, 0),
+                                p.src_pitch, 0)?;
+    let (dst, dp, _) = copy_end(p.dst_type, p.dst_host as u64, p.dst_device, p.dst_array, (p.dst_x, p.dst_y, 0),
+                                p.dst_pitch, 0)?;
+    let arr = |t: c_uint| t == CU_MEMORYTYPE_ARRAY;
     Ok(Copy3D {
-        src: copy_end(p.src_type, p.src_host as u64, p.src_device, p.src_y * p.src_pitch + p.src_x)?,
-        dst: copy_end(p.dst_type, p.dst_host as u64, p.dst_device, p.dst_y * p.dst_pitch + p.dst_x)?,
+        src,
+        dst,
         width: p.width,
         height: p.height,
         depth: 1,
-        src_pitch: if p.height > 1 { p.src_pitch } else { p.width },
+        src_pitch: if p.height > 1 || arr(p.src_type) { sp } else { p.width },
         src_height: p.height,
-        dst_pitch: if p.height > 1 { p.dst_pitch } else { p.width },
+        dst_pitch: if p.height > 1 || arr(p.dst_type) { dp } else { p.width },
         dst_height: p.height,
     })
 }

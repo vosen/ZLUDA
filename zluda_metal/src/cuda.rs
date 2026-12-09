@@ -28,6 +28,7 @@ mod memory;
 mod occupancy;
 mod proc_address;
 mod stream;
+mod texture;
 
 pub use context::Context;
 pub use stream::{Event, Stream};
@@ -108,6 +109,18 @@ pub struct Function {
     attrs: Mutex<FuncAttrs>,
     /// the module's device-runtime variables (printf, heap, clocks: src/device_rt.rs)
     devrt: crate::device_rt::Bindings,
+    /// per-CTA global memory (wgmma / tcgen05 scratch): the current buffer and its size, and the smaller ones it
+    /// replaced (a launch in flight may use them), freed with the function
+    percta: Mutex<(u64, u64, Vec<u64>)>,
+}
+impl Drop for Function {
+    fn drop(&mut self) {
+        if let Ok(p) = self.percta.get_mut() {
+            for a in p.2.iter().copied().chain((p.0 != 0).then_some(p.0)) {
+                backend::free(a);
+            }
+        }
+    }
 }
 unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
@@ -391,7 +404,7 @@ unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresu
     for k in &compiled.kernels {
         dump(&format!("module{id}.{}.air", k.name), &k.air);
     }
-    let library = match backend::Library::new(&compiled.metallib) {
+    let library = match backend::Library::new(&compiled.metallib, &compiled.kernels) {
         Ok(l) => l,
         Err(e) => return report(e, CUDA_ERROR_INVALID_IMAGE),
     };
@@ -600,6 +613,7 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
             m.compiled.globals.iter().find(|g| g.name == n).map(|g| m.globals + g.offset)
         }),
         module: mp,
+        percta: Mutex::new((0, 0, vec![])),
         name: CString::new(name).unwrap_or_default(),
         library: AtomicU64::new(0),
         attrs: Mutex::new(FuncAttrs {
@@ -1032,6 +1046,20 @@ pub(crate) unsafe fn prepare_launch(
     }
     if let Some(off) = f.info.dyn_smem_param_offset {
         params[off as usize..off as usize + 4].copy_from_slice(&shared_mem_bytes.to_ne_bytes());
+    }
+    if let Some((off, bytes)) = f.info.percta {
+        let need = bytes * grid.iter().map(|&g| g as u64).product::<u64>();
+        let mut p = f.percta.lock().map_err(|_| CUDA_ERROR_UNKNOWN)?;
+        if p.1 < need {
+            let a = backend::alloc(need).map_err(|_| CUDA_ERROR_OUT_OF_MEMORY)?;
+            if p.0 != 0 {
+                let old = p.0;
+                p.2.push(old);
+            }
+            p.0 = a;
+            p.1 = need;
+        }
+        params[off as usize..off as usize + 8].copy_from_slice(&p.0.to_ne_bytes());
     }
     Ok(KernelLaunch { f: func as usize, grid, block, shared: shared_mem_bytes, params })
 }

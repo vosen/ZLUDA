@@ -31,6 +31,7 @@ fn rewrite_all(text: &str) -> String {
     let s = vector_members_in_lists(&s);
     let s = per_cta_memory(&s);
     let s = bytes32_globals(&s);
+    let s = red_to_atom(&s);
     if super::preprocess_calls::needs_work(&s) {
         super::preprocess_calls::rewrite(&s)
     } else {
@@ -52,6 +53,7 @@ fn needs_work(text: &str) -> bool {
         || text.contains(".minperctamemory")
         || text.contains(".address_size 32")
         || text.contains("0b")
+        || text.contains("red.")
         || text.contains('[')
         || b.iter().any(|c| matches!(c, b'*' | b'/' | b'%' | b'&' | b'^' | b'~' | b'?' | b'<' | b'>' | b'(' | b'+' | b'-'))
 }
@@ -1562,4 +1564,78 @@ fn isspacep32(st: &str) -> String {
         "{pre}{{ .reg .u64 %__zluda_isp; cvt.u64.u32 %__zluda_isp, {}; {guard} {op} {}, %__zluda_isp; }}",
         a[1], a[0]
     )
+}
+
+// ------------------------------------------------------------------------------------------------ red
+/// `red{.sem}{.scope}{.space}.op.type [a], b;` (a reduction: an atom without its result) becomes
+/// `{ .reg .type %t; atom{.sem}{.scope}{.space}.op.type %t, [a], b; }` for the scalar forms the grammar's atom
+/// takes (integer and binary32 / binary64 add, min, max, inc, dec and bitwise operations): the device's own atomic
+/// instead of the helper library's lane-serialised read-modify-write. The other forms (vectors, half precision,
+/// .noftz, .async, cache hints) stay for the fallback parser.
+fn red_to_atom(t: &str) -> String {
+    if !t.contains("red.") {
+        return t.to_string();
+    }
+    let op = opaque_ranges(t);
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let (mut last, mut i, mut n) = (0, 0, 0usize);
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && !matches!(b[i], b';' | b'{' | b'}') {
+            if let Some(&(_, e)) = op.iter().find(|&&(a, _)| a == i) {
+                i = e;
+            } else {
+                i += 1;
+            }
+        }
+        let end = i;
+        if i < b.len() {
+            i += 1;
+        }
+        let start = op.iter().filter(|&&(a, e)| a >= start && e <= end).map(|&(_, e)| e).max().unwrap_or(start);
+        if end >= b.len() || b[end] != b';' {
+            continue;
+        }
+        if let Some(repl) = red_stmt(&t[start..end], n) {
+            n += 1;
+            out.push_str(&t[last..start]);
+            out.push_str(&repl);
+            last = end + 1;
+        }
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
+fn red_stmt(stmt: &str, n: usize) -> Option<String> {
+    let s = stmt.trim_start();
+    let lead = &stmt[..stmt.len() - s.len()];
+    let (guard, rest) = if s.starts_with('@') {
+        let g = s.find(char::is_whitespace)?;
+        (&s[..g], s[g..].trim_start())
+    } else {
+        ("", s)
+    };
+    let rest = rest.strip_prefix("red.")?;
+    let sp = rest.find(char::is_whitespace)?;
+    let (mods, operands) = (&rest[..sp], rest[sp..].trim());
+    let m: Vec<&str> = mods.split('.').collect();
+    let ty = *m.last()?;
+    if !matches!(ty, "u32" | "s32" | "u64" | "s64" | "b32" | "b64" | "f32" | "f64") {
+        return None;
+    }
+    let ops = ["add", "min", "max", "and", "or", "xor", "inc", "dec"];
+    if m.iter().filter(|x| ops.contains(x)).count() != 1 {
+        return None;
+    }
+    let known = ["relaxed", "acquire", "release", "acq_rel", "cta", "cluster", "gpu", "sys", "global", "shared", "shared::cta"];
+    if m[..m.len() - 1].iter().any(|x| !ops.contains(x) && !known.contains(x)) {
+        return None;
+    }
+    if !operands.starts_with('[') || operands.matches(',').count() != 1 {
+        return None;
+    }
+    let mods = mods.replace("shared::cta", "shared");
+    Some(format!("{lead}{{ .reg .{ty} %__zl_red{n}; {guard} atom.{mods} %__zl_red{n}, {operands}; }}"))
 }

@@ -14,6 +14,7 @@ pub struct ZludaAirInput {
     pub portable_air: c_int,
     pub fp_fast: c_int,
     pub fp_ftz: c_int,
+    pub keep_f64: c_int,
 }
 
 #[repr(C)]
@@ -29,6 +30,8 @@ pub struct ZludaAirKernel {
     pub air_len: usize,
     pub globals_param_offset: u64,
     pub dyn_smem_param_offset: u64,
+    pub percta_param_offset: u64,
+    pub percta_bytes: u64,
 }
 
 #[repr(C)]

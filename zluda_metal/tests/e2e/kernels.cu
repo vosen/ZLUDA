@@ -195,3 +195,41 @@ EXPORT void device_globals(const int *idx, float *out, int n)
     if (i == n - 1)
         g_last = 1234; // visible to the host and to later launches
 }
+
+// ---- textures and surfaces (handles from cuTexObjectCreate / cuSurfObjectCreate)
+// out[i] = tex2D(t, xs[i], ys[i]) (4 channels)
+extern "C" __global__ void tex2d_sample(unsigned long long t, const float *xs, const float *ys, float *out, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    float a, b, c, d;
+    asm volatile("tex.2d.v4.f32.f32 {%0, %1, %2, %3}, [%4, {%5, %6}];"
+                 : "=f"(a), "=f"(b), "=f"(c), "=f"(d) : "l"(t), "f"(xs[i]), "f"(ys[i]));
+    out[4 * i] = a;
+    out[4 * i + 1] = b;
+    out[4 * i + 2] = c;
+    out[4 * i + 3] = d;
+}
+// out[i] = tex1Dfetch(t, i) (integer texels, first channel)
+extern "C" __global__ void tex1d_fetch(unsigned long long t, int *out, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    int a, b, c, d;
+    asm volatile("tex.1d.v4.s32.s32 {%0, %1, %2, %3}, [%4, {%5}];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(t), "r"(i));
+    out[i] = a;
+}
+// surf2Dwrite(x + 100 y, s, 4 x, y) over a w x h float surface, then out[y w + x] = surf2Dread(s, 4 x, y) * 2
+extern "C" __global__ void surf2d_rw(unsigned long long s, float *out, int w, int h)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
+    if (x >= w || y >= h)
+        return;
+    float v = (float)(x + 100 * y);
+    asm volatile("sust.b.2d.b32.trap [%0, {%1, %2}], {%3};" ::"l"(s), "r"(4 * x), "r"(y), "f"(v) : "memory");
+    float r;
+    asm volatile("suld.b.2d.b32.trap {%0}, [%1, {%2, %3}];" : "=f"(r) : "l"(s), "r"(4 * x), "r"(y) : "memory");
+    out[y * w + x] = r * 2;
+}

@@ -11,6 +11,7 @@ pub mod sparse;
 pub mod rand;
 pub mod blaslt;
 mod backend;
+mod remote;
 pub mod compile;
 pub mod cuda;
 pub mod device_rt;
