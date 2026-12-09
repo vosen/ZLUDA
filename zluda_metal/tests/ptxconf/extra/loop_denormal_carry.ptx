@@ -1,0 +1,40 @@
+// ZLUDA: a loop-carried product that becomes denormal in strict mode on the AGX backend: the next iteration must
+// get the exact path's (denormal) result, not the hardware's flushed one (llvm-air2agx AGXStrictFP: a run's join
+// feeding the loop header's phi). x = (1 + tid / 4) 2^-120, 20 times x *= 0.75, with z alongside, z *= 0.625 (the two products one check), then x, x 2^100 and z; the expected
+// values are IEEE binary32 with subnormals (numpy float32).
+// Run: ptxconf.py --backend agx tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry c(.param .u64 px, .param .u64 py, .param .u64 pz, .param .u32 pn)
+{
+    .reg .pred %p; .reg .b32 %r<8>; .reg .f32 %f<8>; .reg .b64 %rd<8>;
+    mov.u32 %r0, %tid.x;
+    ld.param.u32 %r1, [pn];
+    cvt.rn.f32.u32 %f1, %r0;
+    fma.rn.f32 %f2, %f1, 0f3E800000, 0f3F800000;
+    mul.rn.f32 %f3, %f2, 0f03800000;
+    mov.f32 %f5, %f3;
+    mov.u32 %r2, 0;
+L:
+    mul.rn.f32 %f3, %f3, 0f3F400000;
+    mul.rn.f32 %f5, %f5, 0f3F200000;
+    add.u32 %r2, %r2, 1;
+    setp.lt.u32 %p, %r2, %r1;
+    @%p bra L;
+    mul.rn.f32 %f4, %f3, 0f71800000;
+    mul.wide.u32 %rd1, %r0, 4;
+    ld.param.u64 %rd2, [px]; add.s64 %rd2, %rd2, %rd1; st.global.f32 [%rd2], %f3;
+    ld.param.u64 %rd3, [py]; add.s64 %rd3, %rd3, %rd1; st.global.f32 [%rd3], %f4;
+    ld.param.u64 %rd4, [pz]; add.s64 %rd4, %rd4, %rd1; st.global.f32 [%rd4], %f5;
+    ret;
+}
+
+.buffer X .u32 [16];
+.buffer Y .u32 [16];
+.buffer Z .u32 [16];
+.launch c <<< 1, 16 >>> (X, Y, Z, 20);
+.expect X .u32 = { 1702532, 2128165, 2553797, 2979430, 3405063, 3830696, 4256328, 4681960, 5107594, 5533228, 5958860, 6384492, 6810126, 7235758, 7661392, 8087024 };
+.expect Y .u32 = { 827315232, 830596244, 832298772, 834001304, 835703836, 837406368, 838984848, 839836112, 840687380, 841538648, 842389912, 843241176, 844092444, 844943708, 845794976, 846646240 };
+.expect Z .u32 = { 44409, 55511, 66614, 77716, 88818, 99920, 111022, 122124, 133227, 144329, 155431, 166534, 177636, 188738, 199840, 210942 };
