@@ -583,6 +583,9 @@ extern "C++"
                 }
             }
         }
+        // the warp's stores (.sync.aligned: all of its lanes) are visible to all of its lanes' later loads (the
+        // cells a lane reads are other lanes' writes)
+        air_simdgroup_barrier(1, 1);
     }
 }
 #define TN_LDST(NV)                                                                                     \
