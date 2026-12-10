@@ -122,8 +122,9 @@ id devNewBuffer(id, SEL, uint64_t length, uint64_t options)
     BufferObj *b = make<BufferObj>(g_buffer);
     b->length = length;
     b->options = options;
-    size_t alloc = length ? (length + 255) & ~size_t(255) : 256;
-    b->memory = aligned_alloc(256, alloc);
+    // page aligned, as a Metal buffer's contents / gpuAddress
+    size_t alloc = length ? (length + 4095) & ~size_t(4095) : 4096;
+    b->memory = aligned_alloc(4096, alloc);
     if (!b->memory)
     {
         delete b;
