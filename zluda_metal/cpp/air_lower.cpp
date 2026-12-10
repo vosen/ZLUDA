@@ -4619,9 +4619,11 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         // allocas are in its alloca address space), and the linker gives a module without one the library's: the
         // module's are restored after linking.
         // Fast mode: texture fetches use the library's float sampler (texture.inc: the _fast entry points), within a
-        // few ulp of the strict one's binary64 filtering and a fraction of its size.
+        // few ulp of the strict one's binary64 filtering and a fraction of its size
         if (g_fp_fast)
-            for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2"})
+            // (and m16n8k16 mma with f16 / bf16 operands: matrix.inc's binary32 fma chains)
+            for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2", "mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32",
+                                  "mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32"})
                 if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
                     f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();

@@ -826,12 +826,84 @@ extern "C++"
         mx_u32x4 r = {d[0], d[1], d[2], d[3]};
         return __builtin_bit_cast(mx_f32x4, r);
     }
-    mx_u32x4 FUNC(mma_sync_aligned_m16n8k32_row_col_s32_s8_s8_s32)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)
+    // Fast mode (ZLUDA_FP_MODE=fast / fast-ftz; air_lower.cpp renames the calls): m16n8k16 with f16 / bf16
+    // operands and binary32 accumulators straight from PTX's fragments. The products of f16 / bf16 values are exact
+    // in binary32; they are summed onto C in k order with each addition's rounding error kept (TwoSum) and added
+    // back once at the end, so cancellation does not cost more than about an ulp (the exact path rounds the whole
+    // sum once). Lane (g = lane / 4, t = lane % 4) holds D rows g and g + 8, columns 2t and 2t + 1; the A rows come
+    // from lanes 4g + j, the B columns from 8t + j and 8t + 4 + j (j = 0..3), whose registers hold k = 2j, 2j + 1
+    // and 2j + 8, 2j + 9.
+    MX_INL float mx_f16lo(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)v); }
+    MX_INL float mx_f16hi(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)(v >> 16)); }
+    MX_INL float mx_bf16lo(uint32_t v) { return __builtin_bit_cast(float, v << 16); }
+    MX_INL float mx_bf16hi(uint32_t v) { return __builtin_bit_cast(float, v & 0xFFFF0000u); }
+    // s += p, the rounding error into e (TwoSum)
+    MX_INL void mx_acc2(float &s, float &e, float p)
     {
-        mx_u32x8 d = mx_mma_m16n8(a, b, c, MX_S8, 32, 2);
-        mx_u32x4 r = {d[0], d[1], d[2], d[3]};
-        return r;
+        float t = s + p, bp = t - s, r = (s - (t - bp)) + (p - bp);
+        s = t;
+        e += r;
     }
+#define MX_MMA_M16N8K16_FAST(NAME, LO, HI)                                                                   \
+    mx_f32x4 FUNC(NAME##_fast)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)                                          \
+    {                                                                                                       \
+        const int l = mx_lane(), g = l >> 2, t = l & 3;                                                     \
+        float d0 = c[0], d1 = c[1], d2 = c[2], d3 = c[3], e0 = 0, e1 = 0, e2 = 0, e3 = 0;                   \
+        MX_UNROLL for (int j = 0; j < 4; j++)                                                               \
+        {                                                                                                   \
+            uint32_t a0 = mx_shfl(a[0], 4 * g + j), a1 = mx_shfl(a[1], 4 * g + j);                          \
+            uint32_t a2 = mx_shfl(a[2], 4 * g + j), a3 = mx_shfl(a[3], 4 * g + j);                          \
+            uint32_t b00 = mx_shfl(b[0], 8 * t + j), b01 = mx_shfl(b[1], 8 * t + j);                        \
+            uint32_t b10 = mx_shfl(b[0], 8 * t + 4 + j), b11 = mx_shfl(b[1], 8 * t + 4 + j);                \
+            mx_acc2(d0, e0, LO(a0) * LO(b00)); mx_acc2(d0, e0, HI(a0) * HI(b00));                           \
+            mx_acc2(d1, e1, LO(a0) * LO(b10)); mx_acc2(d1, e1, HI(a0) * HI(b10));                           \
+            mx_acc2(d2, e2, LO(a1) * LO(b00)); mx_acc2(d2, e2, HI(a1) * HI(b00));                           \
+            mx_acc2(d3, e3, LO(a1) * LO(b10)); mx_acc2(d3, e3, HI(a1) * HI(b10));                           \
+            mx_acc2(d0, e0, LO(a2) * LO(b01)); mx_acc2(d0, e0, HI(a2) * HI(b01));                           \
+            mx_acc2(d1, e1, LO(a2) * LO(b11)); mx_acc2(d1, e1, HI(a2) * HI(b11));                           \
+            mx_acc2(d2, e2, LO(a3) * LO(b01)); mx_acc2(d2, e2, HI(a3) * HI(b01));                           \
+            mx_acc2(d3, e3, LO(a3) * LO(b11)); mx_acc2(d3, e3, HI(a3) * HI(b11));                           \
+        }                                                                                                   \
+        return (mx_f32x4){d0 + e0, d1 + e1, d2 + e2, d3 + e3};                                              \
+    }
+    MX_MMA_M16N8K16_FAST(mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32, mx_f16lo, mx_f16hi)
+    MX_MMA_M16N8K16_FAST(mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32, mx_bf16lo, mx_bf16hi)
+    // m16n8k32 with 8-bit integer operands and s32 accumulators straight from PTX's fragments, in every mode (integer
+    // sums are exact; without .satfinite they wrap, as here): register j of A holds 4 bytes of k = 4t..4t + 3
+    // (+ 16 for registers 2 and 3), rows g and g + 8 as for m16n8k16; B column g, k likewise
+    MX_INL int32_t mx_dot4(uint32_t a, uint32_t b, bool sa, bool sb)
+    {
+        int32_t s = 0;
+        MX_UNROLL for (int i = 0; i < 4; i++)
+        {
+            uint32_t x = (a >> (8 * i)) & 255, y = (b >> (8 * i)) & 255;
+            int32_t xv = sa ? (int32_t)(int8_t)x : (int32_t)x, yv = sb ? (int32_t)(int8_t)y : (int32_t)y;
+            s += xv * yv;
+        }
+        return s;
+    }
+#define MX_MMA_M16N8K32_I8(NAME, SA, SB)                                                                     \
+    mx_u32x4 FUNC(NAME)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                                                 \
+    {                                                                                                       \
+        const int l = mx_lane(), g = l >> 2, t = l & 3;                                                     \
+        int32_t d0 = (int32_t)c[0], d1 = (int32_t)c[1], d2 = (int32_t)c[2], d3 = (int32_t)c[3];             \
+        MX_UNROLL for (int j = 0; j < 4; j++)                                                               \
+        {                                                                                                   \
+            uint32_t a0 = mx_shfl(a[0], 4 * g + j), a1 = mx_shfl(a[1], 4 * g + j);                          \
+            uint32_t a2 = mx_shfl(a[2], 4 * g + j), a3 = mx_shfl(a[3], 4 * g + j);                          \
+            uint32_t b00 = mx_shfl(b[0], 8 * t + j), b01 = mx_shfl(b[1], 8 * t + j);                        \
+            uint32_t b10 = mx_shfl(b[0], 8 * t + 4 + j), b11 = mx_shfl(b[1], 8 * t + 4 + j);                \
+            d0 = (int32_t)((uint32_t)d0 + (uint32_t)mx_dot4(a0, b00, SA, SB) + (uint32_t)mx_dot4(a2, b01, SA, SB)); \
+            d1 = (int32_t)((uint32_t)d1 + (uint32_t)mx_dot4(a0, b10, SA, SB) + (uint32_t)mx_dot4(a2, b11, SA, SB)); \
+            d2 = (int32_t)((uint32_t)d2 + (uint32_t)mx_dot4(a1, b00, SA, SB) + (uint32_t)mx_dot4(a3, b01, SA, SB)); \
+            d3 = (int32_t)((uint32_t)d3 + (uint32_t)mx_dot4(a1, b10, SA, SB) + (uint32_t)mx_dot4(a3, b11, SA, SB)); \
+        }                                                                                                   \
+        return (mx_u32x4){(uint32_t)d0, (uint32_t)d1, (uint32_t)d2, (uint32_t)d3};                          \
+    }
+    MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_s8_s8_s32, true, true)
+    MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_u8_u8_s32, false, false)
+    MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_s8_u8_s32, true, false)
+    MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_u8_s8_s32, false, true)
 
     // ---------------------------------------------------------------- wmma.load / wmma.store
     // ctl: mat (0 a, 1 b, 2 c) | col << 2 | M << 3 | N << 9 | K << 15 | ew << 24; nel elements per lane

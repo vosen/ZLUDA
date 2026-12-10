@@ -317,6 +317,49 @@ fn lower_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let nd = d.len() as u64;
     let ctl2 = na | (nbr << 4) | (nc << 8) | (nd << 12);
     x.push(Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(ctl2))));
+    // m16n8k16 .row.col with f16 / bf16 operands and binary32 accumulators (the common tensor-core form): its own
+    // entry point, which fast mode replaces by binary32 fma chains (matrix.inc, air_lower.cpp); strict mode computes
+    // it exactly as mma_gen does
+    let plain = !sparse && !block && !acol && bcol && (sm, sn, sk) == (16, 8, 16) && dt == "f32" && ct == "f32"
+        && at == bt && (at == "f16" || at == "bf16") && !m.contains(&"satfinite")
+        && (a.len(), b.len(), c.len(), d.len()) == (4, 2, 4, 4);
+    // (and m16n8k32 .row.col with 8-bit integer operands and s32 accumulators, without .satfinite: computed
+    // directly in every mode, the sums being exact)
+    let int8 = !sparse && !block && !acol && bcol && (sm, sn, sk) == (16, 8, 32) && dt == "s32" && ct == "s32"
+        && (at == "s8" || at == "u8") && (bt == "s8" || bt == "u8") && !m.contains(&"satfinite")
+        && (a.len(), b.len(), c.len(), d.len()) == (4, 2, 4, 4);
+    if int8 {
+        let name = format!("mma_sync_aligned_m16n8k32_row_col_s32_{at}_{bt}_s32");
+        let r = (|| -> Result<_, String> {
+            Ok(Call::new(&name)
+                .vdst(pad(d.clone(), 4, true)?, 4, ScalarType::S32)
+                .vsrc(pad(a.clone(), 4, false)?, 4, ScalarType::B32)
+                .vsrc(pad(b.clone(), 2, false)?, 2, ScalarType::B32)
+                .vsrc(pad(c.clone(), 4, false)?, 4, ScalarType::S32))
+        })();
+        return match r {
+            Ok(c) => c.build(),
+            Err(e) => err(e),
+        };
+    }
+    if plain {
+        let name = if at == "f16" {
+            "mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32"
+        } else {
+            "mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32"
+        };
+        let r = (|| -> Result<_, String> {
+            Ok(Call::new(name)
+                .vdst(pad(d.clone(), 4, true)?, 4, ScalarType::F32)
+                .vsrc(pad(a.clone(), 4, false)?, 4, ScalarType::B32)
+                .vsrc(pad(b.clone(), 2, false)?, 2, ScalarType::B32)
+                .vsrc(pad(c.clone(), 4, false)?, 4, ScalarType::F32))
+        })();
+        return match r {
+            Ok(c) => c.build(),
+            Err(e) => err(e),
+        };
+    }
     let r = (|| -> Result<_, String> {
         if f64_ {
             Ok(Call::new("mma_f64")
