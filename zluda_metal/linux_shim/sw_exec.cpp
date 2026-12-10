@@ -438,7 +438,17 @@ void defineAirFunction(Function &f)
     Type *rt = f.getReturnType();
     auto arg = [&](unsigned i) -> Value * { return f.getArg(i); };
     auto host = [&](const char *fname, Type *ret, ArrayRef<Type *> params) {
-        return m.getOrInsertFunction(fname, FunctionType::get(ret, params, false));
+        FunctionCallee fc = m.getOrInsertFunction(fname, FunctionType::get(ret, params, false));
+        // SIMD-group and threadgroup operations find their partners by call site (SimdGroup::operate): the
+        // optimizer must not merge two of them (divergent paths' activemask / ballot sunk into their join) or
+        // move them across control flow
+        if (StringRef(fname).starts_with("zsw_simd_") || StringRef(fname).starts_with("zsw_tg_"))
+            if (auto *hf = dyn_cast<Function>(fc.getCallee()))
+            {
+                hf->addFnAttr(Attribute::NoMerge);
+                hf->addFnAttr(Attribute::Convergent);
+            }
+        return fc;
     };
     auto ret = [&](Value *v) {
         if (rt->isVoidTy())

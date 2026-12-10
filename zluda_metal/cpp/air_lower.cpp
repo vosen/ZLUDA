@@ -709,7 +709,12 @@ static void resolveGenericWindows(Module &m)
             if (!sh && !loBase)
                 loBase = obj;
             IRBuilder<> b(asc);
-            Value *off = b.CreateZExt(b.CreatePtrToInt(src, i32), i64);
+            // a shared address is its 32-bit offset; a local one its distance from the function's first escaping
+            // private object (biased to the window's middle): private addresses need not fit 32 bits (the Linux
+            // software backend's are host stack addresses)
+            Value *off = sh ? b.CreateZExt(b.CreatePtrToInt(src, i32), i64)
+                            : b.CreateAdd(b.CreateSub(b.CreatePtrToInt(src, i64), b.CreatePtrToInt(loBase, i64)),
+                                          ConstantInt::get(i64, GW_SIZE / 2));
             Value *g = b.CreateIntToPtr(b.CreateAdd(off, ConstantInt::get(i64, sh ? GW_SHARED : GW_LOCAL)), asc->getType());
             asc->replaceAllUsesWith(g);
             asc->eraseFromParent();
@@ -761,8 +766,9 @@ static void resolveGenericWindows(Module &m)
                 Value *rel = tb.CreateSub(x, ConstantInt::get(i64, wb));
                 tb.CreateCondBr(tb.CreateICmpULT(rel, ConstantInt::get(i64, GW_SIZE)), hit, next);
                 IRBuilder<> hb(hit);
-                Value *boff = hb.CreateSub(hb.CreateTrunc(rel, i32), hb.CreatePtrToInt(base, i32));
-                Value *q = hb.CreateGEP(i8, base, hb.CreateSExt(boff, i64));
+                Value *boff = w == 0 ? hb.CreateSub(rel, ConstantInt::get(i64, GW_SIZE / 2))
+                                     : hb.CreateSExt(hb.CreateSub(hb.CreateTrunc(rel, i32), hb.CreatePtrToInt(base, i32)), i64);
+                Value *q = hb.CreateGEP(i8, base, boff);
                 if (q->getType()->getPointerAddressSpace() != as)
                     q = hb.CreateAddrSpaceCast(q, PointerType::get(c, as));
                 Instruction *cl = i->clone();
