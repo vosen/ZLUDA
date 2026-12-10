@@ -3460,8 +3460,9 @@ static bool resolveFPModes(Function &f)
             // (ZLUDA_AGX_FTZ_ALL: a measurement aid, not PTX: every float operation flushes)
             // (floating point mode fast-ftz: the hardware's flushing operations)
             if (m.ieee32 && isF32Op(i) && !g_fp_ftz && !getenv("ZLUDA_AGX_FTZ_ALL") &&
-                !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)))
+                !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)) && !i.hasMetadata("zluda.flush.ok"))
                 i.setMetadata("agx.keep-denormals", keep);
+            i.setMetadata("zluda.flush.ok", nullptr);
             // plain operations in a directed-rounding region (the helper library's) round in it too
             if (auto *bo = dyn_cast<BinaryOperator>(&i))
             {
@@ -3554,14 +3555,25 @@ static void fastFPHelpers(Module &m)
     // tanh x within ~2 ulp: |x| < 0.6 x + x^3 q(x^2) (degree-4 least-squares fit, 0.9 ulp in float), else
     // 1 - 2 / (2^(2x log2 e) + 1) (1.5 ulp, and the hardware's exp2 and reciprocal), +-1 from |x| >= 9; sign
     // restored (tanh is odd), NaN propagated
+    //
+    // Subnormals: only the last fma of x + x^3 q(x^2) keeps them (!agx.keep-denormals, which tests its operand x).
+    // Where x is normal, a flush anywhere in x^2, q's Horner steps or x^3 changes x^3 q by at most 2^-126 |x|,
+    // far below half an ulp of x, so the sum rounds the same; and where |x| < 0.6 is selected, q's steps are
+    // at least 0.018 in magnitude, never subnormal. (Their tests were most of gelu's fast mode overhead.)
+    MDNode *flushOk = MDNode::get(c, {});
     auto tanhF = [&](IRBuilder<> &b, Value *x) -> Value * {
         auto k = [&](double v) { return ConstantFP::get(f32, v); };
+        auto ok = [&](Value *v) {
+            if (auto *i = dyn_cast<Instruction>(v))
+                i->setMetadata("zluda.flush.ok", flushOk);
+            return v;
+        };
         Value *ax = b.CreateUnaryIntrinsic(Intrinsic::fabs, x);
-        Value *z = b.CreateFMul(x, x);
+        Value *z = ok(b.CreateFMul(x, x));
         Value *p = k(-0.006339305080473423);
         for (double cf : {0.02116510644555092, -0.05388752743601799, 0.1333303451538086, -0.3333333134651184})
-            p = b.CreateIntrinsic(Intrinsic::fma, {f32}, {p, z, k(cf)});
-        Value *small = b.CreateIntrinsic(Intrinsic::fma, {f32}, {b.CreateFMul(x, z), p, x});
+            p = ok(b.CreateIntrinsic(Intrinsic::fma, {f32}, {p, z, k(cf)}));
+        Value *small = b.CreateIntrinsic(Intrinsic::fma, {f32}, {ok(b.CreateFMul(x, z)), p, x});
         Value *e = fast(b, "exp2", b.CreateFMul(ax, k(2.0 * 1.4426950408889634)));
         Value *q = b.CreateFDiv(k(2.0), b.CreateFAdd(e, k(1.0)));
         FastMathFlags fmf;
