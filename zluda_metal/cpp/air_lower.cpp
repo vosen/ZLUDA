@@ -3574,13 +3574,15 @@ static void fastFPHelpers(Module &m)
         for (double cf : {0.02116510644555092, -0.05388752743601799, 0.1333303451538086, -0.3333333134651184})
             p = ok(b.CreateIntrinsic(Intrinsic::fma, {f32}, {p, z, k(cf)}));
         Value *small = b.CreateIntrinsic(Intrinsic::fma, {f32}, {ok(b.CreateFMul(x, z)), p, x});
-        Value *e = fast(b, "exp2", b.CreateFMul(ax, k(2.0 * 1.4426950408889634)));
-        Value *q = b.CreateFDiv(k(2.0), b.CreateFAdd(e, k(1.0)));
+        // 1 - 2 / (e + 1): e >= 1, so only q can be subnormal, where |x| >= 44 and 1 is selected; and a subnormal
+        // |x| scaled flushes to an exp2 of 0, which is 1 as before
+        Value *e = ok(fast(b, "exp2", ok(b.CreateFMul(ax, k(2.0 * 1.4426950408889634)))));
+        Value *q = ok(b.CreateFDiv(k(2.0), ok(b.CreateFAdd(e, k(1.0)))));
         FastMathFlags fmf;
         fmf.setApproxFunc();
         fmf.setAllowReciprocal();
         cast<Instruction>(q)->setFastMathFlags(fmf);
-        Value *big = b.CreateSelect(b.CreateFCmpOGE(ax, k(9.0)), k(1.0), b.CreateFSub(k(1.0), q));
+        Value *big = b.CreateSelect(b.CreateFCmpOGE(ax, k(9.0)), k(1.0), ok(b.CreateFSub(k(1.0), q)));
         big = b.CreateIntrinsic(Intrinsic::copysign, {f32}, {big, x});
         Value *r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.6)), small, big);
         return b.CreateSelect(b.CreateFCmpUNO(x, x), x, r);
