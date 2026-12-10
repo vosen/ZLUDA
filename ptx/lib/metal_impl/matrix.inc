@@ -14,6 +14,9 @@
 
 #define MX_INL static inline __attribute__((always_inline))
 #define MX_GLOBAL __attribute__((address_space(1)))
+    // the floating point mode (ZLUDA_FP_MODE): true in the fast modes. Declared only: air_lower.cpp replaces its loads
+    // by the module's constant after linking, so the optimizer keeps one path
+    extern bool __zluda_fp_fast;
 #define MX_UNROLL _Pragma("clang loop unroll(full)")
     typedef uint32_t mx_u32x8 __attribute__((ext_vector_type(8)));
     typedef uint32_t mx_u32x4 __attribute__((ext_vector_type(4)));
@@ -497,14 +500,61 @@ extern "C++"
     }
 
     // ---------------------------------------------------------------- one result element
+    // In the fast modes (without .satfinite) a float dot product is summed in binary32: every product of two
+    // elements (and block scales) is exact in binary32 (at most 11 + 11 significant bits, or 4 + 4 + 2 x 4 with
+    // scales), the sum onto C in k order keeps each addition's rounding error (TwoSum) and adds it back at the end:
+    // within a few ulp of the exact result, which strict mode computes (MxAcc, rounded once).
     struct MxDot
     {
         int64_t iacc;
         MxAcc<20> f;
+        float fs, fe;
     };
+    MX_INL bool mxd_fast(const MxCfg &cf) { return __zluda_fp_fast && !mx_isint(cf.at) && !cf.sat; }
+    // 2^e as a binary32 for -252 <= e <= 254 (a product of two powers within the normal range)
+    MX_INL float mx_pow2f(int e)
+    {
+        int e1 = e > 127 ? 127 : e < -126 ? -126 : e, e2 = e - e1;
+        e2 = e2 > 127 ? 127 : e2 < -126 ? -126 : e2;
+        return __builtin_bit_cast(float, (uint32_t)(e1 + 127) << 23) * __builtin_bit_cast(float, (uint32_t)(e2 + 127) << 23);
+    }
+    MX_INL float mx_tof(MxF f)
+    {
+        if (f.cls == 2) return __builtin_bit_cast(float, 0x7FFFFFFFu);
+        if (f.cls == 1) return f.s ? -__builtin_inff() : __builtin_inff();
+        float v = (float)f.m * mx_pow2f(f.e);
+        return f.s ? -v : v;
+    }
+    // s += q with the rounding error into e (TwoSum)
+    MX_INL void mx_fsum_add(float &s, float &e, float q)
+    {
+        float t = s + q, bp = t - s;
+        e += (s - (t - bp)) + (q - bp);
+        s = t;
+    }
+    // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
+    // error term: the sum itself is the result)
+    MX_INL uint32_t mx_fsum_result(float s, float e, bool half)
+    {
+        float r = s + e;
+        if (!(__builtin_fabsf(s) <= 3.4028235e38f)) r = s;
+        if (r != r) r = __builtin_bit_cast(float, 0x7FFFFFFFu);
+        if (half)
+        {
+            _Float16 h = (_Float16)r;
+            return h != h ? 0x7FFFu : (uint32_t)__builtin_bit_cast(uint16_t, h);
+        }
+        return __builtin_bit_cast(uint32_t, r);
+    }
     MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc)
     {
         d.iacc = (int64_t)(int32_t)cv;
+        if (mxd_fast(cf))
+        {
+            d.fs = ewc == 16 ? (float)__builtin_bit_cast(_Float16, (uint16_t)cv) : __builtin_bit_cast(float, cv);
+            d.fe = 0;
+            return;
+        }
         mxa_init(d.f, -320);
         if (!mx_isint(cf.at))
             mxa_addF(d.f, ewc == 16 ? mx_decIEEE(cv, 11, 5, 16) : mx_decIEEE(cv, 24, 8, 32));
@@ -524,6 +574,11 @@ extern "C++"
             p = mx_mul(p, mx_scale(cf.e43, sa));
             p = mx_mul(p, mx_scale(cf.e43, sb));
         }
+        if (mxd_fast(cf))
+        {
+            mx_fsum_add(d.fs, d.fe, mx_tof(p));
+            return;
+        }
         mxa_addF(d.f, p);
     }
     MX_INL uint32_t mxd_result(MxDot &d, const MxCfg &cf, bool block, int ewd)
@@ -535,6 +590,8 @@ extern "C++"
                 acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
             return (uint32_t)acc;
         }
+        if (mxd_fast(cf))
+            return mx_fsum_result(d.fs, d.fe, ewd == 16 && !block);
         if (block) return (uint32_t)mxa_round(d.f, 24, 8, 32, 0, false);
         if (ewd == 16) return (uint32_t)mxa_round(d.f, 11, 5, 16, cf.rnd, cf.sat);
         return (uint32_t)mxa_round(d.f, 24, 8, 32, cf.rnd, cf.sat);

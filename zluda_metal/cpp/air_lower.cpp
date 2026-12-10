@@ -4645,6 +4645,25 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             fail("failed to link Metal implementation library");
         main->setDataLayout(mainDL);
         main->setTargetTriple(mainTriple);
+        // the library's floating point mode flag (matrix.inc __zluda_fp_fast): its loads become the mode's constant
+        if (GlobalVariable *ff = main->getNamedGlobal("__zluda_fp_fast"))
+        {
+            convertUsersOfConstantsToInstructions({ff});
+            SmallVector<LoadInst *, 8> loads;
+            for (User *u : ff->users())
+                if (auto *ld = dyn_cast<LoadInst>(u))
+                    loads.push_back(ld);
+                else
+                    fail("__zluda_fp_fast is used other than by loads");
+            for (LoadInst *ld : loads)
+            {
+                if (!ld->getType()->isIntegerTy())
+                    fail("__zluda_fp_fast is loaded as a non-integer");
+                ld->replaceAllUsesWith(ConstantInt::get(ld->getType(), g_fp_fast ? 1 : 0));
+                ld->eraseFromParent();
+            }
+            ff->eraseFromParent();
+        }
         lap("link-impl");
         adaptHelperCalls(*main);
         markConvergent(*main);

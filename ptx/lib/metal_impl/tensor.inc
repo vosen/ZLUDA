@@ -881,6 +881,30 @@ extern "C++"
                     if (sat) acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
                     res = (uint32_t)acc;
                 }
+                else if (__zluda_fp_fast && !sat)
+                {
+                    // fast modes: compensated binary32 sum (matrix.inc mxd_fast)
+                    float s = 0, e = 0;
+                    if (en)
+                    {
+                        MxF cf = ewd == 16 ? mx_decIEEE(cv, 11, 5, 16) : mx_decIEEE(cv, 24, 8, 32);
+                        if (sc > 0 && cf.cls == 0 && !bs)
+                            cf.e -= (int)sc;
+                        s = mx_tof(cf);
+                    }
+                    for (int kk = 0; kk < ks; kk++)
+                    {
+                        MxF p = mx_mul(mx_elemF(at, row[kk]), mx_elemF(bt, WB[kk * 512 + c]));
+                        if (bs)
+                        {
+                            int j = kk / blk;
+                            p = mx_mul(p, tn_scaleF(st, WS[r * 8 + j]));
+                            p = mx_mul(p, tn_scaleF(st, WS[4096 + c * 8 + j]));
+                        }
+                        mx_fsum_add(s, e, mx_tof(p));
+                    }
+                    res = mx_fsum_result(s, e, ewd == 16);
+                }
                 else
                 {
                     MxAcc<20> acc;
