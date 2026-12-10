@@ -422,9 +422,9 @@ ZLUDA_AGX_AIR2AGX=../../llvm-project/build/bin/llvm-air2agx \
 * **Matrix instructions** (`mma`, `ldmatrix`, `wgmma`, `tcgen05`) are emulated by the helper library with exact
   arithmetic, not mapped to Apple's SIMD-group matrix hardware yet: correct but slow. Two common forms take
   direct paths: `mma.sync.m16n8k32.row.col.s32` with `s8` / `u8` operands (integer dot products, exact, in every
-  mode) and, in the fast modes, `mma.sync.m16n8k16.row.col.f32` with `f16` / `bf16` operands (binary32 sums with
-  compensated rounding, within a few ulp; about 34x faster than the exact path in the AGX simulator on
-  `agx-bench/cuda/hgemm_mma.cu`). `tests/ptxconf/extra/gen_mma_i8.py` checks the integer path. `wgmma`/`tcgen05` use
+  mode) and, in the fast modes, `mma.sync.m16n8k8` / `m16n8k16` `.row.col` with `f16` / `bf16` operands and `f32`
+  (or for `f16`, `f16`) accumulators (binary32 sums with compensated rounding, within a few ulp; about 34x faster
+  than the exact path in the AGX simulator on `agx-bench/cuda/hgemm_mma.cu`). `tests/ptxconf/extra/gen_mma_i8.py` checks the integer path. `wgmma`/`tcgen05` use
   per-CTA global memory allocated by the launch (3.7 MB per CTA for tensor memory).
 * Textures and surfaces work through both the driver and the runtime API (sampled in software); cubin/fatbin
   images are not supported: modules must be loaded as PTX text.

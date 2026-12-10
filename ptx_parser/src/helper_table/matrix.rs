@@ -317,12 +317,14 @@ fn lower_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let nd = d.len() as u64;
     let ctl2 = na | (nbr << 4) | (nc << 8) | (nd << 12);
     x.push(Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(ctl2))));
-    // m16n8k16 .row.col with f16 / bf16 operands and binary32 accumulators (the common tensor-core form): its own
-    // entry point, which fast mode replaces by binary32 fma chains (matrix.inc, air_lower.cpp); strict mode computes
-    // it exactly as mma_gen does
-    let plain = !sparse && !block && !acol && bcol && (sm, sn, sk) == (16, 8, 16) && dt == "f32" && ct == "f32"
-        && at == bt && (at == "f16" || at == "bf16") && !m.contains(&"satfinite")
-        && (a.len(), b.len(), c.len(), d.len()) == (4, 2, 4, 4);
+    // m16n8k8 / m16n8k16 .row.col with f16 / bf16 operands and f32 (or, for f16, f16) accumulators: the common
+    // tensor-core forms get their own entry points (matrix.inc mma_m16n8_h_*), computed exactly as mma_gen does,
+    // which fast mode replaces by binary32 sums
+    let plain = !sparse && !block && !acol && bcol && sm == 16 && sn == 8 && (sk == 8 || sk == 16) && dt == ct
+        && at == bt && (at == "f16" && (dt == "f32" || dt == "f16") || at == "bf16" && dt == "f32")
+        && !m.contains(&"satfinite")
+        && a.len() == if sk == 16 { 4 } else { 2 } && b.len() == if sk == 16 { 2 } else { 1 }
+        && c.len() == if dt == "f32" { 4 } else { 2 } && d.len() == c.len();
     // (and m16n8k32 .row.col with 8-bit integer operands and s32 accumulators, without .satfinite: computed
     // directly in every mode, the sums being exact)
     let int8 = !sparse && !block && !acol && bcol && (sm, sn, sk) == (16, 8, 32) && dt == "s32" && ct == "s32"
@@ -343,17 +345,13 @@ fn lower_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         };
     }
     if plain {
-        let name = if at == "f16" {
-            "mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32"
-        } else {
-            "mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32"
-        };
+        let name = format!("mma_m16n8_h_k{sk}_{at}_{dt}");
         let r = (|| -> Result<_, String> {
-            Ok(Call::new(name)
-                .vdst(pad(d.clone(), 4, true)?, 4, ScalarType::F32)
+            Ok(Call::new(&name)
+                .vdst(pad(d.clone(), 4, true)?, 4, ScalarType::B32)
                 .vsrc(pad(a.clone(), 4, false)?, 4, ScalarType::B32)
                 .vsrc(pad(b.clone(), 2, false)?, 2, ScalarType::B32)
-                .vsrc(pad(c.clone(), 4, false)?, 4, ScalarType::F32))
+                .vsrc(pad(c.clone(), 4, false)?, 4, ScalarType::B32))
         })();
         return match r {
             Ok(c) => c.build(),

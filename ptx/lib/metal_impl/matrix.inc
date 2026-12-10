@@ -826,17 +826,33 @@ extern "C++"
         mx_u32x4 r = {d[0], d[1], d[2], d[3]};
         return __builtin_bit_cast(mx_f32x4, r);
     }
-    // Fast mode (ZLUDA_FP_MODE=fast / fast-ftz; air_lower.cpp renames the calls): m16n8k16 with f16 / bf16
-    // operands and binary32 accumulators straight from PTX's fragments. The products of f16 / bf16 values are exact
-    // in binary32; they are summed onto C in k order with each addition's rounding error kept (TwoSum) and added
-    // back once at the end, so cancellation does not cost more than about an ulp (the exact path rounds the whole
-    // sum once). Lane (g = lane / 4, t = lane % 4) holds D rows g and g + 8, columns 2t and 2t + 1; the A rows come
-    // from lanes 4g + j, the B columns from 8t + j and 8t + 4 + j (j = 0..3), whose registers hold k = 2j, 2j + 1
-    // and 2j + 8, 2j + 9.
-    MX_INL float mx_f16lo(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)v); }
-    MX_INL float mx_f16hi(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)(v >> 16)); }
-    MX_INL float mx_bf16lo(uint32_t v) { return __builtin_bit_cast(float, v << 16); }
-    MX_INL float mx_bf16hi(uint32_t v) { return __builtin_bit_cast(float, v & 0xFFFF0000u); }
+    // The plain f16 / bf16 forms, m16n8k8 / m16n8k16 .row.col with f32 or f16 accumulators (ptx_parser
+    // helper_table/matrix.rs): mma_m16n8_h_k<K>_<a>_<cd>(A, B, C) on the fragments as 32-bit words (A padded to 4,
+    // B to 2, C / D to 4). Strict mode computes them exactly (mx_mma); in the fast modes air_lower.cpp calls the
+    // _fast twins: the products of f16 / bf16 values are exact in binary32, summed onto C in k order with each
+    // addition's rounding error kept (TwoSum) and added back once at the end, so cancellation costs about an ulp
+    // (the exact path rounds the whole sum once); f16 accumulators are rounded to f16 at the end.
+    // Lane (g = lane / 4, t = lane % 4) holds D rows g and g + 8, columns 2t and 2t + 1; the A rows come from lanes
+    // 4g + j, the B columns 2t and 2t + 1 from lanes 8t + j and 8t + 4 + j (j = 0..3), whose A registers hold
+    // k = 2j, 2j + 1 (row g, row g + 8, then for K = 16 the same at k + 8) and B registers k = 2j, 2j + 1 (k + 8).
+    MX_INL mx_u32x4 mx_mma_h_exact(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, uint32_t at, uint32_t k, uint32_t cd)
+    {
+        const uint32_t na = k == 16 ? 4 : 2, nb = k == 16 ? 2 : 1, nc = cd == 1 ? 4 : 2;
+        mx_u32x8 a8 = {a[0], a[1], a[2], a[3], 0, 0, 0, 0};
+        mx_u32x8 b8 = {b[0], b[1], 0, 0, 0, 0, 0, 0};
+        mx_u32x8 c8 = {c[0], c[1], c[2], c[3], 0, 0, 0, 0};
+        mx_u32x4 x = {0, 0, 0, na | (nb << 4) | (nc << 8) | (nc << 12)};
+        uint32_t ctl0 = k | (16u << 9) | (8u << 15) | (at << 21) | (at << 25);
+        uint32_t ctl1 = cd | (cd << 2);
+        mx_u32x8 d = mx_mma(a8, b8, c8, x, ctl0, ctl1);
+        return (mx_u32x4){d[0], d[1], d[2], d[3]};
+    }
+    MX_INL float mx_hlo(uint32_t v, bool bf) { return bf ? __builtin_bit_cast(float, v << 16) : (float)__builtin_bit_cast(_Float16, (uint16_t)v); }
+    MX_INL float mx_hhi(uint32_t v, bool bf) { return bf ? __builtin_bit_cast(float, v & 0xFFFF0000u) : (float)__builtin_bit_cast(_Float16, (uint16_t)(v >> 16)); }
+    MX_INL uint32_t mx_hpack(float lo, float hi)
+    {
+        return (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)lo) | ((uint32_t)__builtin_bit_cast(uint16_t, (_Float16)hi) << 16);
+    }
     // s += p, the rounding error into e (TwoSum)
     MX_INL void mx_acc2(float &s, float &e, float p)
     {
@@ -844,30 +860,67 @@ extern "C++"
         s = t;
         e += r;
     }
-#define MX_MMA_M16N8K16_FAST(NAME, LO, HI)                                                                   \
-    mx_f32x4 FUNC(NAME##_fast)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)                                          \
-    {                                                                                                       \
-        const int l = mx_lane(), g = l >> 2, t = l & 3;                                                     \
-        float d0 = c[0], d1 = c[1], d2 = c[2], d3 = c[3], e0 = 0, e1 = 0, e2 = 0, e3 = 0;                   \
-        MX_UNROLL for (int j = 0; j < 4; j++)                                                               \
-        {                                                                                                   \
-            uint32_t a0 = mx_shfl(a[0], 4 * g + j), a1 = mx_shfl(a[1], 4 * g + j);                          \
-            uint32_t a2 = mx_shfl(a[2], 4 * g + j), a3 = mx_shfl(a[3], 4 * g + j);                          \
-            uint32_t b00 = mx_shfl(b[0], 8 * t + j), b01 = mx_shfl(b[1], 8 * t + j);                        \
-            uint32_t b10 = mx_shfl(b[0], 8 * t + 4 + j), b11 = mx_shfl(b[1], 8 * t + 4 + j);                \
-            mx_acc2(d0, e0, LO(a0) * LO(b00)); mx_acc2(d0, e0, HI(a0) * HI(b00));                           \
-            mx_acc2(d1, e1, LO(a0) * LO(b10)); mx_acc2(d1, e1, HI(a0) * HI(b10));                           \
-            mx_acc2(d2, e2, LO(a1) * LO(b00)); mx_acc2(d2, e2, HI(a1) * HI(b00));                           \
-            mx_acc2(d3, e3, LO(a1) * LO(b10)); mx_acc2(d3, e3, HI(a1) * HI(b10));                           \
-            mx_acc2(d0, e0, LO(a2) * LO(b01)); mx_acc2(d0, e0, HI(a2) * HI(b01));                           \
-            mx_acc2(d1, e1, LO(a2) * LO(b11)); mx_acc2(d1, e1, HI(a2) * HI(b11));                           \
-            mx_acc2(d2, e2, LO(a3) * LO(b01)); mx_acc2(d2, e2, HI(a3) * HI(b01));                           \
-            mx_acc2(d3, e3, LO(a3) * LO(b11)); mx_acc2(d3, e3, HI(a3) * HI(b11));                           \
-        }                                                                                                   \
-        return (mx_f32x4){d0 + e0, d1 + e1, d2 + e2, d3 + e3};                                              \
+    // d[r] += A row (g, g + 8) . B column (2t, 2t + 1) over the 2 k of each A / B word pair
+    MX_INL void mx_hstep(float *d, float *e, uint32_t ag, uint32_t ag8, uint32_t b0, uint32_t b1, bool bf)
+    {
+        float x0 = mx_hlo(ag, bf), x1 = mx_hhi(ag, bf), y0 = mx_hlo(ag8, bf), y1 = mx_hhi(ag8, bf);
+        float p0 = mx_hlo(b0, bf), p1 = mx_hhi(b0, bf), q0 = mx_hlo(b1, bf), q1 = mx_hhi(b1, bf);
+        mx_acc2(d[0], e[0], x0 * p0); mx_acc2(d[0], e[0], x1 * p1);
+        mx_acc2(d[1], e[1], x0 * q0); mx_acc2(d[1], e[1], x1 * q1);
+        mx_acc2(d[2], e[2], y0 * p0); mx_acc2(d[2], e[2], y1 * p1);
+        mx_acc2(d[3], e[3], y0 * q0); mx_acc2(d[3], e[3], y1 * q1);
     }
-    MX_MMA_M16N8K16_FAST(mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32, mx_f16lo, mx_f16hi)
-    MX_MMA_M16N8K16_FAST(mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32, mx_bf16lo, mx_bf16hi)
+    MX_INL mx_u32x4 mx_mma_h_fast(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc)
+    {
+        const int l = mx_lane(), g = l >> 2, t = l & 3;
+        float d[4], e[4] = {0, 0, 0, 0};
+        if (f32acc)
+        {
+            // (the whole vector: clang 18 bit-casts an ext_vector element lvalue c[i] as element 0)
+            const mx_f32x4 cf = __builtin_bit_cast(mx_f32x4, c);
+            d[0] = cf[0]; d[1] = cf[1]; d[2] = cf[2]; d[3] = cf[3];
+        }
+        else
+        {
+            d[0] = mx_hlo(c[0], false); d[1] = mx_hhi(c[0], false);
+            d[2] = mx_hlo(c[1], false); d[3] = mx_hhi(c[1], false);
+        }
+        MX_UNROLL for (int j = 0; j < 4; j++)
+        {
+            const int la = 4 * g + j, lb0 = 8 * t + j, lb1 = 8 * t + 4 + j;
+            mx_hstep(d, e, mx_shfl(a[0], la), mx_shfl(a[1], la), mx_shfl(b[0], lb0), mx_shfl(b[0], lb1), bf);
+            if (K == 16)
+                mx_hstep(d, e, mx_shfl(a[2], la), mx_shfl(a[3], la), mx_shfl(b[1], lb0), mx_shfl(b[1], lb1), bf);
+        }
+        d[0] += e[0]; d[1] += e[1]; d[2] += e[2]; d[3] += e[3];
+        if (f32acc)
+            return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
+        return (mx_u32x4){mx_hpack(d[0], d[1]), mx_hpack(d[2], d[3]), 0, 0};
+    }
+#define MX_MMA_H(K, AT, ACODE, BF, CD, CCODE)                                                               \
+    mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                       \
+    {                                                                                                       \
+        return mx_mma_h_exact(a, b, c, ACODE, K, CCODE);                                                    \
+    }                                                                                                       \
+    mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD##_fast)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                \
+    {                                                                                                       \
+        return mx_mma_h_fast(a, b, c, BF, K, CCODE == 1);                                                   \
+    }
+    // upstream ZLUDA's own mma lowering (ptx/src/pass/replace_instructions_with_functions.rs) calls these names
+    mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32_fast)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
+    {
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_fast(a, b, __builtin_bit_cast(mx_u32x4, c), false, 16, true));
+    }
+    mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32_fast)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
+    {
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_fast(a, b, __builtin_bit_cast(mx_u32x4, c), true, 16, true));
+    }
+    MX_MMA_H(16, f16, MX_F16, false, f32, 1)
+    MX_MMA_H(16, f16, MX_F16, false, f16, 0)
+    MX_MMA_H(16, bf16, MX_BF16, true, f32, 1)
+    MX_MMA_H(8, f16, MX_F16, false, f32, 1)
+    MX_MMA_H(8, f16, MX_F16, false, f16, 0)
+    MX_MMA_H(8, bf16, MX_BF16, true, f32, 1)
     // m16n8k32 with 8-bit integer operands and s32 accumulators straight from PTX's fragments, in every mode (integer
     // sums are exact; without .satfinite they wrap, as here): register j of A holds 4 bytes of k = 4t..4t + 3
     // (+ 16 for registers 2 and 3), rows g and g + 8 as for m16n8k16; B column g, k likewise

@@ -4627,11 +4627,19 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         // Fast mode: texture fetches use the library's float sampler (texture.inc: the _fast entry points), within a
         // few ulp of the strict one's binary64 filtering and a fraction of its size
         if (g_fp_fast)
-            // (and m16n8k16 mma with f16 / bf16 operands: matrix.inc's binary32 fma chains)
-            for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2", "mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32",
-                                  "mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32"})
+            for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2"})
                 if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
                     f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
+        // (and the plain f16 / bf16 mma forms: matrix.inc's mma_m16n8_h_*_fast and upstream's mma_sync_aligned_m16n8k16_*
+        // names, binary32 sums)
+        if (g_fp_fast)
+            for (Function &f : *main)
+                if (f.isDeclaration() &&
+                    (f.getName().starts_with("__zluda_ptx_impl_mma_m16n8_h_") ||
+                     f.getName() == "__zluda_ptx_impl_mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32" ||
+                     f.getName() == "__zluda_ptx_impl_mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32") &&
+                    !f.getName().ends_with("_fast"))
+                    f.setName(f.getName() + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();
         if (Linker::linkModules(*main, std::move(impl), Linker::LinkOnlyNeeded))
             fail("failed to link Metal implementation library");
