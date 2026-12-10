@@ -181,6 +181,31 @@ pub(crate) unsafe fn host_get_device_pointer_v2(
     Ok(())
 }
 
+pub(crate) unsafe fn host_register(
+    p: *mut ::core::ffi::c_void,
+    bytesize: usize,
+    flags: ::core::ffi::c_uint,
+) -> CUresult {
+    host_register_v2(p, bytesize, flags)
+}
+
+pub(crate) unsafe fn host_register_v2(
+    p: *mut ::core::ffi::c_void,
+    bytesize: usize,
+    flags: ::core::ffi::c_uint,
+) -> CUresult {
+    let context = context::get_current_context()?;
+    hipHostRegister(p, bytesize, flags)?;
+    add_allocation(p, bytesize, context)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> CUresult {
+    let hip_result = hipHostUnregister(p);
+    remove_allocation(p)?;
+    Ok(hip_result?)
+}
+
 fn add_allocation(
     dptr: *mut ::core::ffi::c_void,
     bytesize: usize,
@@ -237,6 +262,14 @@ pub(crate) unsafe fn copy_dto_d_async_v2(
     stream: hipStream_t,
 ) -> hipError_t {
     hipMemcpyDtoDAsync(dst_device, src_device, byte_count, stream)
+}
+
+pub(crate) unsafe fn copy(
+    dst: hipDeviceptr_t,
+    src: hipDeviceptr_t,
+    byte_count: usize,
+) -> hipError_t {
+    hipMemcpy(dst.0, src.0, byte_count, hipMemcpyKind::hipMemcpyDefault)
 }
 
 pub(crate) unsafe fn copy_async(
@@ -345,4 +378,70 @@ pub(crate) unsafe fn alloc_host_v2(
     bytesize: usize,
 ) -> hipError_t {
     hipHostMalloc(pp, bytesize, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::CudaApi;
+    use cuda_macros::test_cuda;
+    use cuda_types::cuda::*;
+    use std::{mem, ptr};
+
+    #[test_cuda]
+    pub unsafe fn memcpy_unified_h2d_d2d_d2h(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let src_host: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2654435761)).collect();
+        let mut dst_host: Vec<u32> = vec![0; src_host.len()];
+        let byte_count = src_host.len() * mem::size_of::<u32>();
+
+        let mut dev_a = mem::zeroed();
+        let mut dev_b = mem::zeroed();
+        api.cuMemAlloc_v2(&mut dev_a, byte_count);
+        api.cuMemAlloc_v2(&mut dev_b, byte_count);
+
+        api.cuMemcpy(dev_a, CUdeviceptr_v2(src_host.as_ptr() as _), byte_count);
+        api.cuMemcpy(dev_b, dev_a, byte_count);
+        api.cuMemcpy(
+            CUdeviceptr_v2(dst_host.as_mut_ptr() as _),
+            dev_b,
+            byte_count,
+        );
+
+        assert_eq!(src_host, dst_host);
+
+        api.cuMemFree_v2(dev_b);
+        api.cuMemFree_v2(dev_a);
+        api.cuCtxDestroy_v2(ctx);
+    }
+
+    #[test_cuda]
+    pub unsafe fn host_register_and_unregister(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut host_buf: Vec<u32> = vec![0xA5A5_5A5A; 1024];
+        let byte_count = host_buf.len() * mem::size_of::<u32>();
+        let host_ptr = host_buf.as_mut_ptr().cast();
+
+        api.cuMemHostRegister_v2(host_ptr, byte_count, CU_MEMHOSTREGISTER_DEVICEMAP);
+
+        let mut queried_ctx = mem::zeroed::<CUcontext>();
+        api.cuPointerGetAttribute(
+            ptr::from_mut(&mut queried_ctx).cast(),
+            CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
+            CUdeviceptr_v2(host_ptr),
+        );
+        assert_eq!(queried_ctx, ctx);
+
+        let mut dev_ptr = mem::zeroed();
+        api.cuMemHostGetDevicePointer_v2(&mut dev_ptr, host_ptr, 0);
+        assert!(!dev_ptr.0.is_null());
+
+        api.cuMemHostUnregister(host_ptr);
+        api.cuCtxDestroy_v2(ctx);
+    }
 }
