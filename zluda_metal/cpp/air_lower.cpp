@@ -3782,7 +3782,8 @@ static bool usedIn(const Value *v, const Function *f, int depth = 0)
 // it uses (a volatile store of the address), or their stores would be dead.
 static void exposeThreadgroupGlobals(Module &m)
 {
-    GlobalVariable *sink = nullptr;
+    // the sink is a private slot of the kernel: a threadgroup one would take 4 bytes of the 32 KiB a kernel's own
+    // .shared variables may fill
     for (Function &f : m)
     {
         if (f.isDeclaration() || f.getCallingConv() != CallingConv::AMDGPU_KERNEL)
@@ -3794,16 +3795,15 @@ static void exposeThreadgroupGlobals(Module &m)
         if (!unknown)
             continue;
         IRBuilder<> b(&*f.getEntryBlock().getFirstInsertionPt());
+        AllocaInst *sink = nullptr;
         for (GlobalVariable &gv : m.globals())
         {
-            if (gv.getAddressSpace() != amd::Shared || &gv == sink || !usedIn(&gv, &f))
+            if (gv.getAddressSpace() != amd::Shared || !usedIn(&gv, &f))
                 continue;
             if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
                 continue;
             if (!sink)
-                sink = new GlobalVariable(m, b.getInt32Ty(), false, GlobalValue::InternalLinkage,
-                                          UndefValue::get(b.getInt32Ty()), "zluda_tg_expose", nullptr,
-                                          GlobalValue::NotThreadLocal, amd::Shared);
+                sink = b.CreateAlloca(b.getInt32Ty(), m.getDataLayout().getAllocaAddrSpace(), nullptr, "zluda_tg_expose");
             b.CreateStore(b.CreatePtrToInt(&gv, b.getInt32Ty()), sink, true);
         }
     }
