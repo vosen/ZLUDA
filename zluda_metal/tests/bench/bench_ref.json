@@ -1,6 +1,7 @@
 {
  "argmax": "863dde00793bf97d",
  "attn_decode": "1e6333d750f29c42",
+ "attn_decode_nc": "1e6333d750f29c42",
  "bitonic_smem": "080acf35a507ac98",
  "blur_rgba8": "83ee47245398adee",
  "compact": "4a6344aebef9e118",
@@ -8,7 +9,9 @@
  "ddot": "0938bd358aae4623",
  "embedding": "6d6deeae17125a79",
  "gelu_f16": "75d8a2dc5dc00022",
+ "hash64": "1b36d27757f2cb22",
  "index_add": "956e38679052afb5",
+ "index_add_nc": "956e38679052afb5",
  "jacobi2d": "09c923a3e1508a5d",
  "layernorm_f16": "f4a7771b61afcec6",
  "mandelbrot": "50a46e86f364d525",
@@ -26,5 +29,6 @@
  "softmax_online": "e4981f08295c1c84",
  "spmv_csr": "c098205b83e65551",
  "spmv_csr_vector": "21625f79da694edf",
- "swiglu": "a35f9fe8a56a177a"
+ "swiglu": "a35f9fe8a56a177a",
+ "transpose_smem": "7a47d59f7a333156"
 }

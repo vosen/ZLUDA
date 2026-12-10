@@ -1,0 +1,38 @@
+// ZLUDA: NaN conversions in strict mode on the AGX backend (canonical NaNs; air_lower.cpp dropBackendCanonicalNaNs).
+// Run: ptxconf.py --backend agx tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry a(.param .u64 pi, .param .u64 po, .param .u64 pq)
+{
+    .reg .b16 %h<8>; .reg .b32 %r<8>; .reg .f32 %f<8>; .reg .b64 %rd<8>;
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd1, %r0, 2; ld.param.u64 %rd2, [pi]; add.s64 %rd2, %rd2, %rd1; ld.global.b16 %h4, [%rd2];
+    cvt.f32.f16 %f1, %h4;
+    fma.rn.f32 %f2, %f1, 0f40000000, 0f3F800000;
+    mul.wide.u32 %rd3, %r0, 4; ld.param.u64 %rd4, [po]; add.s64 %rd5, %rd4, %rd3; st.global.f32 [%rd5], %f1;
+    ld.param.u64 %rd4, [pq]; add.s64 %rd5, %rd4, %rd3; st.global.f32 [%rd5], %f2;
+    ret;
+}
+
+.visible .entry b(.param .u64 pi, .param .u64 po)
+{
+    .reg .b16 %h<8>; .reg .b32 %r<8>; .reg .b64 %rd<8>;
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd1, %r0, 4; ld.param.u64 %rd2, [pi]; add.s64 %rd2, %rd2, %rd1; ld.global.b32 %r4, [%rd2];
+    cvt.rn.f16.f32 %h5, %r4;
+    mul.wide.u32 %rd3, %r0, 2; ld.param.u64 %rd4, [po]; add.s64 %rd4, %rd4, %rd3; st.global.b16 [%rd4], %h5;
+    ret;
+}
+
+.buffer I .u16 = { 32256, 65024, 31745, 64513, 32767, 65535, 32085, 15360, 48128, 31744, 64512, 1, 32768, 0, 31743, 32257 };
+.buffer O .u32 [16];
+.buffer Q .u32 [16];
+.launch a <<< 1, 16 >>> (I, O, Q);
+.expect O .u32 = { 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 1065353216, 3212836864, 2139095040, 4286578688, 864026624, 2147483648, 0, 1199562752, 2147483647 };
+.expect Q .u32 = { 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 1077936128, 3212836864, 2139095040, 4286578688, 1065353217, 1065353216, 1065353216, 1207951488, 2147483647 };
+.buffer J .u32 = { 2143289344, 4290772992, 2139095041, 4286578689, 2147483647, 4294967295, 2141192192, 1065353216, 3212836864, 2139095040, 4286578688, 1, 2147483648, 1199562752, 1199570944, 2143289345 };
+.buffer P .u16 [16];
+.launch b <<< 1, 16 >>> (J, P);
+.expect P .u16 = { 32767, 32767, 32767, 32767, 32767, 32767, 32767, 15360, 48128, 31744, 64512, 0, 32768, 31743, 31744, 32767 };

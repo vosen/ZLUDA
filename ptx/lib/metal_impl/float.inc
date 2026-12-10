@@ -195,19 +195,14 @@
                 return canon_nan(t);
             r = na ? b : a;
         }
-        else if (xs_ || (a & mag) != 0 || (b & mag) != 0)
-        {
-            XF x = xdec_t(xs_ ? a & mag : a, t, false), y = xdec_t(xs_ ? b & mag : b, t, false);
-            int c = xf_cmp(x, y);
-            if (c < 0)
-                r = isMin ? a : b;
-            else if (c > 0)
-                r = isMin ? b : a;
-            else
-                r = isMin ? (a | b) : (a & b);
-        }
         else
-            r = isMin ? (a | b) : (a & b);
+        {
+            // the order of the sign-magnitude bits (a < b): for .xorsign.abs of the magnitudes; -0 below +0, which
+            // gives min a | b and max a & b for zeros of two signs, and equal values are equal bits
+            uint64_t x = xs_ ? a & mag : a, y = xs_ ? b & mag : b;
+            bool sx = x & sbit, lt = sx != (bool)(y & sbit) ? sx : sx ? x > y : x < y;
+            r = isMin ? (lt ? a : b) : (lt ? b : a);
+        }
         return xs_ ? ((r & mag) | xs) : r;
     }
 
@@ -243,24 +238,91 @@
         default: return xf_fma(x, y, z, rm);
         }
     }
-    // add / sub / mul of halves to nearest without .ftz / .sat / .relu: the f32 operation, rounded once
-    // more (innocuous double rounding: 24 >= 2 * 11 + 2 and 2 * 8 + 2). f16 operands, their sums and
-    // products are normal f32 values (multiples of 2^-24, products of 2^-48), so the hardware's
-    // flushing f32 ALU is exact; bf16 shares f32's exponent range and uses the IEEE operations.
-    static inline bool f_half_fast(uint32_t op, uint32_t t, uint64_t a, uint64_t b, uint64_t *r)
+    // add / sub / mul of halves to nearest without .ftz / .sat: the f32 operation, rounded once more (innocuous
+    // double rounding: 24 >= 2 * 11 + 2 and 2 * 8 + 2). f16 operands, their sums and products are normal f32
+    // values (multiples of 2^-24, products of 2^-48), so the hardware's flushing f32 ALU is exact. fma of halves:
+    // x y exact in f32, x y + z rounded to odd at 24 bits (TwoSum's error decides the last bit), then to half
+    // (24 >= 11 + 2: rounding to odd first makes the second rounding the correctly rounded one); every value
+    // is a multiple of 2^-48, never subnormal. bf16 (f32's exponent range): the same in f32 where nothing can be
+    // subnormal: operands normal or zero; a zero or flushed result only where it is an exact zero (x == -y,
+    // a zero factor); fma's product normal or an exact zero, its operands above 2^-111 / 2^-119 (TwoSum's
+    // error, a multiple of their last bits, then normal), its sum above 2^-100 or an exact zero; else the exact path. .relu: a
+    // negative result to +0 (a NaN stays the canonical NaN). Infinities and NaNs as IEEE f32 gives them.
+    static inline uint32_t f_ro_sum(float p, float z, float *sp)
     {
-        if (op > 2 || t != T_F16)
+        // RN(p + z) and TwoSum's error; *sp rounded to odd (the error's direction, where the sum's last bit is even)
+        float s = p + z, bb = s - p;
+        float e = (p - (s - bb)) + (z - bb);
+        uint32_t sb = __builtin_bit_cast(uint32_t, s);
+        if (e != 0.0f && !(sb & 1u) && (sb & 0x7F800000u) != 0x7F800000u) // (an overflowed sum stays infinite)
+            sb += ((e > 0.0f) == (s > 0.0f)) ? 1u : (uint32_t)-1;
+        *sp = __builtin_bit_cast(float, sb);
+        return 1;
+    }
+    static inline bool f_half_fast(uint32_t op, uint32_t t, uint64_t a, uint64_t b, uint64_t c, bool relu, uint64_t *r)
+    {
+        if (t != T_F16 && t != T_BF16)
             return false;
+        uint32_t ex = t == T_F16 ? 0x7C00u : 0x7F80u, v16;
+        if (t == T_F16)
         {
             float x = (float)__builtin_bit_cast(_Float16, (uint16_t)a), y = (float)__builtin_bit_cast(_Float16, (uint16_t)b);
-            float v = op == 0 ? x + y : op == 1 ? x - y : x * y;
-            uint16_t h = __builtin_bit_cast(uint16_t, (_Float16)v);
-            *r = ((h & 0x7FFF) > 0x7C00) ? 0x7FFF : h;
-            return true;
+            float v;
+            if (op <= 2)
+                v = op == 0 ? x + y : op == 1 ? x - y : x * y;
+            else
+            {
+                float z = (float)__builtin_bit_cast(_Float16, (uint16_t)c), p = x * y;
+                if (((a & ex) == ex) | ((b & ex) == ex) | ((c & ex) == ex))
+                    v = p + z; // an infinity or NaN operand: IEEE f32 gives the result (0 inf a NaN)
+                else
+                    f_ro_sum(p, z, &v);
+            }
+            // (a NaN result: v is a NaN exactly where its rounding to half is one)
+            v16 = v != v ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)v);
         }
-        // bf16: subnormal bf16 values are subnormal f32 ones; a constant operation of them would be
-        // folded with the kernel's denormal mode before the IEEE tagging applies: the exact path
-        return false;
+        else
+        {
+            auto sub = [&](uint64_t h) { return (h & 0x7F80u) == 0 && (h & 0x7Fu) != 0; };
+            if (sub(a) || sub(b) || (op == 3 && sub(c)))
+                return false;
+            float x = __builtin_bit_cast(float, (uint32_t)a << 16), y = __builtin_bit_cast(float, (uint32_t)b << 16);
+            float v;
+            if (op <= 2)
+            {
+                v = op == 0 ? x + y : op == 1 ? x - y : x * y;
+                if ((__builtin_bit_cast(uint32_t, v) & 0x7F800000u) == 0 &&
+                    !(op == 2 ? (x == 0.0f || y == 0.0f) : (op == 0 ? x == -y : x == y)))
+                    return false;
+            }
+            else
+            {
+                float z = __builtin_bit_cast(float, (uint32_t)c << 16), p = x * y;
+                uint32_t pb = __builtin_bit_cast(uint32_t, p), pe = (pb >> 23) & 255, ze = ((uint32_t)c >> 7) & 255;
+                bool fin = ((a & ex) != ex) & ((b & ex) != ex) & ((c & ex) != ex);
+                if (!fin)
+                    // x y finite (possibly beyond f32: p would be infinite) with an infinite or NaN z: z; else IEEE
+                    v = ((a & ex) != ex) & ((b & ex) != ex) ? z : p + z;
+                else
+                {
+                    if (pe == 255 || (pe < 16 && p != 0.0f) || (pe == 0 && !(x == 0.0f || y == 0.0f)) || (ze < 8 && z != 0.0f))
+                        return false;
+                    f_ro_sum(p, z, &v);
+                    // (an exact zero, p = -z or two zeros: p + z, the IEEE signed zero; TwoSum cannot tell it
+                    // from a flushed sum)
+                    if (((__builtin_bit_cast(uint32_t, v) >> 23) & 255) < 27)
+                    {
+                        if (p != -z)
+                            return false;
+                        v = p + z;
+                    }
+                }
+            }
+            uint32_t u = __builtin_bit_cast(uint32_t, v);
+            v16 = (u & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFu : (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+        }
+        *r = (relu && (v16 & 0x8000u) && (v16 & 0x7FFFu) <= ex) ? 0u : v16;
+        return true;
     }
     static inline uint64_t f_elem(uint64_t a, uint64_t b, uint64_t c, uint32_t ctrl)
     {
@@ -268,8 +330,26 @@
         int rm = (ctrl >> 9) & 7;
         bool ftz = (ctrl & F_FTZ) && t != T_F64;
         uint64_t fast;
-        if (rm == RM_RN && f_pf(ctrl, t) == 0 && !(ctrl & F_OOB) && f_half_fast(op, t, a, b, &fast))
+        if (rm == RM_RN && (f_pf(ctrl, t) & ~PF_RELU) == 0 && !(ctrl & F_OOB) && op <= 3 &&
+            f_half_fast(op, t, a, b, c, f_pf(ctrl, t) & PF_RELU, &fast))
             return fast;
+        auto subn = [](uint64_t u) { return (uint32_t)((u & 0x7FFFFFFFu) - 1u) < 0x7FFFFFu; };
+        if (t == T_F32 && op <= 3 && rm == RM_RN && (ctrl & F_SAT) && (f_pf(ctrl, t) & ~(PF_SAT | PF_FTZ)) == 0 &&
+            !(ctrl & F_OOB) && !(ftz && (subn(a) || subn(b) || (op == 3 && subn(c)))))
+        {
+            // {add,sub,mul,fma}.rn.sat{.ftz}.f32: the IEEE operation (subnormals kept; with .ftz, subnormal operands
+            // take the exact path: flushing them here in front of the IEEE operation is dropped by LLVM in a flushing
+            // module), then clamped on the bits: a NaN and a negative nonzero to +0, -0 kept, above 1 to 1; .ftz
+            // flushes a subnormal result to +0
+            float x = __builtin_bit_cast(float, (uint32_t)a), y = __builtin_bit_cast(float, (uint32_t)b);
+            float v = op == 0 ? __zluda_ieee_fadd_f32(x, y)
+                      : op == 1 ? __zluda_ieee_fsub_f32(x, y)
+                      : op == 2 ? __zluda_ieee_fmul_f32(x, y)
+                                : __zluda_ieee_fma_f32(x, y, __builtin_bit_cast(float, (uint32_t)c));
+            uint32_t u = __builtin_bit_cast(uint32_t, v), m = u & 0x7FFFFFFFu;
+            uint32_t r = m > 0x7F800000u ? 0u : (u >> 31) ? (m ? 0u : u) : m >= 0x3F800000u ? 0x3F800000u : u;
+            return (ftz && (r & 0x7F800000u) == 0) ? (r & 0x80000000u) : r;
+        }
         if (op >= 4)
         {
             bool isMin = op == 4 || op == 6;
@@ -541,10 +621,9 @@
 #else
             float fr = op == 1 ? __zluda_ieee_sqrt_f32(fx) : __zluda_ieee_fdiv_f32(fx, fy);
 #endif
-            uint32_t r = __builtin_bit_cast(uint32_t, fr);
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (fr != fr)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, fr));
         }
         XF x = xdec_t(op == 2 ? 0x3F800000u : a, T_F32, ftz), y = xdec_t(op == 2 ? a : b, T_F32, ftz);
         XF v = op == 1 ? xf_sqrt(x, 24) : xf_div(x, y, 24);
@@ -820,7 +899,8 @@
         float ep, em;
         f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
         float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
-        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
+        // (2^-12 <= |x| < 20: num in [2^-11, 2^29], den in [2, 2^29], the bounded division)
+        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdivq_f32(num, den));
         if ((uint32_t)(e >> 32) == ua)
             r = (uint32_t)e;
         return r;
@@ -934,14 +1014,14 @@
             // the root of a binary32 value is never subnormal (2^-74.5 <= s < 2^64, or 0, inf, NaN), nor is 1 / s:
             // the division needs no subnormal handling, and the root none either once a subnormal operand is scaled
             float s = f_sqrt_rn(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(1.0f, s));
+            float rf = __zluda_nd_fdiv_f32(1.0f, s);
 #else
             float s = __zluda_ieee_sqrt_f32(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_ieee_fdiv_f32(1.0f, s));
+            float rf = __zluda_ieee_fdiv_f32(1.0f, s);
 #endif
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (rf != rf)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, rf));
         }
         XF x = xdec_t(a, T_F32, ftz);
         XF r = xround_t(xf_sqrt(x, 24), T_F32, RM_RN, 0, 0, false);
@@ -974,11 +1054,41 @@
         v.e += k;
         return xfin(v, t, RM_RN, pf, 0, 0, false);
     }
-    uint16_t FUNC(fex2h_16)(uint16_t a, uint32_t ctrl) { return (uint16_t)f_ex2h(a, (ctrl >> 4) & 15, ctrl & F_FTZ); }
+    uint32_t FUNC(fex2_f32)(uint32_t a, uint32_t ctrl);
+    // ex2.approx of a half or bfloat: the operand widened exactly, the correctly rounded binary32 2^x (fex2_f32's
+    // fast path), rounded to the type (to nearest even: half by the conversion, bfloat on the bits); the double
+    // rounding is innocuous for every operand of both types but the half 0x11c5 (2^x just above 1 + 2^-11, its
+    // float exactly that midpoint: the exhaustive check), taken apart. .ftz flushes a subnormal
+    // operand to a zero (2^0 = 1) and a subnormal result to +0; NaN the canonical one
+    static inline uint64_t f_ex2h_any(uint64_t a, uint32_t t, bool ftz)
+    {
+#ifndef ZLUDA_NO_FAST_PATHS
+        if (t == T_F16 || t == T_BF16)
+        {
+            uint32_t h = (uint32_t)a & 0xFFFFu, ex = t == T_F16 ? 0x7C00u : 0x7F80u;
+            if (ftz && (h & ex) == 0)
+                h &= 0x8000u;
+            uint32_t u = t == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)h)) : h << 16;
+            if (t == T_F16 && h == 0x11C5u)
+                return 0x3C01u;
+            uint32_t r = __zluda_ptx_impl_fex2_f32(u, 0);
+            uint32_t b;
+            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+                b = 0x7FFFu;
+            else if (t == T_F16)
+                b = __builtin_bit_cast(uint16_t, (_Float16)__builtin_bit_cast(float, r));
+            else
+                b = (r + 0x7FFFu + ((r >> 16) & 1u)) >> 16;
+            return (ftz && (b & ex) == 0) ? 0u : b;
+        }
+#endif
+        return f_ex2h(a, t, ftz);
+    }
+    uint16_t FUNC(fex2h_16)(uint16_t a, uint32_t ctrl) { return (uint16_t)f_ex2h_any(a, (ctrl >> 4) & 15, ctrl & F_FTZ); }
     uint32_t FUNC(fex2h_32)(uint32_t a, uint32_t ctrl)
     {
         uint32_t t = (ctrl >> 4) & 15;
-        return (uint32_t)f_ex2h(a & 0xFFFF, t, ctrl & F_FTZ) | ((uint32_t)f_ex2h(a >> 16, t, ctrl & F_FTZ) << 16);
+        return (uint32_t)f_ex2h_any(a & 0xFFFF, t, ctrl & F_FTZ) | ((uint32_t)f_ex2h_any(a >> 16, t, ctrl & F_FTZ) << 16);
     }
     // ex2.approx{.ftz}.f32: 2^x correctly rounded (exp2_r; subnormal results, .ftz flushes the operand and the
     // result). ctrl: 12 .ftz

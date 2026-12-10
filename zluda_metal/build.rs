@@ -117,6 +117,35 @@ fn main() {
     //    AIR -> AGX object). Without mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in
     //    object blas/zluda_blas.agx.o (blas/build.sh writes it) is used.
     build_blas(&out);
+    // 4. cuFFT's device code (src/fft.rs): fft/gen_kernels.py's MLIR, the same way (fft/zluda_fft.agx.o without MLIR)
+    build_mlir_kernels(&out, "fft", "zluda_fft.agx.o");
+    // 5. cuSPARSE's (src/sparse.rs)
+    build_mlir_kernels(&out, "sparse", "zluda_sparse.agx.o");
+    // 6. cuRAND's (src/rand.rs)
+    build_mlir_kernels(&out, "rand", "zluda_rand.agx.o");
+}
+
+fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {
+    println!("cargo:rerun-if-changed={dir}/gen_kernels.py");
+    println!("cargo:rerun-if-changed={dir}/build.sh");
+    println!("cargo:rerun-if-changed={dir}/{obj}");
+    let dst = out.join(obj);
+    let mlir_opt = env::var("ZLUDA_MLIR_OPT").ok().map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from("../../llvm-project/build/bin/mlir-opt")
+    });
+    if mlir_opt.exists() {
+        let status = Command::new("sh")
+            .arg(format!("{dir}/build.sh"))
+            .arg(&dst)
+            .env("MLIR_OPT", &mlir_opt)
+            .status()
+            .unwrap_or_else(|_| panic!("failed to run {dir}/build.sh"));
+        if status.success() {
+            return;
+        }
+        println!("cargo:warning={dir}/build.sh failed: using the checked-in {dir}/{obj}");
+    }
+    std::fs::copy(format!("{dir}/{obj}"), &dst).unwrap_or_else(|_| panic!("{dir}/{obj}"));
 }
 
 fn build_blas(out: &std::path::Path) {

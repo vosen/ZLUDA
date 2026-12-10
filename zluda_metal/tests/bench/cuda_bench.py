@@ -7,7 +7,9 @@ clang's NVPTX target: no CUDA toolkit, no nvcc). Each is compiled to PTX, loaded
 
 * the scalar arguments come from the source's `// agx-cost:` line (`--uniform I=V`: argument words in order, a
   pointer or a 64-bit integer taking two, aligned);
-* the grid is the line's `--grid`, or 64 workgroups of its `--wg` (8 x 8 for 2D workgroups);
+* the grid is the line's `--grid`, or 64 workgroups of its `--wg` (8 x 8 for 2D workgroups); --grid-mul N
+  multiplies its x extent, for launches of several waves, where a kernel's registers decide how many of its
+  workgroups each core holds (no reference hashes then: the outputs differ);
 * every pointer argument gets its own 16 MiB buffer: float-like data (`float`, `half`, `f4`, `double`, ...) a
   deterministic pattern of small values, integer data zeros (index arrays then stay in bounds), CSR row pointers a
   regular pattern.
@@ -16,7 +18,7 @@ ZLUDA_AGX_STATS gives each launch's predicted time. Output buffers are hashed: -
 reference (bench_ref.json next to this script by default), later runs report OUTPUT-CHANGED when an optimization
 changes a result.
 
-  cuda_bench.py [--clang clang] [--lib LIB] [--json OUT] [--compare OLD.json] [--update] [--fp-mode strict|fast|fast-ftz]
+  cuda_bench.py [--clang clang] [--lib LIB] [--json OUT] [--compare OLD.json] [--update] [--fp-mode strict|fast|fast-ftz] [--grid-mul N]
                 [NAME ...]
 
 --fp-mode is ZLUDA_FP_MODE (zluda_metal/src/compile.rs FpMode; default strict here, the mode whose outputs
@@ -114,6 +116,7 @@ def buffer_data(base, pname):
 
 def run_one(src, lib, clang):
     name, args, grid, wg = plan(src)
+    grid[0] *= int(os.environ.get("CUDA_BENCH_GRID_MUL", "1"))
     ptx = compile_ptx(src, clang)
     stats = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False).name
     os.environ["ZLUDA_AGX_STATS"] = stats
@@ -143,7 +146,7 @@ def run_one(src, lib, clang):
     os.unlink(stats)
     l = launches[-1]
     return {"time_us": l["time_us"], "instructions": l["instructions"], "gprs": l["gprs"],
-            "code_bytes": l["code_bytes"], "hash": h.hexdigest()[:16], "grid": grid, "wg": wg,
+            "code_bytes": l["code_bytes"], "code_lines": l.get("code_lines"), "hash": h.hexdigest()[:16], "grid": grid, "wg": wg,
             "timing_error": l["timing_error"]}
 
 
@@ -158,6 +161,7 @@ def main():
     ap.add_argument("--fp-mode", dest="fp_mode", choices=["strict", "fast", "fast-ftz"], default="strict")
     ap.add_argument("--update", action="store_true")
     ap.add_argument("--one")
+    ap.add_argument("--grid-mul", dest="grid_mul", type=int, default=1)
     a = ap.parse_args()
     if a.one:  # child process: one kernel
         os.environ["ZLUDA_METAL_BACKEND"] = "agx"
@@ -170,9 +174,9 @@ def main():
     if not a.ref:
         a.ref = os.path.join(HERE, "bench_ref.json" if a.fp_mode == "strict" else "bench_ref_%s.json" % a.fp_mode)
     names = a.names or sorted(f[:-3] for f in os.listdir(SRC) if f.endswith(".cu"))
-    ref = json.load(open(a.ref)) if os.path.exists(a.ref) else {}
+    ref = json.load(open(a.ref)) if os.path.exists(a.ref) and a.grid_mul == 1 else {}
     old = json.load(open(a.compare)) if a.compare else {}
-    env = dict(os.environ, ZLUDA_FP_MODE=a.fp_mode)
+    env = dict(os.environ, ZLUDA_FP_MODE=a.fp_mode, CUDA_BENCH_GRID_MUL=str(a.grid_mul))
     sib = os.path.join(ROOT, "llvm-project", "build", "bin", "llvm-air2agx")
     if "ZLUDA_AGX_AIR2AGX" not in env and os.path.exists(sib):
         env["ZLUDA_AGX_AIR2AGX"] = sib

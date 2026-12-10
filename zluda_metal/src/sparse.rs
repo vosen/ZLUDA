@@ -1,0 +1,884 @@
+//! cuSPARSE on the AGX backend (ZLUDA_METAL_BACKEND=agx): the generic API's cusparse* entry points, exported from
+//! this library (a `libcusparse.so.12` link to libzluda_metal.so serves applications linked with cuSPARSE).
+//!
+//! The device code is MLIR (sparse/gen_kernels.py, the GPU dialect) compiled by the LLVM fork's MLIR like cuBLAS's
+//! (src/blas.rs): GPU -> AIR -> an AGX object. Both products run on a CSR view of op(A): CSR with 32-bit indices
+//! and op N is the user's arrays; every other case (CSR transposed, CSC, COO, 64-bit indices) gets a CSR structure
+//! of op(A) built here from the index arrays (the device's memory is the host's: a counting sort, O(nnz), at each
+//! call, so a descriptor whose arrays change between calls stays right) and reaches the values through a
+//! permutation. Rows are summed in their entries' order: results are deterministic. Launches are synchronous: the
+//! stream of a handle is recorded only.
+//!
+//! Implemented (README, cuSPARSE): handle, stream, pointer mode, version, error names; CSR / CSC / COO matrix
+//! descriptors (32- and 64-bit indices), dense vector and matrix descriptors (either order) with their getters and
+//! setters; SpMV and SpMM (with _bufferSize and _preprocess) for f32 and f64, every op(A) and op(B);
+//! cusparseXcoo2csr and cusparseXcsr2coo.
+#![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
+
+use crate::agx::{self, Arg};
+use std::collections::HashMap;
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
+
+pub type cusparseStatus_t = c_int;
+pub const CUSPARSE_STATUS_SUCCESS: cusparseStatus_t = 0;
+pub const CUSPARSE_STATUS_NOT_INITIALIZED: cusparseStatus_t = 1;
+pub const CUSPARSE_STATUS_ALLOC_FAILED: cusparseStatus_t = 2;
+pub const CUSPARSE_STATUS_INVALID_VALUE: cusparseStatus_t = 3;
+pub const CUSPARSE_STATUS_EXECUTION_FAILED: cusparseStatus_t = 6;
+pub const CUSPARSE_STATUS_INTERNAL_ERROR: cusparseStatus_t = 7;
+pub const CUSPARSE_STATUS_NOT_SUPPORTED: cusparseStatus_t = 10;
+
+const OP_N: c_int = 0;
+// cusparseIndexType_t
+const INDEX_32I: c_int = 2;
+const INDEX_64I: c_int = 3;
+// cusparseOrder_t
+const ORDER_COL: c_int = 1;
+const ORDER_ROW: c_int = 2;
+// cudaDataType_t
+const CUDA_R_32F: c_int = 0;
+const CUDA_R_64F: c_int = 1;
+const POINTER_MODE_DEVICE: c_int = 1;
+
+type R = Result<(), cusparseStatus_t>;
+
+fn status(r: R) -> cusparseStatus_t {
+    match r {
+        Ok(()) => CUSPARSE_STATUS_SUCCESS,
+        Err(e) => e,
+    }
+}
+
+fn fail(msg: impl std::fmt::Display, st: cusparseStatus_t) -> cusparseStatus_t {
+    if std::env::var_os("ZLUDA_SPARSE_TRACE").is_some() || st == CUSPARSE_STATUS_EXECUTION_FAILED {
+        eprintln!("[zluda sparse] {msg}");
+    }
+    st
+}
+
+fn library() -> Result<&'static agx::Library, cusparseStatus_t> {
+    static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
+    LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_sparse.agx.o"))))
+        .as_ref()
+        .map_err(|e| fail(format!("cannot load the sparse kernels: {e}"), CUSPARSE_STATUS_NOT_INITIALIZED))
+}
+
+fn kernel(name: &str) -> Result<agx::Kernel, cusparseStatus_t> {
+    static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
+    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(k) = c.lock().unwrap().get(name) {
+        return Ok(k.clone());
+    }
+    let k = library()?.kernel(name).map_err(|e| fail(e, CUSPARSE_STATUS_INTERNAL_ERROR))?;
+    c.lock().unwrap().insert(name.to_string(), k.clone());
+    Ok(k)
+}
+
+const BLOCK: u32 = 256;
+
+fn launch(name: &str, threads: u64, args: &[Arg]) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", CUSPARSE_STATUS_NOT_SUPPORTED));
+    }
+    if crate::cuda::current_sticky() != 0 {
+        return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
+    }
+    let grid = threads.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
+    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
+        0 => Ok(()),
+        e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
+    }
+}
+
+fn i32v(v: i64) -> Arg<'static> {
+    Arg::Value((v as i32).to_le_bytes().to_vec())
+}
+
+struct Tmp(u64);
+impl Tmp {
+    fn new(bytes: u64) -> Result<Tmp, cusparseStatus_t> {
+        agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUSPARSE_STATUS_ALLOC_FAILED)
+    }
+    unsafe fn from_i32(v: &[i32]) -> Result<Tmp, cusparseStatus_t> {
+        let t = Tmp::new(v.len() as u64 * 4)?;
+        let (p, n) = agx::host_pointer(t.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+        if (n as usize) < v.len() * 4 {
+            return Err(CUSPARSE_STATUS_INTERNAL_ERROR);
+        }
+        std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, p, v.len() * 4);
+        Ok(t)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        agx::free(self.0);
+    }
+}
+
+/// Reads count indices of the given type from device memory (the host's memory)
+unsafe fn read_idx(addr: u64, count: i64, ty: c_int) -> Result<Vec<i64>, cusparseStatus_t> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let w = if ty == INDEX_64I { 8 } else { 4 };
+    let (p, n) = agx::host_pointer(addr).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    if n < (count * w) as u64 {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    Ok((0..count as usize)
+        .map(|k| {
+            if w == 8 {
+                std::ptr::read_unaligned((p as *const i64).add(k))
+            } else {
+                std::ptr::read_unaligned((p as *const i32).add(k)) as i64
+            }
+        })
+        .collect())
+}
+
+unsafe fn write_i32(addr: u64, v: &[i64]) -> R {
+    let (p, n) = agx::host_pointer(addr).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    if n < v.len() as u64 * 4 {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    for (k, x) in v.iter().enumerate() {
+        std::ptr::write_unaligned((p as *mut i32).add(k), *x as i32);
+    }
+    Ok(())
+}
+
+// ================================================================================================= descriptors
+
+pub struct Handle {
+    stream: *mut c_void,
+    pointer_mode: c_int,
+}
+pub type cusparseHandle_t = *mut Handle;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Format {
+    Csr,
+    Csc,
+    Coo,
+}
+
+pub struct SpMat {
+    format: Format,
+    rows: i64,
+    cols: i64,
+    nnz: i64,
+    /// CSR: row offsets, CSC: column offsets, COO: row indices
+    p0: u64,
+    /// CSR: column indices, CSC: row indices, COO: column indices
+    p1: u64,
+    vals: u64,
+    p0_type: c_int,
+    p1_type: c_int,
+    base: c_int,
+    vtype: c_int,
+}
+pub type cusparseSpMatDescr_t = *mut SpMat;
+pub type cusparseConstSpMatDescr_t = *const SpMat;
+
+pub struct DnVec {
+    size: i64,
+    values: u64,
+    vtype: c_int,
+}
+pub type cusparseDnVecDescr_t = *mut DnVec;
+
+pub struct DnMat {
+    rows: i64,
+    cols: i64,
+    ld: i64,
+    values: u64,
+    vtype: c_int,
+    order: c_int,
+}
+pub type cusparseDnMatDescr_t = *mut DnMat;
+
+fn elem(vtype: c_int) -> Result<(&'static str, u64), cusparseStatus_t> {
+    match vtype {
+        CUDA_R_32F => Ok(("s", 4)),
+        CUDA_R_64F => Ok(("d", 8)),
+        _ => Err(fail(format!("cuSPARSE: data type {vtype} is not supported"), CUSPARSE_STATUS_NOT_SUPPORTED)),
+    }
+}
+
+/// The CSR structure of op(A) the kernels read: the user's arrays or one built here
+struct View {
+    rows: i64,
+    cols: i64,
+    rowptr: u64,
+    colind: u64,
+    perm: u64,
+    usep: bool,
+    base: i64,
+    _keep: Vec<Tmp>,
+}
+
+/// A CSR structure (base 0) of `out_rows` rows from entries (row, column) in storage order: a stable counting sort,
+/// perm[k] the storage index of the k-th entry
+fn csr_of(out_rows: i64, entries: impl Iterator<Item = (i64, i64)>, nnz: usize) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>), cusparseStatus_t> {
+    let ent: Vec<(i64, i64)> = entries.collect();
+    if ent.len() != nnz {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let mut rowptr = vec![0i32; out_rows as usize + 1];
+    for &(r, _) in &ent {
+        if r < 0 || r >= out_rows {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        rowptr[r as usize + 1] += 1;
+    }
+    for k in 0..out_rows as usize {
+        rowptr[k + 1] += rowptr[k];
+    }
+    let mut next = rowptr.clone();
+    let mut colind = vec![0i32; nnz];
+    let mut perm = vec![0i32; nnz];
+    for (k, &(r, c)) in ent.iter().enumerate() {
+        let d = next[r as usize] as usize;
+        next[r as usize] += 1;
+        colind[d] = c as i32;
+        perm[d] = k as i32;
+    }
+    Ok((rowptr, colind, perm))
+}
+
+unsafe fn view(a: &SpMat, op: c_int) -> Result<View, cusparseStatus_t> {
+    let trans = op != OP_N;
+    let base = a.base as i64;
+    let (rows, cols) = if trans { (a.cols, a.rows) } else { (a.rows, a.cols) };
+    // the stored compressed dimension is already op(A)'s rows: the user's arrays
+    let direct = match a.format {
+        Format::Csr => !trans,
+        Format::Csc => trans,
+        Format::Coo => false,
+    };
+    if direct && a.p0_type == INDEX_32I && a.p1_type == INDEX_32I {
+        return Ok(View { rows, cols, rowptr: a.p0, colind: a.p1, perm: a.p0, usep: false, base, _keep: vec![] });
+    }
+    // (outer index, inner index) of each stored entry
+    let (outer_n, outer, inner): (i64, Vec<i64>, Vec<i64>) = match a.format {
+        Format::Csr | Format::Csc => {
+            let n = if a.format == Format::Csr { a.rows } else { a.cols };
+            let ptr = read_idx(a.p0, n + 1, a.p0_type)?;
+            let idx = read_idx(a.p1, a.nnz, a.p1_type)?;
+            let mut outer = vec![0i64; a.nnz as usize];
+            for r in 0..n as usize {
+                let (s, e) = (ptr[r] - base, ptr[r + 1] - base);
+                if s < 0 || e < s || e > a.nnz {
+                    return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                }
+                for k in s..e {
+                    outer[k as usize] = r as i64;
+                }
+            }
+            (n, outer, idx.into_iter().map(|c| c - base).collect())
+        }
+        Format::Coo => {
+            let r = read_idx(a.p0, a.nnz, a.p0_type)?.into_iter().map(|x| x - base).collect();
+            let c = read_idx(a.p1, a.nnz, a.p1_type)?.into_iter().map(|x| x - base).collect();
+            (a.rows, r, c)
+        }
+    };
+    let _ = outer_n;
+    // op(A)'s rows: the outer index when it is op(A)'s row dimension, else the inner one
+    let outer_is_row = match a.format {
+        Format::Csr | Format::Coo => !trans,
+        Format::Csc => trans,
+    };
+    let it = outer.iter().zip(inner.iter()).map(|(&o, &i)| if outer_is_row { (o, i) } else { (i, o) });
+    let (rowptr, colind, perm) = csr_of(rows, it, a.nnz as usize)?;
+    let (rp, ci, pm) = (Tmp::from_i32(&rowptr)?, Tmp::from_i32(&colind)?, Tmp::from_i32(&perm)?);
+    Ok(View { rows, cols, rowptr: rp.0, colind: ci.0, perm: pm.0, usep: true, base: 0, _keep: vec![rp, ci, pm] })
+}
+
+/// The values of a permuted view gathered in its order (the host reads them as it built the structure: the device then
+/// reads them contiguously, not through the permutation: transposed CSR SpMV, 65536^2 16 / row, 60.9 -> 37.4 us, CSC 61.1 -> 37.0, COO 36.8 -> 33.8);
+/// None for a direct view or ZLUDA_SPARSE_PERM_VALS=1
+unsafe fn gathered_vals(v: &View, vals: u64, nnz: i64, e: u64) -> Result<Option<Tmp>, cusparseStatus_t> {
+    if !v.usep || nnz == 0 || std::env::var("ZLUDA_SPARSE_PERM_VALS").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    let (pp, pn) = agx::host_pointer(v.perm).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    let (vp, vn) = agx::host_pointer(vals).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let n = nnz as usize;
+    if (pn as usize) < n * 4 || (vn as usize) < n * e as usize {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let perm = std::slice::from_raw_parts(pp as *const i32, n);
+    let t = Tmp::new(nnz as u64 * e)?;
+    let (tp, _) = agx::host_pointer(t.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    if e == 4 {
+        let (src, dst) = (vp as *const u32, tp as *mut u32);
+        for (k, &q) in perm.iter().enumerate() {
+            *dst.add(k) = *src.add(q as usize);
+        }
+    } else {
+        let (src, dst) = (vp as *const u64, tp as *mut u64);
+        for (k, &q) in perm.iter().enumerate() {
+            *dst.add(k) = *src.add(q as usize);
+        }
+    }
+    Ok(Some(t))
+}
+
+unsafe fn scalar(h: &Handle, p: *const c_void, e: u64) -> Result<Vec<u8>, cusparseStatus_t> {
+    if p.is_null() {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    if h.pointer_mode == POINTER_MODE_DEVICE {
+        let (hp, n) = agx::host_pointer(p as u64).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        if n < e {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        Ok(std::slice::from_raw_parts(hp, e as usize).to_vec())
+    } else {
+        Ok(std::slice::from_raw_parts(p as *const u8, e as usize).to_vec())
+    }
+}
+
+unsafe fn handle<'a>(h: cusparseHandle_t) -> Result<&'a mut Handle, cusparseStatus_t> {
+    h.as_mut().ok_or(CUSPARSE_STATUS_NOT_INITIALIZED)
+}
+
+unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const SpMat, x: *const DnVec,
+               beta: *const c_void, y: *const DnVec, compute: c_int) -> R {
+    let h = handle(h)?;
+    let (a, x, y) = (a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, x.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?,
+                     y.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
+    if !(0..=2).contains(&op) {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let (p, e) = elem(a.vtype)?;
+    if x.vtype != a.vtype || y.vtype != a.vtype || compute != a.vtype {
+        return Err(fail("cuSPARSE SpMV: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+    }
+    let mut v = view(a, op)?;
+    if x.size != v.cols || y.size != v.rows {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let gv = gathered_vals(&v, a.vals, a.nnz, e)?;
+    let avals = match &gv {
+        Some(t) => {
+            v.usep = false;
+            t.0
+        }
+        None => a.vals,
+    };
+    let (al, be) = (scalar(h, alpha, e)?, scalar(h, beta, e)?);
+    if v.rows == 0 {
+        return Ok(());
+    }
+    // a cluster of lanes per row (1: one thread per row) from the average row length: rows under 8 entries the power
+    // of two above it, longer ones half the one below it, at most 32 (simulated: ~3 entries 4 lanes, ~8 4 or 8,
+    // ~32 16, ~128 32); ZLUDA_SPMV_LANES overrides
+    let lanes_of = |avg: i64| std::env::var("ZLUDA_SPMV_LANES").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(match avg {
+        0 | 1 => 1,
+        2..=7 => (avg as u64).next_power_of_two() as i64,
+        _ => ((1i64 << (63 - avg.leading_zeros())) / 2).min(32),
+    });
+    let csrmv = |rows: i64, avg: i64, al: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
+                 xv: u64, yv: u64| {
+        let lanes = lanes_of(avg);
+        let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+        launch(&name, (rows * lanes) as u64, &[
+            i32v(rows), Arg::Value(al.to_vec()), Arg::Value(be.clone()), Arg::Addr(rowptr), Arg::Addr(colind),
+            Arg::Addr(vals), Arg::Addr(perm), i32v(usep as i64), i32v(base), Arg::Addr(xv), i32v(0), i32v(1), Arg::Addr(yv),
+            i32v(0), i32v(1),
+        ])
+    };
+    let avg = a.nnz / v.rows.max(1);
+    // few long rows (a cluster of at most 32 lanes each): each row cut into S virtual rows (a new row pointer over the
+    // same entries) into a scratch P, then y = alpha (P summed by S) + beta y as a CSR of ones over P
+    // (ZLUDA_SPMV_SPLIT=0 disables)
+    if v.rows < 2048 && avg >= 4096 && std::env::var("ZLUDA_SPMV_SPLIT").as_deref() != Ok("0") {
+        let s_ = (4096 / v.rows).clamp(2, avg / 1024);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let mut vr = Vec::with_capacity((v.rows * s_ + 1) as usize);
+        for r in 0..v.rows as usize {
+            let (b, e) = (ptr[r], ptr[r + 1]);
+            for q in 0..s_ {
+                vr.push((b + (e - b) * q / s_) as i32);
+            }
+        }
+        vr.push(ptr[v.rows as usize] as i32);
+        let vrp = Tmp::from_i32(&vr)?;
+        let np = v.rows * s_;
+        let pbuf = Tmp::new(np as u64 * e)?;
+        let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+        // the slices: alpha A x, beta 0
+        let lanes = lanes_of(avg / s_);
+        let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+        launch(&name, (np * lanes) as u64, &[
+            i32v(np), Arg::Value(al.clone()), Arg::Value(zero), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
+            Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1), Arg::Addr(pbuf.0),
+            i32v(0), i32v(1),
+        ])?;
+        // the sums: rows of S ones over P
+        let srp: Vec<i32> = (0..=v.rows).map(|r| (r * s_) as i32).collect();
+        let sci: Vec<i32> = (0..np as i32).collect();
+        let ones: Vec<i32> = if e == 4 {
+            vec![1f32.to_bits() as i32; np as usize]
+        } else {
+            (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+        };
+        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+        return csrmv(v.rows, s_, &one, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, y.values);
+    }
+    csrmv(v.rows, avg, &al, v.rowptr, v.colind, avals, v.perm, v.usep, v.base, x.values, y.values)
+}
+
+/// (row stride, column stride) of a dense matrix, of its transpose for op != N
+fn dn_strides(m: &DnMat, op: c_int) -> (i64, i64, i64, i64) {
+    let (rs, cs) = if m.order == ORDER_ROW { (m.ld, 1) } else { (1, m.ld) };
+    if op == OP_N {
+        (m.rows, m.cols, rs, cs)
+    } else {
+        (m.cols, m.rows, cs, rs)
+    }
+}
+
+unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: *const SpMat, b: *const DnMat,
+               beta: *const c_void, c: *const DnMat, compute: c_int) -> R {
+    let h = handle(h)?;
+    let (a, b, c) = (a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, b.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?,
+                     c.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
+    if !(0..=2).contains(&opa) || !(0..=2).contains(&opb) {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let (p, e) = elem(a.vtype)?;
+    if b.vtype != a.vtype || c.vtype != a.vtype || compute != a.vtype {
+        return Err(fail("cuSPARSE SpMM: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+    }
+    let mut v = view(a, opa)?;
+    let gv = gathered_vals(&v, a.vals, a.nnz, e)?;
+    let avals = match &gv {
+        Some(t) => {
+            v.usep = false;
+            t.0
+        }
+        None => a.vals,
+    };
+    let (bk, bn, brs, bcs) = dn_strides(b, opb);
+    let (cm, cn, crs, ccs) = dn_strides(c, OP_N);
+    if bk != v.cols || cm != v.rows || cn != bn {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    let (al, be) = (scalar(h, alpha, e)?, scalar(h, beta, e)?);
+    if v.rows == 0 || cn == 0 {
+        return Ok(());
+    }
+    // column-major B goes through a row-major work copy: the kernel's adjacent threads walk a row of C and read a
+    // row of B, so one dense transpose beats the strided gathers (4000 x 4000 ~16/row x 64: 100.1 -> 59.0 us).
+    // C is written in place whatever its layout (a work copy of column-major C measured 70.2, the strided stores
+    // cost nothing extra)
+    let tr = std::env::var("ZLUDA_SPMM_TRANSPOSE").map(|v| v != "0").unwrap_or(true) && cn > 1;
+    let copy = |rows: i64, cols: i64, x: u64, xrs: i64, xcs: i64, y: u64, yrs: i64, ycs: i64| {
+        launch(&format!("{p}dcopy"), (rows * cols) as u64, &[i32v(rows), i32v(cols), Arg::Addr(x), i32v(xrs),
+               i32v(xcs), Arg::Addr(y), i32v(yrs), i32v(ycs)])
+    };
+    let tb = if tr && bcs != 1 && bk > 0 {
+        let t = Tmp::new((bk * bn) as u64 * e)?;
+        copy(bk, bn, b.values, brs, bcs, t.0, bn, 1)?;
+        Some(t)
+    } else {
+        None
+    };
+    let (bv, brs, bcs) = tb.as_ref().map_or((b.values, brs, bcs), |t| (t.0, bn, 1));
+    let cf = std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+    let csrmm = |rows: i64, al: &[u8], be: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
+                 bv: u64, brs: i64, bcs: i64, cv: u64, crs: i64, ccs: i64| {
+        launch(&format!("{p}csrmm"), (rows * cn) as u64, &[
+            i32v(rows), i32v(cn), Arg::Value(al.to_vec()), Arg::Value(be.to_vec()), Arg::Addr(rowptr), Arg::Addr(colind),
+            Arg::Addr(vals), Arg::Addr(perm), i32v(usep as i64), i32v(base), Arg::Addr(bv), i32v(brs), i32v(bcs),
+            Arg::Addr(cv), i32v(crs), i32v(ccs), i32v(cf),
+        ])
+    };
+    // few long rows and few columns (a thread per element of C): rows cut into S virtual rows into a row-major
+    // scratch P (beta 0), then C = (P summed by S) + beta C as a CSR of ones over P (ZLUDA_SPMV_SPLIT=0 disables)
+    let avg = a.nnz / v.rows.max(1);
+    if v.rows * cn < 4096 && avg >= 2048 && std::env::var("ZLUDA_SPMV_SPLIT").as_deref() != Ok("0") {
+        let s_ = (8192 / (v.rows * cn)).clamp(2, avg / 256);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let mut vr = Vec::with_capacity((v.rows * s_ + 1) as usize);
+        for r in 0..v.rows as usize {
+            let (b0, e0) = (ptr[r], ptr[r + 1]);
+            for q in 0..s_ {
+                vr.push((b0 + (e0 - b0) * q / s_) as i32);
+            }
+        }
+        vr.push(ptr[v.rows as usize] as i32);
+        let vrp = Tmp::from_i32(&vr)?;
+        let np = v.rows * s_;
+        let pbuf = Tmp::new((np * cn) as u64 * e)?;
+        let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+        csrmm(np, &al, &zero, vrp.0, v.colind, avals, v.perm, v.usep, v.base, bv, brs, bcs, pbuf.0, cn, 1)?;
+        let srp: Vec<i32> = (0..=v.rows).map(|r| (r * s_) as i32).collect();
+        let sci: Vec<i32> = (0..np as i32).collect();
+        let ones: Vec<i32> = if e == 4 {
+            vec![1f32.to_bits() as i32; np as usize]
+        } else {
+            (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+        };
+        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+        return csrmm(v.rows, &one, &be, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, cn, 1, c.values, crs, ccs);
+    }
+    launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
+        i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
+        Arg::Addr(avals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(bv), i32v(brs),
+        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs), // adjacent threads along a row of C (sharing the row of A; simulated 4000 x 4000 ~16/row times 64
+        // columns: 272 -> 47 us with B row-major, 282 -> 100 column-major); ZLUDA_SPMM_CF=0 the other way
+        i32v(std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1)),
+    ])
+}
+
+unsafe fn new_mat(out: *mut cusparseSpMatDescr_t, m: SpMat) -> R {
+    if out.is_null() || m.rows < 0 || m.cols < 0 || m.nnz < 0 {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    for t in [m.p0_type, m.p1_type] {
+        if t != INDEX_32I && t != INDEX_64I {
+            return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+        }
+    }
+    if m.base != 0 && m.base != 1 {
+        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    *out = Box::into_raw(Box::new(m));
+    Ok(())
+}
+
+// ================================================================================================= entry points
+
+macro_rules! entry {
+    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> cusparseStatus_t {
+            status((|| -> R { $body })())
+        }
+    )*};
+}
+
+entry! {
+    fn cusparseCreate(h: *mut cusparseHandle_t) {
+        if h.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        if !crate::backend::use_agx() {
+            return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", CUSPARSE_STATUS_NOT_SUPPORTED));
+        }
+        library()?;
+        *h = Box::into_raw(Box::new(Handle { stream: std::ptr::null_mut(), pointer_mode: 0 }));
+        Ok(())
+    }
+    fn cusparseDestroy(h: cusparseHandle_t) {
+        handle(h)?;
+        drop(Box::from_raw(h));
+        Ok(())
+    }
+    fn cusparseSetStream(h: cusparseHandle_t, s: *mut c_void) {
+        handle(h)?.stream = s;
+        Ok(())
+    }
+    fn cusparseGetStream(h: cusparseHandle_t, s: *mut *mut c_void) {
+        if s.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *s = handle(h)?.stream;
+        Ok(())
+    }
+    fn cusparseSetPointerMode(h: cusparseHandle_t, m: c_int) {
+        if m != 0 && m != 1 {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        handle(h)?.pointer_mode = m;
+        Ok(())
+    }
+    fn cusparseGetPointerMode(h: cusparseHandle_t, m: *mut c_int) {
+        if m.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *m = handle(h)?.pointer_mode;
+        Ok(())
+    }
+    fn cusparseGetVersion(h: cusparseHandle_t, v: *mut c_int) {
+        handle(h)?;
+        if v.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *v = 12500;
+        Ok(())
+    }
+    fn cusparseGetProperty(kind: c_int, v: *mut c_int) {
+        if v.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *v = match kind {
+            0 => 12,
+            1 => 5,
+            2 => 0,
+            _ => return Err(CUSPARSE_STATUS_INVALID_VALUE),
+        };
+        Ok(())
+    }
+    fn cusparseCreateCsr(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *mut c_void,
+                         cols_ind: *mut c_void, vals: *mut c_void, off_type: c_int, ind_type: c_int, base: c_int,
+                         vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Csr, rows, cols, nnz, p0: offsets as u64, p1: cols_ind as u64,
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseCreateConstCsr(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *const c_void,
+                              cols_ind: *const c_void, vals: *const c_void, off_type: c_int, ind_type: c_int,
+                              base: c_int, vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Csr, rows, cols, nnz, p0: offsets as u64, p1: cols_ind as u64,
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseCreateCsc(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *mut c_void,
+                         rows_ind: *mut c_void, vals: *mut c_void, off_type: c_int, ind_type: c_int, base: c_int,
+                         vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Csc, rows, cols, nnz, p0: offsets as u64, p1: rows_ind as u64,
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseCreateConstCsc(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *const c_void,
+                              rows_ind: *const c_void, vals: *const c_void, off_type: c_int, ind_type: c_int,
+                              base: c_int, vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Csc, rows, cols, nnz, p0: offsets as u64, p1: rows_ind as u64,
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseCreateCoo(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, row_ind: *mut c_void,
+                         col_ind: *mut c_void, vals: *mut c_void, ind_type: c_int, base: c_int, vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Coo, rows, cols, nnz, p0: row_ind as u64, p1: col_ind as u64,
+                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseCreateConstCoo(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, row_ind: *const c_void,
+                              col_ind: *const c_void, vals: *const c_void, ind_type: c_int, base: c_int, vtype: c_int) {
+        new_mat(d, SpMat { format: Format::Coo, rows, cols, nnz, p0: row_ind as u64, p1: col_ind as u64,
+                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype })
+    }
+    fn cusparseDestroySpMat(d: cusparseSpMatDescr_t) {
+        if !d.is_null() {
+            drop(Box::from_raw(d));
+        }
+        Ok(())
+    }
+    fn cusparseSpMatGetSize(d: cusparseSpMatDescr_t, rows: *mut i64, cols: *mut i64, nnz: *mut i64) {
+        let d = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        if rows.is_null() || cols.is_null() || nnz.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        (*rows, *cols, *nnz) = (d.rows, d.cols, d.nnz);
+        Ok(())
+    }
+    fn cusparseSpMatGetValues(d: cusparseSpMatDescr_t, v: *mut *mut c_void) {
+        let d = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        if v.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *v = d.vals as *mut c_void;
+        Ok(())
+    }
+    fn cusparseSpMatSetValues(d: cusparseSpMatDescr_t, v: *mut c_void) {
+        d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.vals = v as u64;
+        Ok(())
+    }
+    fn cusparseCsrSetPointers(d: cusparseSpMatDescr_t, offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void) {
+        let d = d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        (d.p0, d.p1, d.vals) = (offsets as u64, ind as u64, vals as u64);
+        Ok(())
+    }
+    fn cusparseCscSetPointers(d: cusparseSpMatDescr_t, offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void) {
+        let d = d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        (d.p0, d.p1, d.vals) = (offsets as u64, ind as u64, vals as u64);
+        Ok(())
+    }
+    fn cusparseCooSetPointers(d: cusparseSpMatDescr_t, rows: *mut c_void, cols: *mut c_void, vals: *mut c_void) {
+        let d = d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        (d.p0, d.p1, d.vals) = (rows as u64, cols as u64, vals as u64);
+        Ok(())
+    }
+    fn cusparseCreateDnVec(d: *mut cusparseDnVecDescr_t, size: i64, values: *mut c_void, vtype: c_int) {
+        if d.is_null() || size < 0 {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *d = Box::into_raw(Box::new(DnVec { size, values: values as u64, vtype }));
+        Ok(())
+    }
+    fn cusparseCreateConstDnVec(d: *mut cusparseDnVecDescr_t, size: i64, values: *const c_void, vtype: c_int) {
+        if d.is_null() || size < 0 {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *d = Box::into_raw(Box::new(DnVec { size, values: values as u64, vtype }));
+        Ok(())
+    }
+    fn cusparseDestroyDnVec(d: cusparseDnVecDescr_t) {
+        if !d.is_null() {
+            drop(Box::from_raw(d));
+        }
+        Ok(())
+    }
+    fn cusparseDnVecGetValues(d: cusparseDnVecDescr_t, v: *mut *mut c_void) {
+        let d = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        if v.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *v = d.values as *mut c_void;
+        Ok(())
+    }
+    fn cusparseDnVecSetValues(d: cusparseDnVecDescr_t, v: *mut c_void) {
+        d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.values = v as u64;
+        Ok(())
+    }
+    fn cusparseCreateDnMat(d: *mut cusparseDnMatDescr_t, rows: i64, cols: i64, ld: i64, values: *mut c_void,
+                           vtype: c_int, order: c_int) {
+        let lead = if order == ORDER_ROW { cols } else { rows };
+        if d.is_null() || rows < 0 || cols < 0 || ld < lead.max(1) || (order != ORDER_ROW && order != ORDER_COL) {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *d = Box::into_raw(Box::new(DnMat { rows, cols, ld, values: values as u64, vtype, order }));
+        Ok(())
+    }
+    fn cusparseCreateConstDnMat(d: *mut cusparseDnMatDescr_t, rows: i64, cols: i64, ld: i64, values: *const c_void,
+                                vtype: c_int, order: c_int) {
+        match cusparseCreateDnMat(d, rows, cols, ld, values as *mut c_void, vtype, order) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cusparseDestroyDnMat(d: cusparseDnMatDescr_t) {
+        if !d.is_null() {
+            drop(Box::from_raw(d));
+        }
+        Ok(())
+    }
+    fn cusparseDnMatGetValues(d: cusparseDnMatDescr_t, v: *mut *mut c_void) {
+        let d = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        if v.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *v = d.values as *mut c_void;
+        Ok(())
+    }
+    fn cusparseDnMatSetValues(d: cusparseDnMatDescr_t, v: *mut c_void) {
+        d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.values = v as u64;
+        Ok(())
+    }
+    fn cusparseSpMV_bufferSize(h: cusparseHandle_t, _op: c_int, _alpha: *const c_void, _a: cusparseSpMatDescr_t,
+                               _x: cusparseDnVecDescr_t, _beta: *const c_void, _y: cusparseDnVecDescr_t,
+                               _compute: c_int, _alg: c_int, size: *mut usize) {
+        handle(h)?;
+        if size.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *size = 0;
+        Ok(())
+    }
+    fn cusparseSpMV_preprocess(h: cusparseHandle_t, _op: c_int, _alpha: *const c_void, _a: cusparseSpMatDescr_t,
+                               _x: cusparseDnVecDescr_t, _beta: *const c_void, _y: cusparseDnVecDescr_t,
+                               _compute: c_int, _alg: c_int, _buffer: *mut c_void) {
+        handle(h)?;
+        Ok(())
+    }
+    fn cusparseSpMV(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: cusparseSpMatDescr_t,
+                    x: cusparseDnVecDescr_t, beta: *const c_void, y: cusparseDnVecDescr_t, compute: c_int,
+                    _alg: c_int, _buffer: *mut c_void) {
+        spmv(h, op, alpha, a, x, beta, y, compute)
+    }
+    fn cusparseSpMM_bufferSize(h: cusparseHandle_t, _opa: c_int, _opb: c_int, _alpha: *const c_void,
+                               _a: cusparseSpMatDescr_t, _b: cusparseDnMatDescr_t, _beta: *const c_void,
+                               _c: cusparseDnMatDescr_t, _compute: c_int, _alg: c_int, size: *mut usize) {
+        handle(h)?;
+        if size.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        *size = 0;
+        Ok(())
+    }
+    fn cusparseSpMM_preprocess(h: cusparseHandle_t, _opa: c_int, _opb: c_int, _alpha: *const c_void,
+                               _a: cusparseSpMatDescr_t, _b: cusparseDnMatDescr_t, _beta: *const c_void,
+                               _c: cusparseDnMatDescr_t, _compute: c_int, _alg: c_int, _buffer: *mut c_void) {
+        handle(h)?;
+        Ok(())
+    }
+    fn cusparseSpMM(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: cusparseSpMatDescr_t,
+                    b: cusparseDnMatDescr_t, beta: *const c_void, c: cusparseDnMatDescr_t, compute: c_int,
+                    _alg: c_int, _buffer: *mut c_void) {
+        spmm(h, opa, opb, alpha, a, b, beta, c, compute)
+    }
+    fn cusparseXcoo2csr(h: cusparseHandle_t, coo_rows: *const c_int, nnz: c_int, m: c_int, csr_ptr: *mut c_int,
+                        base: c_int) {
+        handle(h)?;
+        if nnz < 0 || m < 0 || (base != 0 && base != 1) {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        // the row indices are sorted (cuSPARSE's requirement): offsets by counting
+        let rows = read_idx(coo_rows as u64, nnz as i64, INDEX_32I)?;
+        let b = base as i64;
+        let mut ptr = vec![0i64; m as usize + 1];
+        for r in rows {
+            let r = r - b;
+            if r < 0 || r >= m as i64 {
+                return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            }
+            ptr[r as usize + 1] += 1;
+        }
+        for k in 0..m as usize {
+            ptr[k + 1] += ptr[k];
+        }
+        write_i32(csr_ptr as u64, &ptr.into_iter().map(|x| x + b).collect::<Vec<_>>())
+    }
+    fn cusparseXcsr2coo(h: cusparseHandle_t, csr_ptr: *const c_int, nnz: c_int, m: c_int, coo_rows: *mut c_int,
+                        base: c_int) {
+        handle(h)?;
+        if nnz < 0 || m < 0 || (base != 0 && base != 1) {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        let ptr = read_idx(csr_ptr as u64, m as i64 + 1, INDEX_32I)?;
+        let b = base as i64;
+        let mut rows = vec![0i64; nnz as usize];
+        for r in 0..m as usize {
+            let (s, e) = ((ptr[r] - b).max(0), (ptr[r + 1] - b).min(nnz as i64));
+            for k in s..e {
+                rows[k as usize] = r as i64 + b;
+            }
+        }
+        write_i32(coo_rows as u64, &rows)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn cusparseGetErrorName(s: cusparseStatus_t) -> *const c_char {
+    (match s {
+        0 => "CUSPARSE_STATUS_SUCCESS\0",
+        1 => "CUSPARSE_STATUS_NOT_INITIALIZED\0",
+        2 => "CUSPARSE_STATUS_ALLOC_FAILED\0",
+        3 => "CUSPARSE_STATUS_INVALID_VALUE\0",
+        4 => "CUSPARSE_STATUS_ARCH_MISMATCH\0",
+        6 => "CUSPARSE_STATUS_EXECUTION_FAILED\0",
+        7 => "CUSPARSE_STATUS_INTERNAL_ERROR\0",
+        10 => "CUSPARSE_STATUS_NOT_SUPPORTED\0",
+        _ => "CUSPARSE_STATUS_UNKNOWN\0",
+    })
+    .as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn cusparseGetErrorString(s: cusparseStatus_t) -> *const c_char {
+    cusparseGetErrorName(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csr_of;
+
+    #[test]
+    fn counting_sort_is_stable() {
+        let (p, c, m) = csr_of(3, [(2, 0), (0, 1), (2, 2), (0, 0)].into_iter(), 4).unwrap();
+        assert_eq!(p, vec![0, 2, 2, 4]);
+        assert_eq!(c, vec![1, 0, 0, 2]);
+        assert_eq!(m, vec![1, 3, 0, 2]);
+    }
+}

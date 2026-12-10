@@ -6,6 +6,10 @@
 //! and can be used as `libcuda.so.1`.
 pub mod agx;
 pub mod blas;
+pub mod fft;
+pub mod sparse;
+pub mod rand;
+pub mod blaslt;
 mod backend;
 mod remote;
 pub mod compile;

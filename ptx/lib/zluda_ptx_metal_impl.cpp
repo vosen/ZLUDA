@@ -73,6 +73,10 @@ extern "C"
     __attribute__((const)) float __zluda_nd_fsub_f32(float, float);
     __attribute__((const)) float __zluda_nd_fmul_f32(float, float);
     __attribute__((const)) float __zluda_nd_fdiv_f32(float, float);
+    // a / b with a and b finite, nonzero and of magnitude in [2^-100, 2^100]: the correctly rounded quotient as the
+    // refined reciprocal and Markstein's correction on the operands themselves, without the general division's
+    // exponent scaling and its zero, infinity and NaN cases (every intermediate is then a normal float)
+    __attribute__((const)) float __zluda_nd_fdivq_f32(float, float);
     __attribute__((const)) float __zluda_nd_fma_f32(float, float, float);
     __attribute__((const)) float __zluda_nd_sqrt_f32(float);
 

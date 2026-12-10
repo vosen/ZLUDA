@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
+against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
+outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
+strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, and the descriptor / layout / heuristic API.
+
+  test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
+"""
+import argparse
+import ctypes
+import itertools
+import os
+import sys
+import traceback
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
+import ptxconf  # noqa: E402
+
+c_void_p, c_size_t, c_int, c_uint64, c_int64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_uint64, ctypes.c_int64
+CODES = {"f32": 0, "f64": 1, "f16": 2, "bf16": 14}
+COMPUTE = {"f32": 68, "f64": 70, "f16": 68, "bf16": 68}  # CUBLAS_COMPUTE_32F / 64F
+EPI = {"default": 1, "relu": 2, "bias": 4, "relu_bias": 6, "gelu": 32, "gelu_bias": 36}
+# matmul descriptor / layout attributes
+TRANSA, TRANSB, EPILOGUE, BIAS_POINTER, BIAS_BATCH_STRIDE = 3, 4, 7, 8, 10
+ORDER, BATCH_COUNT, STRIDED_BATCH_OFFSET = 1, 5, 6
+
+
+def to_dev(x, t):
+    """the bytes of x stored as t, and x rounded to t (float64)"""
+    x = np.asarray(x, np.float64)
+    if t == "f64":
+        return x.astype(np.float64).tobytes(), x
+    if t == "f32":
+        y = x.astype(np.float32)
+        return y.tobytes(), y.astype(np.float64)
+    if t == "f16":
+        y = x.astype(np.float16)
+        return y.tobytes(), y.astype(np.float64)
+    bits = (x.astype(np.float32).view(np.uint32) + 0x7FFF + ((x.astype(np.float32).view(np.uint32) >> 16) & 1)) >> 16
+    bits = bits.astype(np.uint16)
+    return bits.tobytes(), (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+def from_dev(b, t, shape):
+    if t == "bf16":
+        v = (np.frombuffer(b, np.uint16).astype(np.uint32) << 16).view(np.float32)
+    else:
+        v = np.frombuffer(b, {"f64": np.float64, "f32": np.float32, "f16": np.float16}[t])
+    return v.astype(np.float64).reshape(shape)
+
+
+def store(x, order, ld, batch_stride=None):
+    """x (batch, rows, cols) as a flat buffer: column-major (ld >= rows) or row-major (ld >= cols)"""
+    bsz, r, c = x.shape
+    per = (ld * c) if order == 0 else (ld * r)
+    bs = batch_stride if batch_stride is not None else per
+    buf = np.zeros(bs * (bsz - 1) + per)
+    for b in range(bsz):
+        for i in range(r):
+            for j in range(c):
+                buf[b * bs + (j * ld + i if order == 0 else i * ld + j)] = x[b, i, j]
+    return buf
+
+
+def load(buf, order, ld, shape, bs):
+    bsz, r, c = shape
+    x = np.zeros(shape)
+    for b in range(bsz):
+        for i in range(r):
+            for j in range(c):
+                x[b, i, j] = buf[b * bs + (j * ld + i if order == 0 else i * ld + j)]
+    return x
+
+
+class Lt:
+    def __init__(self, lib):
+        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
+        self.cu = ptxconf.Cuda(lib)
+        l = self.l = self.cu.l
+        l.cublasLtMatmulDescCreate.argtypes = [c_void_p, c_int, c_int]
+        l.cublasLtMatmulDescSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+        l.cublasLtMatmulDescGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+        l.cublasLtMatrixLayoutCreate.argtypes = [c_void_p, c_int, c_uint64, c_uint64, c_int64]
+        l.cublasLtMatrixLayoutSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+        l.cublasLtMatrixLayoutGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+        l.cublasLtMatmulPreferenceSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+        l.cublasLtMatmulAlgoGetHeuristic.argtypes = [c_void_p] * 7 + [c_int, c_void_p, c_void_p]
+        l.cublasLtMatmul.argtypes = [c_void_p] * 12 + [c_void_p, c_void_p, c_size_t, c_void_p]
+        l.cublasLtGetVersion.restype = c_size_t
+        self.h = c_void_p()
+        self.ok(l.cublasLtCreate(ctypes.byref(self.h)), "cublasLtCreate")
+
+    def ok(self, r, what):
+        if r != 0:
+            raise RuntimeError("%s returned %d: %s" % (what, r, self.cu.last_error()))
+
+    def set(self, f, obj, attr, v, ctype):
+        x = ctype(v)
+        self.ok(getattr(self.l, f)(obj, attr, ctypes.byref(x), ctypes.sizeof(x)), f)
+
+    def layout(self, t, rows, cols, ld, order, batch, bstride):
+        h = c_void_p()
+        self.ok(self.l.cublasLtMatrixLayoutCreate(ctypes.byref(h), CODES[t], rows, cols, ld), "LayoutCreate")
+        self.set("cublasLtMatrixLayoutSetAttribute", h, ORDER, order, ctypes.c_int32)
+        if batch > 1:
+            self.set("cublasLtMatrixLayoutSetAttribute", h, BATCH_COUNT, batch, ctypes.c_int32)
+            self.set("cublasLtMatrixLayoutSetAttribute", h, STRIDED_BATCH_OFFSET, bstride, ctypes.c_int64)
+        return h
+
+
+def gelu(x):
+    return 0.5 * x * (1 + np.tanh(0.7978845608028654 * (x + 0.044715 * x ** 3)))
+
+
+CASES = []
+
+
+def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, inplace, seed):
+    rng = np.random.default_rng(seed)
+    A = rng.standard_normal((batch,) + ((m, k) if not ta else (k, m)))
+    B = rng.standard_normal((batch,) + ((k, n) if not tb else (n, k)))
+    C = rng.standard_normal((batch, m, n))
+    bias = rng.standard_normal((batch, m))
+    lda_rows = (A.shape[1] if order == 0 else A.shape[2]) + pad
+    ldb = (B.shape[1] if order == 0 else B.shape[2]) + pad
+    ldc = (m if order == 0 else n) + pad
+    sa = lda_rows * (A.shape[2] if order == 0 else A.shape[1]) + 3
+    sb = ldb * (B.shape[2] if order == 0 else B.shape[1]) + 5
+    sc = ldc * (n if order == 0 else m) + 7
+    Ab, Ar = to_dev(store(A, order, lda_rows, sa), at)
+    Bb, Br = to_dev(store(B, order, ldb, sb), at)
+    Cb, Cr = to_dev(store(C, order, ldc, sc), ct)
+    biasb, biasr = to_dev(bias.reshape(-1), ct)
+    Ar, Br, Cr = load(Ar, order, lda_rows, A.shape, sa), load(Br, order, ldb, B.shape, sb), load(Cr, order, ldc, C.shape, sc)
+    pa, pb, pc = lt.cu.alloc(Ab), lt.cu.alloc(Bb), lt.cu.alloc(Cb)
+    pd = pc if inplace else lt.cu.alloc(bytes(len(Cb)))
+    pbias = lt.cu.alloc(biasb)
+    st = "f64" if at == "f64" else "f32"
+    desc = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc), COMPUTE[at], CODES[st]), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSA, int(ta), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSB, int(tb), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc, EPILOGUE, EPI[epi], ctypes.c_uint32)
+    if "bias" in epi:
+        lt.set("cublasLtMatmulDescSetAttribute", desc, BIAS_POINTER, pbias, ctypes.c_uint64)
+        lt.set("cublasLtMatmulDescSetAttribute", desc, BIAS_BATCH_STRIDE, m, ctypes.c_int64)
+    la = lt.layout(at, A.shape[1], A.shape[2], lda_rows, order, batch, sa)
+    lb = lt.layout(at, B.shape[1], B.shape[2], ldb, order, batch, sb)
+    lc = lt.layout(ct, m, n, ldc, order, batch, sc)
+    pref = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)), "PrefCreate")
+    res = ctypes.create_string_buffer(96)
+    cnt = c_int()
+    lt.ok(lt.l.cublasLtMatmulAlgoGetHeuristic(lt.h, desc, la, lb, lc, lc, pref, 1, res, ctypes.byref(cnt)), "Heuristic")
+    sc_t = ctypes.c_double if st == "f64" else ctypes.c_float
+    al, be = sc_t(alpha), sc_t(beta)
+    lt.ok(lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(al), pa, la, pb, lb, ctypes.byref(be), pc, lc, pd, lc, res, None,
+                              0, None), "cublasLtMatmul")
+    got = load(from_dev(lt.cu.read(pd, len(Cb)), ct, (-1,)), order, ldc, C.shape, sc)
+    opA = Ar.transpose(0, 2, 1) if ta else Ar
+    opB = Br.transpose(0, 2, 1) if tb else Br
+    want = alpha * opA @ opB + beta * Cr
+    if "bias" in epi:
+        want = want + biasr.reshape(batch, m)[:, :, None]
+    if "relu" in epi:
+        want = np.maximum(want, 0)
+    if "gelu" in epi:
+        want = gelu(want)
+    for h in (la, lb, lc):
+        lt.l.cublasLtMatrixLayoutDestroy(h)
+    lt.l.cublasLtMatmulDescDestroy(desc)
+    lt.l.cublasLtMatmulPreferenceDestroy(pref)
+    err = np.max(np.abs(got - want)) / max(1.0, np.max(np.abs(want)))
+    tol = {"f64": 1e-12, "f32": 2e-5 * np.sqrt(k)}.get(ct, 2e-3 if ct == "f16" else 1.6e-2)
+    if at in ("f16", "bf16") and ct == "f32":
+        tol = 2e-5 * np.sqrt(k)
+    return err + (cnt.value != 1), tol
+
+
+def add(name, **kw):
+    def f(lt, kw=kw, name=name):
+        return run_case(lt, **kw)
+    CASES.append(f)
+
+
+i = 0
+for (at, ct), order, (ta, tb), epi in itertools.product(
+        (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32"), ("bf16", "bf16"), ("bf16", "f32")),
+        (0, 1), ((False, False), (True, False), (False, True), (True, True)),
+        ("default", "relu", "bias", "relu_bias", "gelu", "gelu_bias")):
+    i += 1
+    m, n, k = (37, 21, 45) if i % 3 else (64, 32, 16)
+    batch = 1 if i % 4 else 3
+    pad = (i * 7) % 5
+    inplace = i % 5 == 0
+    beta = 0.0 if i % 6 == 1 else (1.0 if i % 6 == 2 else -0.75)
+    add("%s_%s_%s_t%d%d_%s_b%d" % (at, ct, "row" if order else "col", ta, tb, epi, batch), at=at, ct=ct, m=m, n=n, k=k,
+        ta=ta, tb=tb, order=order, pad=pad, batch=batch, epi=epi, alpha=1.25, beta=beta, inplace=inplace, seed=i)
+
+
+def api(lt, name="api"):
+    e = float(lt.l.cublasLtGetVersion() <= 0)
+    lay = lt.layout("f32", 5, 7, 9, 1, 1, 0)
+    v, w = ctypes.c_int64(), c_size_t()
+    lt.ok(lt.l.cublasLtMatrixLayoutGetAttribute(lay, 4, ctypes.byref(v), 8, ctypes.byref(w)), "LayoutGet")
+    e += float(v.value != 9 or w.value != 8)
+    o = ctypes.c_int32()
+    lt.ok(lt.l.cublasLtMatrixLayoutGetAttribute(lay, ORDER, ctypes.byref(o), 4, None), "LayoutGet order")
+    e += float(o.value != 1)
+    desc = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc), 68, 0), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc, EPILOGUE, EPI["relu"], ctypes.c_uint32)
+    ep = ctypes.c_uint32()
+    lt.ok(lt.l.cublasLtMatmulDescGetAttribute(desc, EPILOGUE, ctypes.byref(ep), 4, ctypes.byref(w)), "DescGet")
+    e += float(ep.value != 2 or w.value != 4)
+    # mismatched shapes
+    a, b, c = lt.layout("f32", 4, 5, 4, 0, 1, 0), lt.layout("f32", 6, 3, 6, 0, 1, 0), lt.layout("f32", 4, 3, 4, 0, 1, 0)
+    one = ctypes.c_float(1)
+    p = lt.cu.alloc(bytes(256))
+    e += float(lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(one), p, a, p, b, ctypes.byref(one), p, c, p, c, None, None,
+                                   0, None) != 7)  # INVALID_VALUE
+    for h in (lay, a, b, c):
+        lt.l.cublasLtMatrixLayoutDestroy(h)
+    lt.l.cublasLtMatmulDescDestroy(desc)
+    return e, 0.0
+
+
+CASES.append(api)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
+    ap.add_argument("-k")
+    ap.add_argument("-v", action="store_true")
+    a = ap.parse_args()
+    lt = Lt(a.lib)
+    npass = nfail = 0
+    for c in CASES:
+        name = c.__defaults__[-1]
+        if a.k and a.k not in name:
+            continue
+        try:
+            e, t = c(lt)
+            ok = e <= t
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            e, t, ok = float("nan"), 0.0, False
+        npass += ok
+        nfail += not ok
+        if a.v or not ok:
+            print("%-6s %-44s err %.3g (tol %.3g)" % ("PASS" if ok else "FAIL", name, e, t), flush=True)
+    print("---- PASS %d, FAIL %d of %d" % (npass, nfail, npass + nfail))
+    sys.exit(1 if nfail else 0)
+
+
+if __name__ == "__main__":
+    main()

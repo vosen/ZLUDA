@@ -6,11 +6,6 @@ fn main() {
     let bc_constrained_path = "lib/zluda_ptx_impl_constrained.bc";
     println!("cargo:rerun-if-changed={}", bc_path);
     println!("cargo:rerun-if-changed={}", bc_constrained_path);
-    // The Metal backend (a system LLVM) links its own helper library and never reads these AMD ones.
-    println!("cargo:rerun-if-env-changed=ZLUDA_SYSTEM_LLVM_CONFIG");
-    if std::env::var_os("ZLUDA_SYSTEM_LLVM_CONFIG").is_some() {
-        return;
-    }
     check_lfs_file(bc_path);
     check_lfs_file(bc_constrained_path);
 }

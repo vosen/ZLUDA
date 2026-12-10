@@ -199,8 +199,66 @@ static void markConvergent(Module &m)
 // ---------------------------------------------------------------------------
 // Pass pipeline helpers
 // ---------------------------------------------------------------------------
+// Inlining from the kernels down, simplifying between levels (ZLUDA_AIR_TOPDOWN_INLINE=0: off): AlwaysInliner works
+// bottom-up, so the helper library's generic fallbacks (cvt.inc's xcvt, 3400 instructions) were first inlined into
+// every cvt_* wrapper and those into every call site, then the constant control word folded all but one path away
+// (27 conversions: ~110k instructions cloned, 63 of the module's 117 ms). Here a kernel's direct calls are inlined, the
+// kernel is simplified (SROA, EarlyCSE, InstCombine, SimplifyCFG), and the calls that remain are inlined in the next
+// round; dead helpers then go before the module's cleanup. Whatever is left after the rounds (recursion) goes to
+// AlwaysInliner as before.
+static void topDownInline(Module &m)
+{
+    const char *e = getenv("ZLUDA_AIR_TOPDOWN_INLINE");
+    if (e && *e == '0')
+        return;
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    fpm.addPass(InstCombinePass());
+    fpm.addPass(SimplifyCFGPass());
+    std::vector<Function *> kernels;
+    for (Function &f : m)
+        if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
+            kernels.push_back(&f);
+    for (Function *k : kernels)
+        for (int round = 0; round < 16; round++)
+        {
+            std::vector<CallBase *> calls;
+            for (Instruction &i : instructions(*k))
+                if (auto *cb = dyn_cast<CallBase>(&i))
+                    if (Function *callee = cb->getCalledFunction();
+                        callee && callee != k && !callee->isDeclaration() && callee->hasFnAttribute(Attribute::AlwaysInline))
+                        calls.push_back(cb);
+            if (calls.empty())
+                break;
+            bool any = false;
+            for (CallBase *cb : calls)
+            {
+                InlineFunctionInfo ifi;
+                any |= InlineFunction(*cb, ifi).isSuccess();
+            }
+            if (!any)
+                break;
+            fam.invalidate(*k, PreservedAnalyses::none());
+            fpm.run(*k, fam);
+        }
+    GlobalDCEPass().run(m, mam);
+}
+
 void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 {
+    if (inlineAll)
+        topDownInline(m);
     LoopAnalysisManager lam;
     FunctionAnalysisManager fam;
     CGSCCAnalysisManager cgam;
@@ -482,6 +540,90 @@ static void canonicalizeFoldedNaNs(Module &m)
         }
         if (fn->use_empty())
             fn->eraseFromParent();
+    }
+}
+
+// Strict mode on the AGX backend (+canonical-nan, AGXUsage.rst): the backend gives every NaN result of a conversion
+// the canonical NaN of its type itself (and leaves the check out where every use canonicalizes its own NaN results,
+// -agx-canonical-nan-at-uses). The helper library's own canonicalization of a conversion, x != x ? canonical : x
+// (cvt.inc cvt_fast: cvt.f32.f16, cvt.rn.f16.f32), is then the same value, and as a select of a constant it hides
+// the conversion from the backend's analysis: an fma of a converted half kept a compare-select for each operand.
+// The select is dropped where its condition is x's NaN test, or the NaN test of the conversion's operand (a
+// conversion's result is NaN exactly where its operand is). Fast mode drops them too: its NaN results keep the
+// hardware's bit patterns (compile.rs FpMode), so the select only costs a compare-select per converted value.
+// (ZLUDA_AIR_KEEP_CVT_NAN=1 keeps them.)
+static void dropBackendCanonicalNaNs(Module &m)
+{
+    if (getenv("ZLUDA_AIR_KEEP_CVT_NAN"))
+        return;
+    auto isCanonical = [](Value *v, Type *t) {
+        unsigned w = t->getPrimitiveSizeInBits();
+        if (auto *cf = dyn_cast<ConstantFP>(v))
+            return cf->getType() == t && cf->getValueAPF().bitcastToAPInt() == APInt::getSignedMaxValue(w);
+        if (auto *ci = dyn_cast<ConstantInt>(v))
+            return ci->getBitWidth() == w && ci->getValue() == APInt::getSignedMaxValue(w);
+        return false;
+    };
+    // the NaN test of a (true where a is NaN: uno a, a or uno a, k with k not a NaN; false there: ord / oeq a, a);
+    // returns a, and whether the condition is true on NaN
+    auto nanTest = [](Value *c, bool *onNaN) -> Value * {
+        auto *fc = dyn_cast<FCmpInst>(c);
+        if (!fc)
+            return nullptr;
+        Value *a = fc->getOperand(0), *b = fc->getOperand(1);
+        auto *kb = dyn_cast<ConstantFP>(b);
+        bool same = a == b || (kb && !kb->isNaN());
+        if (!same)
+            return nullptr;
+        switch (fc->getPredicate())
+        {
+        case FCmpInst::FCMP_UNO:
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_UNE:
+            if (a != b)
+                return nullptr;
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_ORD:
+            *onNaN = false;
+            return a;
+        case FCmpInst::FCMP_OEQ:
+            if (a != b)
+                return nullptr;
+            *onNaN = false;
+            return a;
+        default:
+            return nullptr;
+        }
+    };
+    std::vector<SelectInst *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *sel = dyn_cast<SelectInst>(&i))
+                work.push_back(sel);
+    for (SelectInst *sel : work)
+    {
+        bool onNaN = false;
+        Value *tested = nanTest(sel->getCondition(), &onNaN);
+        if (!tested)
+            continue;
+        Value *k = onNaN ? sel->getTrueValue() : sel->getFalseValue();
+        Value *x = onNaN ? sel->getFalseValue() : sel->getTrueValue();
+        Value *conv = x;
+        if (auto *bc = dyn_cast<BitCastInst>(x); bc && x->getType()->isIntegerTy())
+            conv = bc->getOperand(0);
+        auto *ci = dyn_cast<CastInst>(conv);
+        if (!ci || (!isa<FPExtInst>(ci) && !isa<FPTruncInst>(ci)) || ci->getType()->isVectorTy())
+            continue;
+        if (!ci->getType()->isFloatTy() && !ci->getType()->isHalfTy())
+            continue;
+        if (!isCanonical(k, ci->getType()))
+            continue;
+        if (tested != ci && tested != ci->getOperand(0))
+            continue;
+        sel->replaceAllUsesWith(x);
+        sel->eraseFromParent();
     }
 }
 
@@ -2378,6 +2520,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                     info.perCtaParamOffset = offset;
                     offset += 8;
                 }
+    // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
+    // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
+    // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
+    // an 8-byte block is padded to 16.
+    if (offset == 8)
+        offset = 16;
     info.paramsSize = offset;
 
     // Does the kernel use dynamic shared memory?
@@ -2700,9 +2848,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     std::vector<Metadata *> argMd;
     argMd.push_back(MDNode::get(
         c, {mdi(c, 0), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1), mds(c, "air.read"),
-            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"), mdi(c, 1),
-            mds(c, "air.arg_type_align_size"), mdi(c, 1), mds(c, "air.arg_type_name"), mds(c, "uchar"),
-            mds(c, "air.arg_name"), mds(c, "zluda_params")}));
+            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"),
+            mdi(c, (uint32_t)std::max<uint64_t>(info.paramsSize, 1)), mds(c, "air.arg_type_align_size"), mdi(c, 1),
+            mds(c, "air.arg_type_name"), mds(c, "zluda_params_t"), mds(c, "air.arg_name"), mds(c, "zluda_params")}));
     const char *builtinMd[] = {"air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
                                "air.threads_per_threadgroup", "air.threadgroups_per_grid"};
     for (unsigned i = 0; i < 4; i++)
@@ -3351,8 +3499,9 @@ static bool resolveFPModes(Function &f)
             // (ZLUDA_AGX_FTZ_ALL: a measurement aid, not PTX: every float operation flushes)
             // (floating point mode fast-ftz: the hardware's flushing operations)
             if (m.ieee32 && isF32Op(i) && !g_fp_ftz && !getenv("ZLUDA_AGX_FTZ_ALL") &&
-                !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)))
+                !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)) && !i.hasMetadata("zluda.flush.ok"))
                 i.setMetadata("agx.keep-denormals", keep);
+            i.setMetadata("zluda.flush.ok", nullptr);
             // plain operations in a directed-rounding region (the helper library's) round in it too
             if (auto *bo = dyn_cast<BinaryOperator>(&i))
             {
@@ -3377,6 +3526,31 @@ static bool resolveFPModes(Function &f)
                     if (MDNode *md = bo->getMetadata("agx.keep-denormals"))
                         cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
                     pendingErase.push_back({bo, nv});
+                }
+            }
+            // and so do square roots and fused multiply-adds, which ZLUDA emits as the plain intrinsics where the
+            // instruction's rounding is the region's (sqrt.rz.f64 in a kernel whose mode is rz was rounded to
+            // nearest)
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && !isa<ConstrainedFPIntrinsic>(ci))
+            {
+                Intrinsic::ID id = ci->getIntrinsicID(), cid = Intrinsic::not_intrinsic;
+                if (id == Intrinsic::sqrt)
+                    cid = Intrinsic::experimental_constrained_sqrt;
+                else if (id == Intrinsic::fma || id == Intrinsic::fmuladd)
+                    cid = Intrinsic::experimental_constrained_fma;
+                Type *t = ci->getType()->getScalarType();
+                int r = t->isFloatTy() ? m.r32 : m.r16;
+                if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !ci->getType()->isVectorTy())
+                {
+                    IRBuilder<> b(ci);
+                    Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {ci->getType()});
+                    SmallVector<Value *, 5> args(ci->args());
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, roundingName(r))));
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore")));
+                    Value *nv = b.CreateCall(cf, args);
+                    if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
+                        cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    pendingErase.push_back({ci, nv});
                 }
             }
         }
@@ -3420,21 +3594,34 @@ static void fastFPHelpers(Module &m)
     // tanh x within ~2 ulp: |x| < 0.6 x + x^3 q(x^2) (degree-4 least-squares fit, 0.9 ulp in float), else
     // 1 - 2 / (2^(2x log2 e) + 1) (1.5 ulp, and the hardware's exp2 and reciprocal), +-1 from |x| >= 9; sign
     // restored (tanh is odd), NaN propagated
+    //
+    // Subnormals: only the last fma of x + x^3 q(x^2) keeps them (!agx.keep-denormals, which tests its operand x).
+    // Where x is normal, a flush anywhere in x^2, q's Horner steps or x^3 changes x^3 q by at most 2^-126 |x|,
+    // far below half an ulp of x, so the sum rounds the same; and where |x| < 0.6 is selected, q's steps are
+    // at least 0.018 in magnitude, never subnormal. (Their tests were most of gelu's fast mode overhead.)
+    MDNode *flushOk = MDNode::get(c, {});
     auto tanhF = [&](IRBuilder<> &b, Value *x) -> Value * {
         auto k = [&](double v) { return ConstantFP::get(f32, v); };
+        auto ok = [&](Value *v) {
+            if (auto *i = dyn_cast<Instruction>(v))
+                i->setMetadata("zluda.flush.ok", flushOk);
+            return v;
+        };
         Value *ax = b.CreateUnaryIntrinsic(Intrinsic::fabs, x);
-        Value *z = b.CreateFMul(x, x);
+        Value *z = ok(b.CreateFMul(x, x));
         Value *p = k(-0.006339305080473423);
         for (double cf : {0.02116510644555092, -0.05388752743601799, 0.1333303451538086, -0.3333333134651184})
-            p = b.CreateIntrinsic(Intrinsic::fma, {f32}, {p, z, k(cf)});
-        Value *small = b.CreateIntrinsic(Intrinsic::fma, {f32}, {b.CreateFMul(x, z), p, x});
-        Value *e = fast(b, "exp2", b.CreateFMul(ax, k(2.0 * 1.4426950408889634)));
-        Value *q = b.CreateFDiv(k(2.0), b.CreateFAdd(e, k(1.0)));
+            p = ok(b.CreateIntrinsic(Intrinsic::fma, {f32}, {p, z, k(cf)}));
+        Value *small = b.CreateIntrinsic(Intrinsic::fma, {f32}, {ok(b.CreateFMul(x, z)), p, x});
+        // 1 - 2 / (e + 1): e >= 1, so only q can be subnormal, where |x| >= 44 and 1 is selected; and a subnormal
+        // |x| scaled flushes to an exp2 of 0, which is 1 as before
+        Value *e = ok(fast(b, "exp2", ok(b.CreateFMul(ax, k(2.0 * 1.4426950408889634)))));
+        Value *q = ok(b.CreateFDiv(k(2.0), ok(b.CreateFAdd(e, k(1.0)))));
         FastMathFlags fmf;
         fmf.setApproxFunc();
         fmf.setAllowReciprocal();
         cast<Instruction>(q)->setFastMathFlags(fmf);
-        Value *big = b.CreateSelect(b.CreateFCmpOGE(ax, k(9.0)), k(1.0), b.CreateFSub(k(1.0), q));
+        Value *big = b.CreateSelect(b.CreateFCmpOGE(ax, k(9.0)), k(1.0), ok(b.CreateFSub(k(1.0), q)));
         big = b.CreateIntrinsic(Intrinsic::copysign, {f32}, {big, x});
         Value *r = b.CreateSelect(b.CreateFCmpOLT(ax, k(0.6)), small, big);
         return b.CreateSelect(b.CreateFCmpUNO(x, x), x, r);
@@ -3661,6 +3848,12 @@ static void lowerIEEEHelperCalls(Module &m)
 // whose operands and results are never subnormal, so that the hardware's flushing operation is the IEEE one. They
 // become the plain LLVM operation after the floating point modes are resolved: rounding to nearest, without
 // !agx.keep-denormals.
+// ZLUDA_ND_RECIP=0: __zluda_nd_fdiv_f32(1, d) as the backend's general correctly rounded division
+// (and __zluda_nd_fdivq_f32 too)
+static const bool g_nd_recip = [] {
+    const char *v = getenv("ZLUDA_ND_RECIP");
+    return !v || strcmp(v, "0") != 0;
+}();
 static void lowerNoDenormalHelperCalls(Module &m)
 {
     std::vector<CallInst *> calls;
@@ -3681,7 +3874,42 @@ static void lowerNoDenormalHelperCalls(Module &m)
             r = b.CreateFSub(a0, ci->getArgOperand(1));
         else if (n == "fmul_f32")
             r = b.CreateFMul(a0, ci->getArgOperand(1));
-        else if (n == "fdiv_f32")
+        else if (n == "fdiv_f32" && g_nd_recip && isa<ConstantFP>(a0) && cast<ConstantFP>(a0)->isExactlyValue(1.0))
+        {
+            // 1 / d with d and 1 / d never subnormal: y0 = rcp(d) (an afn division: agx-lower-air's llvm.agx.rcp),
+            // then the Newton step y = y0 + y0 (1 - d y0). The backend's correctly rounded division takes the same
+            // step on d's mantissa scaled to [2, 4) and scales the result back; rcp's result scales exactly with its
+            // operand's exponent (both normal), so the two agree. For d = +-0 or +-inf the step is a NaN (0 * inf)
+            // and y0 is the quotient; a NaN d gives a NaN either way.
+            Value *d = ci->getArgOperand(1);
+            Type *f = a0->getType();
+            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
+            if (auto *yi = dyn_cast<Instruction>(y0))
+                yi->setHasApproxFunc(true);
+            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {b.CreateFNeg(d), y0, ConstantFP::get(f, 1.0)});
+            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            r = b.CreateSelect(b.CreateFCmpUNO(y, y), y0, y);
+        }
+        else if (n == "fdivq_f32" && g_nd_recip)
+        {
+            // a / b with |a|, |b| in [2^-100, 2^100]: the correctly rounded reciprocal y as above, q0 = a y,
+            // q = q0 + (a - b q0) y (Markstein: y the rounded 1 / b, q0 within an ulp, the remainder exact). The
+            // backend's division takes the same steps on the significands (a in [1, 2), b in [2, 4)) and scales the
+            // quotient back; here every intermediate, the remainder (about 2^-24 |a|) included, is a normal float,
+            // so the steps scale exactly and the two agree, without the scaling, zero, infinity and NaN cases.
+            Value *d = ci->getArgOperand(1);
+            Type *f = a0->getType();
+            Value *nd = b.CreateFNeg(d);
+            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
+            if (auto *yi = dyn_cast<Instruction>(y0))
+                yi->setHasApproxFunc(true);
+            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, y0, ConstantFP::get(f, 1.0)});
+            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            Value *q0 = b.CreateFMul(a0, y);
+            Value *rr = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, q0, a0});
+            r = b.CreateIntrinsic(Intrinsic::fma, {f}, {rr, y, q0});
+        }
+        else if (n == "fdiv_f32" || n == "fdivq_f32")
             r = b.CreateFDiv(a0, ci->getArgOperand(1));
         else if (n == "fma_f32")
             r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
@@ -4109,6 +4337,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
     lap("pointer-recovery");
     canonicalizeFoldedNaNs(m);
+    if (g_portable_air)
+        dropBackendCanonicalNaNs(m);
     if (getenv("ZLUDA_AIR_DEBUG_RECOVERED"))
         m.print(errs(), nullptr);
     scanGenericWindows(m);
@@ -4270,7 +4500,13 @@ std::string writeBitcode(const Module &m)
 std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
 {
     ValueToValueMapTy vmap;
-    std::unique_ptr<Module> copy = CloneModule(m, vmap);
+    // only this kernel's body is copied (the other kernels become declarations, removed below): after inlining the
+    // kernels are the only definitions, and copying all of them for each kernel made writing K kernels O(K^2)
+    // (ZLUDA_AIR_CLONE_ALL=1: the full copy)
+    static const bool cloneAll = getenv("ZLUDA_AIR_CLONE_ALL") != nullptr;
+    std::unique_ptr<Module> copy = CloneModule(m, vmap, [&](const GlobalValue *gv) {
+        return cloneAll || !isa<Function>(gv) || gv->getName() == name;
+    });
     for (Function &f : *copy)
         if (!f.isDeclaration() && f.getName() != name)
             f.setLinkage(GlobalValue::InternalLinkage);
@@ -4295,6 +4531,14 @@ std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
         f->replaceAllUsesWith(PoisonValue::get(f->getType()));
         f->eraseFromParent();
     }
+    // (the other kernels' declarations, now unreferenced)
+    std::vector<Function *> unused;
+    for (Function &f : *copy)
+        if (f.isDeclaration() && f.use_empty() && f.getName() != name)
+            if (const Function *src = m.getFunction(f.getName()); src && !src->isDeclaration())
+            unused.push_back(&f);
+    for (Function *f : unused)
+        f->eraseFromParent();
     ModuleAnalysisManager mam;
     PassBuilder pb;
     pb.registerModuleAnalyses(mam);

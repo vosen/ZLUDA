@@ -29,6 +29,22 @@ static inline float fl(float x)
 }
 static inline float ndr(float x) { return g_flush ? fl(x) : x; }
 static inline float ndi(float x) { return g_flush ? fl(x) : x; }
+// __zluda_nd_fdivq_f32 (bounded operands): IEEE, the quotient; flushing, the AGX lowering's steps (air_lower.cpp:
+// the correctly rounded reciprocal, which rcp and its Newton step give for a normal 1 / b, then Markstein's
+// correction), each step flushing; operands outside the bound abort
+static inline float ndq(float a, float b)
+{
+    float aa = __builtin_fabsf(a), ab = __builtin_fabsf(b);
+    if (!(aa >= 0x1p-100f && aa <= 0x1p100f && ab >= 0x1p-100f && ab <= 0x1p100f))
+    {
+        fprintf(stderr, "__zluda_nd_fdivq_f32 operands out of bounds: %a / %a\n", a, b);
+        abort();
+    }
+    if (!g_flush)
+        return a / b;
+    float y = fl(1.0f / b), q0 = fl(a * y), r = fl(__builtin_fmaf(-b, q0, a));
+    return fl(__builtin_fmaf(r, y, q0));
+}
 #define ND_PRELUDE                                                                                            \
     static inline float __zluda_ieee_fadd_f32(float a, float b) { return a + b; }                              \
     static inline float __zluda_ieee_fsub_f32(float a, float b) { return a - b; }                              \
@@ -40,6 +56,7 @@ static inline float ndi(float x) { return g_flush ? fl(x) : x; }
     static inline float __zluda_nd_fsub_f32(float a, float b) { return ndr(ndi(a) - ndi(b)); }                 \
     static inline float __zluda_nd_fmul_f32(float a, float b) { return ndr(ndi(a) * ndi(b)); }                 \
     static inline float __zluda_nd_fdiv_f32(float a, float b) { return ndr(ndi(a) / ndi(b)); }                 \
+    static inline float __zluda_nd_fdivq_f32(float a, float b) { return ndq(a, b); }                          \
     static inline float __zluda_nd_fma_f32(float a, float b, float c) { return ndr(__builtin_fmaf(ndi(a), ndi(b), ndi(c))); } \
     static inline float __zluda_nd_sqrt_f32(float a) { return ndr(__builtin_sqrtf(ndi(a))); }                     
 

@@ -165,7 +165,8 @@ for dt in (np.float32, np.float64):
         wy2[iy] = wx[ix]
         return max(e, rel(b.get(py, y0), wy2)), 0 if e == 0 else 1e-30
 
-    for trans, m, n, lda in ((N, 100, 70, 100), (T, 64, 129, 80), (N, 1, 300, 5)):
+    # (the last two: few rows of a long dot product, split into column chunks with a remainder)
+    for trans, m, n, lda in ((N, 100, 70, 100), (T, 64, 129, 80), (N, 1, 300, 5), (T, 9001, 40, 9003), (N, 30, 8500, 31)):
         @case
         def gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda):
             A = rng.standard_normal((n, lda)).astype(dt)  # column-major m x n with leading dimension lda: A[j, i]
@@ -188,7 +189,17 @@ for dt in (np.float32, np.float64):
     # (the shapes with m, n multiples of 16 and k of 8 take the SIMD-group matrix kernel for f32)
     for ta, tb, m, n, k, beta in ((N, N, 64, 64, 64, 0.0), (T, N, 100, 37, 81, 1.0), (N, T, 129, 130, 3, -0.5),
                                   (T, T, 7, 200, 65, 0.25), (N, N, 48, 32, 40, 1.0), (T, N, 32, 64, 16, -1.0),
-                                  (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0)):
+                                  (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0),
+                                  # (f32 split K: few tiles and a long k, the slices summed by ksum_f32)
+                                  (N, N, 32, 48, 1024, 0.0), (T, T, 40, 24, 512, 0.75),
+                                  # (dgemm split K from k = 128: 32-wide slices, summed by dksum)
+                                  (N, T, 50, 70, 150, -0.5),
+                                  # (gemm_tiny: m or n under 16, m n k at most 16384)
+                                  (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0),
+                                  # (matrix kernel, tiles overlapping in one dimension only with beta: the bands of C
+                                  # copied for the last two block rows / columns; 32 x 32 tiles from 256 of them)
+                                  (N, N, 40, 48, 24, 1.0), (T, N, 48, 70, 32, 0.5), (N, N, 520, 512, 16, 0.5),
+                                  (N, T, 512, 530, 8, -1.0)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3
@@ -220,6 +231,10 @@ for dt in (np.float32, np.float64):
     @case
     def gemm_strided_batched_mma(b, dt=dt):
         return batched(b, dt, 32, 48, 24, 4)
+
+    @case
+    def gemm_strided_batched_tiny(b, dt=dt):
+        return batched(b, dt, 4, 6, 5, 300)
 
     def batched(b, dt, m, n, k, batch):
         A = rng.standard_normal((batch, k, m)).astype(dt)
@@ -390,42 +405,42 @@ for dt in (np.float32, np.float64):
             want[:n, :n] += (upd * mask).T
             return rel(b.get(pa, a0), want), tol(dt, 4)
 
-        @case
-        def symv_sbmv_spmv(b, dt=dt, uplo=uplo):
-            n, lda, k = 61, 64, 5
-            A, Am = colmajor(n, n, lda, dt)
-            x, ix, xv = vec(n, 2, dt)
-            e = 0.0
-            for kind in ("symv", "sbmv", "spmv"):
-                y, iy, yv = vec(n, -1, dt)
-                py, y0 = b.dev(y)
-                px, _ = b.dev(x)
-                if kind == "symv":
-                    S_ = sym_of(Am, uplo)
-                    pa, _ = b.dev(A)
-                    b.call("cublas%ssymv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), lda, c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                elif kind == "sbmv":
-                    S_ = banded(sym_of(Am, uplo), k, k)
-                    pa, _ = b.dev(tri_band_store(S_, uplo, k, k + 2, dt))
-                    b.call("cublas%ssbmv_v2" % P(dt), b.h, uplo, n, k, ptr(1.25, ctype(dt))[0], c_void_p(pa), k + 2, c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                else:
-                    S_ = sym_of(Am, uplo)
-                    pa, _ = b.dev(packed_store(S_, uplo, dt))
-                    b.call("cublas%sspmv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                S_ = S_.astype(dt).astype(np.float64)
-                want = y0.astype(np.float64).copy()
-                want[iy] = 1.25 * S_ @ xv + 0.5 * yv
-                e = max(e, rel(b.get(py, y0), want))
-            return e, tol(dt, n)
+        for n, lda in ((61, 64), (150, 153)):  # (150: the triangle kernels' 32-row blocks)
+            @case
+            def symv_sbmv_spmv(b, dt=dt, uplo=uplo, n=n, lda=lda):
+                k = 5
+                A, Am = colmajor(n, n, lda, dt)
+                x, ix, xv = vec(n, 2, dt)
+                e = 0.0
+                for kind in ("symv", "sbmv", "spmv"):
+                    y, iy, yv = vec(n, -1, dt)
+                    py, y0 = b.dev(y)
+                    px, _ = b.dev(x)
+                    if kind == "symv":
+                        S_ = sym_of(Am, uplo)
+                        pa, _ = b.dev(A)
+                        b.call("cublas%ssymv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), lda, c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    elif kind == "sbmv":
+                        S_ = banded(sym_of(Am, uplo), k, k)
+                        pa, _ = b.dev(tri_band_store(S_, uplo, k, k + 2, dt))
+                        b.call("cublas%ssbmv_v2" % P(dt), b.h, uplo, n, k, ptr(1.25, ctype(dt))[0], c_void_p(pa), k + 2, c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    else:
+                        S_ = sym_of(Am, uplo)
+                        pa, _ = b.dev(packed_store(S_, uplo, dt))
+                        b.call("cublas%sspmv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    S_ = S_.astype(dt).astype(np.float64)
+                    want = y0.astype(np.float64).copy()
+                    want[iy] = 1.25 * S_ @ xv + 0.5 * yv
+                    e = max(e, rel(b.get(py, y0), want))
+                return e, tol(dt, n)
 
-        for trans in (N, T):
-            for diag in (0, 1):
+        for trans, diag, n, inc in ((N, 0, 57, -3), (N, 1, 57, -3), (T, 0, 57, -3), (T, 1, 57, -3), (N, 0, 150, 1), (T, 1, 150, 1), (T, 0, 200, -2)):
                 @case
-                def trmv_trsv(b, dt=dt, uplo=uplo, trans=trans, diag=diag):
-                    n, lda, k = 57, 60, 4
+                def trmv_trsv(b, dt=dt, uplo=uplo, trans=trans, diag=diag, n=n, inc=inc):
+                    lda, k = n + 3, 4
                     A, Am = colmajor(n, n, lda, dt)
                     A *= dt(2.0 / n)  # well conditioned, with the unit diagonal too
                     for i in range(n):
@@ -442,19 +457,19 @@ for dt in (np.float32, np.float64):
                         else:
                             store, lda_ = A, lda
                         op = Tm if trans == N else Tm.T
-                        x, ix, xv = vec(n, -3, dt)
+                        x, ix, xv = vec(n, inc, dt)
                         pa, _ = b.dev(store)
                         for nm in ("mv", "sv"):
                             px, x0 = b.dev(x)
                             args = (b.h, uplo, trans, diag, n) + ((k,) if kind == "tb" else ()) + (c_void_p(pa),) + \
-                                (() if kind == "tp" else (lda_,)) + (c_void_p(px), -3)
+                                (() if kind == "tp" else (lda_,)) + (c_void_p(px), inc)
                             b.call("cublas%s%s%s_v2" % (P(dt), kind, nm), *args)
                             want = x0.astype(np.float64).copy()
                             want[ix] = op @ xv if nm == "mv" else np.linalg.solve(op, xv)
                             e = max(e, rel(b.get(px, x0), want))
                     return e, tol(dt, n)
 
-    for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2)):
+    for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2), (N, 120, 100, 2, 3)):  # (the last two: the band kernel)
         @case
         def gbmv(b, dt=dt, trans=trans, m=m, n=n, kl=kl, ku=ku):
             M = banded(rng.standard_normal((m, n)), kl, ku).astype(dt).astype(np.float64)
@@ -474,7 +489,7 @@ for dt in (np.float32, np.float64):
     for trans in (N, T):
         @case
         def gemv_strided_batched(b, dt=dt, trans=trans):
-            m, n, lda, batch = 40, 75, 41, 3
+            m, n, lda, batch = 40, 75, 41, 40  # (40 batches: gemv_n's reduced column groups, >= 64 blocks)
             sa = lda * n + 7
             A = rng.standard_normal(sa * batch).astype(dt)
             xs, ys = (n, m) if trans == N else (m, n)
@@ -493,12 +508,16 @@ for dt in (np.float32, np.float64):
                 xv = x[q * sx:q * sx + 2 * xs:2].astype(np.float64)
                 want[q * sy:q * sy + ys] = op @ xv + 0.25 * want[q * sy:q * sy + ys]
             # gemvBatched on the same data through pointer arrays (device memory)
-            pyb, y1 = b.dev(y)
-            arr = lambda base, stride, nbytes: b.dev(np.array([base + q * stride * nbytes for q in range(batch)], np.uint64))[0]
+            # (evenly spaced: one strided-batched launch; reversed: a negative stride; shuffled: one launch per batch)
+            e = rel(b.get(py, y0), want)
             sz = np.dtype(dt).itemsize
-            b.call("cublas%sgemvBatched" % P(dt), b.h, trans, m, n, ptr(1.0, ctype(dt))[0], c_void_p(arr(pa, sa, sz)), lda,
-                   c_void_p(arr(px, sx, sz)), 2, ptr(0.25, ctype(dt))[0], c_void_p(arr(pyb, sy, sz)), 1, batch)
-            return max(rel(b.get(py, y0), want), rel(b.get(pyb, y1), want)), tol(dt, n)
+            for order in (range(batch), range(batch)[::-1], (1, 0) + tuple(range(2, batch))):
+                pyb, y1 = b.dev(y)
+                arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+                b.call("cublas%sgemvBatched" % P(dt), b.h, trans, m, n, ptr(1.0, ctype(dt))[0], c_void_p(arr(pa, sa)), lda,
+                       c_void_p(arr(px, sx)), 2, ptr(0.25, ctype(dt))[0], c_void_p(arr(pyb, sy)), 1, batch)
+                e = max(e, rel(b.get(pyb, y1), want))
+            return e, tol(dt, n)
 
     for side in (LEFT, RIGHT):
         for uplo in (LOWER, UPPER):
@@ -518,11 +537,9 @@ for dt in (np.float32, np.float64):
                 want = 0.5 * (S_ @ Bm if side == LEFT else Bm @ S_) + 2.0 * Cm
                 return rel(b.get(pc, c0).astype(np.float64)[:n, :m].T, want), tol(dt, k)
 
-            for trans in (N, T):
-                for diag in (0, 1):
+            for trans, diag, m, n in ((N, 0, 33, 20), (N, 1, 33, 20), (T, 0, 33, 20), (T, 1, 33, 20), (N, 0, 200, 150), (T, 1, 200, 150), (N, 0, 150, 5), (T, 1, 6, 140), (N, 1, 200, 40)):
                     @case
-                    def trmm_trsm(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag):
-                        m, n = 33, 20
+                    def trmm_trsm(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag, m=m, n=n):
                         k = m if side == LEFT else n
                         A, Am = colmajor(k, k, k + 3, dt)
                         A *= dt(2.0 / k)
@@ -549,6 +566,38 @@ for dt in (np.float32, np.float64):
                                k + 3, c_void_p(pb), m + 1)
                         e = max(e, rel(b.get(pb, b0).astype(np.float64)[:n, :m].T, Bm))
                         return e, tol(dt, k) * 4
+
+    for side, uplo, trans, diag in ((LEFT, LOWER, N, 0), (LEFT, UPPER, T, 1), (RIGHT, UPPER, N, 0), (RIGHT, LOWER, T, 1)):
+        @case
+        def trsm_batched(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag):
+            """trsmBatched with the systems in one buffer: in order and reversed (one launch over the batch),
+            shuffled (trsm per batch)"""
+            m, n, batch = 20, 12, 5
+            k = m if side == LEFT else n
+            lda, ldb = k + 2, m + 3
+            A = rng.standard_normal((batch, k, lda)).astype(dt) * dt(2.0 / k)
+            for q in range(batch):
+                for i in range(k):
+                    A[q, i, i] += 1
+            Bst = rng.standard_normal((batch, n, ldb)).astype(dt)
+            pa, _ = b.dev(A)
+            sz = np.dtype(dt).itemsize
+            e = 0.0
+            for order in (range(batch), range(batch)[::-1], (3, 0, 4, 1, 2)):
+                pb, b0 = b.dev(Bst)
+                arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+                b.call("cublas%strsmBatched" % P(dt), b.h, side, uplo, trans, diag, m, n, ptr(0.5, ctype(dt))[0],
+                       c_void_p(arr(pa, k * lda)), lda, c_void_p(arr(pb, n * ldb)), ldb, batch)
+                got = b.get(pb, b0).astype(np.float64)
+                for q in range(batch):
+                    Tm = tri_of(A[q].astype(np.float64)[:, :k].T, uplo, diag)
+                    op = Tm if trans == N else Tm.T
+                    X = got[q, :, :m].T
+                    Bm = b0[q].astype(np.float64)[:, :m].T
+                    res = (op @ X if side == LEFT else X @ op) - 0.5 * Bm
+                    e = max(e, np.abs(res).max() / np.abs(Bm).max())
+                    e = max(e, rel(got[q, :, m:], b0[q].astype(np.float64)[:, m:]))
+            return e, tol(dt, k) * 4
 
     for uplo in (LOWER, UPPER):
         for trans in (N, T):
@@ -704,27 +753,31 @@ for dt in (np.complex64, np.complex128):
         e = max(e, crel(b.get(px, x0), wx2), crel(b.get(py, y0), wy2))
         return e, ctol(dt, n)
 
-    for trans in (N, T, 2):
+    for trans, m, n, lda, incx, incy in ((N, 45, 70, 47, 1, -2), (T, 45, 70, 47, 1, -2), (2, 45, 70, 47, 1, -2),
+                                          (N, 40, 1500, 41, 2, 1), (2, 1300, 30, 1301, 1, 1), (T, 1100, 50, 1100, 3, 1),
+                                          (N, 300, 700, 301, 1, -1), (2, 2000, 30, 2001, -1, 2)):
         @case
-        def complex_gemv(b, dt=dt, trans=trans):
+        def complex_gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda, incx=incx, incy=incy):
             Pc, rt, real = CPX[dt]
-            m, n, lda = 45, 70, 47
             A = (rng.standard_normal((n, lda)) + 1j * rng.standard_normal((n, lda))).astype(dt)
             Am = A.astype(np.complex128)[:, :m].T
             op = {N: Am, T: Am.T, 2: Am.conj().T}[trans]
-            x, ix = cstrided(op.shape[1], 1, dt)
-            y, iy = cstrided(op.shape[0], -2, dt)
+            x, ix = cstrided(op.shape[1], incx, dt)
+            y, iy = cstrided(op.shape[0], incy, dt)
             pa, _ = b.dev(A)
             px, _ = b.dev(x)
             py, y0 = b.dev(y)
             al, be = 1 + 0.5j, -0.25 + 1j
-            b.call("cublas%sgemv_v2" % Pc, b.h, trans, m, n, cptr(al, rt)[0], c_void_p(pa), lda, c_void_p(px), 1,
-                   cptr(be, rt)[0], c_void_p(py), -2)
+            b.call("cublas%sgemv_v2" % Pc, b.h, trans, m, n, cptr(al, rt)[0], c_void_p(pa), lda, c_void_p(px), incx,
+                   cptr(be, rt)[0], c_void_p(py), incy)
             want = y0.astype(np.complex128).copy()
             want[iy] = al * op @ x.astype(np.complex128)[ix] + be * want[iy]
             return crel(b.get(py, y0), want), ctol(dt, n)
 
-    for ta, tb, m, n, k, beta in ((N, N, 40, 33, 20, 0j), (2, T, 17, 64, 50, 1 - 1j), (T, 2, 64, 48, 32, 0.5j)):
+    for ta, tb, m, n, k, beta in ((N, N, 40, 33, 20, 0j), (2, T, 17, 64, 50, 1 - 1j), (T, 2, 64, 48, 32, 0.5j),
+                                    (N, 2, 30, 20, 521, 0j), (2, N, 48, 40, 1024, 1 - 1j),
+                                    (T, N, 50, 36, 40, 0.5 + 0j), (2, N, 64, 48, 100, -1 + 0j),
+                                    (N, T, 40, 36, 24, 0j), (T, 2, 48, 40, 30, 1 + 0j)):
         @case
         def complex_gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             Pc, rt, real = CPX[dt]
@@ -749,9 +802,34 @@ for dt in (np.complex64, np.complex128):
             return crel(b.get(pc, c0), want), ctol(dt, k)
 
     @case
+    def complex_gemm_batched_pointer_arrays(b, dt=dt):
+        """cgemmBatched / zgemmBatched with the matrices in one buffer: in order and reversed (one strided-batched
+        launch), shuffled (one launch per batch)"""
+        Pc, rt, real = CPX[dt]
+        m, n, k, batch, lda, ldc = 9, 7, 6, 4, 11, 10
+        A = (rng.standard_normal((batch, k, lda)) + 1j * rng.standard_normal((batch, k, lda))).astype(dt)
+        B = (rng.standard_normal((batch, n, k)) + 1j * rng.standard_normal((batch, n, k))).astype(dt)
+        C = (rng.standard_normal((batch, n, ldc)) + 1j * rng.standard_normal((batch, n, ldc))).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        al, be = 0.5 - 1j, 1j
+        sz = np.dtype(dt).itemsize
+        e = 0.0
+        for order in (range(batch), range(batch)[::-1], (2, 0, 3, 1)):
+            pc, c0 = b.dev(C)
+            arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+            b.call("cublas%sgemmBatched" % Pc, b.h, N, N, m, n, k, cptr(al, rt)[0], c_void_p(arr(pa, k * lda)), lda,
+                   c_void_p(arr(pb, n * k)), k, cptr(be, rt)[0], c_void_p(arr(pc, n * ldc)), ldc, batch)
+            want = c0.astype(np.complex128).copy()
+            for q in range(batch):
+                want[q, :, :m] = (al * A[q].astype(np.complex128)[:, :m].T @ B[q].T + be * want[q, :, :m].T).T
+            e = max(e, crel(b.get(pc, c0), want))
+        return e, ctol(dt, k)
+
+    @case
     def complex_gemm_strided_batched(b, dt=dt):
         Pc, rt, real = CPX[dt]
-        m, n, k, batch = 20, 18, 9, 3
+        m, n, k, batch = 40, 36, 20, 3  # (the real-GEMM path: m, n >= 32, k >= 16)
         A = (rng.standard_normal((batch, k, m)) + 1j * rng.standard_normal((batch, k, m))).astype(dt)
         B = (rng.standard_normal((batch, n, k)) + 1j * rng.standard_normal((batch, n, k))).astype(dt)
         C = (rng.standard_normal((batch, n, m)) + 1j * rng.standard_normal((batch, n, m))).astype(dt)
@@ -822,7 +900,9 @@ def bf16_val(bits):
 
 
 for at, ct, m, n, k in (("f16", "f16", 72, 40, 96), ("f16", "f32", 72, 40, 96), ("bf16", "bf16", 72, 40, 96),
-                        ("bf16", "f32", 72, 40, 96), ("f16", "f32", 64, 48, 32), ("bf16", "f32", 32, 16, 64)):
+                        ("bf16", "f32", 72, 40, 96), ("f16", "f32", 64, 48, 32), ("bf16", "f32", 32, 16, 64),
+                        # (split K: f32 partial products, ksum_<C's type>)
+                        ("f16", "f16", 40, 48, 1024), ("bf16", "bf16", 64, 32, 512), ("f16", "f32", 48, 16, 768)):
     @case
     def gemm_ex(b, at=at, ct=ct, m=m, n=n, k=k):
         codes = {"f16": 2, "bf16": 14, "f32": 0}
@@ -884,9 +964,11 @@ for ta, tb in ((N, N), (T, T)):
 
 for name, dt, m, n, k in (("S", np.float32, 32, 48, 16), ("S", np.float32, 13, 7, 5), ("S", np.float32, 70, 50, 60),
                           ("D", np.float64, 20, 9, 11), ("Ex", np.float16, 64, 32, 40), ("Ex", np.float16, 33, 40, 100)):
+  for beta in (0.5, 0.0):
     @case
-    def gemm_batched_pointer_arrays(b, name=name, dt=dt, m=m, n=n, k=k):
-        """gemmBatched: the kernels read the matrices' addresses from device arrays (not in batch order in memory)"""
+    def gemm_batched_pointer_arrays(b, name=name, dt=dt, m=m, n=n, k=k, beta=beta):
+        """gemmBatched: the kernels read the matrices' addresses from device arrays (not in batch order in memory);
+        with beta 0 unaligned shapes run in one launch, with beta 0.5 one GEMM per batch"""
         batch = 4
         mats = [(rng.standard_normal((k, m + 1)).astype(dt), rng.standard_normal((n, k)).astype(dt),
                  rng.standard_normal((n, m + 2)).astype(dt)) for _ in range(batch)]
@@ -895,18 +977,51 @@ for name, dt, m, n, k in (("S", np.float32, 32, 48, 16), ("S", np.float32, 13, 7
         arr = lambda q: b.dev(np.array([d[q] if q < 2 else d[2][0] for d in devs], np.uint64))[0]
         pa, pb, pc = arr(0), arr(1), arr(2)
         if name == "Ex":
-            al, be = ptr(1.0, ctypes.c_float), ptr(0.5, ctypes.c_float)
+            al, be = ptr(1.0, ctypes.c_float), ptr(beta, ctypes.c_float)
             b.call("cublasGemmBatchedEx", b.h, N, N, m, n, k, al[0], c_void_p(pa), 2, m + 1, c_void_p(pb), 2, k, be[0],
                    c_void_p(pc), 2, m + 2, batch, 68, 0)
         else:
-            al, be = ptr(1.0, ctype(dt)), ptr(0.5, ctype(dt))
+            al, be = ptr(1.0, ctype(dt)), ptr(beta, ctype(dt))
             b.call("cublas%sgemmBatched" % name, b.h, N, N, m, n, k, al[0], c_void_p(pa), m + 1, c_void_p(pb), k, be[0],
                    c_void_p(pc), m + 2, batch)
         e = 0.0
         for (A, B, C), d in zip(mats, devs):
             want = C.astype(np.float64).copy()
-            want[:, :m] = (A.astype(np.float64)[:, :m].T @ B.astype(np.float64).T + 0.5 * want[:, :m].T).T
+            want[:, :m] = (A.astype(np.float64)[:, :m].T @ B.astype(np.float64).T + beta * want[:, :m].T).T
             e = max(e, rel(b.get(d[2][0], d[2][1]), want))
+        return e, (2e-3 if dt == np.float16 else tol(dt, k))
+
+
+for name, dt, m, n, k in (("S", np.float32, 20, 9, 11), ("D", np.float64, 33, 40, 17), ("Ex", np.float16, 33, 40, 24),
+                          ("S", np.float32, 48, 32, 16)):
+    @case
+    def gemm_batched_uniform(b, name=name, dt=dt, m=m, n=n, k=k):
+        """gemmBatched with the matrices in one buffer: in order and reversed (the strided-batched paths, one
+        launch), shuffled (pointer arrays); beta 0.5"""
+        batch, lda, ldc = 4, m + 1, m + 2
+        A = rng.standard_normal((batch, k, lda)).astype(dt)
+        B = rng.standard_normal((batch, n, k)).astype(dt)
+        C = rng.standard_normal((batch, n, ldc)).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        sz = np.dtype(dt).itemsize
+        e = 0.0
+        for order in (range(batch), range(batch)[::-1], (2, 0, 3, 1)):
+            pc, c0 = b.dev(C)
+            arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+            xa, xb, xc = arr(pa, k * lda), arr(pb, n * k), arr(pc, n * ldc)
+            if name == "Ex":
+                al, be = ptr(1.0, ctypes.c_float), ptr(0.5, ctypes.c_float)
+                b.call("cublasGemmBatchedEx", b.h, N, N, m, n, k, al[0], c_void_p(xa), 2, lda, c_void_p(xb), 2, k, be[0],
+                       c_void_p(xc), 2, ldc, batch, 68, 0)
+            else:
+                al, be = ptr(1.0, ctype(dt)), ptr(0.5, ctype(dt))
+                b.call("cublas%sgemmBatched" % name, b.h, N, N, m, n, k, al[0], c_void_p(xa), lda, c_void_p(xb), k, be[0],
+                       c_void_p(xc), ldc, batch)
+            want = c0.astype(np.float64).copy()
+            for q in range(batch):
+                want[q, :, :m] = (A[q].astype(np.float64)[:, :m].T @ B[q].astype(np.float64).T + 0.5 * want[q, :, :m].T).T
+            e = max(e, rel(b.get(pc, c0), want))
         return e, (2e-3 if dt == np.float16 else tol(dt, k))
 
 

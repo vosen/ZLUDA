@@ -199,6 +199,74 @@ runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/b
   `Crot` with a complex sine, packed rank updates (`spr`, `spr2`), the batched LU / QR / least-squares routines,
   cublasLt; matrices beyond 2^31 elements
 
+### cuFFT (`src/fft.rs`)
+
+cuFFT's entry points (through a `libcufft.so.11` link), the same way: MLIR device code (`fft/gen_kernels.py`,
+`fft/build.sh`, checked-in `fft/zluda_fft.agx.o`). A transform is a chain of mixed-radix Stockham passes, one
+launch per radix of each axis (any length: radix 4 and 2 for the powers of two, every other prime factor as one
+pass), over contiguous complex buffers; layout kernels move the user's data (cufftPlanMany's embed / stride /
+distance, real input or output, the half spectrum) to and from them, and are skipped for contiguous complex data.
+Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py` checks it against numpy.fft
+(205 cases).
+
+* `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
+  Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
+* `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
+  ranks 1 to 3, batches
+* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms; large prime lengths cost O(n p) (no
+  Bluestein yet)
+
+### cuSPARSE (`src/sparse.rs`)
+
+cuSPARSE's generic API (through a `libcusparse.so.12` link): MLIR device code (`sparse/gen_kernels.py`,
+`sparse/build.sh`, checked-in `sparse/zluda_sparse.agx.o`). SpMV and SpMM run on a CSR view of op(A): the user's
+arrays for CSR with 32-bit indices and op N, otherwise a CSR structure of op(A) built from the index arrays (a
+counting sort; the values are reached through its permutation). Each row is summed in order: deterministic
+results. `tests/sparse/test_sparse.py` checks it against numpy (266 cases).
+
+* handle, stream, pointer mode, version, `GetProperty`, error names
+* `CreateCsr CreateCsc CreateCoo` (and `Const` forms; 32- and 64-bit indices, base 0 and 1), `DestroySpMat
+  SpMatGetSize SpMatGet/SetValues Csr/Csc/CooSetPointers`, dense vectors and matrices (row and column order)
+* `SpMV SpMM` with `_bufferSize` and `_preprocess`: f32 and f64, every op(A) and op(B)
+* `Xcoo2csr Xcsr2coo`
+* not implemented: complex and mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, the format conversions
+  (`SparseToDense`, `DenseToSparse`, `Csr2cscEx2`), the legacy (pre-12) API
+
+### cuBLASLt (`src/blaslt.rs`)
+
+cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM kernels: D = epilogue(alpha op(A)
+op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
+differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
+in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
+`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases).
+
+* `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
+  scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
+  GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
+  `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
+* data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
+  RELU_BIAS, GELU, GELU_BIAS
+* not implemented: fp8 / int8 / complex data, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
+  matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
+
+### cuRAND (`src/rand.rs`)
+
+cuRAND's host API (through a `libcurand.so.10` link): MLIR device code (`rand/gen_kernels.py`, `rand/build.sh`,
+checked-in `rand/zluda_rand.agx.o`). Every pseudo-random generator type is Philox4x32-10, the published
+counter-based generator (Salmon et al., SC 2011; checked against Random123's known answer): value v of a stream is
+a word of block v / 4 (v / 2 for doubles) under the seed as key, so any offset is reached directly, and each call
+continues the stream as cuRAND's. The sequences are this library's own (cuRAND's API and distributions, not
+NVIDIA's bit patterns). Host generators run the same algorithm on the CPU with the same results.
+`tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values bit-exact against the host
+generator, moment and Kolmogorov-Smirnov checks of the distributions (21 cases).
+
+* `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
+  SetGeneratorOrdering SetStream GenerateSeeds GetVersion GetProperty`
+* `Generate GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble GenerateLogNormal
+  GenerateLogNormalDouble` (uniform values in (0, 1]; normal values in pairs, Box-Muller)
+* not implemented: quasi-random generators (Sobol, scrambled Sobol: `CURAND_STATUS_TYPE_ERROR`),
+  `GeneratePoisson`, `GenerateLongLong`, the device API (curand_kernel.h)
+
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
 onto the kernels:
