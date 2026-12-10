@@ -16,9 +16,12 @@ fn check_lfs_file(bc_path: &str) {
         .unwrap_or_else(|e| panic!("Failed to open {}: {}", bc_path, e))
         .read_exact(&mut magic)
         .unwrap_or_else(|e| panic!("Failed to read {}: {}", bc_path, e));
-    assert!(
-        &magic == b"BC",
-        "{} is a git lfs stub and not the actual file. Run `git lfs pull` to fetch it",
-        bc_path
-    );
+    // (a warning, not an error: the Metal route (zluda_metal) does not use these AMD bitcode files, and a checkout
+    // without git-lfs builds it)
+    if &magic != b"BC" {
+        println!(
+            "cargo:warning={} is a git lfs stub and not the actual file: run `git lfs pull` before using the AMD route",
+            bc_path
+        );
+    }
 }
