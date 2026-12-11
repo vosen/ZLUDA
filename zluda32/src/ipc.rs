@@ -55,9 +55,7 @@ impl Server {
             }
             (Err(e), None) => return Err(e.into()),
         };
-        zluda_windows::kill_child_on_process_exit(HANDLE(
-            child.as_handle().as_raw_handle(),
-        ))?;
+        zluda_windows::kill_child_on_process_exit(HANDLE(child.as_handle().as_raw_handle()))?;
         read_git_version(&local)?;
         let arena = stumpalo::Arena::new();
         Ok(Server {
