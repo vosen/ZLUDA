@@ -2794,6 +2794,99 @@ static void retypePointerUse(Use &u, Value *p)
     fail("unsupported use of a .const variable's address: " + toString(user));
 }
 
+// Integer threadgroup addresses as PTX's: offsets from 0 in the CTA's shared window. Metal's threadgroup pointers
+// convert to its own addresses (static variables from 0x10000, the dynamic threadgroup argument at 0x80000000 and
+// up), which round-trip but are not the offsets PTX programs compute with (alignment tests, %reserved_smem_offset_*,
+// tensor descriptors' addr >> 4). Each variable's range maps to ZLUDA's own layout: the PTX program's .shared
+// variables in order from 0, the dynamic shared memory after them at most 256-aligned (sreg.inc's smem_reserved),
+// the helper library's own variables from 0x40000000 (never addressed by the program); and back.
+static void mapThreadgroupAddresses(Module &m, Function *w, Value *dynArg)
+{
+    const DataLayout &dl = m.getDataLayout();
+    struct Range
+    {
+        Value *ptr;
+        uint64_t size, offset;
+    };
+    SmallVector<GlobalVariable *, 8> ptx, helper;
+    for (GlobalVariable &gv : m.globals())
+    {
+        if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
+            continue;
+        convertUsersOfConstantsToInstructions({&gv});
+        bool used = any_of(gv.users(), [&](User *u) {
+            auto *i = dyn_cast<Instruction>(u);
+            return i && i->getFunction() == w;
+        });
+        if (!used)
+            continue;
+        (gv.getName() == "__zluda_cta_shared" || g_ptxShared.count(gv.getName().str()) ? ptx : helper).push_back(&gv);
+    }
+    std::vector<Instruction *> casts;
+    for (Instruction &i : instructions(w))
+        if ((isa<PtrToIntInst>(i) && i.getOperand(0)->getType()->getPointerAddressSpace() == air::Threadgroup) ||
+            (isa<IntToPtrInst>(i) && i.getType()->getPointerAddressSpace() == air::Threadgroup))
+            casts.push_back(&i);
+    if (casts.empty())
+        return;
+    SmallVector<Range, 8> ranges;
+    uint64_t at = 0;
+    auto place = [&](GlobalVariable *gv) {
+        uint64_t al = gv->getAlign() ? gv->getAlign()->value() : 1;
+        at = alignTo(at, al);
+        uint64_t size = dl.getTypeAllocSize(gv->getValueType());
+        ranges.push_back({gv, size, at});
+        at += size;
+    };
+    for (GlobalVariable *gv : ptx)
+        place(gv);
+    // (the dynamic shared memory: its size is the launch's, any offset past its start belongs to it)
+    uint64_t dynStart = alignTo(at, 256);
+    at = 0x40000000;
+    for (GlobalVariable *gv : helper)
+        place(gv);
+    IRBuilder<> eb(&*w->getEntryBlock().getFirstInsertionPt());
+    Type *i64 = eb.getInt64Ty();
+    std::vector<Value *> addrs;
+    for (Range &r : ranges)
+        addrs.push_back(eb.CreatePtrToInt(r.ptr, i64, "zluda_tg_addr"));
+    Value *dynAddr = dynArg ? eb.CreatePtrToInt(dynArg, i64, "zluda_tg_dyn_addr") : nullptr;
+    // an address outside every range: relative to the first variable (or the dynamic memory)
+    Value *fallbackAddr = !addrs.empty() ? addrs[0] : dynAddr;
+    uint64_t fallbackOff = !ranges.empty() ? ranges[0].offset : dynStart;
+    for (Instruction *i : casts)
+    {
+        IRBuilder<> b(i);
+        if (isa<PtrToIntInst>(i))
+        {
+            Value *p = b.CreatePtrToInt(i->getOperand(0), i64);
+            Value *r = fallbackAddr ? b.CreateAdd(b.CreateSub(p, fallbackAddr), b.getInt64(fallbackOff)) : p;
+            if (dynAddr)
+                r = b.CreateSelect(b.CreateICmpUGE(p, dynAddr), b.CreateAdd(b.CreateSub(p, dynAddr), b.getInt64(dynStart)), r);
+            for (size_t k = 0; k < ranges.size(); k++)
+            {
+                Value *d = b.CreateSub(p, addrs[k]);
+                r = b.CreateSelect(b.CreateICmpULT(d, b.getInt64(ranges[k].size)), b.CreateAdd(d, b.getInt64(ranges[k].offset)), r);
+            }
+            i->replaceAllUsesWith(b.CreateZExtOrTrunc(r, i->getType()));
+        }
+        else
+        {
+            Value *o = b.CreateZExtOrTrunc(i->getOperand(0), i64);
+            Value *r = fallbackAddr ? b.CreateAdd(b.CreateSub(o, b.getInt64(fallbackOff)), fallbackAddr) : o;
+            if (dynAddr)
+                r = b.CreateSelect(b.CreateICmpUGE(o, b.getInt64(dynStart)), b.CreateAdd(b.CreateSub(o, b.getInt64(dynStart)), dynAddr), r);
+            for (size_t k = 0; k < ranges.size(); k++)
+            {
+                Value *d = b.CreateSub(o, b.getInt64(ranges[k].offset));
+                r = b.CreateSelect(b.CreateICmpULT(d, b.getInt64(ranges[k].size)), b.CreateAdd(d, addrs[k]), r);
+            }
+            i->replaceAllUsesWith(b.CreateIntToPtr(r, i->getType()));
+        }
+        i->eraseFromParent();
+    }
+}
+
 KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &globals)
 {
     LLVMContext &c = m.getContext();
@@ -3144,7 +3237,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             {
                 if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
                     continue;
-                // (through constant expressions too: `mov.u32 %r, sh` is one)
+                // (through constants too: `mov.u32 %r, sh` is a constant expression, perhaps in a constant vector)
                 std::function<bool(const Value *)> usedIn = [&](const Value *v) {
                     for (const User *u : v->users())
                         if (auto *i = dyn_cast<Instruction>(u))
@@ -3152,7 +3245,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                             if (i->getFunction() == w)
                                 return true;
                         }
-                        else if (isa<ConstantExpr>(u) && usedIn(u))
+                        else if (isa<Constant>(u) && !isa<GlobalValue>(u) && usedIn(u))
                             return true;
                     return false;
                 };
@@ -3244,6 +3337,8 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         for (Use *u : uses)
             u->set(w->getArg(6));
     }
+    if (!g_portable_air && !getenv("ZLUDA_METAL_RAW_TG_ADDRESSES"))
+        mapThreadgroupAddresses(m, w, dynShared ? w->getArg(6) : nullptr);
 
     // !air.kernel metadata
     std::vector<Metadata *> argMd;
