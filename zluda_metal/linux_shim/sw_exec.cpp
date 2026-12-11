@@ -37,6 +37,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -266,6 +267,23 @@ extern "C"
     __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
     {
         return t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBallot, __builtin_return_address(0), predicate != 0, 0);
+    }
+    // air.atomic.global.{add,sub}.f32: the GPU's float atomic on device memory flushes subnormal inputs and results to
+    // sign-preserving zero (PTX's atom / red .global.add.f32 without .noftz, which ZLUDA maps to it); returns the old
+    // value as stored
+    __attribute__((noinline)) float zsw_atomic_fadd_ftz(float *p, float v, uint32_t sub)
+    {
+        auto ftz = [](float x) { return std::fabs(x) < FLT_MIN ? std::copysign(0.0f, x) : x; };
+        uint32_t *w = (uint32_t *)p;
+        uint32_t old = __atomic_load_n(w, __ATOMIC_RELAXED);
+        for (;;)
+        {
+            float a = ftz(__builtin_bit_cast(float, old)), c = ftz(v);
+            float r = ftz(sub ? a - c : a + c);
+            if (__atomic_compare_exchange_n(w, &old, __builtin_bit_cast(uint32_t, r), false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED))
+                return __builtin_bit_cast(float, old);
+        }
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
@@ -538,6 +556,16 @@ void defineAirFunction(Function &f)
         }
         AtomicRMWInst::BinOp bop;
         bool fp = rt->isFloatingPointTy();
+        if (fp && rt->isFloatTy() && parts[2] == "global" && (op == "add" || op == "sub"))
+        {
+            LLVMContext &c = b.getContext();
+            Module *m = b.GetInsertBlock()->getModule();
+            FunctionCallee f = m->getOrInsertFunction(
+                "zsw_atomic_fadd_ftz",
+                FunctionType::get(rt, {PointerType::get(c, 0), rt, Type::getInt32Ty(c)}, false));
+            Value *p0 = ptr->getType()->getPointerAddressSpace() ? b.CreateAddrSpaceCast(ptr, PointerType::get(c, 0)) : ptr;
+            return ret(b.CreateCall(f, {p0, arg(1), b.getInt32(op == "sub")}));
+        }
         if (op == "add")
             bop = fp ? AtomicRMWInst::FAdd : AtomicRMWInst::Add;
         else if (op == "sub")
@@ -1141,6 +1169,7 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_simd_shuffle", (void *)&zsw_simd_shuffle);
         def("zsw_simd_ballot", (void *)&zsw_simd_ballot);
         def("zsw_setround", (void *)&zsw_setround);
+        def("zsw_atomic_fadd_ftz", (void *)&zsw_atomic_fadd_ftz);
         def("zsw_tanhf", (void *)&zsw_tanhf);
         def("zsw_tanh", (void *)&zsw_tanh);
         if (auto e = jd.define(orc::absoluteSymbols(std::move(host))))
