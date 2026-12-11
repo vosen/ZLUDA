@@ -48,6 +48,7 @@
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/Transforms/Utils.h>
@@ -479,6 +480,137 @@ static void resolveCluster(Module &m)
 // (0x7fc00000) instead. NaN constants of the program (bit patterns of the PTX source, the helper library) are hidden
 // behind opaque calls during the cleanups; afterwards every default NaN constant comes from folding and is replaced by
 // the canonical NaN, and the program's constants are restored. (f64 keeps NaN payloads in PTX, as LLVM's folding does.)
+// floating point mode fast (ZLUDA_FP_MODE, compile.rs FpMode): the hardware's operations, within a few ulp
+static bool g_fp_fast = false;
+// and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
+static bool g_fp_ftz = false;
+
+// .ftz identities: in a region that flushes binary32 subnormals (the function's denormal-fp-math-f32 entry mode,
+// then ZLUDA's llvm.amdgcn.s.setreg writes of the denormal field), x * 1.0, x / 1.0, x + -0.0 and x - +0.0 flush x,
+// which PTX code uses as an idiom; LLVM's simplification (InstCombine) takes them for x, its IR treating flushing as
+// optional. Before it runs they become an explicit flush of x (x * -1.0 of -x), integer operations it keeps.
+static void explicitFtzIdentities(Module &m)
+{
+    for (Function &f : m)
+    {
+        if (f.isDeclaration())
+            continue;
+        bool entryIeee = true;
+        if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
+            entryIeee = a.getValueAsString().starts_with("ieee");
+        bool anySetreg = false;
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getCalledFunction() &&
+                                                   ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
+                anySetreg = true;
+        // a function switching modes: LLVM folds constants by one mode for the function, so until each operation
+        // has its own (resolveFPModes, which restores the entry mode) it folds no subnormal ones
+        if (anySetreg)
+        {
+            Attribute a = f.getFnAttribute("denormal-fp-math-f32");
+            f.addFnAttr("zluda-denormal-entry-f32", a.isValid() ? a.getValueAsString() : "ieee,ieee");
+            f.addFnAttr("denormal-fp-math-f32", "dynamic,dynamic");
+        }
+        if (entryIeee && !anySetreg && !g_fp_ftz)
+            continue;
+        // the registers' constants: SSA values
+        {
+            FunctionAnalysisManager fam;
+            PassBuilder pb;
+            pb.registerFunctionAnalyses(fam);
+            PromotePass().run(f, fam);
+        }
+        std::map<BasicBlock *, bool> in;
+        std::vector<BasicBlock *> work{&f.getEntryBlock()};
+        in[&f.getEntryBlock()] = entryIeee;
+        std::set<BasicBlock *> done;
+        // (the operation, its x or -x, and whether a zero result is +0: x + +0.0, where -0 + +0 is +0)
+        std::vector<std::tuple<Instruction *, Value *, bool>> flushes;
+        while (!work.empty())
+        {
+            BasicBlock *bb = work.back();
+            work.pop_back();
+            if (!done.insert(bb).second)
+                continue;
+            bool ieee = in[bb];
+            for (Instruction &i : *bb)
+            {
+                auto *ci = dyn_cast<CallInst>(&i);
+                if (ci && ci->getCalledFunction() && ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
+                {
+                    auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+                    auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
+                    if (hw && v && hw->getZExtValue() == 6401)
+                        ieee = (v->getZExtValue() & 3) != 0;
+                    continue;
+                }
+                if (!i.getType()->isFloatTy() || (ieee && !g_fp_ftz))
+                    continue;
+                unsigned op = 0;
+                if (auto *bo = dyn_cast<BinaryOperator>(&i))
+                    op = bo->getOpcode();
+                else if (auto *cfp = dyn_cast<ConstrainedFPIntrinsic>(&i))
+                    switch (cfp->getIntrinsicID())
+                    {
+                    case Intrinsic::experimental_constrained_fmul: op = Instruction::FMul; break;
+                    case Intrinsic::experimental_constrained_fdiv: op = Instruction::FDiv; break;
+                    case Intrinsic::experimental_constrained_fadd: op = Instruction::FAdd; break;
+                    case Intrinsic::experimental_constrained_fsub: op = Instruction::FSub; break;
+                    default: break;
+                    }
+                if (!op)
+                    continue;
+                Value *a = i.getOperand(0), *b = i.getOperand(1);
+                auto is = [](Value *v, double d) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->getValueAPF().bitwiseIsEqual(APFloat((float)d));
+                };
+                auto isNegZero = [](Value *v) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->isNegativeZeroValue();
+                };
+                auto isPosZero = [](Value *v) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->isZero() && !c->isNegative();
+                };
+                IRBuilder<> ib(&i);
+                if (op == Instruction::FMul && (is(b, 1.0) || is(a, 1.0)))
+                    flushes.push_back({&i, is(b, 1.0) ? a : b, false});
+                else if (op == Instruction::FMul && (is(b, -1.0) || is(a, -1.0)))
+                    flushes.push_back({&i, ib.CreateFNeg(is(b, -1.0) ? a : b), false});
+                else if (op == Instruction::FDiv && is(b, 1.0))
+                    flushes.push_back({&i, a, false});
+                else if (op == Instruction::FAdd && (isNegZero(b) || isNegZero(a)))
+                    flushes.push_back({&i, isNegZero(b) ? a : b, false});
+                else if (op == Instruction::FSub && isPosZero(b))
+                    flushes.push_back({&i, a, false});
+                else if (op == Instruction::FAdd && (isPosZero(b) || isPosZero(a)))
+                    flushes.push_back({&i, isPosZero(b) ? a : b, true});
+                else if (op == Instruction::FSub && isNegZero(b))
+                    flushes.push_back({&i, a, true});
+            }
+            for (BasicBlock *s : successors(bb))
+                if (!in.count(s))
+                {
+                    in[s] = ieee;
+                    work.push_back(s);
+                }
+        }
+        for (auto &[i, x, posZero] : flushes)
+        {
+            IRBuilder<> ib(i);
+            Value *bits = ib.CreateBitCast(x, ib.getInt32Ty());
+            Value *sub = ib.CreateICmpEQ(ib.CreateAnd(bits, 0x7f800000), ib.getInt32(0));
+            Value *zero = posZero ? (Value *)ib.getInt32(0) : ib.CreateAnd(bits, 0x80000000);
+            Value *r = ib.CreateBitCast(ib.CreateSelect(sub, zero, bits), i->getType());
+            // (a NaN x: the operation's NaN, as the GPU gives it)
+            r = ib.CreateSelect(ib.CreateFCmpUNO(x, x), ib.CreateFAdd(x, x), r);
+            i->replaceAllUsesWith(r);
+            i->eraseFromParent();
+        }
+    }
+}
+
 static void hideSourceNaNs(Module &m)
 {
     std::vector<std::pair<Instruction *, unsigned>> work;
@@ -1813,10 +1945,6 @@ static bool g_portable_air = false;
 // directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
 static bool g_keep_f64 = false;
 static bool g_keep_directed = false;
-// floating point mode fast (ZLUDA_FP_MODE, compile.rs FpMode): the hardware's operations, within a few ulp
-static bool g_fp_fast = false;
-// and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
-static bool g_fp_ftz = false;
 
 // Maps an LLVM / AMDGPU intrinsic call onto AIR. Returns true when handled.
 bool lowerIntrinsic(CallInst *ci)
@@ -3538,6 +3666,12 @@ static bool resolveFPModes(Function &f)
         return true;
     LLVMContext &c = f.getContext();
     FPMode entry;
+    if (Attribute a = f.getFnAttribute("zluda-denormal-entry-f32"); a.isValid())
+    {
+        // (explicitFtzIdentities: the entry mode, kept while the function folded no subnormals)
+        f.addFnAttr("denormal-fp-math-f32", a.getValueAsString());
+        f.removeFnAttr("zluda-denormal-entry-f32");
+    }
     if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
         entry.ieee32 = a.getValueAsString().starts_with("ieee");
     if (Attribute a = f.getFnAttribute("denormal-fp-math"); a.isValid())
@@ -4408,6 +4542,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         gv.setVisibility(GlobalValue::DefaultVisibility);
     }
     hideSourceNaNs(m);
+    explicitFtzIdentities(m);
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
