@@ -883,6 +883,9 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         // 26.5 -> 23.6 us, 1000 x 256 45.0 -> 40.7, 768 x 256 42.0 -> 34.8, 600 x 256 36.4 -> 30.5 (64 or fewer slower,
         // 1000 x 64 16.5 -> 19.3)
         let cap = if s == 1 && n > 512 && nt >= env_i64("ZLUDA_FFT_MIX_PAIR", 128) { cap.max(((small_max(double) / 2) / n).min(2)) } else { cap };
+        // double: at most ZLUDA_FFT_MIX_DPTS (256) points a workgroup, more workgroups for its long software arithmetic:
+        // z2z 40 x 256 114.8 -> 109.3 us, 200 x 64 144.8 -> 139.4, 360 x 64 154.3 -> 150.7
+        let cap = if double { cap.min((env_i64("ZLUDA_FFT_MIX_DPTS", 256) / n).max(1)) } else { cap };
         let cap = env_i64("ZLUDA_FFT_MIX_C", cap).max(1);
         let c = pow2_floor(cap.min(nt & -nt));
         // threads: about the largest pass's butterflies (n / smallest radix), at most mix_block()
