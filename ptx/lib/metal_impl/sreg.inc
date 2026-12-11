@@ -35,14 +35,20 @@
     uint32_t __zluda_metal_static_smem_size();
     uint32_t __zluda_metal_dynamic_smem_size();
     static inline uint32_t smem_total() { return (__zluda_metal_static_smem_size() + __zluda_metal_dynamic_smem_size() + 127u) & ~127u; }
+    // the reserved region's start: past the dynamic shared memory wherever it is placed (after the static variables
+    // at most 256-aligned, the Linux shim's placement; Metal's threadgroup argument comes no later)
+    static inline uint32_t smem_reserved()
+    {
+        return (((__zluda_metal_static_smem_size() + 255u) & ~255u) + __zluda_metal_dynamic_smem_size() + 127u) & ~127u;
+    }
     uint32_t FUNC(sreg_dynamic_smem_size)() { return __zluda_metal_dynamic_smem_size(); }
     uint32_t FUNC(sreg_total_smem_size)() { return smem_total(); }
     uint32_t FUNC(sreg_aggr_smem_size)() { return smem_total() + 1024u; }
-    uint32_t FUNC(sreg_reserved_smem_offset_begin)() { return smem_total(); }
-    uint32_t FUNC(sreg_reserved_smem_offset_end)() { return smem_total() + 1024u; }
+    uint32_t FUNC(sreg_reserved_smem_offset_begin)() { return smem_reserved(); }
+    uint32_t FUNC(sreg_reserved_smem_offset_end)() { return smem_reserved() + 1024u; }
     uint32_t FUNC(sreg_reserved_smem_offset_cap)() { return 1024u; }
-    uint32_t FUNC(sreg_reserved_smem_offset_0)() { return smem_total(); }
-    uint32_t FUNC(sreg_reserved_smem_offset_1)() { return smem_total() + 512u; }
+    uint32_t FUNC(sreg_reserved_smem_offset_0)() { return smem_reserved(); }
+    uint32_t FUNC(sreg_reserved_smem_offset_1)() { return smem_reserved() + 512u; }
 
     // per-CTA global memory (.minperctamemory): not allocated (0, as for a kernel without the directive)
     uint64_t FUNC(sreg_perctamemoryoffset)() { return 0; }

@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -3143,11 +3144,19 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             {
                 if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
                     continue;
-                bool used = false;
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == w)
-                        used = true;
-                if (!used)
+                // (through constant expressions too: `mov.u32 %r, sh` is one)
+                std::function<bool(const Value *)> usedIn = [&](const Value *v) {
+                    for (const User *u : v->users())
+                        if (auto *i = dyn_cast<Instruction>(u))
+                        {
+                            if (i->getFunction() == w)
+                                return true;
+                        }
+                        else if (isa<ConstantExpr>(u) && usedIn(u))
+                            return true;
+                    return false;
+                };
+                if (!usedIn(&gv))
                     continue;
                 uint64_t size = dl.getTypeAllocSize(gv.getValueType());
                 if (gv.getName() == "__zluda_cta_shared")
@@ -3224,6 +3233,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     }
     if (dynShared)
     {
+        // (its address as a constant expression, e.g. a 32-bit shared address `mov.u32 %r, dyn`: an instruction
+        // first, so that it reads the argument too; Metal cannot link a leftover reference to the global)
+        convertUsersOfConstantsToInstructions({dynShared});
         SmallVector<Use *, 8> uses;
         for (Use &u : dynShared->uses())
             if (auto *i = dyn_cast<Instruction>(u.getUser()))
