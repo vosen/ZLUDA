@@ -3486,6 +3486,41 @@ static bool isF32Op(Instruction &i)
     return false;
 }
 
+// The binary32 arithmetic the hardware flushes in a flush region (flushFtzRegions): add, subtract, multiply, divide,
+// fused multiply-add and square root; not negation, absolute value or the other bit operations.
+static bool flushesArithmetic(Instruction &i)
+{
+    if (!i.getType()->getScalarType()->isFloatTy())
+        return false;
+    if (auto *bo = dyn_cast<BinaryOperator>(&i))
+        return (bo->getOpcode() == Instruction::FAdd || bo->getOpcode() == Instruction::FSub ||
+                bo->getOpcode() == Instruction::FMul || bo->getOpcode() == Instruction::FDiv) &&
+               !PatternMatch::match(bo, PatternMatch::m_FNeg(PatternMatch::m_Value()));
+    if (auto *ci = dyn_cast<CallInst>(&i))
+        if (Function *f = ci->getCalledFunction())
+        {
+            StringRef n = f->getName();
+            if (n.starts_with("air.fma.") || n.starts_with("air.sqrt."))
+                return true;
+            switch (f->getIntrinsicID())
+            {
+            case Intrinsic::fma:
+            case Intrinsic::fmuladd:
+            case Intrinsic::sqrt:
+            case Intrinsic::experimental_constrained_fadd:
+            case Intrinsic::experimental_constrained_fsub:
+            case Intrinsic::experimental_constrained_fmul:
+            case Intrinsic::experimental_constrained_fdiv:
+            case Intrinsic::experimental_constrained_fma:
+            case Intrinsic::experimental_constrained_sqrt:
+                return true;
+            default:
+                return false;
+            }
+        }
+    return false;
+}
+
 // Binary32 operations that cannot meet a subnormal value need no !agx.keep-denormals: on normal operands and
 // results (and zeros, infinities, NaNs) the hardware's flushing operations are the IEEE ones, correctly rounded
 // (llvm/docs/AGXUsage.rst: fadd, fmul, fma keep the hardware instruction; fdiv and sqrt are correctly rounded on
@@ -3896,6 +3931,10 @@ static bool resolveFPModes(Function &f)
             if (m.ieee32 && isF32Op(i) && !g_fp_ftz && !getenv("ZLUDA_AGX_FTZ_ALL") &&
                 !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)) && !i.hasMetadata("zluda.flush.ok"))
                 i.setMetadata("agx.keep-denormals", keep);
+            // (the AIR writer's route, strict: no hardware flush to rely on, flushFtzRegions flushes explicitly)
+            if (!m.ieee32 && g_keep_directed && !g_portable_air && !g_fp_ftz && flushesArithmetic(i) &&
+                !i.hasMetadata("agx.keep-denormals"))
+                i.setMetadata("zluda.ftz", MDNode::get(c, {}));
             i.setMetadata("zluda.flush.ok", nullptr);
             // plain operations in a directed-rounding region (the helper library's) round in it too
             if (auto *bo = dyn_cast<BinaryOperator>(&i))
@@ -3920,6 +3959,8 @@ static bool resolveFPModes(Function &f)
                                                   MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore"))});
                     if (MDNode *md = bo->getMetadata("agx.keep-denormals"))
                         cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    if (MDNode *md = bo->getMetadata("zluda.ftz"))
+                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
                     pendingErase.push_back({bo, nv});
                 }
             }
@@ -3945,6 +3986,8 @@ static bool resolveFPModes(Function &f)
                     Value *nv = b.CreateCall(cf, args);
                     if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
                         cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    if (MDNode *md = ci->getMetadata("zluda.ftz"))
+                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
                     pendingErase.push_back({ci, nv});
                 }
             }
@@ -4134,6 +4177,51 @@ static void fastFPHelpers(Module &m)
     }
 }
 
+// The binary32 operations of flush regions (.ftz, marked zluda.ftz by resolveFPModes on the AIR writer's route): operands and result flushed to sign-preserving zero explicitly, since that route's AIR keeps no
+// denormal tags for a backend to act on.
+static void flushFtzRegions(Module &m)
+{
+    unsigned kind = m.getContext().getMDKindID("zluda.ftz");
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (i.getMetadata(kind))
+                work.push_back(&i);
+    auto isF32 = [](Type *t) { return t->getScalarType()->isFloatTy(); };
+    for (Instruction *i : work)
+    {
+        i->setMetadata(kind, nullptr);
+        IRBuilder<> b(i);
+        auto ftz = [&](Value *x) -> Value * {
+            Type *t = x->getType();
+            Value *tiny = b.CreateFCmpOLT(b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
+            return b.CreateSelect(tiny, b.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
+        };
+        auto *ci = dyn_cast<CallInst>(i);
+        unsigned n = ci ? ci->arg_size() : i->getNumOperands();
+        for (unsigned k = 0; k < n; k++)
+        {
+            Value *x = i->getOperand(k);
+            if (isF32(x->getType()) && !isa<Constant>(x))
+                i->setOperand(k, ftz(x));
+        }
+        if (isF32(i->getType()) && !i->use_empty())
+        {
+            b.SetInsertPoint(i->getNextNode());
+            Value *ph = UndefValue::get(i->getType());
+            Value *r = ftz(ph);
+            i->replaceAllUsesWith(r);
+            // the flush reads i itself (its uses were all moved to r)
+            auto *sel = cast<SelectInst>(r);
+            auto *cs = cast<Instruction>(sel->getTrueValue());  // copysign(0, ph)
+            auto *cmp = cast<Instruction>(sel->getCondition()); // fabs(ph) < min
+            auto *fa = cast<Instruction>(cmp->getOperand(0));
+            for (Instruction *u : {(Instruction *)sel, cs, fa})
+                u->replaceUsesOfWith(ph, i);
+        }
+    }
+}
+
 static void portableFPModes(Module &m)
 {
     for (Function &f : m)
@@ -4231,7 +4319,8 @@ static void lowerIEEEHelperCalls(Module &m)
             r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
         else
             fail("unknown IEEE helper operation " + n.str());
-        if (g_portable_air && !g_fp_ftz)
+        // (on the AIR writer's route the tag only keeps resolveFPModes from flushing it, and is dropped after)
+        if ((g_portable_air || g_keep_directed) && !g_fp_ftz)
             if (auto *ri = dyn_cast<Instruction>(r))
                 ri->setMetadata("agx.keep-denormals", keep);
         ci->replaceAllUsesWith(r);
@@ -4771,6 +4860,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             for (Instruction &i : instructions(f))
                 i.setMetadata(keepKind, nullptr);
         }
+        flushFtzRegions(m);
     }
     lowerNoDenormalHelperCalls(m);
     lap("fp-modes");
