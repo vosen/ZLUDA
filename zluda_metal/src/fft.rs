@@ -110,9 +110,10 @@ fn env_i64(name: &str, d: i64) -> i64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// points per workgroup {s,d}fft_small aims for on short contiguous transforms
+/// points per workgroup {s,d}fft_small aims for on short contiguous transforms (512 since the "_m" kernels: 256 x 1024
+/// 28.3 -> 22.8 us, 65536 x 4 52.9 -> 42.0, 64 x 64 x 64 84.6 -> 67.6; 256 slower)
 fn tile_points() -> i64 {
-    env_i64("ZLUDA_FFT_TILE_POINTS", 1024)
+    env_i64("ZLUDA_FFT_TILE_POINTS", 512)
 }
 
 /// transforms per workgroup (adjacent columns) on the halves of a split axis of n-point transforms: about
@@ -873,7 +874,7 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
         // radices all <= 5: {pre}fft_smix5 (fewer registers)
         let v5 = (0..(ns >> 32)).all(|i| (ns >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
-        launch_block(&format!("{pre}fft_smix{}", if v5 { "5" } else { "" }), grid, block, &[
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if double { "" } else { med_suffix(c * n) }), grid, block, &[
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
             Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
         ])?;
