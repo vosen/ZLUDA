@@ -358,6 +358,14 @@ buffers the host owns, found through module variables (`__zluda_devrt_printf`, `
 
 `tests/device/test_device.py` checks all of it (`kernels.cu`, compiled by clang alone to `kernels.ptx`; `--regen`).
 
+### tinygrad
+
+tinygrad's CUDA backend runs on ZLUDA with its own PTX renderer (`DEV=CUDA:PTX`: no NVRTC, no NVIDIA library):
+`tests/tinygrad/ops_vs_cpu.py` compares matmul, conv2d, softmax, layernorm, attention, half matmul, reductions,
+cumsum, pooling, gather and elementwise math with tinygrad's CPU device. It maps CPU buffers for the device
+(`cuMemHostRegister`, on Metal a no-copy buffer at its own GPU address, which `cuMemHostGetDevicePointer` returns)
+and orders streams with `cuStreamWaitValue32` / `cuStreamWriteValue32`.
+
 ### Floating point modes (`ZLUDA_FP_MODE`)
 
 | Mode | Behavior |

@@ -548,6 +548,155 @@ pub unsafe extern "system" fn cuLaunchHostFunc(stream: *mut Stream, f: Option<Ho
     submit_to(stream, Op::Host(f, data as usize))
 }
 
+// ---------------------------------------------------------------------------
+// Stream memory operations (cuStreamWaitValue32 / 64, cuStreamWriteValue32 / 64, cuStreamBatchMemOp): run on the
+// stream's worker in order, a wait blocking the stream until the condition holds
+// ---------------------------------------------------------------------------
+struct MemOp {
+    p: *mut u8,
+    value: u64,
+    wide: bool,
+    /// write, or the wait condition: CU_STREAM_WAIT_VALUE_GEQ 0, EQ 1, AND 2, NOR 3
+    write: bool,
+    cond: u32,
+}
+unsafe impl Send for MemOp {}
+
+/// the host view of a device address (device memory, mapped host memory, or host memory itself)
+fn mem_op_pointer(addr: CUdeviceptr, wide: bool) -> Option<*mut u8> {
+    let n = if wide { 8 } else { 4 };
+    if let Some((b, a)) = memory::lookup(addr) {
+        if a.kind != memory::Kind::Device && addr + n <= b + a.size {
+            return Some(addr as *mut u8);
+        }
+    }
+    match backend::host_pointer(addr) {
+        Some((p, left)) if left >= n => Some(p),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn run_mem_op(data: *mut c_void) {
+    let op = Box::from_raw(data as *mut MemOp);
+    let read = || -> u64 {
+        if op.wide {
+            std::sync::atomic::AtomicU64::from_ptr(op.p as *mut u64).load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            std::sync::atomic::AtomicU32::from_ptr(op.p as *mut u32).load(std::sync::atomic::Ordering::Acquire) as u64
+        }
+    };
+    if op.write {
+        if op.wide {
+            std::sync::atomic::AtomicU64::from_ptr(op.p as *mut u64).store(op.value, std::sync::atomic::Ordering::Release);
+        } else {
+            std::sync::atomic::AtomicU32::from_ptr(op.p as *mut u32)
+                .store(op.value as u32, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    let mask = if op.wide { u64::MAX } else { u32::MAX as u64 };
+    let done = |v: u64| match op.cond {
+        0 => {
+            // GEQ: (int32)(*addr - value) >= 0, wrapping as CUDA defines it
+            if op.wide { (v.wrapping_sub(op.value) as i64) >= 0 } else { ((v as u32).wrapping_sub(op.value as u32) as i32) >= 0 }
+        }
+        1 => v == op.value & mask,
+        2 => v & op.value != 0,
+        _ => !(v | op.value) & mask != 0,
+    };
+    let mut spins = 0u32;
+    while !done(read()) {
+        spins += 1;
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+        }
+    }
+}
+
+unsafe fn submit_mem_op(stream: *mut Stream, addr: CUdeviceptr, value: u64, wide: bool, write: bool, flags: c_uint) -> CUresult {
+    tri!(context::current());
+    let cond = flags & 0xF;
+    if (!write && cond > 3) || addr % if wide { 8 } else { 4 } != 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(p) = mem_op_pointer(addr, wide) else { return CUDA_ERROR_INVALID_VALUE };
+    let op = Box::into_raw(Box::new(MemOp { p, value, wide, write, cond }));
+    let r = submit_to(stream, Op::Host(run_mem_op, op as usize));
+    if r != CUDA_SUCCESS {
+        drop(Box::from_raw(op));
+    }
+    r
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWaitValue32_v2(stream: *mut Stream, addr: CUdeviceptr, value: u32, flags: c_uint) -> CUresult {
+    submit_mem_op(stream, addr, value as u64, false, false, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWaitValue32(stream: *mut Stream, addr: CUdeviceptr, value: u32, flags: c_uint) -> CUresult {
+    cuStreamWaitValue32_v2(stream, addr, value, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWaitValue64_v2(stream: *mut Stream, addr: CUdeviceptr, value: u64, flags: c_uint) -> CUresult {
+    submit_mem_op(stream, addr, value, true, false, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWaitValue64(stream: *mut Stream, addr: CUdeviceptr, value: u64, flags: c_uint) -> CUresult {
+    cuStreamWaitValue64_v2(stream, addr, value, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWriteValue32_v2(stream: *mut Stream, addr: CUdeviceptr, value: u32, flags: c_uint) -> CUresult {
+    submit_mem_op(stream, addr, value as u64, false, true, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWriteValue32(stream: *mut Stream, addr: CUdeviceptr, value: u32, flags: c_uint) -> CUresult {
+    cuStreamWriteValue32_v2(stream, addr, value, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWriteValue64_v2(stream: *mut Stream, addr: CUdeviceptr, value: u64, flags: c_uint) -> CUresult {
+    submit_mem_op(stream, addr, value, true, true, flags)
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamWriteValue64(stream: *mut Stream, addr: CUdeviceptr, value: u64, flags: c_uint) -> CUresult {
+    cuStreamWriteValue64_v2(stream, addr, value, flags)
+}
+
+/// cuStreamBatchMemOp: CUstreamBatchMemOpParams (48 bytes each): operation u32 (WAIT_VALUE_32 1, WRITE_VALUE_32 2,
+/// WAIT_VALUE_64 4, WRITE_VALUE_64 5, BARRIER 6, FLUSH_REMOTE_WRITES 3), then address at 8, value at 16, flags at
+/// 24; the operations run in order
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamBatchMemOp_v2(stream: *mut Stream, count: c_uint, params: *const u8, _flags: c_uint) -> CUresult {
+    tri!(context::current());
+    if count > 0 && params.is_null() {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for i in 0..count as usize {
+        let q = params.add(48 * i);
+        let kind = *(q as *const u32);
+        let addr = *(q.add(8) as *const u64);
+        let value = *(q.add(16) as *const u64);
+        let flags = *(q.add(24) as *const u32);
+        let r = match kind {
+            1 => submit_mem_op(stream, addr, value & 0xFFFF_FFFF, false, false, flags),
+            2 => submit_mem_op(stream, addr, value & 0xFFFF_FFFF, false, true, flags),
+            4 => submit_mem_op(stream, addr, value, true, false, flags),
+            5 => submit_mem_op(stream, addr, value, true, true, flags),
+            3 | 6 => CUDA_SUCCESS,
+            _ => CUDA_ERROR_INVALID_VALUE,
+        };
+        if r != CUDA_SUCCESS {
+            return r;
+        }
+    }
+    CUDA_SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "system" fn cuStreamBatchMemOp(stream: *mut Stream, count: c_uint, params: *const u8, flags: c_uint) -> CUresult {
+    cuStreamBatchMemOp_v2(stream, count, params, flags)
+}
+
 /// cuStreamAttachMemAsync: managed memory is visible to every stream already
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamAttachMemAsync(stream: *mut Stream, p: CUdeviceptr, _len: usize, flags: c_uint) -> CUresult {

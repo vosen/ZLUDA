@@ -146,6 +146,20 @@ id devNewBufferWithBytes(id self, SEL s, const void *bytes, uint64_t length, uin
         memcpy(((BufferObj *)b)->memory, bytes, length);
     return b;
 }
+// newBufferWithBytesNoCopy:length:options:deallocator: the caller's memory (no deallocator is called)
+id devNewBufferNoCopy(id, SEL, void *bytes, uint64_t length, uint64_t options, void *)
+{
+    BufferObj *b = make<BufferObj>(g_buffer);
+    b->length = length;
+    b->options = options;
+    b->memory = bytes;
+    b->destroy = [](Object *p) {
+        BufferObj *buf = (BufferObj *)p;
+        release(buf->label);
+        delete buf;
+    };
+    return (id)b;
+}
 id devNewLibraryWithData(id, SEL, dispatch_data_t data, Object **error)
 {
     LibraryObj *lib = make<LibraryObj>(g_library);
@@ -351,6 +365,7 @@ void registerAll()
     addMethod(g_device, "newCommandQueueWithMaxCommandBufferCount:", (void *)devNewCommandQueueMax);
     addMethod(g_device, "newBufferWithLength:options:", (void *)devNewBuffer);
     addMethod(g_device, "newBufferWithBytes:length:options:", (void *)devNewBufferWithBytes);
+    addMethod(g_device, "newBufferWithBytesNoCopy:length:options:deallocator:", (void *)devNewBufferNoCopy);
     addMethod(g_device, "newLibraryWithData:error:", (void *)devNewLibraryWithData);
     addMethod(g_device, "newComputePipelineStateWithFunction:error:", (void *)devNewComputePipeline);
     addMethod(g_device, "maxThreadsPerThreadgroup", (void *)devMaxThreadsPerThreadgroup);

@@ -2,9 +2,9 @@
 //! Memory Allocator"): device, pinned, registered and managed allocations, tracked per context; copies and sets in
 //! 1, 2 and 3 dimensions; pointer attributes.
 //!
-//! With unified virtual addressing every host allocation the driver knows (cuMemAllocHost / cuMemHostAlloc,
-//! cuMemHostRegister, cuMemAllocManaged) is visible to the device at its host address (the AGX simulator maps it),
-//! so its device pointer is the host pointer.
+//! Host allocations the driver knows (cuMemAllocHost / cuMemHostAlloc, cuMemHostRegister) are visible to the
+//! device: on the AGX simulator and the AIR service at their host address (UVA), on Metal through a no-copy buffer
+//! at that buffer's GPU address (cuMemHostGetDevicePointer). Managed memory needs one address for both: AGX only.
 use super::stream::{self, Op};
 use super::*;
 use std::collections::BTreeMap;
@@ -31,6 +31,8 @@ pub(crate) struct Alloc {
     host_layout: usize,
     /// made by cuMemAllocAsync / cuMemAllocFromPoolAsync
     pooled: bool,
+    /// the device address of `base` (pinned / registered memory on Metal: its no-copy buffer's; else `base`)
+    pub dev: u64,
 }
 
 static ALLOCS: Mutex<BTreeMap<u64, Alloc>> = Mutex::new(BTreeMap::new());
@@ -57,7 +59,13 @@ fn insert(base: u64, size: u64, kind: Kind, flags: u32, ctx: usize, host_layout:
         sync_memops: false,
         host_layout,
         pooled,
+        dev: base,
     });
+}
+fn set_dev(base: u64, dev: u64) {
+    if let Some(a) = allocs().get_mut(&base) {
+        a.dev = dev;
+    }
 }
 
 fn host_layout(size: usize) -> std::alloc::Layout {
@@ -78,10 +86,12 @@ unsafe fn release(base: u64, a: &Alloc) {
             backend::free(base);
         }
         Kind::Registered => {
-            backend::unregister_host(base);
+            backend::unregister_host(base, a.dev);
         }
         Kind::Pinned | Kind::Managed => {
-            backend::unregister_host(base);
+            if a.dev != 0 {
+                backend::unregister_host(base, a.dev);
+            }
             std::alloc::dealloc(base as *mut u8, std::alloc::Layout::from_size_align(a.host_layout, 4096).unwrap());
         }
     }
@@ -99,7 +109,9 @@ pub(crate) unsafe fn free_context(ctx: usize) {
         match a.kind {
             Kind::Device | Kind::Managed => release(b, &a),
             Kind::Pinned | Kind::Registered => {
-                backend::unregister_host(b);
+                if a.dev != 0 {
+                    backend::unregister_host(b, a.dev);
+                }
                 // the host memory stays valid; the driver forgets it
                 if a.kind == Kind::Pinned {
                     LEAKED_PINNED.lock().unwrap().push(b);
@@ -251,14 +263,22 @@ unsafe fn alloc_pinned(pp: *mut *mut c_void, size: usize, flags: c_uint) -> CUre
         return CUDA_ERROR_INVALID_VALUE;
     }
     let Some((p, layout)) = host_alloc(size) else { return CUDA_ERROR_OUT_OF_MEMORY };
-    // visible to the device at the same address (UVA); the Metal backend keeps it host only
-    if backend::use_agx() {
-        if let Err(e) = backend::register_host(p, size.max(1) as u64) {
-            std::alloc::dealloc(p, std::alloc::Layout::from_size_align(layout, 4096).unwrap());
-            return report(e, CUDA_ERROR_OUT_OF_MEMORY);
+    // visible to the device (UVA on AGX; on Metal at its no-copy buffer's address)
+    let dev = if backend::use_remote() {
+        p as u64
+    } else {
+        match backend::register_host(p, size.max(1) as u64) {
+            Ok(d) => d,
+            // (Metal: host only then, without a device address)
+            Err(_) if !backend::use_agx() => 0,
+            Err(e) => {
+                std::alloc::dealloc(p, std::alloc::Layout::from_size_align(layout, 4096).unwrap());
+                return report(e, CUDA_ERROR_OUT_OF_MEMORY);
+            }
         }
-    }
+    };
     insert(p as u64, size.max(1) as u64, Kind::Pinned, flags, c.key(), layout, false);
+    set_dev(p as u64, dev);
     *pp = p as *mut c_void;
     CUDA_SUCCESS
 }
@@ -315,11 +335,11 @@ pub unsafe extern "system" fn cuMemHostGetDevicePointer_v2(
         return CUDA_ERROR_INVALID_VALUE;
     }
     match lookup(p as u64) {
-        Some((_, a)) if a.kind != Kind::Device => {
-            if !backend::use_agx() {
-                return report("mapped host memory needs ZLUDA_METAL_BACKEND=agx".into(), CUDA_ERROR_NOT_SUPPORTED);
-            }
-            *dptr = p as u64;
+        Some((_, a)) if a.kind != Kind::Device && a.dev == 0 => {
+            report("this pinned memory could not be mapped for the device".into(), CUDA_ERROR_NOT_SUPPORTED)
+        }
+        Some((b, a)) if a.kind != Kind::Device => {
+            *dptr = a.dev + (p as u64 - b);
             CUDA_SUCCESS
         }
         _ => CUDA_ERROR_INVALID_VALUE,
@@ -359,11 +379,15 @@ pub unsafe extern "system" fn cuMemHostRegister_v2(p: *mut c_void, size: usize, 
             return CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED;
         }
     }
-    if let Err(e) = backend::register_host(p as *mut u8, size as u64) {
-        let code = if backend::use_agx() { CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED } else { CUDA_ERROR_NOT_SUPPORTED };
-        return report(e, code);
-    }
+    let dev = match backend::register_host(p as *mut u8, size as u64) {
+        Ok(d) => d,
+        Err(e) => {
+            let code = if backend::use_agx() { CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED } else { CUDA_ERROR_NOT_SUPPORTED };
+            return report(e, code);
+        }
+    };
     insert(b, size as u64, Kind::Registered, flags, c.key(), 0, false);
+    set_dev(b, dev);
     CUDA_SUCCESS
 }
 
@@ -643,6 +667,7 @@ fn pointer_info(p: u64) -> Option<(u64, Alloc)> {
                 sync_memops: false,
                 host_layout: 0,
                 pooled: false,
+                dev: b,
             })
         })
     })
