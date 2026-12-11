@@ -874,7 +874,7 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
         // radices all <= 5: {pre}fft_smix5 (fewer registers)
         let v5 = (0..(ns >> 32)).all(|i| (ns >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
-        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if double { "" } else { med_suffix(c * n) }), grid, block, &[
+        launch_block(&format!("{pre}fft_smix{}", if v5 { "5" } else { "" }), grid, block, &[
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
             Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
         ])?;

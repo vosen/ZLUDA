@@ -771,13 +771,12 @@ memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos
 MIX = (2, 3, 4, 5, 7, 8)
 
 
-def smix(p, t, mix=MIX, suf="", sh=None):
+def smix(p, t, mix=MIX, suf=""):
     """{p}fft_smix: C transforms (contiguous: S = 1; strided C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
     5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
     threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
     butterflies; one barrier per pass), stored from the last."""
-    sh = sh or SMALL[t] // 2
-    suf += "_m" if sh != SMALL[t] // 2 else ""
+    sh = SMALL[t] // 2
     cases = []
     for r in mix:
         g = "x%d" % r
@@ -1124,11 +1123,9 @@ def main():
                     out.append(small(p, t, var, K, sh=sh))
                 if var in ("_bf", "_bi"):
                     out.append(small(p, t, var, 1, True, sh=sh))
-        # (and "_m" copies with buffers of MED points: 1000 x 256 C2C at four workgroups per core instead of two)
-        for sh in dict.fromkeys((SMALL[t] // 2, MED)):
-            out.append(smix(p, t, sh=sh))
-            # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
-            out.append(smix(p, t, (2, 3, 4, 5), "5", sh=sh))
+        out.append(smix(p, t))
+        # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
+        out.append(smix(p, t, (2, 3, 4, 5), "5"))
         out.append(bluestein(p, t))
     out.append(ftr())
     src = "".join(out)
