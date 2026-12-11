@@ -150,8 +150,9 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     lap("translate");
     let writer = if opts.portable_air { None } else { air_writer()? };
     let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz,
-                                   // the writer emulates doubles and directed roundings; the Linux test shim runs doubles
-                                   if writer.is_some() { 2 } else if cfg!(not(target_os = "macos")) && !crate::backend::use_remote() { 1 } else { 0 })?;
+                                   // the writer emulates doubles and directed roundings; the Linux test shim runs both
+                                   // natively (directed roundings between switches of the host's rounding mode)
+                                   if writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()) { 2 } else { 0 })?;
     lap("air-lower");
     {
         if let Some(writer) = writer {

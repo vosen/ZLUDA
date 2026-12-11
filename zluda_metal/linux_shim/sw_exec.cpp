@@ -30,11 +30,13 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/ReplaceConstant.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cfenv>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -253,6 +255,13 @@ extern "C"
     __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
     {
         return uint32_t(t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpShuffle, __builtin_return_address(0), value, srcLane));
+    }
+    // the host's rounding mode around a directed-rounding operation (directedRoundings): 0 nearest, 1 down,
+    // 2 up, 3 toward zero
+    __attribute__((noinline)) void zsw_setround(uint32_t mode)
+    {
+        static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+        fesetround(modes[mode & 3]);
     }
     __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
     {
@@ -652,6 +661,104 @@ struct ArgBinding
 // The host's code generator may not select bfloat arithmetic (AArch64 without +bf16): every bfloat operation is done
 // in float, with the conversions on the bits (round to nearest even, NaN kept quiet). Rounding a binary32 result of a
 // bfloat addition, multiplication or division again to bfloat is exact (binary32 has more than 2p + 2 bits).
+// Directed roundings (PTX .rz / .rm / .rp, kept by air_lower.cpp as constrained intrinsics with a static rounding
+// for the AIR writer's soft-f64): the host computes each between switches of its own rounding mode, the intrinsic
+// marked dynamic so that the host compiler neither folds nor moves it across the switches
+void directedRoundings(Module &m)
+{
+    LLVMContext &c = m.getContext();
+    FunctionCallee setround =
+        m.getOrInsertFunction("zsw_setround", FunctionType::get(Type::getVoidTy(c), {Type::getInt32Ty(c)}, false));
+    std::vector<ConstrainedFPIntrinsic *> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *cfp = dyn_cast<ConstrainedFPIntrinsic>(&i))
+                if (auto rm = cfp->getRoundingMode(); rm && *rm != RoundingMode::NearestTiesToEven && *rm != RoundingMode::Dynamic)
+                    calls.push_back(cfp);
+    for (ConstrainedFPIntrinsic *cfp : calls)
+    {
+        RoundingMode rm = *cfp->getRoundingMode();
+        unsigned mode = rm == RoundingMode::TowardNegative ? 1 : rm == RoundingMode::TowardPositive ? 2
+                      : rm == RoundingMode::TowardZero      ? 3 : 0;
+        IRBuilder<> b(cfp);
+        b.CreateCall(setround, {b.getInt32(mode)});
+        b.SetInsertPoint(cfp->getNextNode());
+        b.CreateCall(setround, {b.getInt32(0)});
+        unsigned idx = cfp->arg_size() - 2; // (rounding, then exception behaviour, last)
+        cfp->setArgOperand(idx, MetadataAsValue::get(c, MDString::get(c, "round.dynamic")));
+        cfp->addFnAttr(Attribute::StrictFP);
+        cfp->getFunction()->addFnAttr(Attribute::StrictFP);
+    }
+}
+
+// NaN results as PTX defines them (the GPU's arithmetic gives them; the host's passes payloads through in its own
+// order): binary32 arithmetic gives the canonical NaN, 0x7fffffff, whatever the inputs; binary64 keeps payloads
+// (9.7.3): the first NaN operand, quietened, or the canonical 0x7fffffffffffffff for an invalid operation. Applied
+// to arithmetic instructions and math calls; calls that only move bits (shuffles, broadcasts, abs, copysign,
+// atomics, loads) keep theirs.
+// calls whose float result is an operand's bits (not arithmetic)
+static bool movesBits(StringRef n)
+{
+    for (const char *k : {"simd", "quad", "shuffle", "broadcast", "fabs", "copysign", "atomic", "load", "read",
+                          "sample", "select", "zsw_", "ssa.copy", "bitcast", "as_type", "neg"})
+        if (n.contains(k))
+            return true;
+    return false;
+}
+
+void canonicalNaNs(Module &m)
+{
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            Type *st = i.getType()->getScalarType();
+            if (!st->isFloatTy() && !st->isDoubleTy())
+                continue;
+            // (fsub -0.0, x is a negation: a sign flip)
+            if (PatternMatch::match(&i, PatternMatch::m_FNeg(PatternMatch::m_Value())))
+                continue;
+            // (binary16 arithmetic computed in binary32: its NaN is the 16-bit operation's)
+            if (st->isFloatTy() && !i.use_empty() && all_of(i.users(), [](User *u) {
+                    auto *t = dyn_cast<FPTruncInst>(u);
+                    return t && t->getType()->getScalarType()->getPrimitiveSizeInBits() == 16;
+                }))
+                continue;
+            if (isa<BinaryOperator>(i) || (st->isFloatTy() && isa<FPTruncInst>(i)))
+                work.push_back(&i);
+            else if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction(); callee && !movesBits(callee->getName()))
+                    work.push_back(&i);
+        }
+    for (Instruction *i : work)
+    {
+        IRBuilder<> b(i->getNextNode());
+        Type *t = i->getType();
+        bool wide = t->getScalarType()->isDoubleTy();
+        Constant *canon = wide ? ConstantFP::get(t, APFloat(APFloat::IEEEdouble(), APInt::getSignedMaxValue(64)))
+                               : ConstantFP::get(t, APFloat(APFloat::IEEEsingle(), APInt(32, 0x7fffffff)));
+        std::vector<Use *> uses;
+        for (Use &u : i->uses())
+            uses.push_back(&u);
+        Value *nan = canon;
+        if (wide && !t->isVectorTy())
+        {
+            unsigned n = isa<CallInst>(i) ? cast<CallInst>(i)->arg_size() : i->getNumOperands();
+            for (int k = int(n) - 1; k >= 0; k--)
+            {
+                Value *o = i->getOperand(k);
+                if (o->getType() != t)
+                    continue;
+                Value *q = b.CreateBitCast(b.CreateOr(b.CreateBitCast(o, b.getInt64Ty()), b.getInt64(1ull << 51)), t);
+                nan = b.CreateSelect(b.CreateFCmpUNO(o, o), q, nan);
+            }
+        }
+        Value *r = b.CreateSelect(b.CreateFCmpUNO(i, i), nan, i);
+        for (Use *u : uses)
+            u->set(r);
+    }
+}
+
 void promoteBFloat(Module &m)
 {
     LLVMContext &c = m.getContext();
@@ -951,6 +1058,8 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         for (Function *f : airDecls)
             defineAirFunction(*f);
         promoteBFloat(*m);
+        directedRoundings(*m);
+        canonicalNaNs(*m);
         for (Function &f : *m)
             if (f.isDeclaration() && !f.isIntrinsic() && !f.use_empty() && !f.getName().starts_with("zsw_"))
                 fail("AIR module references unknown external function " + f.getName());
@@ -1031,6 +1140,7 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_simd_barrier", (void *)&zsw_simd_barrier);
         def("zsw_simd_shuffle", (void *)&zsw_simd_shuffle);
         def("zsw_simd_ballot", (void *)&zsw_simd_ballot);
+        def("zsw_setround", (void *)&zsw_setround);
         def("zsw_tanhf", (void *)&zsw_tanhf);
         def("zsw_tanh", (void *)&zsw_tanh);
         if (auto e = jd.define(orc::absoluteSymbols(std::move(host))))
