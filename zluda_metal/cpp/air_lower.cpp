@@ -1878,6 +1878,60 @@ Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *
     return b.CreateBitCast(old, valTy);
 }
 
+// Portable AIR for llvm-air2agx: doubles and directed-rounding constrained intrinsics are
+// kept (the AIR target's air-emulate-f64 lowers them), instead of rejected / rounded to nearest.
+static bool g_portable_air = false;
+// Metal AIR keeping doubles: the AIR writer (llc -air-prelowered) emulates them, and with g_keep_directed the
+// directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
+static bool g_keep_f64 = false;
+static bool g_keep_directed = false;
+// Metal through the AIR writer, denormals kept (all modes but fast-ftz): Apple's GPU flushes binary32 denormals,
+// so the operations tagged !agx.keep-denormals become the writer's IEEE emulation (module flag air.ieee-fp32, the
+// functions' f32 mode ieee; the others are marked air.flush.harmless)
+// (strict mode only: fast mode keeps the hardware's operations)
+static bool metalIeeeF32()
+{
+    return g_keep_directed && !g_portable_air && !g_fp_ftz && !g_fp_fast && !getenv("ZLUDA_METAL_FLUSH_F32");
+}
+
+// A binary32 comparison keeping denormals (Metal's compares flush them): the signed integer comparison of the
+// operands' order keys (sign-magnitude as two's complement, both zeros 0), with the ordered / unordered check, which
+// flushing does not change.
+static void ieeeF32Compare(FCmpInst *fc)
+{
+    CmpInst::Predicate p = fc->getPredicate();
+    if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE || p == CmpInst::FCMP_ORD || p == CmpInst::FCMP_UNO)
+        return;
+    IRBuilder<> b(fc);
+    Type *ft = fc->getOperand(0)->getType();
+    Type *it = ft->isVectorTy() ? (Type *)VectorType::get(b.getInt32Ty(), cast<VectorType>(ft)->getElementCount())
+                                : (Type *)b.getInt32Ty();
+    auto key = [&](Value *x) -> Value * {
+        Value *i = b.CreateBitCast(x, it);
+        Value *mag = b.CreateAnd(i, ConstantInt::get(it, 0x7fffffff));
+        Value *k = b.CreateXor(i, b.CreateLShr(b.CreateAShr(i, ConstantInt::get(it, 31)), ConstantInt::get(it, 1)));
+        return b.CreateSelect(b.CreateICmpEQ(mag, ConstantInt::get(it, 0)), ConstantInt::get(it, 0), k);
+    };
+    Value *ka = key(fc->getOperand(0)), *kb = key(fc->getOperand(1));
+    CmpInst::Predicate ip;
+    switch (FCmpInst::getOrderedPredicate(p))
+    {
+    case CmpInst::FCMP_OEQ: ip = CmpInst::ICMP_EQ; break;
+    case CmpInst::FCMP_ONE: ip = CmpInst::ICMP_NE; break;
+    case CmpInst::FCMP_OGT: ip = CmpInst::ICMP_SGT; break;
+    case CmpInst::FCMP_OGE: ip = CmpInst::ICMP_SGE; break;
+    case CmpInst::FCMP_OLT: ip = CmpInst::ICMP_SLT; break;
+    case CmpInst::FCMP_OLE: ip = CmpInst::ICMP_SLE; break;
+    default: return;
+    }
+    Value *ic = b.CreateICmp(ip, ka, kb);
+    Value *ord = b.CreateFCmpORD(fc->getOperand(0), fc->getOperand(1));
+    Value *r = FCmpInst::isOrdered(p) ? b.CreateAnd(ord, ic) : b.CreateOr(b.CreateNot(ord), ic);
+    r->takeName(fc);
+    fc->replaceAllUsesWith(r);
+    fc->eraseFromParent();
+}
+
 void lowerAtomicRMW(AtomicRMWInst *rmw)
 {
     IRBuilder<> b(rmw);
@@ -1946,6 +2000,13 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                          (rmw->getOperation() == AtomicRMWInst::FAdd || rmw->getOperation() == AtomicRMWInst::FSub);
     if (keepDenormals)
         native = false;
+    // Metal's global float atomic add flushes the memory word as PTX's does, but returns the old word flushed too
+    // (measured on the GPU: atom-f32-ftz); where the result is read, a compare-exchange loop with an explicitly
+    // flushing add returns it exactly
+    bool flushLoop = !keepDenormals && t->isFloatTy() && metalIeeeF32() && !rmw->use_empty() &&
+                     (rmw->getOperation() == AtomicRMWInst::FAdd || rmw->getOperation() == AtomicRMWInst::FSub);
+    if (flushLoop)
+        native = false;
     if (native && t->isFloatTy() && rmw->getOperation() == AtomicRMWInst::Xchg)
         native = true;
     if (native)
@@ -1975,7 +2036,14 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
             case AtomicRMWInst::FAdd:
             case AtomicRMWInst::FSub:
             {
-                Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(old, val) : lb.CreateFSub(old, val);
+                auto ftz = [&](Value *x) -> Value * {
+                    Value *tiny = lb.CreateFCmpOLT(lb.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
+                    return lb.CreateSelect(tiny, lb.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
+                };
+                Value *a = flushLoop ? ftz(old) : old, *v = flushLoop ? ftz(val) : val;
+                Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(a, v) : lb.CreateFSub(a, v);
+                if (flushLoop)
+                    return ftz(r);
                 if (keepDenormals)
                     if (auto *ri = dyn_cast<Instruction>(r))
                         ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
@@ -2066,14 +2134,6 @@ void lowerAtomicLoadStore(Instruction *i)
         st->eraseFromParent();
     }
 }
-
-// Portable AIR for llvm-air2agx: doubles and directed-rounding constrained intrinsics are
-// kept (the AIR target's air-emulate-f64 lowers them), instead of rejected / rounded to nearest.
-static bool g_portable_air = false;
-// Metal AIR keeping doubles: the AIR writer (llc -air-prelowered) emulates them, and with g_keep_directed the
-// directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
-static bool g_keep_f64 = false;
-static bool g_keep_directed = false;
 
 // Maps an LLVM / AMDGPU intrinsic call onto AIR. Returns true when handled.
 bool lowerIntrinsic(CallInst *ci)
@@ -3389,8 +3449,19 @@ void addModuleMetadata(Module &m)
     m.addModuleFlag(Module::Max, "air.max_textures", 128);
     m.addModuleFlag(Module::Max, "air.max_read_write_textures", 8);
     m.addModuleFlag(Module::Max, "air.max_samplers", 16);
+    if (metalIeeeF32())
+    {
+        // (the AIR writer's IEEE binary32 emulation: the module asks for it, every kernel keeps f32 denormals, the
+        // .ftz operations being flushed explicitly, flushFtzRegions)
+        m.addModuleFlag(Module::Max, "air.ieee-fp32", 1);
+        for (Function &f : m)
+            if (!f.isDeclaration())
+                f.addFnAttr("denormal-fp-math-f32", "ieee,ieee");
+    }
     auto *opts = m.getOrInsertNamedMetadata("air.compile_options");
-    opts->addOperand(MDNode::get(c, {mds(c, "air.compile.denorms_disable")}));
+    // (IEEE binary32 through the AIR writer's emulation, metalIeeeF32: denormals kept; the Metal compiler may treat
+    // a denormal as zero even where the AIR only moves its bits otherwise)
+    opts->addOperand(MDNode::get(c, {mds(c, metalIeeeF32() ? "air.compile.denorms_enable" : "air.compile.denorms_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.fast_math_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.framebuffer_fetch_enable")}));
     m.getOrInsertNamedMetadata("air.version")->addOperand(MDNode::get(c, {mdi(c, 2), mdi(c, 6), mdi(c, 0)}));
@@ -3406,7 +3477,8 @@ void stripTargetAttributes(Module &m)
         AttributeList al = f.getAttributes();
         AttrBuilder ab(m.getContext(), al.getFnAttrs());
         for (const Attribute &a : al.getFnAttrs())
-            if (a.isStringAttribute() && !(g_portable_air && a.getKindAsString().starts_with("denormal-fp-math")) &&
+            if (a.isStringAttribute() &&
+                !((g_portable_air || metalIeeeF32()) && a.getKindAsString().starts_with("denormal-fp-math")) &&
                 a.getKindAsString() != "agx-cluster-dims" && a.getKindAsString() != "agx-max-threads-per-threadgroup")
                 ab.removeAttribute(a.getKindAsString());
         ab.removeAttribute(Attribute::StrictFP);
@@ -4329,6 +4401,72 @@ static void flushFtzRegions(Module &m)
     }
 }
 
+// Strict mode through the AIR writer: Metal's binary32 NaN results are its own quiet NaN (0x7fc00000), PTX's are the
+// canonical 0x7fffffff (the AGX backend's +canonical-nan, the Linux shim's canonicalNaNs). Every binary32 operation
+// that can produce a NaN gets it, but not the ones that only move bits (negation, fabs, copysign, selects, shuffles,
+// loads) and not binary16 arithmetic computed in binary32 (its NaN is the 16-bit operation's, on truncation).
+static void canonicalNaNsMetal(Module &m)
+{
+    auto movesBits = [](StringRef n) {
+        for (const char *k : {"simd", "quad", "shuffle", "broadcast", "fabs", "copysign", "atomic", "load", "read",
+                              "sample", "select", "ssa.copy", "bitcast", "as_type", "neg", "__zluda"})
+            if (n.contains(k))
+                return true;
+        return false;
+    };
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            Type *st = i.getType()->getScalarType();
+            if (!st->isFloatTy() && !st->isDoubleTy())
+                continue;
+            if (PatternMatch::match(&i, PatternMatch::m_FNeg(PatternMatch::m_Value())))
+                continue;
+            // (a directed rounding's call already gives PTX's NaN, lowerConstrained)
+            if (isa<ConstrainedFPIntrinsic>(i))
+                continue;
+            if (st->isFloatTy() && !i.use_empty() && all_of(i.users(), [](User *u) {
+                    auto *t = dyn_cast<FPTruncInst>(u);
+                    return t && t->getType()->getScalarType()->getPrimitiveSizeInBits() == 16;
+                }))
+                continue;
+            if (isa<BinaryOperator>(i) || (st->isFloatTy() && isa<FPTruncInst>(i)))
+                work.push_back(&i);
+            else if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction(); callee && !movesBits(callee->getName()))
+                    work.push_back(&i);
+        }
+    for (Instruction *i : work)
+    {
+        IRBuilder<> b(i->getNextNode());
+        Type *t = i->getType();
+        bool wide = t->getScalarType()->isDoubleTy();
+        Constant *canon = wide ? ConstantFP::get(t, APFloat(APFloat::IEEEdouble(), APInt::getSignedMaxValue(64)))
+                               : ConstantFP::get(t, APFloat(APFloat::IEEEsingle(), APInt(32, 0x7fffffff)));
+        std::vector<Use *> uses;
+        for (Use &u : i->uses())
+            uses.push_back(&u);
+        // (binary64 keeps a NaN operand's payload, quieted: the first NaN operand's)
+        Value *nan = canon;
+        if (wide && !t->isVectorTy())
+        {
+            unsigned n = isa<CallInst>(i) ? cast<CallInst>(i)->arg_size() : i->getNumOperands();
+            for (int k = int(n) - 1; k >= 0; k--)
+            {
+                Value *o = i->getOperand(k);
+                if (o->getType() != t)
+                    continue;
+                Value *q = b.CreateBitCast(b.CreateOr(b.CreateBitCast(o, b.getInt64Ty()), b.getInt64(1ull << 51)), t);
+                nan = b.CreateSelect(b.CreateFCmpUNO(o, o), q, nan);
+            }
+        }
+        Value *r = b.CreateSelect(b.CreateFCmpUNO(i, i), nan, i);
+        for (Use *u : uses)
+            u->set(r);
+    }
+}
+
 static void portableFPModes(Module &m)
 {
     for (Function &f : m)
@@ -4961,13 +5099,26 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         // Metal through the AIR writer: the directed roundings as constrained intrinsics, which its air-emulate-f64
         // computes exactly; the denormal tags are the AGX backend's
         unsigned keepKind = m.getContext().getMDKindID("agx.keep-denormals");
+        std::vector<FCmpInst *> compares;
         for (Function &f : m)
         {
             resolveFPModes(f);
             for (Instruction &i : instructions(f))
+            {
+                // (metalIeeeF32: the AIR writer emulates the IEEE operations, the rest keep the hardware's)
+                if (metalIeeeF32() && isF32Op(i) && !i.getMetadata(keepKind))
+                    i.setMetadata("air.flush.harmless", MDNode::get(m.getContext(), {}));
+                if (metalIeeeF32() && isa<FCmpInst>(i) && i.getMetadata(keepKind))
+                    compares.push_back(cast<FCmpInst>(&i));
                 i.setMetadata(keepKind, nullptr);
+            }
+            for (FCmpInst *fc : compares)
+                ieeeF32Compare(fc);
+            compares.clear();
         }
         flushFtzRegions(m);
+        if (!g_fp_fast && !getenv("ZLUDA_METAL_RAW_NANS"))
+            canonicalNaNsMetal(m);
     }
     lowerNoDenormalHelperCalls(m);
     lap("fp-modes");
