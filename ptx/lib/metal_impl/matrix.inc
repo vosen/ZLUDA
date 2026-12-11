@@ -497,17 +497,37 @@ extern "C++"
     }
 
     // ---------------------------------------------------------------- one result element
+    // The exact sum is kept in a 128-bit window from 2^-48 (MxAcc<4>, about 4 times shorter to add into) where every
+    // term fits it: products of f16 or the mini float formats (both factors of such a type: at least 2^-48 apart
+    // from 0, below 2^32), no block scales, and the initial C zero, a NaN or infinity (flags), an f16, or an f32
+    // whose lowest bit is at least 2^-48 and whose top bit is below 2^79 (|C| < 2^78: 16 products add below 2^37,
+    // the two's complement sum stays below 2^127). The window's integer sum is the full accumulator's exactly, so
+    // the rounding is the same.
     struct MxDot
     {
         int64_t iacc;
         MxAcc<20> f;
+        MxAcc<4> s;
+        bool small;
     };
+    MX_INL bool mxd_smallType(int t) { return t == MX_F16 || (t >= MX_E4M3 && t <= MX_E2M1P); }
     MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc)
     {
         d.iacc = (int64_t)(int32_t)cv;
+        d.small = false;
+        if (mx_isint(cf.at))
+            return;
+        MxF c = ewc == 16 ? mx_decIEEE(cv, 11, 5, 16) : mx_decIEEE(cv, 24, 8, 32);
+        if (mxd_smallType(cf.at) && mxd_smallType(cf.bt) && cf.kind != 4 && cf.kind != 5 &&
+            (c.cls != 0 || c.m == 0 || (c.e >= -48 && c.e <= 54)))
+        {
+            d.small = true;
+            mxa_init(d.s, -48);
+            mxa_addF(d.s, c);
+            return;
+        }
         mxa_init(d.f, -320);
-        if (!mx_isint(cf.at))
-            mxa_addF(d.f, ewc == 16 ? mx_decIEEE(cv, 11, 5, 16) : mx_decIEEE(cv, 24, 8, 32));
+        mxa_addF(d.f, c);
     }
     // one product a * b (* scales)
     MX_INL void mxd_add(MxDot &d, const MxCfg &cf, uint32_t av, uint32_t bv, bool block, uint32_t sa, uint32_t sb)
@@ -518,13 +538,47 @@ extern "C++"
             else d.iacc += mx_elemI(cf.at, av) * mx_elemI(cf.bt, bv);
             return;
         }
+        if (d.small && cf.at == MX_F16 && cf.bt == MX_F16)
+        {
+            // two finite f16: m 2^e with m = ma mb < 2^22 and e = ea' + eb' (ea' = max(E, 1) - 25 >= -24), added at
+            // offset e + 48 >= 0 without branches; a zero product only records its sign (mxa_zero)
+            const uint32_t ea = (av >> 10) & 31u, eb = (bv >> 10) & 31u;
+            if (ea != 31u && eb != 31u)
+            {
+                const uint32_t m = ((av & 1023u) | (ea ? 1024u : 0u)) * ((bv & 1023u) | (eb ? 1024u : 0u));
+                const int e = (int)(ea ? ea : 1u) + (int)(eb ? eb : 1u) - 50;
+                const bool sg = ((av ^ bv) >> 15) & 1u;
+                const bool z = m == 0;
+                MxAcc<4> &a = d.s;
+                a.zmix = a.zmix || (z && a.zset && a.zsign != sg);
+                a.zsign = (z && !a.zset) ? sg : a.zsign;
+                a.zset = a.zset || z;
+                a.nz = a.nz || !z;
+                const int off = e + 48, wi = off >> 5, sh = off & 31;
+                const uint64_t v = (uint64_t)m << sh;
+                const uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32), x = sg ? 0xFFFFFFFFu : 0u;
+                uint64_t c = sg ? 1 : 0;
+                MX_UNROLL for (int j = 0; j < 4; j++)
+                {
+                    const uint32_t t = j == wi ? lo : j == wi + 1 ? hi : 0u;
+                    const uint32_t addend = j < wi ? x : (t ^ x);
+                    const uint64_t r = (uint64_t)a.w[j] + addend + c;
+                    a.w[j] = (uint32_t)r;
+                    c = r >> 32;
+                }
+                return;
+            }
+        }
         MxF p = mx_mul(mx_elemF(cf.at, av), mx_elemF(cf.bt, bv));
         if (block)
         {
             p = mx_mul(p, mx_scale(cf.e43, sa));
             p = mx_mul(p, mx_scale(cf.e43, sb));
         }
-        mxa_addF(d.f, p);
+        if (d.small)
+            mxa_addF(d.s, p);
+        else
+            mxa_addF(d.f, p);
     }
     MX_INL uint32_t mxd_result(MxDot &d, const MxCfg &cf, bool block, int ewd)
     {
@@ -534,6 +588,11 @@ extern "C++"
             if (cf.sat && cf.at != MX_B1)
                 acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
             return (uint32_t)acc;
+        }
+        if (d.small)
+        {
+            if (ewd == 16) return (uint32_t)mxa_round(d.s, 11, 5, 16, cf.rnd, cf.sat);
+            return (uint32_t)mxa_round(d.s, 24, 8, 32, cf.rnd, cf.sat);
         }
         if (block) return (uint32_t)mxa_round(d.f, 24, 8, 32, 0, false);
         if (ewd == 16) return (uint32_t)mxa_round(d.f, 11, 5, 16, cf.rnd, cf.sat);
