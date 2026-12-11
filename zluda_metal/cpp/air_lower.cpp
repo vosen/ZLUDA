@@ -105,6 +105,10 @@ std::string toString(const Value *v)
     return s;
 }
 
+// Shared memory in device memory (ZludaAirInput.spill_shared, a kernel whose .shared exceeds the threadgroup
+// memory): the bytes of dynamic shared memory of the launch, or UINT64_MAX (shared memory is threadgroup memory)
+static uint64_t g_spillShared = UINT64_MAX;
+
 unsigned mapAddressSpace(unsigned as)
 {
     switch (as)
@@ -118,7 +122,7 @@ unsigned mapAddressSpace(unsigned as)
     case amd::Constant32:
         return air::Constant;
     case amd::Shared:
-        return air::Threadgroup;
+        return g_spillShared != UINT64_MAX ? air::Device : air::Threadgroup;
     default:
         return air::Device;
     }
@@ -1466,6 +1470,130 @@ Constant *remapConstant(Constant *c)
     fail("cannot remap address space of constant: " + toString(c));
 }
 
+// Spilled shared memory (g_spillShared): every .shared variable (the program's, the helper library's, a cluster's
+// __zluda_cta_shared) becomes a slice of the executing CTA's region of per-CTA device memory,
+// __zluda_metal_spill_memory(bytes) (resolved with the kernel's entry point, after the tensor family's per-CTA
+// memory), the dynamic shared memory last (every extern .shared array at its start). A shared address stays its
+// offset in the region: before the address spaces are remapped (shared becoming device) the conversions between
+// shared pointers and integers are recorded, after it they become base-relative (fixSpilledShared).
+static std::vector<std::pair<Instruction *, Value *>> g_spillConversions; // (ptrtoint / inttoptr, the region's base)
+static uint64_t g_spillBytes = 0;
+static void spillShared(Module &m)
+{
+    g_spillConversions.clear();
+    g_spillBytes = 0;
+    if (g_spillShared == UINT64_MAX)
+        return;
+    LLVMContext &c = m.getContext();
+    const DataLayout &dl = m.getDataLayout();
+    std::vector<std::pair<GlobalVariable *, uint64_t>> vars; // (variable, offset)
+    std::vector<GlobalVariable *> dyn;
+    uint64_t off = 0;
+    for (GlobalVariable &gv : m.globals())
+    {
+        if (gv.getAddressSpace() != amd::Shared || gv.use_empty())
+            continue;
+        if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+        {
+            dyn.push_back(&gv);
+            continue;
+        }
+        uint64_t al = std::max<uint64_t>(gv.getAlign() ? gv.getAlign()->value() : 1,
+                                         dl.getABITypeAlign(gv.getValueType()).value());
+        off = alignTo(off, std::max<uint64_t>(al, 4));
+        vars.push_back({&gv, off});
+        off += dl.getTypeAllocSize(gv.getValueType());
+    }
+    uint64_t dynOff = alignTo(off, 16);
+    for (GlobalVariable *gv : dyn)
+        vars.push_back({gv, dynOff});
+    g_spillBytes = alignTo(std::max<uint64_t>(dynOff + g_spillShared, 16), 16);
+    {
+        SmallVector<Constant *, 16> cs;
+        for (auto &[gv, o] : vars)
+            cs.push_back(gv);
+        convertUsersOfConstantsToInstructions(cs);
+    }
+    Type *i8 = Type::getInt8Ty(c);
+    PointerType *gp = PointerType::get(c, amd::Global), *sp = PointerType::get(c, amd::Shared);
+    std::map<Function *, Value *> bases;
+    auto baseOf = [&](Function *f) -> Value * {
+        auto it = bases.find(f);
+        if (it != bases.end())
+            return it->second;
+        IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+        FunctionCallee hook = m.getOrInsertFunction("__zluda_metal_spill_memory",
+                                                    FunctionType::get(b.getInt64Ty(), {b.getInt32Ty()}, false));
+        Value *v = b.CreateIntToPtr(b.CreateCall(hook, {b.getInt32((uint32_t)g_spillBytes)}), gp, "zluda.spill");
+        return bases[f] = v;
+    };
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            if (auto *p2i = dyn_cast<PtrToIntInst>(&i); p2i && p2i->getPointerAddressSpace() == amd::Shared)
+                g_spillConversions.push_back({&i, baseOf(&f)});
+            else if (auto *i2p = dyn_cast<IntToPtrInst>(&i); i2p && i2p->getAddressSpace() == amd::Shared)
+                g_spillConversions.push_back({&i, baseOf(&f)});
+            else if (auto *asc = dyn_cast<AddrSpaceCastInst>(&i);
+                     asc && (asc->getSrcAddressSpace() == amd::Shared) != (asc->getDestAddressSpace() == amd::Shared))
+                fail("shared memory beyond the threadgroup memory: a generic shared pointer remains in " + f.getName());
+        }
+    for (auto &[gv, o] : vars)
+    {
+        std::map<Function *, Value *> at;
+        SmallVector<Use *, 16> uses;
+        for (Use &u : gv->uses())
+            uses.push_back(&u);
+        for (Use *u : uses)
+        {
+            auto *ui = dyn_cast<Instruction>(u->getUser());
+            if (!ui)
+                fail("shared memory beyond the threadgroup memory: a constant use of " + gv->getName());
+            Function *f = ui->getFunction();
+            Value *&v = at[f];
+            if (!v)
+            {
+                auto *base = cast<Instruction>(baseOf(f));
+                IRBuilder<> b(base->getNextNode());
+                // (shared again until the address spaces are remapped: then a no-op cast, removed)
+                v = b.CreateAddrSpaceCast(b.CreateConstInBoundsGEP1_64(i8, base, o), sp);
+            }
+            u->set(v);
+        }
+        gv->eraseFromParent();
+    }
+}
+
+static void fixSpilledShared(Module &m)
+{
+    for (auto &[i, base] : g_spillConversions)
+    {
+        IRBuilder<> b(i);
+        Type *i64 = b.getInt64Ty();
+        Value *r;
+        if (auto *p2i = dyn_cast<PtrToIntInst>(i))
+            r = b.CreateZExtOrTrunc(b.CreateSub(b.CreatePtrToInt(p2i->getPointerOperand(), i64), b.CreatePtrToInt(base, i64)),
+                                    p2i->getType());
+        else
+            r = b.CreateGEP(b.getInt8Ty(), base, b.CreateZExtOrTrunc(i->getOperand(0), i64));
+        i->replaceAllUsesWith(r);
+        i->eraseFromParent();
+    }
+    g_spillConversions.clear();
+    if (g_spillShared == UINT64_MAX)
+        return;
+    // the barriers order device memory too
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction();
+                    callee && (callee->getName() == "air.wg.barrier" || callee->getName() == "air.simdgroup.barrier"))
+                {
+                    IRBuilder<> b(ci);
+                    ci->setArgOperand(0, b.CreateOr(ci->getArgOperand(0), b.getInt32(1)));
+                }
+}
+
 void remapAddressSpaces(Module &m)
 {
     LLVMContext &ctx = m.getContext();
@@ -2374,6 +2502,8 @@ struct KernelInfo
     // Metal: the address of the per-CTA global memory in the parameters (perCtaBytes each), or UINT64_MAX
     uint64_t perCtaParamOffset = UINT64_MAX;
     uint64_t perCtaBytes = 0;
+    // spilled shared memory: its offset in each CTA's per-CTA memory, and its bytes (0: none)
+    uint64_t spillOffset = 0, spillBytes = 0;
     // .reqnctapercluster: the launch runs a cluster of C CTAs as one threadgroup (grid / dims, threadgroup z * C)
     uint32_t cluster[3] = {1, 1, 1};
 };
@@ -2727,15 +2857,17 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         offset += 4;
     }
     // Metal: per-CTA global memory, a buffer the launch allocates, its address among the parameters
+    // (and spilled shared memory, in it)
     if (!g_portable_air)
-        if (Function *pf = m.getFunction("__zluda_metal_percta_memory"))
-            for (User *u : pf->users())
-                if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body && info.perCtaParamOffset == UINT64_MAX)
-                {
-                    offset = alignTo(offset, 8);
-                    info.perCtaParamOffset = offset;
-                    offset += 8;
-                }
+        for (const char *hook : {"__zluda_metal_percta_memory", "__zluda_metal_spill_memory"})
+            if (Function *pf = m.getFunction(hook))
+                for (User *u : pf->users())
+                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body && info.perCtaParamOffset == UINT64_MAX)
+                    {
+                        offset = alignTo(offset, 8);
+                        info.perCtaParamOffset = offset;
+                        offset += 8;
+                    }
     // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
     // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
     // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
@@ -2760,6 +2892,34 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     // Per-CTA global memory (llvm-air2agx's hidden argument "perctamemory", AGXUsage.rst extension 8):
     // the helpers call __zluda_metal_percta_memory(bytes) for the base of the executing CTA's region
     // (the tensor family's tensor memory and wgmma scratch); the region is the largest size asked for.
+    // (spilled shared memory: after the tensor family's region)
+    {
+        uint64_t tensorPart = 0;
+        SmallVector<CallInst *, 4> spills;
+        for (Instruction &i : instructions(body))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *f = ci->getCalledFunction())
+                {
+                    if (f->getName() == "__zluda_metal_spill_memory")
+                        spills.push_back(ci);
+                    else if (f->getName() == "__zluda_metal_percta_memory")
+                        if (auto *n = dyn_cast<ConstantInt>(ci->getArgOperand(0)))
+                            tensorPart = std::max<uint64_t>(tensorPart, n->getZExtValue());
+                }
+        tensorPart = alignTo(tensorPart, 1024);
+        for (CallInst *ci : spills)
+        {
+            uint64_t bytes = cast<ConstantInt>(ci->getArgOperand(0))->getZExtValue();
+            IRBuilder<> sb(ci);
+            FunctionCallee hook = m.getOrInsertFunction("__zluda_metal_percta_memory",
+                                                        FunctionType::get(sb.getInt64Ty(), {sb.getInt32Ty()}, false));
+            Value *r = sb.CreateAdd(sb.CreateCall(hook, {sb.getInt32((uint32_t)(tensorPart + bytes))}), sb.getInt64(tensorPart));
+            ci->replaceAllUsesWith(r);
+            ci->eraseFromParent();
+            info.spillOffset = tensorPart;
+            info.spillBytes = bytes;
+        }
+    }
     SmallVector<CallInst *, 4> perCtaCalls;
     uint64_t perCtaBytes = 0;
     for (Instruction &i : instructions(body))
@@ -4616,7 +4776,9 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     lap("fp-modes");
 
     // ---- Phase 2: AIR address spaces ----
+    spillShared(m);
     remapAddressSpaces(m);
+    fixSpilledShared(m);
 
     // ---- Phase 3: kernel entry points ----
     std::vector<Function *> bodies;
@@ -4826,6 +4988,7 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         g_portable_air = input->portable_air != 0;
         g_keep_f64 = input->keep_f64 != 0;
         g_keep_directed = input->keep_f64 == 2;
+        g_spillShared = input->spill_shared;
         g_fp_fast = input->fp_fast != 0;
         g_fp_ftz = input->fp_ftz != 0;
         std::unique_ptr<Module> main = parse(ctx, input->main_bc, input->main_len, "main");
@@ -5043,6 +5206,8 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             k.params_size = kernels[i].paramsSize;
             k.dynamic_shared = kernels[i].dynamicShared;
             k.static_shared = kernels[i].staticShared;
+            k.spill_offset = kernels[i].spillOffset;
+            k.spill_bytes = kernels[i].spillBytes;
             k.globals_param_offset = kernels[i].globalsParamOffset;
             k.dyn_smem_param_offset = kernels[i].dynSmemParamOffset;
             k.percta_param_offset = kernels[i].perCtaParamOffset;

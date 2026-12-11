@@ -90,6 +90,8 @@ pub struct Module {
     ctx: usize,
     /// `.target sm_XY`: XY (CU_FUNC_ATTRIBUTE_PTX_VERSION)
     target: c_int,
+    /// the PTX (recompiled for launches whose shared memory exceeds the threadgroup memory)
+    source: String,
 }
 
 pub struct Function {
@@ -112,6 +114,11 @@ pub struct Function {
     /// per-CTA global memory (wgmma / tcgen05 scratch): the current buffer and its size, and the smaller ones it
     /// replaced (a launch in flight may use them), freed with the function
     percta: Mutex<(u64, u64, Vec<u64>)>,
+    /// this function compiled with its shared memory in device memory, by dynamic shared memory bytes (launches
+    /// whose shared memory exceeds the threadgroup memory), with its library
+    spills: Mutex<HashMap<u32, (Box<Function>, backend::Library)>>,
+    /// a variant of `spills`
+    spill_variant: bool,
 }
 impl Drop for Function {
     fn drop(&mut self) {
@@ -457,6 +464,7 @@ unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresu
         functions: Mutex::new(HashMap::new()),
         ctx,
         target: ptx_target(ptx),
+        source: ptx.to_string(),
     }));
     MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(m as usize, ctx);
     *module = m;
@@ -601,8 +609,25 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
     } else {
         vec![]
     };
+    let f = build_function(mp, info, kernel, explicit_params, hidden32, name, false);
+    let p = &*f as *const Function as *mut Function;
+    FUNCTIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(p as usize);
+    functions.insert(name.to_string(), f);
+    Ok(p)
+}
+
+unsafe fn build_function(
+    mp: *mut Module,
+    info: &compile::Kernel,
+    kernel: backend::Kernel,
+    explicit_params: Option<usize>,
+    hidden32: Vec<u64>,
+    name: &str,
+    spill_variant: bool,
+) -> Box<Function> {
+    let m = &*mp;
     let static_shared = kernel.static_shared.max(info.static_shared) as u32;
-    let f = Box::new(Function {
+    Box::new(Function {
         explicit_params,
         hidden32,
         info: info.clone(),
@@ -624,10 +649,51 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
             non_portable_cluster: 0,
             cluster_policy: 0,
         }),
-    });
-    let p = &*f as *const Function as *mut Function;
+        spills: Mutex::new(HashMap::new()),
+        spill_variant,
+    })
+}
+
+/// `f` compiled with its shared memory in per-CTA device memory, for `dynamic` bytes of dynamic shared memory
+/// (rounded up to 1 KiB): the module recompiled with compile::Options::spill_shared, the variant sharing the
+/// module's device-globals buffer (the same layout)
+unsafe fn spill_variant(func: *mut Function, dynamic: u32) -> Result<*mut Function, CUresult> {
+    let f = &*func;
+    let dynamic = dynamic.div_ceil(1024) * 1024;
+    let mut spills = f.spills.lock().map_err(|_| CUDA_ERROR_UNKNOWN)?;
+    if let Some((v, _)) = spills.get(&dynamic) {
+        return Ok(&**v as *const Function as *mut Function);
+    }
+    let m = &*f.module;
+    if m.compiled.module32.is_some() {
+        return Err(report("shared memory beyond the threadgroup memory in a .address_size 32 module".into(),
+                          CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES));
+    }
+    let name = f.name.to_str().unwrap_or_default();
+    let compiled = compile::compile_ptx(
+        &m.source,
+        compile::FpMode::from_env().apply(compile::Options {
+            portable_air: backend::use_agx(),
+            spill_shared: Some(dynamic),
+            ..Default::default()
+        }),
+    )
+    .map_err(|e| report(format!("compiling {name} with its shared memory in device memory: {e}"), CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES))?;
+    let same = compiled.globals.len() == m.compiled.globals.len()
+        && compiled.globals.iter().zip(&m.compiled.globals).all(|(a, b)| a.name == b.name && a.offset == b.offset && a.size == b.size);
+    if !same {
+        return Err(report(format!("{name} with its shared memory in device memory: another device-globals layout"),
+                          CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES));
+    }
+    let Some(info) = compiled.kernels.iter().find(|k| k.name == name) else { return Err(CUDA_ERROR_NOT_FOUND) };
+    dump(&format!("{name}.spill{dynamic}.air"), &info.air);
+    let library = backend::Library::new(&compiled.metallib, &compiled.kernels).map_err(|e| report(e, CUDA_ERROR_INVALID_IMAGE))?;
+    let kernel = library.kernel(name).map_err(|e| report(e, CUDA_ERROR_INVALID_IMAGE))?;
+    let v = build_function(f.module, info, kernel, None, vec![], name, true);
+    *v.attrs.lock().unwrap() = f.attrs.lock().unwrap().clone();
+    let p = &*v as *const Function as *mut Function;
     FUNCTIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(p as usize);
-    functions.insert(name.to_string(), f);
+    spills.insert(dynamic, (v, library));
     Ok(p)
 }
 
@@ -989,7 +1055,15 @@ pub(crate) unsafe fn prepare_launch(
             CUDA_ERROR_INVALID_VALUE,
         ));
     }
-    if f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
+    // (beyond the threadgroup memory: the function with its shared memory in device memory)
+    if !f.spill_variant && f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory
+        && std::env::var_os("ZLUDA_NO_SHARED_SPILL").is_none()
+        && shared_mem_bytes as u64 + f.info.static_shared <= device::SHARED_PER_BLOCK_OPTIN as u64 * 4
+    {
+        let v = spill_variant(func, shared_mem_bytes)?;
+        return prepare_launch(v, grid, block, shared_mem_bytes, kernel_params, extra);
+    }
+    if !f.spill_variant && f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
         let cluster: u32 = f.info.cluster.iter().product();
         return Err(report(
             format!("{} bytes of shared memory{} exceed the device's {} bytes of threadgroup memory",
@@ -1078,6 +1152,23 @@ pub(crate) unsafe fn prepare_launch(
 const TN_STATE_OFF: u64 = 1024 * 4 * 128;
 const TN_STATE_BYTES: u64 = 4096;
 const TN_PERCTA: u64 = TN_STATE_OFF + 4096 + 512 * 1024 * 4 + 512 * 256 * 4 + 256 * 512 * 4 + 8192 * 4;
+/// Spilled shared memory: each region's slice zeroed (the helper library's state, its mbarrier tables among them,
+/// starts zeroed; the program's .shared is undefined, so the whole slice may be)
+unsafe fn clear_spilled_shared(f: &Function, l: &KernelLaunch) {
+    let (Some((off, bytes)), Some((spill_off, spill_bytes))) = (f.info.percta, f.info.spill) else { return };
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&l.params[off as usize..off as usize + 8]);
+    let base = u64::from_ne_bytes(a);
+    let ctas: u64 = l.grid.iter().map(|&g| g as u64).product();
+    let Some((host, len)) = backend::host_pointer(base) else { return };
+    for r in 0..ctas {
+        let at = r * bytes + spill_off;
+        if at + spill_bytes <= len {
+            ptr::write_bytes(host.add(at as usize), 0, spill_bytes as usize);
+        }
+    }
+}
+
 unsafe fn clear_percta_state(f: &Function, l: &KernelLaunch) {
     let Some((off, bytes)) = f.info.percta else { return };
     if bytes == 0 || bytes % TN_PERCTA != 0 {
@@ -1123,6 +1214,7 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
         Err(e) => return report(e, CUDA_ERROR_OUT_OF_MEMORY),
     };
     clear_percta_state(f, l);
+    clear_spilled_shared(f, l);
     let r = launch_result(f.kernel.launch(grid, block, &l.params, dynamic_shared));
     crate::device_rt::after_launch(&f.devrt, token);
     check_fault_record(f.fault, &f.info.name);

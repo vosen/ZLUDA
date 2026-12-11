@@ -37,6 +37,9 @@ pub struct Kernel {
     pub percta: Option<(u64, u64)>,
     /// `.reqnctapercluster` ([1, 1, 1] without): the launch runs a cluster of CTAs as one threadgroup
     pub cluster: [u32; 3],
+    /// shared memory in device memory ([`Options::spill_shared`]): its offset in each CTA's per-CTA memory and its
+    /// bytes, which a launch zeroes (the helper library's state in it starts zeroed)
+    pub spill: Option<(u64, u64)>,
 }
 
 /// Writable module-scope device variable, a slice of the globals buffer
@@ -83,6 +86,9 @@ pub struct Options {
     pub fp_fast: bool,
     /// floating point mode fast-ftz: binary32 denormals flushed
     pub fp_ftz: bool,
+    /// shared memory in per-CTA device memory (for a launch whose shared memory exceeds the threadgroup memory),
+    /// with this many bytes of dynamic shared memory
+    pub spill_shared: Option<u32>,
 }
 
 /// Floating point accuracy, ZLUDA_FP_MODE:
@@ -152,7 +158,8 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz,
                                    // the writer emulates doubles and directed roundings; the Linux test shim runs both
                                    // natively (directed roundings between switches of the host's rounding mode)
-                                   if writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()) { 2 } else { 0 })?;
+                                   if writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()) { 2 } else { 0 },
+                                   opts.spill_shared)?;
     lap("air-lower");
     {
         if let Some(writer) = writer {
@@ -202,6 +209,7 @@ fn lower_to_air(
     fp_fast: bool,
     fp_ftz: bool,
     keep_f64: i32,
+    spill_shared: Option<u32>,
 ) -> Result<Lowered, String> {
     let input = ffi::ZludaAirInput {
         main_bc: main_bc.as_ptr(),
@@ -215,6 +223,7 @@ fn lower_to_air(
         fp_fast: fp_fast as i32,
         fp_ftz: fp_ftz as i32,
         keep_f64,
+        spill_shared: spill_shared.map_or(u64::MAX, |n| n as u64),
     };
     let mut output = ffi::ZludaAirOutput {
         kernels: ptr::null_mut(),
@@ -261,6 +270,7 @@ fn lower_to_air(
             dyn_smem_param_offset: (k.dyn_smem_param_offset != u64::MAX).then_some(k.dyn_smem_param_offset),
             percta: (k.percta_param_offset != u64::MAX).then_some((k.percta_param_offset, k.percta_bytes)),
             cluster: k.cluster.map(|d| d.max(1)),
+            spill: (k.spill_bytes != 0).then_some((k.spill_offset, k.spill_bytes)),
         });
     }
     let globals = (0..output.global_count)

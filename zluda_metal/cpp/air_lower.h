@@ -21,6 +21,9 @@ typedef struct ZludaAirInput
     int fp_ftz;       // and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
     int keep_f64;     // Metal AIR keeping doubles: 1 (the Linux shim runs them), 2 (the AIR writer's air-emulate-f64
                       // makes them soft-f64, and computes the directed roundings, kept as constrained intrinsics)
+    // UINT64_MAX, or shared memory in per-CTA device memory (for kernels whose .shared exceeds the threadgroup
+    // memory), with this many bytes of dynamic shared memory
+    uint64_t spill_shared;
 } ZludaAirInput;
 
 typedef struct ZludaAirKernel
@@ -46,6 +49,10 @@ typedef struct ZludaAirKernel
     // .reqnctapercluster (1, 1, 1 without): a cluster of C CTAs runs as one threadgroup, the grid divided by these
     // dims and the threadgroup's z multiplied by C
     uint32_t cluster[3];
+    // shared memory in device memory (ZludaAirInput.spill_shared): its offset in each CTA's per-CTA memory and its
+    // bytes (0: the kernel's shared memory is threadgroup memory)
+    uint64_t spill_offset;
+    uint64_t spill_bytes;
 } ZludaAirKernel;
 
 // A writable module-scope `.global` variable, emulated as a slice of a
