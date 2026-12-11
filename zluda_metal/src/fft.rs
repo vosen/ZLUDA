@@ -757,7 +757,20 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
     }
     // any other length of radices 2, 3, 4, 5, 7, 8 (at most 6) within half the threadgroup memory: one launch of
     // {pre}fft_smix
-    let rs = radices_mix(a.n);
+    let mut rs = radices_mix(a.n);
+    // double with no radix-7 factor: each 8 as 4 x 2 when that keeps six passes at most, so {pre}fft_smix5 (radices
+    // up to 5) runs instead of the full kernel (104 vs 128 GPRs, 0.33 vs 0.80 MB): z2z 1000 x 64 724.7 -> 202.6 us, 360 x 64
+    // 335.8 -> 154.3, 200 x 64 321.0 -> 144.8, 40 x 256 269.2 -> 114.8 (ZLUDA_FFT_SMIX_D8 keeps the 8s)
+    if double && !rs.contains(&7) && std::env::var_os("ZLUDA_FFT_SMIX_D8").is_none() {
+        let n8 = rs.iter().filter(|&&r| r == 8).count();
+        if rs.len() + n8 <= 6 {
+            let mut t: Vec<i64> = Vec::new();
+            for &r in &rs {
+                if r == 8 { t.push(4); t.push(2); } else { t.push(r); }
+            }
+            rs = t;
+        }
+    }
     // (a strided axis too: element l of transform b at (b / s) n s + b % s + l s; 100 x 128 R2C 26.0 -> 21.8 us, C2C 360 x 64 32.1 -> 23.7)
     if small_ok && (a.s == 1 || std::env::var_os("ZLUDA_FFT_NO_SMIX_S").is_none()) && a.n >= 8
         && a.n <= small_max(double) / 2 && rs.len() <= 6
