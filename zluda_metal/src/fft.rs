@@ -331,6 +331,15 @@ unsafe fn make_axis(len: i64, s: i64, double: bool) -> Result<Axis, cufftResult>
     let split = if s == 1 && len > contig_max(double) && len >= 256 && len <= m * m && len & (len - 1) == 0 {
         let n2 = split_n2(len);
         Some((n2, twiddles(len / n2, double)?, twiddles(n2, double)?))
+    } else if let (true, Some(n2)) = (!double && s == 1 && len > small_max(double) / 2 && len & (len - 1) != 0
+        && len % 16 != 0 && std::env::var_os("ZLUDA_FFT_NO_MIX_SPLIT").is_none(), mix_split_n2(len, double))
+    {
+        // single precision, radices 2..8, too long for one sfft_smix: sfft_smix_c over the n1-point columns, then
+        // sfft_smix_t over the n2-point rows, two launches instead of one per radix (c2c 3000 x 16 33.4 -> 28.3 us;
+        // c2c 6561 x 16 64.9 -> 54.1 us; double slower, z2z 6561 x 8 274.5 -> 377.6: the software arithmetic of
+        // smix's index work). Not when 16 divides len: the radix-16 passes win there (c2c 6000 x 16 43.0 us, split
+        // 46.7 with 1024-point tiles, 50.6 with 2048, 60.3 with 512)
+        Some((n2, twiddles(len / n2, double)?, twiddles(n2, double)?))
     } else {
         None
     };
@@ -390,6 +399,35 @@ fn med_suffix(points: i64) -> &'static str {
 fn contig_max(double: bool) -> i64 {
     env_i64("ZLUDA_FFT_CONTIG_MAX", small_max(double)).min(small_max(double))
 }
+
+/// The packed radices of an n-point {pre}fft_smix pass (radices_mix, for double each 8 as 4 x 2 where that keeps six
+/// passes and no 7: see axis_passes), or None where n has another radix or more than six passes
+fn mix_rad(n: i64, double: bool) -> Option<i64> {
+    let mut rs = radices_mix(n);
+    if double && !rs.contains(&7) && std::env::var_os("ZLUDA_FFT_SMIX_D8").is_none() {
+        let n8 = rs.iter().filter(|&&r| r == 8).count();
+        if rs.len() + n8 <= 6 {
+            let mut t: Vec<i64> = Vec::new();
+            for &r in &rs {
+                if r == 8 { t.push(4); t.push(2); } else { t.push(r); }
+            }
+            rs = t;
+        }
+    }
+    if n < 2 || rs.len() > 6 || !rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r)) {
+        return None;
+    }
+    Some(rs.iter().rev().fold(0i64, |acc, &r| (acc << 5) | r) | ((rs.len() as i64) << 32))
+}
+
+/// n2 of a long axis of radices 2..8 (not a power of two) split n = n1 n2 over {pre}fft_smix_c / _t: both halves
+/// within {pre}fft_smix (half the threadgroup memory, six passes at most), the most even such split
+fn mix_split_n2(n: i64, double: bool) -> Option<i64> {
+    let h = small_max(double) / 2;
+    (2..=h).filter(|&d| n % d == 0 && n / d <= h && mix_rad(d, double).is_some() && mix_rad(n / d, double).is_some())
+        .min_by_key(|&d| (d.max(n / d), d))
+}
+
 
 /// n2 of a long axis n = n1 n2 split over {s,d}fft_small
 fn split_n2(n: i64) -> i64 {
@@ -780,6 +818,11 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         passes.push((a.n, -3, packed | ((rs.len() as i64) << 32), a.s, a.tw.0, 0));
         return passes;
     }
+    if let (true, Some((n2, t1, t2))) = (small_ok && a.n & (a.n - 1) != 0, &a.split) {
+        passes.push((a.n, -6, *n2, 1, t1.0, a.tw.0));
+        passes.push((a.n, -7, *n2, 1, t2.0, 0));
+        return passes;
+    }
     if let (true, Some((n2, t1, t2))) = (small_ok && std::env::var_os("ZLUDA_FFT_NO_SPLIT").is_none(), &a.split) {
         passes.push((a.n, -1, *n2, 1, t2.0, 0));
         passes.push((a.n, -2, *n2, 1, t1.0, a.tw.0));
@@ -898,6 +941,30 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
             Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
         ])?;
+        return Ok(());
+    }
+    // the halves of a mixed-radix split (n = n1 n2, ns = n2): -6 the n1-point columns (stride n2, times the n-point
+    // twiddles on the store), -7 the n2-point rows (stored transposed)
+    if r == -6 || r == -7 {
+        let n2 = ns;
+        let n1 = n / n2;
+        let (len, sv) = if r == -6 { (n1, n2) } else { (n2, n1) };
+        let rad = mix_rad(len, double).ok_or(CUFFT_EXEC_FAILED)?;
+        let ntr = total / len;
+        // about ZLUDA_FFT_MIX_SPLIT_PTS (1024) points a workgroup (3000 x 16: 256 44.6 us, 512 33.1, 1024 28.3, 2048 36.1)
+        let c = pow2_floor((small_max(double) / 2 / len).min((env_i64("ZLUDA_FFT_MIX_SPLIT_PTS", 1024) / len).max(1)).min(ntr & -ntr).max(1));
+        let rmin = (0..(rad >> 32)).map(|i| (rad >> (5 * i)) & 31).min().unwrap_or(2);
+        let block = ((c * len / rmin + 31) / 32 * 32).clamp(32, mix_block()) as u32;
+        let grid = ((ntr / c) as u64).clamp(1, 1 << 16) as u32;
+        let v5 = (0..(rad >> 32)).all(|i| (rad >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
+        let mut args = vec![
+            i32v(total), i32v(len), i32v(rad >> 32), i32v(rad & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
+            Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(sv), i32v(n),
+        ];
+        if r == -6 {
+            args.push(Arg::Addr(tw2));
+        }
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if r == -6 { "_c" } else { "_t" }), grid, block, &args)?;
         return Ok(());
     }
     if r <= 0 {

@@ -771,7 +771,7 @@ memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos
 MIX = (2, 3, 4, 5, 7, 8)
 
 
-def smix(p, t, mix=MIX, suf=""):
+def smix(p, t, mix=MIX, suf="", mode=""):
     """{p}fft_smix: C transforms (contiguous: S = 1; strided C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
     5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
     threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
@@ -792,7 +792,73 @@ def smix(p, t, mix=MIX, suf=""):
 {setup}{body}
               scf.yield
             }}""".format(r=r, setup=setup, body=body))
-    return """    gpu.func @{p}fft_smix{suf}(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32, %S: i32, %D: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
+    sh2 = 2 * sh
+    w2arg = ", %%w2: memref<?x%s, 1>" % t if mode == "_c" else ""
+    # element (cc, l) of the tile's C transforms, the column index fastest: transform b = tile C + cc at
+    # (b / S) D + b % S + l S
+    def tl(body):
+        return ("""        scf.for %e = %tid0 to %cn step %bd : i32 {
+          %cc = arith.remui %e, %C : i32
+          %l = arith.divui %e, %C : i32
+          %b = arith.addi %tbC, %cc : i32
+          %bo2 = arith.divui %b, %S : i32
+          %bi2 = arith.remui %b, %S : i32
+          %bod2 = arith.muli %bo2, %D : i32
+          %lS = arith.muli %l, %S : i32
+          %pb = arith.addi %bod2, %bi2 : i32
+          %pe = arith.addi %pb, %lS : i32
+          %a0 = arith.addi %pe, %pe : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %ccn = arith.muli %cc, %n : i32
+          %sl = arith.addi %ccn, %l : i32
+""" + body + """        }
+""").replace("SH2", str(sh2)).replace("TT", t)
+    if mode == "_c":
+        tbase = ""
+        load = tl("""          %ie = arith.index_cast %sl : i32 to index
+          %xr = memref.load %x[%i0] : memref<?xTT, 1>
+          %xi = memref.load %x[%i1] : memref<?xTT, 1>
+          memref.store %xr, %sre[%ie] : memref<SH2xTT, 3>
+          memref.store %xi, %sim[%ie] : memref<SH2xTT, 3>
+""")
+    else:
+        tbase = ('        %bo = arith.divui %tbC, %S : i32\n        %bi = arith.remui %tbC, %S : i32\n        %bod = arith.muli %bo, %D : i32\n        %tb0 = arith.addi %bod, %bi : i32\n' if mode == "" else """        %tb0 = arith.muli %tbC, %n : i32
+""")
+        load = '        scf.for %l = %tid0 to %cn step %bd : i32 {{\n          %pl = arith.muli %l, %S : i32\n          %pe = arith.addi %tb0, %pl : i32\n          %a0 = arith.addi %pe, %pe : i32\n          %a1 = arith.addi %a0, %c1 : i32\n          %i0 = arith.index_cast %a0 : i32 to index\n          %i1 = arith.index_cast %a1 : i32 to index\n          %ie = arith.index_cast %l : i32 to index\n          %xr = memref.load %x[%i0] : memref<?x{t}, 1>\n          %xi = memref.load %x[%i1] : memref<?x{t}, 1>\n          memref.store %xr, %sre[%ie] : memref<{sh2}x{t}, 3>\n          memref.store %xi, %sim[%ie] : memref<{sh2}x{t}, 3>\n        }}\n' if mode == "" else '        scf.for %l = %tid0 to %cn step %bd : i32 {{\n          %pl = arith.muli %l, %S : i32\n          %pe = arith.addi %tb0, %pl : i32\n          %a0 = arith.addi %pe, %pe : i32\n          %a1 = arith.addi %a0, %c1 : i32\n          %i0 = arith.index_cast %a0 : i32 to index\n          %i1 = arith.index_cast %a1 : i32 to index\n          %ie = arith.index_cast %l : i32 to index\n          %xr = memref.load %x[%i0] : memref<?x{t}, 1>\n          %xi = memref.load %x[%i1] : memref<?x{t}, 1>\n          memref.store %xr, %sre[%ie] : memref<{sh2}x{t}, 3>\n          memref.store %xi, %sim[%ie] : memref<{sh2}x{t}, 3>\n        }}\n'.replace("%pl = arith.muli %l, %S : i32", "%pl = arith.addi %l, %c0 : i32")
+        load = load.replace("{{", "{").replace("}}", "}").replace("{t}", t).replace("{sh2}", str(sh2))
+    if mode:
+        sb = """          %ls = arith.addi %sl, %soff_f : i32
+          %ie = arith.index_cast %ls : i32 to index
+          %vr = memref.load %sre[%ie] : memref<SH2xTT, 3>
+          %vi = memref.load %sim[%ie] : memref<SH2xTT, 3>
+"""
+        if mode == "_c":
+            sb += """          %te = arith.muli %bi2, %l : i32
+          %t0 = arith.addi %te, %te : i32
+          %t1 = arith.addi %t0, %c1 : i32
+          %ti0 = arith.index_cast %t0 : i32 to index
+          %ti1 = arith.index_cast %t1 : i32 to index
+          %wr = memref.load %w2[%ti0] : memref<?xTT, 1>
+          %wi0 = memref.load %w2[%ti1] : memref<?xTT, 1>
+          %wi = arith.mulf %wi0, %sgn : TT
+          %p0 = arith.mulf %vi, %wi : TT
+          %n0 = arith.negf %p0 : TT
+          %xr = math.fma %vr, %wr, %n0 : TT
+          %p1 = arith.mulf %vi, %wr : TT
+          %xi = math.fma %vr, %wi, %p1 : TT
+          memref.store %xr, %y[%i0] : memref<?xTT, 1>
+          memref.store %xi, %y[%i1] : memref<?xTT, 1>
+"""
+        else:
+            sb += """          memref.store %vr, %y[%i0] : memref<?xTT, 1>
+          memref.store %vi, %y[%i1] : memref<?xTT, 1>
+"""
+        store = tl(sb)
+    else:
+        store = '        scf.for %l = %tid0 to %cn step %bd : i32 {{\n          %pl = arith.muli %l, %S : i32\n          %pe = arith.addi %tb0, %pl : i32\n          %a0 = arith.addi %pe, %pe : i32\n          %a1 = arith.addi %a0, %c1 : i32\n          %i0 = arith.index_cast %a0 : i32 to index\n          %i1 = arith.index_cast %a1 : i32 to index\n          %ls = arith.addi %l, %soff_f : i32\n          %ie = arith.index_cast %ls : i32 to index\n          %xr = memref.load %sre[%ie] : memref<{sh2}x{t}, 3>\n          %xi = memref.load %sim[%ie] : memref<{sh2}x{t}, 3>\n          memref.store %xr, %y[%i0] : memref<?x{t}, 1>\n          memref.store %xi, %y[%i1] : memref<?x{t}, 1>\n        }}\n'.replace("{{", "{").replace("}}", "}").replace("{t}", t).replace("{sh2}", str(sh2))
+    return """    gpu.func @{p}fft_smix{suf}{mode}(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32, %S: i32, %D: i32{w2arg}) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
       %tidx = gpu.thread_id x
@@ -811,24 +877,7 @@ def smix(p, t, mix=MIX, suf=""):
       %nt = arith.divui %nt0, %C : i32
       scf.for %tile = %bid to %nt step %gd : i32 {{
         %tbC = arith.muli %tile, %C : i32
-        %bo = arith.divui %tbC, %S : i32
-        %bi = arith.remui %tbC, %S : i32
-        %bod = arith.muli %bo, %D : i32
-        %tb0 = arith.addi %bod, %bi : i32
-        scf.for %l = %tid0 to %cn step %bd : i32 {{
-          %pl = arith.muli %l, %S : i32
-          %pe = arith.addi %tb0, %pl : i32
-          %a0 = arith.addi %pe, %pe : i32
-          %a1 = arith.addi %a0, %c1 : i32
-          %i0 = arith.index_cast %a0 : i32 to index
-          %i1 = arith.index_cast %a1 : i32 to index
-          %ie = arith.index_cast %l : i32 to index
-          %xr = memref.load %x[%i0] : memref<?x{t}, 1>
-          %xi = memref.load %x[%i1] : memref<?x{t}, 1>
-          memref.store %xr, %sre[%ie] : memref<{sh2}x{t}, 3>
-          memref.store %xi, %sim[%ie] : memref<{sh2}x{t}, 3>
-        }}
-        gpu.barrier
+{tbase}{load}        gpu.barrier
         %nsf, %soff_f = scf.for %ps = %c0 to %npass step %c1 iter_args(%ns = %c1, %soff = %c0) -> (i32, i32) : i32 {{
           %sh5 = arith.muli %ps, %c5 : i32
           %rs = arith.shrui %rad, %sh5 : i32
@@ -857,25 +906,11 @@ def smix(p, t, mix=MIX, suf=""):
           %nsr = arith.muli %ns, %r : i32
           scf.yield %nsr, %doff : i32, i32
         }}
-        scf.for %l = %tid0 to %cn step %bd : i32 {{
-          %pl = arith.muli %l, %S : i32
-          %pe = arith.addi %tb0, %pl : i32
-          %a0 = arith.addi %pe, %pe : i32
-          %a1 = arith.addi %a0, %c1 : i32
-          %i0 = arith.index_cast %a0 : i32 to index
-          %i1 = arith.index_cast %a1 : i32 to index
-          %ls = arith.addi %l, %soff_f : i32
-          %ie = arith.index_cast %ls : i32 to index
-          %xr = memref.load %sre[%ie] : memref<{sh2}x{t}, 3>
-          %xi = memref.load %sim[%ie] : memref<{sh2}x{t}, 3>
-          memref.store %xr, %y[%i0] : memref<?x{t}, 1>
-          memref.store %xi, %y[%i1] : memref<?x{t}, 1>
-        }}
-        gpu.barrier
+{store}        gpu.barrier
       }}
       gpu.return
     }}
-""".format(p=p, t=t, sh=sh, sh2=2 * sh, suf=suf, cases="\n".join(cases),
+""".format(p=p, t=t, sh=sh, sh2=2 * sh, suf=suf, mode=mode, w2arg=w2arg, tbase=tbase, load=load, store=store, cases="\n".join(cases),
            consts="".join("      %%c%d = arith.constant %d : i32\n" % (q, q) for q in range(0, 9)))
 
 
@@ -1126,6 +1161,10 @@ def main():
         out.append(smix(p, t))
         # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
         out.append(smix(p, t, (2, 3, 4, 5), "5"))
+        # the halves of a long mixed-radix axis (single precision only: src/fft.rs make_axis)
+        for mode in ("_c", "_t") if p == "s" else ():
+            out.append(smix(p, t, mode=mode))
+            out.append(smix(p, t, (2, 3, 4, 5), "5", mode))
         out.append(bluestein(p, t))
     out.append(ftr())
     src = "".join(out)
