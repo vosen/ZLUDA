@@ -54,6 +54,7 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LowerAtomic.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include <chrono>
@@ -1056,6 +1057,10 @@ private:
     Function &f;
     const DataLayout &dl;
     std::map<Value *, Value *> memo;
+    // values whose recovery is under way (a loop: p = phi(start, p + step) reached from p + step), and the phi
+    // operands that wait for them
+    std::set<Value *> inProgress;
+    std::map<Value *, std::vector<std::pair<PHINode *, unsigned>>> pendingPhi;
 
     // the pointer under addrspacecasts (cvta: the generic address of a shared or local object keeps the
     // provenance of that object)
@@ -1195,6 +1200,7 @@ private:
         if (it != memo.end())
             return it->second;
         memo[v] = nullptr; // cycle guard for non-phi values
+        inProgress.insert(v);
         Value *result = nullptr;
         if (auto *pti = dyn_cast<PtrToIntInst>(v))
         {
@@ -1258,9 +1264,24 @@ private:
             memo[v] = np;
             for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
             {
-                Value *in = recover(phi->getIncomingValue(i));
+                Value *iv = phi->getIncomingValue(i);
+                Value *in = recover(iv);
+                if (!in && inProgress.count(iv))
+                {
+                    np->addIncoming(PoisonValue::get(np->getType()), phi->getIncomingBlock(i));
+                    pendingPhi[iv].push_back({np, i});
+                    continue;
+                }
                 if (!in || in->getType() != np->getType())
+                {
+                    if (getenv("ZLUDA_AIR_DEBUG_PHI"))
+                    {
+                        errs() << "incoming " << i << ": " << *phi->getIncomingValue(i) << " -> " << (in ? toString(in) : "null")
+                               << " want as " << as << "\n";
+                        f.print(errs());
+                    }
                     fail("inconsistent pointer provenance through phi: " + toString(phi));
+                }
                 np->addIncoming(in, phi->getIncomingBlock(i));
             }
             result = np;
@@ -1276,6 +1297,17 @@ private:
             }
         }
         memo[v] = result;
+        inProgress.erase(v);
+        if (auto pit = pendingPhi.find(v); pit != pendingPhi.end())
+        {
+            for (auto &[np, i] : pit->second)
+            {
+                if (!result || result->getType() != np->getType())
+                    fail("inconsistent pointer provenance through phi: " + toString(np));
+                np->setIncomingValue(i, result);
+            }
+            pendingPhi.erase(pit);
+        }
         return result;
     }
 };
@@ -1296,6 +1328,9 @@ Constant *remapConstant(Constant *c)
         return UndefValue::get(nt);
     if (c->isNullValue())
         return Constant::getNullValue(nt);
+    // an integer address (a comparison folded through an offset: p - 768 == 0 is p == inttoptr -768)
+    if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr)
+        return ConstantExpr::getIntToPtr(ce->getOperand(0), nt);
     fail("cannot remap address space of constant: " + toString(c));
 }
 
@@ -2420,9 +2455,56 @@ bool isDynamicSharedGlobal(const GlobalVariable &gv)
 
 // `u` uses a pointer of another address space than `p` (a .const variable moved to the device-globals buffer): use
 // `p` instead, rebuilding the address computations above the accesses in p's address space
+// phis and selects of .const pointers being retyped: the new instruction and its operands still to come
+static std::map<Instruction *, std::pair<Instruction *, unsigned>> g_retypeMerge;
+static void retypePointerUse(Use &u, Value *p);
+static void retypeMergeOperand(Instruction *old, unsigned opNo, Value *p)
+{
+    auto it = g_retypeMerge.find(old);
+    if (it != g_retypeMerge.end())
+    {
+        auto &[ni, waiting] = it->second;
+        if (p->getType() != ni->getType())
+            fail("pointers of different address spaces merged: " + toString(old));
+        ni->setOperand(opNo, p);
+        --waiting;
+        return;
+    }
+    // the first retyped operand: the new merge (its other operands poison until they come), and at once the old
+    // merge's uses (a loop's p = phi(start, p + step) gets its step through them)
+    Instruction *ni;
+    unsigned waiting;
+    if (auto *phi = dyn_cast<PHINode>(old))
+    {
+        PHINode *np = PHINode::Create(p->getType(), phi->getNumIncomingValues(), phi->getName() + ".dg", phi);
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
+            np->addIncoming(PoisonValue::get(p->getType()), phi->getIncomingBlock(i));
+        ni = np;
+        waiting = phi->getNumIncomingValues();
+    }
+    else
+    {
+        auto *sel = cast<SelectInst>(old);
+        ni = SelectInst::Create(sel->getCondition(), PoisonValue::get(p->getType()), PoisonValue::get(p->getType()),
+                                sel->getName() + ".dg", sel);
+        waiting = 2;
+    }
+    ni->setOperand(opNo, p);
+    g_retypeMerge.emplace(old, std::make_pair(ni, waiting - 1));
+    SmallVector<Use *, 8> uses;
+    for (Use &ou : old->uses())
+        uses.push_back(&ou);
+    for (Use *ou : uses)
+        retypePointerUse(*ou, ni);
+}
 static void retypePointerUse(Use &u, Value *p)
 {
     auto *user = cast<Instruction>(u.getUser());
+    if (isa<PHINode>(user) || (isa<SelectInst>(user) && u.getOperandNo() > 0))
+    {
+        retypeMergeOperand(user, u.getOperandNo(), p);
+        return;
+    }
     if ((isa<LoadInst>(user) && u.getOperandNo() == 0) || (isa<StoreInst>(user) && u.getOperandNo() == 1) ||
         (isa<AtomicRMWInst>(user) && u.getOperandNo() == 0) || (isa<AtomicCmpXchgInst>(user) && u.getOperandNo() == 0) ||
         isa<PtrToIntInst>(user))
@@ -2731,6 +2813,19 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             for (Use *u : uses)
                 u->set(ptr);
         }
+        // the old merges (and the old address computations of a loop, which only they used) go
+        SmallVector<Instruction *, 8> oldMerges;
+        for (auto &[old, nw] : g_retypeMerge)
+        {
+            if (nw.second != 0)
+                fail("a phi or select merges a .const variable's address with another pointer: " + toString(old));
+            oldMerges.push_back(old);
+        }
+        g_retypeMerge.clear();
+        for (Instruction *old : oldMerges)
+            old->replaceAllUsesWith(PoisonValue::get(old->getType()));
+        for (Instruction *old : oldMerges)
+            RecursivelyDeleteTriviallyDeadInstructions(old);
     }
 
     // %dynamic_smem_size / the static .shared bytes of %total_smem_size (ptx/lib/metal_impl/sreg.inc)
@@ -4415,6 +4510,28 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             work.push_back(&i);
         for (Instruction *i : work)
         {
+            // atomics on private memory (a thread's own variables, reached through a generic address): no other
+            // thread sees it, so a plain load / operation / store
+            if (auto *rmw = dyn_cast<AtomicRMWInst>(i); rmw && rmw->getPointerAddressSpace() == air::Thread)
+            {
+                lowerAtomicRMWInst(rmw);
+                continue;
+            }
+            if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i); cx && cx->getPointerAddressSpace() == air::Thread)
+            {
+                lowerAtomicCmpXchgInst(cx);
+                continue;
+            }
+            if (auto *ld = dyn_cast<LoadInst>(i); ld && ld->isAtomic() && ld->getPointerAddressSpace() == air::Thread)
+            {
+                ld->setAtomic(AtomicOrdering::NotAtomic);
+                continue;
+            }
+            if (auto *st = dyn_cast<StoreInst>(i); st && st->isAtomic() && st->getPointerAddressSpace() == air::Thread)
+            {
+                st->setAtomic(AtomicOrdering::NotAtomic);
+                continue;
+            }
             if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
                 lowerAtomicRMW(rmw);
             else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
