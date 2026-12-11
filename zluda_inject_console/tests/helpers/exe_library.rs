@@ -33,11 +33,11 @@ fn main() {
             (
                 Some(std::mem::transmute(get_fn_ptr(
                     c"cublasCreate_v2".as_ptr(),
-                    c"cublas32_10.dll".as_ptr(),
+                    c"cublas64_10.dll".as_ptr(),
                 ))),
                 Some(std::mem::transmute(get_fn_ptr(
                     c"cublasDestroy_v2".as_ptr(),
-                    c"cublas32_10.dll".as_ptr(),
+                    c"cublas64_10.dll".as_ptr(),
                 ))),
             )
         } else {
