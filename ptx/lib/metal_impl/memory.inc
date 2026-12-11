@@ -605,6 +605,29 @@
         }
         return (int64_t)t->w[3] + acc;
     }
+    // tm_addr_t in two parts: the offset of the outer coordinates (dimensions 1 on, -1 outside the tensor), the same
+    // for a row of the box, and the element's in the row
+    static inline int64_t tm_row_t(const Tm *t, I32x8 cs, const TmIt *it)
+    {
+        int64_t acc = 0;
+        _Pragma("clang loop unroll(full)") for (uint32_t i = 1; i < 5; i++)
+        {
+            if (i >= tm_rank(t))
+                break;
+            int64_t g = (int64_t)cs[i] + it->c[i] * tm_est(t, i);
+            if (g < 0 || g >= tm_dim(t, i))
+                return -1;
+            acc += g * tm_stride(t, i);
+        }
+        return acc;
+    }
+    static inline int64_t tm_addr_row(const Tm *t, I32x8 cs, const TmIt *it, int64_t row)
+    {
+        int64_t g = (int64_t)cs[0] + it->c[0] * tm_est(t, 0);
+        if (row < 0 || g < 0 || g >= tm_dim(t, 0))
+            return -1;
+        return (int64_t)t->w[3] + row + g * tm_eb(t);
+    }
     static inline int64_t tm_addr_g(const Tm *t, I32x8 cs, int64_t e)
     {
         int64_t b0 = tm_box(t, 0);
@@ -776,6 +799,7 @@
         int64_t cnt = i2c ? tm_pix(t, inf, (int)imd) * tm_box(t, 0) : tm_count(t, g, &it);
         int64_t per = 16 / eb;
         bool hit = false;
+        int64_t row = -1;
         for (int64_t k = 0; k * 16 < cnt * (int64_t)eb; k++)
         {
             uint32_t a = A + 16 * (uint32_t)k;
@@ -784,7 +808,9 @@
             for (int64_t j = 0; j < per; j++)
             {
                 int64_t e = k * per + j;
-                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_t(t, cs, &it);
+                if (!i2c && !g && (e == 0 || it.c[0] == 0))
+                    row = tm_row_t(t, cs, &it);
+                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_row(t, cs, &it, row);
                 if (!i2c && !g)
                     tm_it_next(t, &it);
                 uint64_t v = ga < 0 ? fill : g_rd_el((uint64_t)ga, eb);
