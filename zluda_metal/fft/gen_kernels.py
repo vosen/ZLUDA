@@ -448,9 +448,12 @@ def bfly(p, t, r, tag=None, shared=False):
 
 
 SMALL = {"f32": 4096, "f64": 2048}
+# the "_m" copies of {p}fft_small*: threadgroup buffers of MED points, for tiles that fit (src/fft.rs small_med): a
+# core's 64 KB holds 7 of their f32 workgroups (8 KB) instead of 2 (32 KB)
+MED = 1024
 
 
-def small(p, t, var="", K=1, one=False, gs=False):
+def small(p, t, var="", K=1, one=False, gs=False, sh=None):
     """{p}fft_small: C power-of-two transforms of n points (16 <= C n <= SMALL[t]) per workgroup of C n / 4 threads, in
     threadgroup memory: loaded once, np4 radix-4 Stockham passes (then one radix-2 pass if `odd`) in place (every
     thread's inputs read before a barrier, outputs written after it), stored once. One launch for the axis instead
@@ -462,7 +465,7 @@ def small(p, t, var="", K=1, one=False, gs=False):
     n1-point transforms written transposed). cfi / cfo: the tile's loads / stores go across its transforms first
     (adjacent in memory when T = 1) instead of along them."""
     assert not gs or var == "_c"
-    sh = SMALL[t]
+    sh = sh or SMALL[t]
     # K radix-4 butterflies per thread (then 2 K radix-2): thread tid's k-th is u = tid + k block_dim
     b4 = [bfly(p, t, 4, tag="r4_%d" % k, shared=True) for k in range(K)]
     b2 = [bfly(p, t, 2, tag="r2_%d" % k, shared=True) for k in range(2 * K)]
@@ -754,7 +757,7 @@ memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos
            p2c="".join(setup("r2_%d" % k, 2, k, "%nsf", "%lnsf") + j(b2[k][0]) + "\n" for k in range(2 * K)),
            p2s="\n".join(j(b2[k][1]) for k in range(2 * K)),
            kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), ld=ld, st=st, var=var,
-           extra=(", %%nb: i32, %%cc: memref<?x%s, 1>, %%sgc: %s, %%Bs: memref<?x%s, 1>" % (t, t, t)) if blue else "", kk=("g" if gs else "") + ("_k2" if K == 2 else "") + ("_1" if one else ""),
+           extra=(", %%nb: i32, %%cc: memref<?x%s, 1>, %%sgc: %s, %%Bs: memref<?x%s, 1>" % (t, t, t)) if blue else "", kk=("g" if gs else "") + ("_k2" if K == 2 else "") + ("_1" if one else "") + ("_m" if sh != SMALL[t] else ""),
            ntc="""      %ntr = arith.shrui %total, %lg : i32
       %ntr1 = arith.addi %ntr, %Cm : i32
       %nt = arith.shrui %ntr1, %lC : i32
@@ -1106,19 +1109,20 @@ def main():
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))
-        for var in ("", "_c", "_t", "_r", "_i"):
+        for sh in (SMALL[t], MED):
+            for var in ("", "_c", "_t", "_r", "_i"):
+                for K in (1, 2):
+                    out.append(small(p, t, var, K, sh=sh))
             for K in (1, 2):
-                out.append(small(p, t, var, K))
-        for K in (1, 2):
-            out.append(small(p, t, "_c", K, gs=True))
-        out.append(small(p, t, "", 1, True))
-        out.append(small(p, t, "_r", 1, True))
-        out.append(small(p, t, "_i", 1, True))
-        for var in ("_bf", "_bi", "_cbf", "_tbm", "_tbi"):
-            for K in (1, 2):
-                out.append(small(p, t, var, K))
-            if var in ("_bf", "_bi"):
-                out.append(small(p, t, var, 1, True))
+                out.append(small(p, t, "_c", K, gs=True, sh=sh))
+            out.append(small(p, t, "", 1, True, sh=sh))
+            out.append(small(p, t, "_r", 1, True, sh=sh))
+            out.append(small(p, t, "_i", 1, True, sh=sh))
+            for var in ("_bf", "_bi", "_cbf", "_tbm", "_tbi"):
+                for K in (1, 2):
+                    out.append(small(p, t, var, K, sh=sh))
+                if var in ("_bf", "_bi"):
+                    out.append(small(p, t, var, 1, True, sh=sh))
         out.append(smix(p, t))
         # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
         out.append(smix(p, t, (2, 3, 4, 5), "5"))

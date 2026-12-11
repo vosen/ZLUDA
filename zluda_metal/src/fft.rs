@@ -374,6 +374,17 @@ fn small_max(double: bool) -> i64 {
     if double { 2048 } else { 4096 }
 }
 
+/// Points of the "_m" copies of {s,d}fft_small (fft/gen_kernels.py MED): a tile of at most this many points runs
+/// in them, more workgroups a core (threadgroup memory: 64 KB a core)
+fn small_med() -> i64 {
+    env_i64("ZLUDA_FFT_MED", 1024)
+}
+
+/// "_m" where a tile of `points` fits {s,d}fft_small's smaller threadgroup buffers
+fn med_suffix(points: i64) -> &'static str {
+    if points <= small_med() { "_m" } else { "" }
+}
+
 /// The longest contiguous power-of-two axis transformed whole by {s,d}fft_small (longer ones split)
 fn contig_max(double: bool) -> i64 {
     env_i64("ZLUDA_FFT_CONTIG_MAX", small_max(double)).min(small_max(double))
@@ -629,7 +640,7 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                 let lg = n.trailing_zeros() as i64;
                 let grid = ((rows / c) as u64).clamp(1, 1 << 16) as u32;
                 let ((d, e1), (t2, e2)) = if in_mode == 1 { ((rd, rs), (hd, hs)) } else { ((hd, hs), (rd, rs)) };
-                launch_block(&format!("{pre}fft_small_{v}{kk}"), grid, block, &[
+                launch_block(&format!("{pre}fft_small_{v}{kk}{}", med_suffix(c * n)), grid, block, &[
                     i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(x), Arg::Addr(y), Arg::Addr(a.tw.0),
                     Arg::Value(sgn.clone()), i32v(1), i32v(d), i32v(0), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(a.tw.0),
                     i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
@@ -909,7 +920,7 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
             Arg::Addr(x) => Arg::Addr(*x),
             Arg::Value(v) => Arg::Value(v.clone()),
         }));
-        launch_block(&format!("{pre}fft_small{}{g}{kk}", fv.unwrap_or(var)), grid, block, &args)?;
+        launch_block(&format!("{pre}fft_small{}{g}{kk}{}", fv.unwrap_or(var), med_suffix(c * len)), grid, block, &args)?;
         return Ok(());
     }
     // radix 2, 3, 4, 5, 7, 8 or 16: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
