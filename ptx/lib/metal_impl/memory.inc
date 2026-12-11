@@ -264,6 +264,16 @@
             *(volatile SPACE mem_u64a1 *)(P) = v;                \
     }
     static inline uint64_t g_rd(uint64_t a, uint32_t n) { return MEM_RD(a, GLOBAL_SPACE); }
+    // a tensor copy's read of an element (n bytes at an n-aligned address: the tensor map's base is 16-byte aligned,
+    // its strides multiples of 16): an ordinary load, not a volatile one (which the backend makes a device-scope
+    // atomic), so that the copy's loads overlap; the copy writes no global memory meanwhile
+    static inline uint64_t g_rd_el(uint64_t a, uint32_t n)
+    {
+        return n == 1   ? (uint64_t) * (const GLOBAL_SPACE uint8_t *)(a)
+             : n == 2 ? (uint64_t) * (const GLOBAL_SPACE uint16_t *)(a)
+             : n == 4 ? (uint64_t) * (const GLOBAL_SPACE uint32_t *)(a)
+                      : *(const GLOBAL_SPACE uint64_t *)(a);
+    }
     static inline void g_wr(uint64_t a, uint32_t n, uint64_t v) MEM_WR(a, GLOBAL_SPACE)
     static inline uint64_t s_rd(volatile SHARED_SPACE uint8_t *p, uint32_t n) { return MEM_RD(p, SHARED_SPACE); }
     static inline void s_wr(volatile SHARED_SPACE uint8_t *p, uint32_t n, uint64_t v) MEM_WR(p, SHARED_SPACE)
@@ -777,7 +787,7 @@
                 int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_t(t, cs, &it);
                 if (!i2c && !g)
                     tm_it_next(t, &it);
-                uint64_t v = ga < 0 ? fill : g_rd((uint64_t)ga, eb);
+                uint64_t v = ga < 0 ? fill : g_rd_el((uint64_t)ga, eb);
                 if (ga >= 0 && e < cnt && rep && !hit)
                 {
                     if (rep == 1)
@@ -869,8 +879,17 @@
                     continue;
                 uint32_t sa = tm_swizzle(md, base + (uint32_t)e * eb);
                 uint64_t v = s_rd((volatile SHARED_SPACE uint8_t *)(src + (int32_t)(sa - base)), eb);
-                if (op != 0)
-                    v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
+                // (a plain store: ordinary, element-aligned stores; the reductions keep volatile accesses, read after
+                // another lane's write in this serialized loop)
+                if (op == 0)
+                {
+                    if (eb == 1) *(GLOBAL_SPACE uint8_t *)ga = (uint8_t)v;
+                    else if (eb == 2) *(GLOBAL_SPACE uint16_t *)ga = (uint16_t)v;
+                    else if (eb == 4) *(GLOBAL_SPACE uint32_t *)ga = (uint32_t)v;
+                    else *(GLOBAL_SPACE uint64_t *)ga = v;
+                    continue;
+                }
+                v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
                 g_wr((uint64_t)ga, eb, v);
             }
         })
@@ -943,13 +962,27 @@
             uint32_t rep = (ctrl >> 12) & 15;
             bool hit = false;
             uint64_t sa = (uint64_t)(uintptr_t)s;
-            for (uint32_t i = 0; i < n; i++)
+            if (((sa | (uint32_t)(uintptr_t)d | n) & 3) == 0)
             {
-                uint8_t v = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
-                ((volatile SHARED_SPACE uint8_t *)d)[i] = v;
-                if (rep == 1 && v == 0xFF)
-                    hit = true;
+                // (aligned, as the instruction requires: words, read with ordinary loads (a volatile load is a device
+                // atomic), so that they overlap; the copy writes no global memory)
+                for (uint32_t i = 0; i < n; i += 4)
+                {
+                    uint32_t v = *(const GLOBAL_SPACE uint32_t *)(s + i);
+                    *(volatile SHARED_SPACE uint32_t *)(d + i) = v;
+                    if (rep == 1 && ((v & 0xFFu) == 0xFFu || (v & 0xFF00u) == 0xFF00u || (v & 0xFF0000u) == 0xFF0000u ||
+                                     (v >> 24) == 0xFFu))
+                        hit = true;
+                }
             }
+            else
+                for (uint32_t i = 0; i < n; i++)
+                {
+                    uint8_t v = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
+                    ((volatile SHARED_SPACE uint8_t *)d)[i] = v;
+                    if (rep == 1 && v == 0xFF)
+                        hit = true;
+                }
             if (rep >= 2)
                 for (uint32_t c = 0; c + 16 <= n; c += 16)
                     if (rep_chunk(rep, sa + c))
@@ -965,6 +998,13 @@
         uint32_t op = ctrl & 15, c = (ctrl >> 4) & 15, eb = (ctrl >> 8) & 15;
         if (op == 0)
         {
+            if (glob && (mask & 0xFFFFu) == 0xFFFFu && ((dg | (uint32_t)(uintptr_t)s | n) & 3) == 0)
+            {
+                // (an aligned copy to global memory: words, ordinary stores)
+                for (uint32_t i = 0; i < n; i += 4)
+                    *(GLOBAL_SPACE uint32_t *)(dg + i) = *(volatile SHARED_SPACE uint32_t *)(s + i);
+                return;
+            }
             for (uint32_t i = 0; i < n; i++)
             {
                 if (!((mask >> (i % 16)) & 1))
