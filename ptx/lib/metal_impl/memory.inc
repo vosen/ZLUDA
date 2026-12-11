@@ -3,17 +3,16 @@
 // Memory family: mbarrier objects, cp.async / cp.async.bulk / TMA (completed at issue: a legal schedule of the
 // asynchronous proxy), isspacep, st.bulk, ... Semantics: PTX-formalization sail/ptx/ptx_async.sail, ptx_tma.sail.
 //
-// Execution model: a CTA is one threadgroup; its SIMD groups run until they reach a barrier (the AGX simulator
-// runs them one after the other, a legal schedule; a GPU runs them concurrently). Read-modify-write sequences on
+// Execution model: a CTA is one threadgroup; its SIMD groups run concurrently (the AGX simulator in time
+// slices). Read-modify-write sequences on
 // the helpers' shared tables take a threadgroup lock (MEM_SERIAL). Blocking waits (mbarrier.try_wait) poll
 // (with a memory fence) until the phase completes, and time out (return False, as the model does when no
 // thread can make progress) after MB_TIMEOUT_ROUNDS rounds without any mbarrier state change.
 
     // ---------------------------------------------------------------- lane serialisation
 // One lane at a time over the helpers' shared tables, across all the SIMD-groups of the CTA (they run
-// concurrently on a GPU): a threadgroup lock holding the owner's thread index + 1, taken in the form that is safe
-// under SIMT execution (the lane that wins runs the body and releases inside the same branch, so no lane spins on
-// a lock held by its own SIMD-group). Reentrant: helpers that hold it call others that take it (bulk copies
+// concurrently on a GPU): a threadgroup lock holding the owner's thread index + 1, taken by the lanes of a SIMD-group one
+// after another, so that no lane spins on a lock held by its own (lockstep) SIMD-group. Reentrant: helpers that hold it call others that take it (bulk copies
 // complete_tx their mbarrier). Named __zluda_cluster_*: one lock for the cluster, like the mbarrier table it guards.
     static SHARED_SPACE uint32_t __zluda_cluster_mem_lock;
     static inline uint32_t mem_owner_id()
@@ -27,16 +26,23 @@
     {                                                                                                            \
         uint32_t mem_me_ = mem_owner_id();                                                                       \
         bool mem_own_ = __atomic_load_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, __ATOMIC_RELAXED) == mem_me_; \
-        for (bool mem_done_ = false; !mem_done_;)                                                                \
+        /* the SIMD-group's lanes one after another (a loop uniform across the group, with no cross-lane        \
+           operation: callers may be divergent): only one of its lanes ever waits for the lock, which another   \
+           SIMD-group holds, so no code motion of the compiler can make a lane spin on a lock its own (lockstep) \
+           SIMD-group holds */                                                                                   \
+        for (uint32_t mem_lane_ = 0; mem_lane_ < 32; mem_lane_++)                                               \
         {                                                                                                        \
-            uint32_t mem_free_ = 0;                                                                              \
-            if (mem_own_ || __atomic_compare_exchange_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, &mem_free_,  \
-                                                        mem_me_, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))     \
+            if (mem_lane_ == __zluda_ptx_impl_sreg_laneid())                                                     \
             {                                                                                                    \
+                if (!mem_own_)                                                                                   \
+                    for (uint32_t mem_free_ = 0;                                                                 \
+                         !__atomic_compare_exchange_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, &mem_free_, \
+                                                      mem_me_, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);      \
+                         mem_free_ = 0)                                                                          \
+                        ;                                                                                        \
                 __VA_ARGS__                                                                                      \
                 if (!mem_own_)                                                                                   \
-                    __atomic_store_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, 0u, __ATOMIC_RELEASE);          \
-                mem_done_ = true;                                                                                \
+                    __atomic_store_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, 0u, __ATOMIC_RELEASE);  \
             }                                                                                                    \
         }                                                                                                        \
     }
