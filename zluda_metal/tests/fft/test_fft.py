@@ -93,14 +93,15 @@ def real(shape, double):
     return rng.standard_normal(shape).astype(np.float64 if double else np.float32)
 
 
-SIZES_1D = (1, 2, 3, 5, 7, 8, 12, 16, 60, 64, 97, 128, 210, 256, 360, 1000, 1024, 1031, 2048, 4096, 6561, 16384)
+SIZES_1D = (1, 2, 3, 5, 7, 8, 12, 16, 60, 64, 97, 128, 210, 256, 360, 600, 768, 1000, 1024, 1031, 2048, 4096, 6561, 16384)
 SHAPES = ((4, 4), (16, 12), (64, 64), (5, 7), (128, 30), (2, 3, 4), (8, 16, 32), (9, 10, 11), (16, 200))
 
 for double in (False, True):
     ck, rk, ik = (Z2Z, D2Z, Z2D) if double else (C2C, R2C, C2R)
     tag = "z" if double else "c"
     for n in SIZES_1D:
-        for batch in ((1, 3) if n <= 1024 else (1,)):
+        # (128 transforms of 600 / 768 / 1000 points: {s,d}fft_smix two per workgroup)
+        for batch in ((1, 3) if n <= 1024 else (1,)) + ((128,) if n in (600, 768, 1000) else ()):
             @case
             def c2c_1d(f, n=n, batch=batch, double=double, ck=ck, name="%s2%s_1d_n%d_b%d" % (tag, tag, n, batch)):
                 x = cplx((batch, n), double)

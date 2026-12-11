@@ -866,6 +866,10 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         // 28.7 -> 19.6; 1000 and 768 points slower at two per workgroup, 16.4 -> 19.4 and 16.0 -> 18.7)
         let ct = env_i64("ZLUDA_FFT_MIX_CT", if n > 512 { 1 } else { 512 });
         let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) } else { 1 };
+        // above 512 points, two per workgroup once there are at least ZLUDA_FFT_MIX_PAIR (128) transforms: 1000 x 128
+        // 26.5 -> 23.6 us, 1000 x 256 45.0 -> 40.7, 768 x 256 42.0 -> 34.8, 600 x 256 36.4 -> 30.5 (64 or fewer slower,
+        // 1000 x 64 16.5 -> 19.3)
+        let cap = if s == 1 && n > 512 && nt >= env_i64("ZLUDA_FFT_MIX_PAIR", 128) { cap.max(((small_max(double) / 2) / n).min(2)) } else { cap };
         let cap = env_i64("ZLUDA_FFT_MIX_C", cap).max(1);
         let c = pow2_floor(cap.min(nt & -nt));
         // threads: about the largest pass's butterflies (n / smallest radix), at most mix_block()
