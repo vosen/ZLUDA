@@ -4192,7 +4192,7 @@ static void exposeThreadgroupGlobals(Module &m)
             if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
                 continue;
             if (!sink)
-                sink = b.CreateAlloca(b.getInt32Ty(), m.getDataLayout().getAllocaAddrSpace(), nullptr, "zluda_tg_expose");
+                sink = b.CreateAlloca(b.getInt32Ty(), amd::Private, nullptr, "zluda_tg_expose");
             b.CreateStore(b.CreatePtrToInt(&gv, b.getInt32Ty()), sink, true);
         }
     }
