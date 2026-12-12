@@ -313,7 +313,8 @@ def fill(v, it):
 
 
 def sortseg(v):
-    """sort each segment [ptr[s], ptr[s+1]) by minor (insertion sort), moving the values with it if copy"""
+    """sort each segment [ptr[s], ptr[s+1]) by minor (insertion sort, each entry moving down only while it must),
+    moving the values with it if copy"""
     k = Kernel("sortseg_" + v, [("nseg", "i32"), ("ptr", buf("i32")), ("minor", buf("i32")), ("vals", vbuf(v)),
                                 ("copy", "i32")])
     e = V(k, v)
@@ -324,25 +325,20 @@ def sortseg(v):
         with k.for_(k.add(lo, 1), hi, 1) as i:
             key = k.load("minor", i)
             val = e.load("vals", i)
-            n = k.sub(i, lo)
-            # j = i - 1 down to lo while minor[j] > key: move minor[j] up; pos ends at the key's slot
-            with k.for_(0, n, 1, [i, k.const(1, "i32")]) as (q, (pos, act)):
-                j = k.sub(k.sub(i, 1), q)
-                with k.if_(k.cmpi("ne", act, 0), ["i32", "i32"]) as f:
-                    kj = k.load("minor", j)
-                    gt = k.cmpi("sgt", kj, key)
-                    with k.if_(gt):
-                        j1 = k.add(j, 1)
-                        k.store(kj, "minor", j1)
-                        with k.if_(cp):
-                            e.store(e.load("vals", j), "vals", j1)
-                            k.yield_()
-                        k.yield_()
-                    k.yield_(k.select(gt, j, pos), k.select(gt, k.const(1, "i32"), k.const(0, "i32")))
-                    f.else_()
-                    k.yield_(pos, act)
-                k.yield_(*f.results)
-            slot = k._last_for.results[0]
+            # j = i - 1 down to lo while minor[j] > key: move entry j up; the key's slot is after the last j
+            with k.while_([k.sub(i, 1)]) as w:
+                (j,) = w.args
+                inside = k.cmpi("sge", j, lo)
+                kj = k.load("minor", k.select(inside, j, lo))
+                w.do(k.band(inside, k.cmpi("sgt", kj, key)))
+                (j,) = w.args
+                j1 = k.add(j, 1)
+                k.store(k.load("minor", j), "minor", j1)
+                with k.if_(cp):
+                    e.store(e.load("vals", j), "vals", j1)
+                    k.yield_()
+                k.yield_(k.sub(j, 1))
+            slot = k.add(w.results[0], 1)
             k.store(key, "minor", slot)
             with k.if_(cp):
                 e.store(val, "vals", slot)
