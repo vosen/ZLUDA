@@ -314,8 +314,12 @@ capture; handle, plan and descriptor calls still work.
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
   orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr: T from VᵀV on the host,
-  three gemms per block; orgqr applies them to the identity). syevd (cyclic Jacobi) and gesvd (one-sided
-  Jacobi, m >= n) run in f64 on the host over shared memory. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
+  three gemms per block; orgqr applies them to the identity). syevd and gesvd (m >= n) run one-sided Jacobi
+  on the device: sweeps of round-robin rounds of rotations on disjoint column pairs (a workgroup per pair, or the
+  whole sweep in one workgroup with a SIMD group per pair up to 128 columns) until a sweep rotates nothing. syevd
+  works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
+  eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
+  on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
   64-bit `Xgesvd`.
 * **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
   memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists

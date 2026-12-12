@@ -185,6 +185,15 @@ def cases():
                 "ormqr": lambda: b.l.cusolverDnSormqr(b.dn, 0, 1, n, n, n, c_void_p(pa), n, c_void_p(tau),
                                                       c_void_p(pc), n, None, 0, c_void_p(inf)),
             }
+            if fn == "gesvd":
+                # a 2n x n matrix, U (2n x n) and VT
+                from ctypes import c_char, c_int as ci
+                b.l.cusolverDnSgesvd.argtypes = [c_void_p, c_char, c_char, ci, ci, c_void_p, ci, c_void_p, c_void_p,
+                                                 ci, c_void_p, ci, c_void_p, ci, c_void_p, c_void_p]
+                pg = b.dev(rng.standard_normal(2 * n * n).astype(np.float32))
+                pu, pvt = b.cu.alloc(bytes(8 * n * n)), b.cu.alloc(bytes(4 * n * n))
+                return lambda: b.l.cusolverDnSgesvd(b.dn, b"S", b"S", 2 * n, n, pg, 2 * n, w, pu, 2 * n, pvt, n, None,
+                                                    0, None, inf)
             if fn in ("orgqr", "ormqr"):
                 pc = b.dev(rng.standard_normal(n * n).astype(np.float32))
                 calls["geqrf"]()
@@ -195,6 +204,8 @@ def cases():
         solver(fn, 64)
         solver(fn, 192)
     solver("syevd", 48)
+    solver("syevd", 160)
+    solver("gesvd", 48)
     solver("orgqr", 192)
     solver("ormqr", 192)
     return out

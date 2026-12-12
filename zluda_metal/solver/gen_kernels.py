@@ -17,6 +17,20 @@ The panel kernels are one workgroup each; jb <= 32 columns.
   -sign(alpha) |(alpha, x)|, tau = (beta - alpha) / beta, v = x / (alpha - beta)), a thread per row (up to 1024
   rows) holding the row in registers, and the blocked form of its reflectors (dlarft): V (m - j0 x jb, unit lower
   trapezoidal, zeros above) and the upper triangular T (jb x jb) with H_1 ... H_jb = I - V T V^T.
+
+One-sided Jacobi (Hestenes) for gesvd and syevd: B V = W with W's columns orthogonal, by rounds of rotations on
+disjoint column pairs (a round-robin tournament: every pair once in nn - 1 rounds, nn = n rounded up to even).
+* {p}jrot(m, n, nn, rnd, b, ldb, v, ldv, withv, tol, flag): round rnd, a workgroup per pair (p, q): alpha = |b_p|^2,
+  beta = |b_q|^2, gamma = b_p . b_q by subgroup reductions; if |gamma| > tol sqrt(alpha beta) the rotation that
+  makes b_p and b_q orthogonal is applied to B's columns and (withv) V's, and flag[0] = 1.
+* {p}jsweep(m, n, nn, b, ldb, v, ldv, withv, tol, flag): a whole sweep in one workgroup (small n): a SIMD group per
+  pair, a barrier between the rounds.
+* {p}jinit(m, n, mode, a, lda, b, v, colsum): B = A (mode 0, m x n), or the symmetric matrix of A's lower (1) or
+  upper (2) triangle; V = I (n x n); colsum[j] = sum |B(i, j)|. A thread per column.
+* {p}diagadd(n, b, ldb, s): B(i, i) += s.
+* {p}coldot(m, n, x, ldx, y, ldy, out): out[j] = x_j . y_j, a thread per column.
+* {p}permcols(m, n, src, lds, idx, scl, usescl, dst, ldd, trans): dst(:, c) = src(:, idx[c]) * scl[c] (usescl),
+  or into row c of dst (trans).
 """
 import os
 import sys
@@ -546,10 +560,200 @@ def geqr2r(p, t):
     return k.text()
 
 
+def jrot(p, t):
+    k = Kernel("%sjrot" % p, [("m", "i32"), ("n", "i32"), ("nn", "i32"), ("rnd", "i32"), ("b", buf(t)),
+                              ("ldb", "i32"), ("v", buf(t)), ("ldv", "i32"), ("withv", "i32"), ("tol", t),
+                              ("flag", buf("i32"))],
+               workgroup=[("red", "memref<96x%s, 3>" % t)])
+    k.ids()
+    tid = k.from_index(k.tid)
+    bid = k.from_index(k.bid)
+    T = k.from_index(k.bdim)
+    lane = k.remu(tid, 32)
+    grp = k.divu(tid, 32)
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    n1 = k.sub("nn", 1)
+
+    def slot(x):
+        r = k.add(k.remu(k.add(k.sub(x, 1), "rnd"), n1), 1)
+        return k.select(k.cmpi("eq", x, 0), k.const(0, "i32"), r)
+
+    s0, s1 = slot(bid), slot(k.sub(n1, bid))
+    pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
+    valid = k.cmpi("slt", qc, "n")
+    qe = k.select(valid, qc, pc)
+    bp, bq = k.mul(pc, "ldb"), k.mul(qe, "ldb")
+    with k.for_(tid, "m", T, [zero, zero, zero]) as (i, (al, be, ga)):
+        x = k.load("b", k.add(i, bp))
+        y = k.load("b", k.add(i, bq))
+        k.yield_(k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga))
+    parts = k._last_for.results
+    for c in range(3):
+        r = k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (parts[c], t, t), t)
+        with k.if_(k.cmpi("eq", lane, 0)):
+            k.store(r, "red", k.add(grp, 32 * c))
+            k.yield_()
+    k.barrier()
+    ng = k.divu(T, 32)
+    with k.for_(0, ng, 1, [zero, zero, zero]) as (g, (al, be, ga)):
+        k.yield_(k.add(al, k.load("red", g)), k.add(be, k.load("red", k.add(g, 32))),
+                 k.add(ga, k.load("red", k.add(g, 64))))
+    al, be, ga = k._last_for.results
+    big = k.cmpf("ogt", k.math("absf", ga), k.mul("tol", k.math("sqrt", k.mul(al, be))))
+    with k.if_(k.band(valid, big)):
+        zeta = k.divf(k.sub(be, al), k.add(ga, ga))
+        sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
+        tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one))))
+        c = k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
+        sn = k.mul(c, tt)
+        ns = k.neg(sn)
+        with k.for_(tid, "m", T) as i:
+            ip, iq = k.add(i, bp), k.add(i, bq)
+            x = k.load("b", ip)
+            y = k.load("b", iq)
+            k.store(k.fma(c, x, k.mul(ns, y)), "b", ip)
+            k.store(k.fma(sn, x, k.mul(c, y)), "b", iq)
+        with k.if_(k.cmpi("ne", "withv", 0)):
+            vp, vq = k.mul(pc, "ldv"), k.mul(qe, "ldv")
+            with k.for_(tid, "n", T) as i:
+                ip, iq = k.add(i, vp), k.add(i, vq)
+                x = k.load("v", ip)
+                y = k.load("v", iq)
+                k.store(k.fma(c, x, k.mul(ns, y)), "v", ip)
+                k.store(k.fma(sn, x, k.mul(c, y)), "v", iq)
+            k.yield_()
+        with k.if_(k.cmpi("eq", tid, 0)):
+            k.store(k.const(1, "i32"), "flag", 0)
+            k.yield_()
+        k.yield_()
+    return k.text()
+
+
+def jsweep(p, t):
+    """a whole sweep (all nn - 1 rounds) in one workgroup: SIMD group g takes pairs g, g + groups, ... of each round,
+    lanes over the rows; a barrier between rounds"""
+    k = Kernel("%sjsweep" % p, [("m", "i32"), ("n", "i32"), ("nn", "i32"), ("b", buf(t)), ("ldb", "i32"),
+                                ("v", buf(t)), ("ldv", "i32"), ("withv", "i32"), ("tol", t), ("flag", buf("i32"))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    T = k.from_index(k.bdim)
+    lane = k.remu(tid, 32)
+    grp = k.divu(tid, 32)
+    ng = k.divu(T, 32)
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    n1 = k.sub("nn", 1)
+    half = k.divu("nn", 2)
+    wv = k.cmpi("ne", "withv", 0)
+    with k.for_(0, n1, 1, [k.const(0, "i32")]) as (rnd, (rot0,)):
+        with k.for_(grp, half, ng, [rot0]) as (pr, (rot,)):
+            def slot(x):
+                r = k.add(k.remu(k.add(k.sub(x, 1), rnd), n1), 1)
+                return k.select(k.cmpi("eq", x, 0), k.const(0, "i32"), r)
+
+            s0, s1 = slot(pr), slot(k.sub(n1, pr))
+            pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
+            valid = k.cmpi("slt", qc, "n")
+            qe = k.select(valid, qc, pc)
+            bp, bq = k.mul(pc, "ldb"), k.mul(qe, "ldb")
+            with k.for_(lane, "m", 32, [zero, zero, zero]) as (i, (al, be, ga)):
+                x = k.load("b", k.add(i, bp))
+                y = k.load("b", k.add(i, bq))
+                k.yield_(k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga))
+            parts = k._last_for.results
+            al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
+            big = k.band(valid, k.cmpf("ogt", k.math("absf", ga), k.mul("tol", k.math("sqrt", k.mul(al, be)))))
+            with k.if_(big):
+                zeta = k.divf(k.sub(be, al), k.add(ga, ga))
+                sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
+                tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one))))
+                c = k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
+                sn = k.mul(c, tt)
+                ns = k.neg(sn)
+                with k.for_(lane, "m", 32) as i:
+                    ip, iq = k.add(i, bp), k.add(i, bq)
+                    x = k.load("b", ip)
+                    y = k.load("b", iq)
+                    k.store(k.fma(c, x, k.mul(ns, y)), "b", ip)
+                    k.store(k.fma(sn, x, k.mul(c, y)), "b", iq)
+                with k.if_(wv):
+                    vp, vq = k.mul(pc, "ldv"), k.mul(qe, "ldv")
+                    with k.for_(lane, "n", 32) as i:
+                        ip, iq = k.add(i, vp), k.add(i, vq)
+                        x = k.load("v", ip)
+                        y = k.load("v", iq)
+                        k.store(k.fma(c, x, k.mul(ns, y)), "v", ip)
+                        k.store(k.fma(sn, x, k.mul(c, y)), "v", iq)
+                    k.yield_()
+                k.yield_()
+            k.yield_(k.select(big, k.const(1, "i32"), rot))
+        k.barrier()
+        k.yield_(k._last_for.results[0])
+    with k.if_(k.cmpi("ne", k._last_for.results[0], 0)):
+        k.store(k.const(1, "i32"), "flag", 0)
+        k.yield_()
+    return k.text()
+
+
+def jinit(p, t):
+    k = Kernel("%sjinit" % p, [("m", "i32"), ("n", "i32"), ("mode", "i32"), ("a", buf(t)), ("lda", "i32"),
+                               ("b", buf(t)), ("v", buf(t)), ("colsum", buf(t))])
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    lower = k.cmpi("eq", "mode", 1)
+    upper = k.cmpi("eq", "mode", 2)
+    with k.grid_loop("n") as j:
+        with k.for_(0, "m", 1, [zero]) as (i, (acc,)):
+            # the mirror (A(j, i)) where the stored triangle does not hold A(i, j)
+            mirror = k.bor(k.band(lower, k.cmpi("slt", i, j)), k.band(upper, k.cmpi("sgt", i, j)))
+            src = k.select(mirror, k.add(j, k.mul(i, "lda")), k.add(i, k.mul(j, "lda")))
+            x = k.load("a", src)
+            k.store(x, "b", k.add(i, k.mul(j, "m")))
+            k.yield_(k.add(acc, k.math("absf", x)))
+        k.store(k._last_for.results[0], "colsum", j)
+        with k.for_(0, "n", 1) as i:
+            k.store(k.select(k.cmpi("eq", i, j), one, zero), "v", k.add(i, k.mul(j, "n")))
+    return k.text()
+
+
+def diagadd(p, t):
+    k = Kernel("%sdiagadd" % p, [("n", "i32"), ("b", buf(t)), ("ldb", "i32"), ("s", t)])
+    with k.grid_loop("n") as i:
+        ix = k.add(i, k.mul(i, "ldb"))
+        k.store(k.add(k.load("b", ix), "s"), "b", ix)
+    return k.text()
+
+
+def coldot(p, t):
+    k = Kernel("%scoldot" % p, [("m", "i32"), ("n", "i32"), ("x", buf(t)), ("ldx", "i32"), ("y", buf(t)),
+                                ("ldy", "i32"), ("out", buf(t))])
+    with k.grid_loop("n") as j:
+        bx, by = k.mul(j, "ldx"), k.mul(j, "ldy")
+        with k.for_(0, "m", 1, [k.const(0.0, t)]) as (i, (acc,)):
+            k.yield_(k.fma(k.load("x", k.add(i, bx)), k.load("y", k.add(i, by)), acc))
+        k.store(k._last_for.results[0], "out", j)
+    return k.text()
+
+
+def permcols(p, t):
+    k = Kernel("%spermcols" % p, [("m", "i32"), ("n", "i32"), ("src", buf(t)), ("lds", "i32"), ("idx", buf("i32")),
+                                  ("scl", buf(t)), ("usescl", "i32"), ("dst", buf(t)), ("ldd", "i32"),
+                                  ("trans", "i32")])
+    tr = k.cmpi("ne", "trans", 0)
+    us = k.cmpi("ne", "usescl", 0)
+    total = k.mul("m", "n")
+    with k.grid_loop(total) as e:
+        i = k.remu(e, "m")
+        c = k.divu(e, "m")
+        x = k.load("src", k.add(i, k.mul(k.load("idx", c), "lds")))
+        sc = k.select(us, k.load("scl", k.select(us, c, k.const(0, "i32"))), k.const(1.0, t))
+        k.store(k.mul(x, sc), "dst", k.select(tr, k.add(c, k.mul(i, "ldd")), k.add(i, k.mul(c, "ldd"))))
+    return k.text()
+
+
 def main():
     funcs = []
     for p, t in TYPES.items():
-        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t)]
+        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsweep(p, t), jinit(p, t),
+                  diagadd(p, t), coldot(p, t), permcols(p, t)]
     print(module("zluda_solver", funcs))
 
 

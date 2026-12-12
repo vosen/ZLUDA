@@ -341,6 +341,98 @@ def gesvd(s):
 
 
 @case
+def eig_svd_hard(s):
+    """syevd: eigenvalue pairs of opposite sign (+-l), repeated eigenvalues, the zero matrix, a diagonal matrix (no
+    rotation), an odd and a larger n, a padded lda, eigenvalues only (jobz 0); gesvd: rank-deficient matrices (zero
+    and repeated columns), U or VT over A (job O), a tall matrix, n = 1, padded leading dimensions"""
+    for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
+        r = np.random.default_rng(11)
+
+        def orth(n):
+            return np.linalg.qr(r.standard_normal((n, n)))[0]
+
+        sym = []
+        q = orth(10)
+        sym.append(q @ np.diag([3, -3, 2, -2, 1, -1, 0.5, -0.5, 7, -7.0]) @ q.T)  # +-l pairs
+        q = orth(9)
+        sym.append(q @ np.diag([2, 2, 2, 2, -1, -1, 5, 5, 5.0]) @ q.T)  # repeated
+        sym.append(np.zeros((6, 6)))
+        sym.append(np.diag(np.arange(8, 0, -1.0)))
+        a = r.standard_normal((65, 65))
+        sym.append(a + a.T)
+        a = r.standard_normal((130, 130))
+        sym.append(a + a.T)
+        for k, a in enumerate(sym):
+            a = a.astype(dt)
+            n = a.shape[0]
+            ref = np.linalg.eigvalsh(a.astype(np.float64))
+            scale = max(1.0, float(np.max(np.abs(ref))))
+            for uplo, jobz, lda in ((LOWER, 1, n), (UPPER, 1, n + 3), (LOWER, 0, n)):
+                full = np.full((lda, n), 99.0, dt)
+                full[:n] = np.tril(a) if uplo == LOWER else np.triu(a)
+                full[:n] += (np.triu(np.full((n, n), 99.0), 1) if uplo == LOWER else
+                             np.tril(np.full((n, n), 99.0), -1)).astype(dt)
+                pa = s.put(full)
+                w, inf = s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+                s.ok(s.f("cusolverDn%ssyevd" % p)(s.h, jobz, uplo, n, c_void_p(pa), lda, c_void_p(w), None, 0,
+                                                  c_void_p(inf)), "syevd")
+                ev = s.get(w, (n,), dt).astype(np.float64)
+                what = "%ssyevd matrix %d uplo %d jobz %d" % (p, k, uplo, jobz)
+                close(ev, ref, tol * n, what + " values")
+                assert np.all(np.diff(ev) >= 0), what + " ascending"
+                if jobz:
+                    v = s.get(pa, (n, n), dt, ld=lda).astype(np.float64)
+                    close(v.T @ v, np.eye(n), tol * n, what + " orthonormal")
+                    close(a.astype(np.float64) @ v, v * ev, tol * n * scale, what + " A V = V L")
+                    rest = s.get(pa, (lda, n), dt, ld=lda)[n:]
+                    assert np.all(rest == 99.0), what + " rows beyond n"
+                assert s.read_info(inf) == 0
+
+        mats = []
+        a = r.standard_normal((12, 7))
+        a[:, 3] = 0.0
+        a[:, 5] = a[:, 1]
+        mats.append(a)  # rank 5
+        mats.append(r.standard_normal((200, 9)))
+        mats.append(r.standard_normal((6, 1)))
+        mats.append(np.zeros((5, 4)))
+        mats.append(r.standard_normal((33, 33)))
+        isz = np.dtype(dt).itemsize
+        for k, a in enumerate(mats):
+            a = a.astype(dt)
+            m, n = a.shape
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            for ju, jv in ((b"A", b"A"), (b"O", b"S"), (b"S", b"O"), (b"N", b"S"), (b"A", b"N")):
+                lda, ldu, ldvt = m + 2, m + 1, n + 2
+                full = np.zeros((lda, n), dt)
+                full[:m] = a
+                pa = s.put(full)
+                ucols = m if ju == b"A" else n
+                ps, pu, pvt, inf = (s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(ldu * ucols * isz)),
+                                    s.cu.alloc(bytes(ldvt * n * isz)), s.info())
+                s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, ju, jv, m, n, pa, lda, ps, pu, ldu, pvt, ldvt, None, 0, None,
+                                                  inf), "gesvd")
+                what = "%sgesvd matrix %d %s%s" % (p, k, ju.decode(), jv.decode())
+                sv = s.get(ps, (n,), dt).astype(np.float64)
+                close(sv, ref, tol * m, what + " values")
+                u = vt = None
+                if ju in (b"A", b"S"):
+                    u = s.get(pu, (m, ucols), dt, ld=ldu).astype(np.float64)
+                elif ju == b"O":
+                    u = s.get(pa, (m, n), dt, ld=lda).astype(np.float64)
+                if jv in (b"A", b"S"):
+                    vt = s.get(pvt, (n, n), dt, ld=ldvt).astype(np.float64)
+                elif jv == b"O":
+                    vt = s.get(pa, (n, n), dt, ld=lda).astype(np.float64)
+                if u is not None:
+                    close(u.T @ u, np.eye(u.shape[1]), tol * m, what + " U orthonormal")
+                if vt is not None:
+                    close(vt @ vt.T, np.eye(n), tol * m, what + " VT orthogonal")
+                if u is not None and vt is not None:
+                    close(u[:, :n] @ np.diag(sv) @ vt, a.astype(np.float64), tol * m, what + " U S VT = A")
+
+
+@case
 def generic_64bit(s):
     l = s.l
     for name in ("cusolverDnXgetrf", "cusolverDnXgetrs", "cusolverDnXpotrf", "cusolverDnXpotrs", "cusolverDnXgeqrf",

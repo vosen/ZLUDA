@@ -10,9 +10,8 @@
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
 //! QR applies Householder reflections (LAPACK's dlarfg / dlarf) by gemv and ger. The eigenvalues and singular values
-//! are computed by Jacobi's methods (cyclic two-sided for syevd, one-sided Hestenes for gesvd) in double precision on
-//! the host, on the device memory itself (shared storage, as on Apple GPUs). Workspace sizes are reported but the
-//! workspace is not used. Calls are synchronous; the stream is recorded only.
+//! are computed on the device by one-sided (Hestenes) Jacobi, syevd's on A + sI (positive semidefinite). Workspace
+//! sizes are reported but the workspace is not used. Calls are synchronous; the stream is recorded only.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::blas::{self, cublasHandle_t, Elem};
@@ -574,146 +573,118 @@ unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -
     Ok(())
 }
 
-/// Cyclic Jacobi on a symmetric n x n matrix (column-major): eigenvalues ascending and eigenvectors (columns)
-fn jacobi_eig(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut v = vec![0.0; n * n];
-    for i in 0..n {
-        v[i + i * n] = 1.0;
+/// One-sided Jacobi on the device (solver/gen_kernels.py {p}jrot): B (m x n, ld m) := B V with orthogonal columns,
+/// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of nn - 1 rounds of rotations on disjoint column pairs until
+/// a sweep rotates nothing
+unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R {
+    if n < 2 {
+        return Ok(());
     }
-    for _sweep in 0..100 {
-        let mut off = 0.0;
-        let mut diag = 0.0;
-        for j in 0..n {
-            for i in 0..n {
-                if i != j {
-                    off += a[i + j * n] * a[i + j * n];
-                } else {
-                    diag += a[i + j * n] * a[i + j * n];
-                }
-            }
+    let nn = n + (n & 1);
+    let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
+    // rotations stop below the rounding noise of the dot products
+    let tol = T::from_f64(2.0 * eps * (m as f64).sqrt().max(4.0));
+    let threads = (m.max(n) as u32).div_ceil(32).clamp(1, 8) * 32;
+    let flag = tmp(4)?;
+    let name = format!("{}jrot", T::P);
+    // up to this many pairs a sweep is one workgroup's (one launch, a SIMD group per pair)
+    let one_wg = std::env::var("ZLUDA_SOLVER_JSWEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    for _sweep in 0..60 {
+        write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+        if nn / 2 <= one_wg {
+            klaunch(&format!("{}jsweep", T::P), 1, (nn / 2).min(32) as u32 * 32, &[
+                i32a(m), i32a(n), i32a(nn), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32),
+                crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
+            ])?;
         }
-        if off <= 1e-30 * diag.max(f64::MIN_POSITIVE) || off == 0.0 {
+        for rnd in 0..if nn / 2 <= one_wg { 0 } else { nn - 1 } {
+            klaunch(&name, (nn / 2) as u32, threads, &[
+                i32a(m), i32a(n), i32a(nn), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32),
+                crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
+            ])?;
+        }
+        if read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? == 0 {
             break;
         }
-        for p in 0..n {
-            for q in p + 1..n {
-                let apq = a[p + q * n];
-                if apq == 0.0 {
-                    continue;
-                }
-                let (app, aqq) = (a[p + p * n], a[q + q * n]);
-                let theta = (aqq - app) / (2.0 * apq);
-                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-                let t = if theta == 0.0 { 1.0 } else { t };
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-                // A = J^T A J on rows and columns p, q
-                for k in 0..n {
-                    let (akp, akq) = (a[k + p * n], a[k + q * n]);
-                    a[k + p * n] = c * akp - s * akq;
-                    a[k + q * n] = s * akp + c * akq;
-                }
-                for k in 0..n {
-                    let (apk, aqk) = (a[p + k * n], a[q + k * n]);
-                    a[p + k * n] = c * apk - s * aqk;
-                    a[q + k * n] = s * apk + c * aqk;
-                }
-                for k in 0..n {
-                    let (vkp, vkq) = (v[k + p * n], v[k + q * n]);
-                    v[k + p * n] = c * vkp - s * vkq;
-                    v[k + q * n] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&x, &y| a[x + x * n].partial_cmp(&a[y + y * n]).unwrap_or(std::cmp::Ordering::Equal));
-    let w: Vec<f64> = idx.iter().map(|&i| a[i + i * n]).collect();
-    let mut vs = vec![0.0; n * n];
-    for (c, &i) in idx.iter().enumerate() {
-        vs[c * n..(c + 1) * n].copy_from_slice(&v[i * n..(i + 1) * n]);
-    }
-    (w, vs)
-}
-
-unsafe fn syevd<T: Elem>(jobz: c_int, uplo: c_int, n: c_int, a: *mut T, lda: c_int, w: *mut T) -> R {
-    if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    let nu = n as usize;
-    let mut m = load(a, lda, n, n)?;
-    for j in 0..nu {
-        for i in 0..nu {
-            let stored = if uplo == LOWER { i >= j } else { i <= j };
-            if !stored {
-                m[i + j * nu] = m[j + i * nu];
-            }
-        }
-    }
-    let (ev, vecs) = jacobi_eig(m, nu);
-    let wv: Vec<T> = ev.iter().map(|&x| T::from_f64(x)).collect();
-    write_slice(w as u64, &wv).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
-    if jobz == 1 {
-        store(&vecs, a, lda, n, n)?;
     }
     Ok(())
 }
 
-/// One-sided Jacobi SVD of an m x n matrix (m >= n): (singular values descending, U m x n, V n x n)
-fn jacobi_svd(mut a: Vec<f64>, m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut v = vec![0.0; n * n];
-    for i in 0..n {
-        v[i + i * n] = 1.0;
-    }
-    for _sweep in 0..100 {
-        let mut rotated = false;
-        for p in 0..n {
-            for q in p + 1..n {
-                let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
-                for k in 0..m {
-                    let (x, y) = (a[k + p * m], a[k + q * m]);
-                    alpha += x * x;
-                    beta += y * y;
-                    gamma += x * y;
-                }
-                if gamma.abs() <= 1e-15 * (alpha * beta).sqrt() || gamma == 0.0 {
-                    continue;
-                }
-                rotated = true;
-                let zeta = (beta - alpha) / (2.0 * gamma);
-                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
-                let t = if zeta == 0.0 { 1.0 } else { t };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-                for k in 0..m {
-                    let (x, y) = (a[k + p * m], a[k + q * m]);
-                    a[k + p * m] = c * x - s * y;
-                    a[k + q * m] = s * x + c * y;
-                }
-                for k in 0..n {
-                    let (x, y) = (v[k + p * n], v[k + q * n]);
-                    v[k + p * n] = c * x - s * y;
-                    v[k + q * n] = s * x + c * y;
-                }
-            }
+/// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle; V = I (n x n); the
+/// column sums of |B|
+unsafe fn jinit<T: Elem>(m: c_int, n: c_int, mode: c_int, a: *const T, lda: c_int, b: u64, v: u64) -> R<Vec<f64>> {
+    let cs = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
+    klaunch(&format!("{}jinit", T::P), grid1(n as u64, 64), 64, &[
+        i32a(m), i32a(n), i32a(mode), ptr(a as u64), i32a(lda), ptr(b), ptr(v), ptr(cs.0),
+    ])?;
+    let sums: Vec<T> = read_slice(cs.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    Ok(sums.iter().map(|x| x.to_f64()).collect())
+}
+
+/// x_j . y_j for the n columns (m rows)
+unsafe fn coldot<T: Elem>(m: c_int, n: c_int, x: u64, ldx: c_int, y: u64, ldy: c_int) -> R<Vec<f64>> {
+    let o = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
+    klaunch(&format!("{}coldot", T::P), grid1(n as u64, 64), 64, &[
+        i32a(m), i32a(n), ptr(x), i32a(ldx), ptr(y), i32a(ldy), ptr(o.0),
+    ])?;
+    let r: Vec<T> = read_slice(o.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    Ok(r.iter().map(|x| x.to_f64()).collect())
+}
+
+/// dst(:, c) (or row c, trans) = src(:, idx[c]) (m rows) * scl[c] if given
+unsafe fn permcols<T: Elem>(m: c_int, n: c_int, src: u64, lds: c_int, idx: &Tmp, scl: Option<&Tmp>, dst: u64,
+                            ldd: c_int, trans: bool) -> R {
+    klaunch(&format!("{}permcols", T::P), grid1((m * n) as u64, 256), 256, &[
+        i32a(m), i32a(n), ptr(src), i32a(lds), ptr(idx.0), ptr(scl.unwrap_or(idx).0), i32a(scl.is_some() as i32),
+        ptr(dst), i32a(ldd), i32a(trans as i32),
+    ])
+}
+
+fn order(v: &[f64], descending: bool) -> Vec<i32> {
+    let mut idx: Vec<i32> = (0..v.len() as i32).collect();
+    idx.sort_by(|&x, &y| {
+        let o = v[x as usize].partial_cmp(&v[y as usize]).unwrap_or(std::cmp::Ordering::Equal);
+        if descending {
+            o.reverse()
+        } else {
+            o
         }
-        if !rotated {
-            break;
-        }
+    });
+    idx
+}
+
+/// The symmetric eigenproblem by one-sided Jacobi on B = A + s I, s = the largest column sum of |A| >= |A|_2 (B is
+/// positive semidefinite: its singular vectors are its eigenvectors, and eigenvalues of opposite signs do not mix).
+/// The eigenvalues are the Rayleigh quotients v^T A v (A V by a GEMM), ascending.
+unsafe fn syevd<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut T, lda: c_int, w: *mut T) -> R {
+    if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
-    let norms: Vec<f64> = (0..n).map(|j| (0..m).map(|k| a[k + j * m] * a[k + j * m]).sum::<f64>().sqrt()).collect();
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&x, &y| norms[y].partial_cmp(&norms[x]).unwrap_or(std::cmp::Ordering::Equal));
-    let s: Vec<f64> = idx.iter().map(|&i| norms[i]).collect();
-    let mut u = vec![0.0; m * n];
-    let mut vs = vec![0.0; n * n];
-    for (c, &i) in idx.iter().enumerate() {
-        for k in 0..m {
-            u[k + c * m] = if norms[i] > 0.0 { a[k + i * m] / norms[i] } else { 0.0 };
-        }
-        vs[c * n..(c + 1) * n].copy_from_slice(&v[i * n..(i + 1) * n]);
+    if n == 0 {
+        return Ok(());
     }
-    (s, u, vs)
+    let bytes = (n * n) as u64 * std::mem::size_of::<T>() as u64;
+    let (f, b, v) = (tmp(bytes)?, tmp(bytes)?, tmp(bytes)?);
+    let sums = jinit::<T>(n, n, if uplo == LOWER { 1 } else { 2 }, a, lda, f.0, v.0)?;
+    let shift = sums.iter().cloned().fold(0.0, f64::max);
+    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
+    let (fp, bp, vp) = (f.0 as *mut T, b.0 as *mut T, v.0 as *mut T);
+    bl(blas::geam::<T>(bh, OP_N, OP_N, n, n, &one, fp, n, &zero, fp, n, bp, n))?;
+    klaunch(&format!("{}diagadd", T::P), grid1(n as u64, 256), 256, &[
+        i32a(n), ptr(b.0), i32a(n), crate::agx::Arg::Value(T::from_f64(shift).bytes()),
+    ])?;
+    jacobi::<T>(n, n, b.0, v.0, true)?;
+    // B := A V; lambda_j = v_j . (A v_j)
+    bl(blas::gemm::<T>(bh, OP_N, OP_N, n, n, n, &one, fp, n, 0, vp, n, 0, &zero, bp, n, 0, 1))?;
+    let lam = coldot::<T>(n, n, v.0, n, b.0, n)?;
+    let idx = order(&lam, false);
+    let wv: Vec<T> = idx.iter().map(|&i| T::from_f64(lam[i as usize])).collect();
+    write_slice(w as u64, &wv).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    if jobz == 1 {
+        let it = Tmp::with(&idx).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+        permcols::<T>(n, n, v.0, n, &it, None, a as u64, lda, false)?;
+    }
+    Ok(())
 }
 
 /// Columns `from..cols` of an m x cols orthonormal basis whose first `from` columns are given (zero columns among
@@ -765,37 +736,40 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
     if (ju == b'A' && ldu < m.max(1)) || (ju == b'S' && ldu < m.max(1)) || (jv == b'A' || jv == b'S') && ldvt < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
-    let (mu, nu) = (m as usize, n as usize);
-    let mat = load(a, lda, m, n)?;
-    let (sv, mut uu, v) = jacobi_svd(mat, mu, nu);
-    let svt: Vec<T> = sv.iter().map(|&x| T::from_f64(x)).collect();
-    write_slice(s as u64, &svt).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
-    let given: Vec<bool> = sv.iter().map(|&x| x > 0.0).collect();
-    match ju {
-        b'A' => {
-            complete_basis(&mut uu, mu, nu, mu, &given);
-            store(&uu, u, ldu, m, m)?;
-        }
-        b'S' | b'O' => {
-            complete_basis(&mut uu, mu, nu, nu, &given);
-            if ju == b'S' {
-                store(&uu, u, ldu, m, n)?;
-            } else {
-                store(&uu, a, lda, m, n)?;
-            }
-        }
-        _ => {}
+    if n == 0 {
+        return Ok(());
     }
-    // VT = V^T
-    let mut vtm = vec![0.0; nu * nu];
-    for i in 0..nu {
-        for j in 0..nu {
-            vtm[i + j * nu] = v[j + i * nu];
+    let sz = std::mem::size_of::<T>() as u64;
+    let (b, v) = (tmp((m * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
+    jinit::<T>(m, n, 0, a, lda, b.0, v.0)?;
+    jacobi::<T>(m, n, b.0, v.0, jv != b'N')?;
+    // the singular values are the column norms, U's columns the normalized columns
+    let sv: Vec<f64> = coldot::<T>(m, n, b.0, m, b.0, m)?.iter().map(|x| x.max(0.0).sqrt()).collect();
+    let idx = order(&sv, true);
+    let svt: Vec<T> = idx.iter().map(|&i| T::from_f64(sv[i as usize])).collect();
+    write_slice(s as u64, &svt).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    let it = Tmp::with(&idx).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    if ju != b'N' {
+        // columns of (numerically) zero singular values have no direction: completed to an orthonormal basis
+        let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
+        let floor = svt[0].to_f64() * eps * m as f64;
+        let given: Vec<bool> = idx.iter().map(|&i| sv[i as usize] > floor && sv[i as usize] > 0.0).collect();
+        let scl: Vec<T> = idx.iter().zip(&given)
+            .map(|(&i, &g)| T::from_f64(if g { 1.0 / sv[i as usize] } else { 0.0 }))
+            .collect();
+        let st = Tmp::with(&scl).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+        let (dst, ldd) = if ju == b'O' { (a, lda) } else { (u, ldu) };
+        permcols::<T>(m, n, b.0, m, &it, Some(&st), dst as u64, ldd, false)?;
+        let cols = if ju == b'A' { m } else { n };
+        if cols > n || given.iter().any(|g| !g) {
+            let mut uu = load(dst, ldd, m, n)?;
+            complete_basis(&mut uu, m as usize, n as usize, cols as usize, &given);
+            store(&uu, dst, ldd, m, cols)?;
         }
     }
     match jv {
-        b'A' | b'S' => store(&vtm, vt, ldvt, n, n)?,
-        b'O' => store(&vtm, a, lda, n, n)?,
+        b'A' | b'S' => permcols::<T>(n, n, v.0, n, &it, None, vt as u64, ldvt, true)?,
+        b'O' => permcols::<T>(n, n, v.0, n, &it, None, a as u64, lda, true)?,
         _ => {}
     }
     Ok(())
@@ -900,8 +874,7 @@ unsafe fn geqrf_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mu
 
 unsafe fn syevd_entry<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
                                w: *mut c_void, inf: *mut c_int) -> R {
-    hd(h)?;
-    syevd::<T>(jobz, uplo, n, a as *mut T, lda, w as *mut T)?;
+    syevd::<T>(hd(h)?.bh(), jobz, uplo, n, a as *mut T, lda, w as *mut T)?;
     info(inf, 0)
 }
 
@@ -1206,26 +1179,6 @@ entry! {
         }
         let (n, lda) = (i32of(n)?, i32of(lda)?);
         by_type!(ta, syevd_entry, h, jobz, uplo, n, a, lda, w, inf)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn jacobi_eigenvalues() {
-        // [[2, 1], [1, 2]]: 1 and 3
-        let (w, v) = jacobi_eig(vec![2.0, 1.0, 1.0, 2.0], 2);
-        assert!((w[0] - 1.0).abs() < 1e-14 && (w[1] - 3.0).abs() < 1e-14);
-        assert!((v[0].abs() - 0.5f64.sqrt()).abs() < 1e-14);
-    }
-
-    #[test]
-    fn jacobi_singular_values() {
-        // diag(3, 4) rotated: singular values 4, 3
-        let (s, _, _) = jacobi_svd(vec![3.0, 0.0, 0.0, 0.0, 4.0, 0.0], 3, 2);
-        assert!((s[0] - 4.0).abs() < 1e-14 && (s[1] - 3.0).abs() < 1e-14);
     }
 }
 
