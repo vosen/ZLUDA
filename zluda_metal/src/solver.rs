@@ -155,9 +155,9 @@ unsafe fn getrf_panels<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut 
     while jj < kmin {
         let jb = NB.min(kmin - jj);
         let rows = (m - jj) as u32;
-        // a thread per row with the row in registers (getf2r) up to 1024 rows (f64: 512); taller panels in device
-        // memory (getf2)
-        let (kname, threads) = if rows <= if p == "s" { 1024 } else { 512 } {
+        // a thread per row with the row in registers (getf2r) up to the rows its registers allow; taller panels in
+        // device memory (getf2)
+        let (kname, threads) = if rows <= LIB.max_block(&format!("{p}getf2r")) {
             (format!("{p}getf2r"), rows.div_ceil(32).max(1) * 32)
         } else {
             (format!("{p}getf2"), 256)
@@ -370,9 +370,13 @@ unsafe fn geqrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda:
     let w = Tmp::new(n.max(1) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
     let kmin = m.min(n);
     let p = T::P;
-    // panels of up to 1024 rows (f64: 512): factored by geqr2r (a thread per row) with V and T, then applied
-    // blocked; taller ones column by column (ZLUDA_SOLVER_HOST_PANELS: always)
-    let rows_max = if std::env::var_os("ZLUDA_SOLVER_HOST_PANELS").is_some() { 0 } else if p == "s" { 1024 } else { 512 };
+    // panels of up to the rows geqr2r's registers allow (a thread per row): factored by geqr2r with V and T, then
+    // applied blocked; taller ones column by column (ZLUDA_SOLVER_HOST_PANELS: always)
+    let rows_max = if std::env::var_os("ZLUDA_SOLVER_HOST_PANELS").is_some() {
+        0
+    } else {
+        LIB.max_block(&format!("{p}geqr2r")) as c_int
+    };
     let (v, tt) = if m.min(rows_max) > 0 {
         (Some(tmp(m.min(rows_max) as u64 * NB as u64 * sz)?), Some(tmp((NB * NB) as u64 * sz)?))
     } else {
@@ -573,9 +577,11 @@ unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -
     Ok(())
 }
 
-/// One-sided Jacobi on the device (solver/gen_kernels.py {p}jrot): B (m x n, ld m) := B V with orthogonal columns,
-/// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of nn - 1 rounds of rotations on disjoint column pairs until
-/// a sweep rotates nothing
+/// One-sided Jacobi on the device (solver/gen_kernels.py): B (m x n, ld m) := B V with orthogonal columns,
+/// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of rotations on disjoint column pairs until a sweep rotates
+/// nothing. B and V in threadgroup memory if they fit ({p}jsmall: every sweep in one launch); else round-robin
+/// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 128 columns, 16 beyond,
+/// `ZLUDA_SOLVER_JB` overrides); very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
 unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R {
     if n < 2 {
         return Ok(());
@@ -583,8 +589,8 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let nn = n + (n & 1);
     let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
     // rotations stop below the rounding noise of the dot products
-    let tol = T::from_f64(2.0 * eps * (m as f64).sqrt().max(4.0));
-    let threads = (m.max(n) as u32).div_ceil(32).clamp(1, 8) * 32;
+    let tolv = T::from_f64(2.0 * eps * (m as f64).sqrt().max(4.0));
+    let tol = || crate::agx::Arg::Value(tolv.bytes());
     let flag = tmp(4)?;
     // B and V in threadgroup memory: every sweep in one launch (solver/gen_kernels.py JCAP)
     let cap = if T::P == "s" { 7936 } else { 3968 };
@@ -592,46 +598,31 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     if small && m * n + if withv { n * n } else { 0 } <= cap {
         let name = format!("{}jsmall", T::P);
         return klaunch(&name, 1, groups(&name, nn / 2), &[
-            i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()),
-            i32a(60), ptr(flag.0),
+            i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(60), ptr(flag.0),
         ]);
     }
-    let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    if jb > 0 {
-        let nblk = (n + jb - 1) / jb;
-        let nblk = (nblk + (nblk & 1)).max(2);
-        for _sweep in 0..60 {
-            write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
-            for rnd in 0..nblk - 1 {
-                let name = format!("{}jblock", T::P);
-                klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
-                    i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
-                    i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
-                ])?;
-            }
-            if read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? == 0 {
-                break;
-            }
-        }
-        return Ok(());
-    }
-    let name = format!("{}jrot", T::P);
-    // up to this many pairs a sweep is one workgroup's (one launch, a SIMD group per pair)
-    let one_wg = std::env::var("ZLUDA_SOLVER_JSWEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(if n <= 128 { 8 } else { 16 });
+    let tall = m >= 4096;
+    let nblk = (n + jb - 1) / jb;
+    let nblk = (nblk + (nblk & 1)).max(2);
     for _sweep in 0..60 {
         write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
-        if nn / 2 <= one_wg {
-            let sweep = format!("{}jsweep", T::P);
-            klaunch(&sweep, 1, groups(&sweep, nn / 2), &[
-                i32a(m), i32a(n), i32a(nn), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32),
-                crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
-            ])?;
-        }
-        for rnd in 0..if nn / 2 <= one_wg { 0 } else { nn - 1 } {
-            klaunch(&name, (nn / 2) as u32, threads, &[
-                i32a(m), i32a(n), i32a(nn), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32),
-                crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
-            ])?;
+        if tall {
+            for rnd in 0..nn - 1 {
+                klaunch(&format!("{}jrot", T::P), (nn / 2) as u32, 256, &[
+                    i32a(m), i32a(n), i32a(nn), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32), tol(),
+                    ptr(flag.0),
+                ])?;
+            }
+        } else {
+            let name = format!("{}jblock", T::P);
+            for rnd in 0..nblk - 1 {
+                klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
+                    i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
+                    i32a(withv as i32), tol(), ptr(flag.0),
+                ])?;
+            }
         }
         if read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? == 0 {
             break;

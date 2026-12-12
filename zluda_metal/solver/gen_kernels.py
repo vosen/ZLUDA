@@ -23,8 +23,12 @@ disjoint column pairs (a round-robin tournament: every pair once in nn - 1 round
 * {p}jrot(m, n, nn, rnd, b, ldb, v, ldv, withv, tol, flag): round rnd, a workgroup per pair (p, q): alpha = |b_p|^2,
   beta = |b_q|^2, gamma = b_p . b_q by subgroup reductions; if |gamma| > tol sqrt(alpha beta) the rotation that
   makes b_p and b_q orthogonal is applied to B's columns and (withv) V's, and flag[0] = 1.
-* {p}jsweep(m, n, nn, b, ldb, v, ldv, withv, tol, flag): a whole sweep in one workgroup (small n): a SIMD group per
-  pair, a barrier between the rounds.
+  For very tall B (rows over a whole workgroup).
+* {p}jblock(m, n, nb, nblk, rnd, b, ldb, v, ldv, withv, tol, flag): outer round rnd of a round-robin of column blocks,
+  a workgroup per block pair doing an inner sweep over its 2 nb columns (a SIMD group per pair, a barrier between
+  the rounds). The usual path; with two blocks it is a whole sweep in one launch.
+* {p}jsmall(m, n, nn, b, v, withv, tol, maxsw, flag): every sweep in one launch with B and V in threadgroup memory
+  (small matrices); flag[0] = the sweeps done.
 * {p}jinit(m, n, mode, a, lda, b, v, colsum): B = A (mode 0, m x n), or the symmetric matrix of A's lower (1) or
   upper (2) triangle; V = I (n x n); colsum[j] = sum |B(i, j)|. A thread per column.
 * {p}diagadd(n, b, ldb, s): B(i, i) += s.
@@ -420,8 +424,8 @@ def transpose_sum(k, vals, lane, t):
 
 
 def geqr2r(p, t):
-    """{p}geqr2r: a thread per row (up to 1024 rows, f64 512) holding the row in registers. Per column:
-    the norm (a block reduction, also carrying alpha), then w_c = v^T A(:, c) (c > jj) and z_c = v^T V(:, c)
+    """{p}geqr2r: a thread per row (as many rows as its registers allow a workgroup) holding the row in registers.
+    Per column: the norm (a block reduction, also carrying alpha), then w_c = v^T A(:, c) (c > jj) and z_c = v^T V(:, c)
     (c < jj, the Gram matrix's column jj) in one reduction (a transposing SIMD-group sum, a store per lane, the
     groups' partial sums), the update in registers: two barriers a column. T's column jj (dlarft) follows from
     z: in f32 every lane r carries T's row r through the loop; in f64 (registers) one SIMD group builds T at the
@@ -629,94 +633,92 @@ def jrot(p, t):
     return k.text()
 
 
-def jsweep(p, t):
-    """a whole sweep (all nn - 1 rounds) in one workgroup: SIMD group g takes pairs g, g + groups, ... of each round,
-    lanes over the rows; a barrier between rounds"""
-    k = Kernel("%sjsweep" % p, [("m", "i32"), ("n", "i32"), ("nn", "i32"), ("b", buf(t)), ("ldb", "i32"),
-                                ("v", buf(t)), ("ldv", "i32"), ("withv", "i32"), ("tol", t), ("flag", buf("i32"))])
-    k.ids()
-    tid = k.from_index(k.tid)
-    T = k.from_index(k.bdim)
-    lane = k.remu(tid, 32)
-    grp = k.divu(tid, 32)
-    ng = k.divu(T, 32)
-    zero, one = k.const(0.0, t), k.const(1.0, t)
-    n1 = k.sub("nn", 1)
-    half = k.divu("nn", 2)
-    wv = k.cmpi("ne", "withv", 0)
-    with k.for_(0, n1, 1, [k.const(0, "i32")]) as (rnd, (rot0,)):
-        with k.for_(grp, half, ng, [rot0]) as (pr, (rot,)):
-            def slot(x):
-                r = k.add(k.remu(k.add(k.sub(x, 1), rnd), n1), 1)
-                return k.select(k.cmpi("eq", x, 0), k.const(0, "i32"), r)
-
-            s0, s1 = slot(pr), slot(k.sub(n1, pr))
-            pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
-            valid = k.cmpi("slt", qc, "n")
-            qe = k.select(valid, qc, pc)
-            big = rotate_pair(k, t, "b", k.mul(pc, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
-                              "v", k.mul(pc, "ldv"), k.mul(qe, "ldv"), "n", wv)
-            k.yield_(k.select(big, k.const(1, "i32"), rot))
-        k.barrier()
-        k.yield_(k._last_for.results[0])
-    with k.if_(k.cmpi("ne", k._last_for.results[0], 0)):
-        k.store(k.const(1, "i32"), "flag", 0)
-        k.yield_()
-    return k.text()
-
-
 def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, vq=None, vrows=None, wv=None,
                 ru=None):
     """one SIMD group: the dot products of columns at bp and bq (rows entries), and the rotation that makes them
     orthogonal if they are not (and valid), applied to them and to V's columns at vp, vq (wv); returns whether it
     rotated. The row loops take ru rows per lane at a time (indices clamped, loads all issued before use) so their
-    memory latencies overlap"""
+    memory latencies overlap; when both columns of B and of V fit (rows, vrows <= 32 ru) every load is issued at the
+    start and the values stay in registers (one memory wait per rotation instead of three)"""
     ru = ru or RU
     zero, one = k.const(0.0, t), k.const(1.0, t)
 
     def rows_at(i, n_):
         rs = [k.add(i, 32 * u) for u in range(ru)]
-        return rs, [k.cmpi("slt", r, n_) for r in rs], [k.mins(r, k.sub(n_, 1)) for r in rs]
+        return [k.cmpi("slt", r, n_) for r in rs], [k.mins(r, k.sub(n_, 1)) for r in rs]
 
-    with k.for_(lane, rows, 32 * ru, [zero, zero, zero]) as (i, (al, be, ga)):
-        _, ok, rc = rows_at(i, rows)
-        xs = [k.select(o, k.load(mem, k.add(r, bp)), zero) for o, r in zip(ok, rc)]
-        ys = [k.select(o, k.load(mem, k.add(r, bq)), zero) for o, r in zip(ok, rc)]
+    def masked(m_, base, ok, rc):
+        return [k.select(o, k.load(m_, k.add(r, base)), zero) for o, r in zip(ok, rc)]
+
+    def dots(xs, ys, acc):
+        al, be, ga = acc
         for x, y in zip(xs, ys):
             al, be, ga = k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga)
-        k.yield_(al, be, ga)
-    parts = k._last_for.results
-    al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
-    big = k.band(valid, k.cmpf("ogt", k.math("absf", ga), k.mul(tol, k.math("sqrt", k.mul(al, be)))))
-    with k.if_(big):
-        zeta = k.divf(k.sub(be, al), k.add(ga, ga))
+        return al, be, ga
+
+    def rotation(parts):
+        """(whether to rotate, c, s) from the lanes' partial sums"""
+        al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
+        big = k.band(valid, k.cmpf("ogt", k.math("absf", ga), k.mul(tol, k.math("sqrt", k.mul(al, be)))))
+        # c = s = 0 when not rotating: the values are not used then (the guard is big)
+        gs = k.select(big, ga, one)
+        zeta = k.divf(k.sub(be, al), k.add(gs, gs))
         sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
         tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one))))
         c = k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
-        sn = k.mul(c, tt)
+        return big, c, k.mul(c, tt)
+
+    def put(m_, p_, q_, ok, rc, xs, ys, c, sn):
         ns = k.neg(sn)
-
-        def apply(m_, p_, q_, n_):
-            with k.for_(lane, n_, 32 * ru) as i:
-                _, ok, rc = rows_at(i, n_)
-                xs = [k.load(m_, k.add(r, p_)) for r in rc]
-                ys = [k.load(m_, k.add(r, q_)) for r in rc]
-                for o, r, x, y in zip(ok, rc, xs, ys):
-                    with k.if_(o):
-                        k.store(k.fma(c, x, k.mul(ns, y)), m_, k.add(r, p_))
-                        k.store(k.fma(sn, x, k.mul(c, y)), m_, k.add(r, q_))
-                        k.yield_()
-
-        apply(mem, bp, bq, rows)
-        if vmem is not None:
-            with k.if_(wv):
-                apply(vmem, vp, vq, vrows)
+        for o, r, x, y in zip(ok, rc, xs, ys):
+            with k.if_(o):
+                k.store(k.fma(c, x, k.mul(ns, y)), m_, k.add(r, p_))
+                k.store(k.fma(sn, x, k.mul(c, y)), m_, k.add(r, q_))
                 k.yield_()
-        k.yield_()
-    return big
+
+    cap = k.const(32 * ru, "i32")
+    fits = k.cmpi("sle", rows, cap)
+    if vmem is not None:
+        fits = k.band(fits, k.cmpi("sle", vrows, cap))
+    with k.if_(fits, ["i1"]) as fi:
+        ok, rc = rows_at(lane, rows)
+        xs, ys = masked(mem, bp, ok, rc), masked(mem, bq, ok, rc)
+        if vmem is not None:
+            vok, vrc = rows_at(lane, vrows)
+            vxs, vys = masked(vmem, vp, vok, vrc), masked(vmem, vq, vok, vrc)
+        big, c, sn = rotation(dots(xs, ys, (zero, zero, zero)))
+        with k.if_(big):
+            put(mem, bp, bq, ok, rc, xs, ys, c, sn)
+            if vmem is not None:
+                with k.if_(wv):
+                    put(vmem, vp, vq, vok, vrc, vxs, vys, c, sn)
+                    k.yield_()
+            k.yield_()
+        k.yield_(big)
+        fi.else_()
+        with k.for_(lane, rows, 32 * ru, [zero, zero, zero]) as (i, acc):
+            ok, rc = rows_at(i, rows)
+            k.yield_(*dots(masked(mem, bp, ok, rc), masked(mem, bq, ok, rc), acc))
+        big, c, sn = rotation(k._last_for.results)
+        with k.if_(big):
+            def apply(m_, p_, q_, n_):
+                with k.for_(lane, n_, 32 * ru) as i:
+                    ok, rc = rows_at(i, n_)
+                    xs = [k.load(m_, k.add(r, p_)) for r in rc]
+                    ys = [k.load(m_, k.add(r, q_)) for r in rc]
+                    put(m_, p_, q_, ok, rc, xs, ys, c, sn)
+
+            apply(mem, bp, bq, rows)
+            if vmem is not None:
+                with k.if_(wv):
+                    apply(vmem, vp, vq, vrows)
+                    k.yield_()
+            k.yield_()
+        k.yield_(big)
+    return fi.results[0]
 
 
-RU = int(os.environ.get("JRU", "1"))
+RU = 4
 
 
 def tournament(k, x, rnd, n1):
@@ -898,7 +900,7 @@ def permcols(p, t):
 def main():
     funcs = []
     for p, t in TYPES.items():
-        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsweep(p, t), jsmall(p, t), jblock(p, t), jinit(p, t),
+        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsmall(p, t), jblock(p, t), jinit(p, t),
                   diagadd(p, t), coldot(p, t), permcols(p, t)]
     print(module("zluda_solver", funcs))
 

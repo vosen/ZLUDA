@@ -305,8 +305,8 @@ capture; handle, plan and descriptor calls still work.
   `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
   them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
   of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
-  holding the row in registers (up to 1024 rows, f64 512; taller LU panels in device memory, taller QR panels
-  column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
+  holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
+  device memory, taller QR panels column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
   the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
   cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
   row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
@@ -315,8 +315,10 @@ capture; handle, plan and descriptor calls still work.
   cuBLAS's level-1/2 kernels instead.
   orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr: T from VᵀV on the host,
   three gemms per block; orgqr applies them to the identity). syevd and gesvd (m >= n) run one-sided Jacobi
-  on the device: sweeps of round-robin rounds of rotations on disjoint column pairs (a workgroup per pair, or the
-  whole sweep in one workgroup with a SIMD group per pair up to 128 columns) until a sweep rotates nothing. syevd
+  on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
+  A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
+  round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
+  width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
   eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
   on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
