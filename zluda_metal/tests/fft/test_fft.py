@@ -256,7 +256,8 @@ for double in (False, True):
         f.destroy(h)
         return e, tol(double, n)
 
-    for dims, rd, re_, hd, hs, he in (((60,), 70, 70, 33, 1, 33), ((6, 20), 6 * 22 + 4, 22, 6 * 11 * 2, 2, 11)):
+    for dims, rd, re_, hd, hs, he in (((60,), 70, 70, 33, 1, 33), ((6, 20), 6 * 22 + 4, 22, 6 * 11 * 2, 2, 11),
+                                         ((6, 15), 6 * 16 + 2, 16, 6 * 8 * 2, 2, 8)):
         @case
         def advanced_r2c_c2r_pad(f, dims=dims, rd=rd, re_=re_, hd=hd, hs=hs, he=he, double=double, rk=rk, ik=ik,
                                  name="%s_advanced_r2c_c2r_pad_%s" % (tag, "x".join(map(str, dims)))):

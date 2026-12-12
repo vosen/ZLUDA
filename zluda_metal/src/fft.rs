@@ -830,6 +830,112 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
             return Ok(());
         }
     }
+    // R2C / D2Z (C2R / Z2D) of more than one axis otherwise (an odd last axis, or a layout the packed path does not
+    // take): the last axis over all n columns, its half spectrum kept (rows of n / 2 + 1), then the other axes over
+    // those columns only, instead of every axis over all n (C2R: the other axes first, then each row's mirrored half,
+    // conjugated along the last axis only, and the last axis)
+    if in_mode != 0 && p.axes.len() > 1 && dims[2] > 1 && p.axes[0].s == 1 && p.axes[0].n == dims[2]
+        && std::env::var_os("ZLUDA_FFT_NO_HALFAX").is_none()
+    {
+        let n = dims[2];
+        let h = n / 2 + 1;
+        let rows = total / n;
+        let ht = rows * h;
+        let hdims = [dims[0], dims[1], h];
+        let hl = if in_mode == 1 { &outl } else { &inl };
+        let dense = |l: &Layout| {
+            l.stride == 1 && l.e2 == h && (dims[0] == 1 || l.e1 == dims[1]) && (p.batch == 1 || l.dist == dims[0] * dims[1] * h)
+        };
+        let cbytes = total as u64 * 2 * e;
+        let ts = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
+        let free = |c: u64| if c == ts[0].0 { ts[1].0 } else { ts[0].0 };
+        let sgn: Vec<u8> = if e == 8 {
+            (if in_mode == 2 { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
+        } else {
+            (if in_mode == 2 { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+        };
+        let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+        let a0 = axis_passes(&p.axes[0], 0, e == 8, small_ok);
+        let mut hp: Vec<Pass> = Vec::new();
+        for (i, b) in p.axes.iter().enumerate().skip(1) {
+            let hs = b.s / n * h;
+            hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
+        }
+        let pass0 = |q: &Pass, x: u64, y: u64| -> R {
+            if q.1 == -4 {
+                let b = p.axes[0].blue.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
+                run_blue(pre, e == 8, b, n, total, x, y, &sgn, in_mode == 2)
+            } else {
+                run_pass(pre, e == 8, q, total, x, y, &sgn)
+            }
+        };
+        // rows of n points <-> rows of h: mode 2 (the half: indices up to n / 2; gather: the rest the conjugates of
+        // their mirrors in the row)
+        let rows_args = |x: u64, y: u64, gather: bool| -> Vec<Arg<'static>> {
+            let mut v = vec![i32v(total), i32v(1), i32v(1), i32v(n), Arg::Addr(x)];
+            if gather {
+                v.extend([i32v(1), i32v(h), i32v(1), i32v(1), i32v(2), Arg::Addr(y)]);
+            } else {
+                v.extend([Arg::Addr(y), i32v(1), i32v(h), i32v(1), i32v(1), i32v(2)]);
+            }
+            v
+        };
+        if in_mode == 1 {
+            launch(&format!("{pre}fft_gather"), total as u64, &[
+                i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(idata), i32v(inl.stride),
+                i32v(inl.dist), i32v(inl.e1), i32v(inl.e2), i32v(1), Arg::Addr(ts[0].0),
+            ])?;
+            let mut cur = ts[0].0;
+            for q in &a0 {
+                let dst = free(cur);
+                pass0(q, cur, dst)?;
+                cur = dst;
+            }
+            let dst = free(cur);
+            launch(&format!("{pre}fft_scatter"), total as u64, &rows_args(cur, dst, false))?;
+            cur = dst;
+            let hout = dense(hl);
+            for (k, q) in hp.iter().enumerate() {
+                let dst = if k + 1 == hp.len() && hout { odata } else { free(cur) };
+                run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                cur = dst;
+            }
+            if cur != odata {
+                launch(&format!("{pre}fft_scatter"), ht as u64, &[
+                    i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                    i32v(hl.stride), i32v(hl.dist), i32v(hl.e1), i32v(hl.e2), i32v(0),
+                ])?;
+            }
+            return Ok(());
+        }
+        let mut cur = if dense(hl) {
+            idata
+        } else {
+            launch(&format!("{pre}fft_gather"), ht as u64, &[
+                i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(idata), i32v(hl.stride),
+                i32v(hl.dist), i32v(hl.e1), i32v(hl.e2), i32v(0), Arg::Addr(ts[0].0),
+            ])?;
+            ts[0].0
+        };
+        for q in &hp {
+            let dst = free(cur);
+            run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+            cur = dst;
+        }
+        let dst = free(cur);
+        launch(&format!("{pre}fft_gather"), total as u64, &rows_args(cur, dst, true))?;
+        cur = dst;
+        for q in &a0 {
+            let dst = free(cur);
+            pass0(q, cur, dst)?;
+            cur = dst;
+        }
+        return launch(&format!("{pre}fft_scatter"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(cur), Arg::Addr(odata),
+            i32v(outl.stride), i32v(outl.dist), i32v(outl.e1), i32v(outl.e2), i32v(1),
+        ]);
+    }
     let cbytes = total as u64 * 2 * e;
     let tmps = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
     let sgn: Vec<u8> = if e == 8 {
