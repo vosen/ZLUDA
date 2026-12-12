@@ -822,6 +822,8 @@ def build_hints(G, rng):
             q = "." + p + ("." + sec if sec else "")
             forms += ["createpolicy.range.global%s.b64 %%pol, [%%pg], 16, 64;" % q,
                       "createpolicy.range%s.b64 %%pol, [%%pa], 16, 64;" % q,
+                      # a range of a fabric handle (logical endpoint %i, offset %pg): the policy is only a hint
+                      "createpolicy.range.fabric%s.b64 %%pol, [%%i, %%pg], 16, 64;" % q,
                       "createpolicy.fractional%s.b64 %%pol, 0.25;" % q,
                       "createpolicy.fractional%s.b64 %%pol;" % q]
         mid = []
@@ -829,7 +831,7 @@ def build_hints(G, rng):
             mid += [f, "ld.global.L2::cache_hint.b32 %%c32, [%%pg+%d], %%pol;" % (4 * (j % 4)),
                     "st.global.b32 [%%pd+%d], %%c32;" % (4 * (j % 4))]
         copy_case(G, "mem_hint", "createpolicy_%s" % p.replace("::", "_"), "createpolicy range{.global} / "
-                  "fractional, .%s with every secondary priority; each policy used by a load" % p, spec, [], rng,
+                  "range.fabric / fractional, .%s with every secondary priority; each policy used by a load" % p, spec, [], rng,
                   mid=mid)
     copy_case(G, "mem_hint", "createpolicy_cvt", "createpolicy.cvt.L2.b64 from an access property, used by a load",
               spec, [], rng, mid=["mov.b64 %c64, 0;", "createpolicy.cvt.L2.b64 %pol, %c64;",

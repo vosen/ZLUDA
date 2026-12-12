@@ -353,7 +353,8 @@ fn lower_tc_ldst<'i>(ld: bool, m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instr
         } else if ai != 1 {
             return Err("tcgen05.ld operands".into());
         }
-        let n = vec_size(out.len());
+        // .red.x128: the 128 values and the reduction value (tcgen05_ld_136)
+        let n = if red && out.len() == 129 { 136 } else { vec_size(out.len()) };
         if n == 0 {
             return Err("tcgen05.ld: too many registers".into());
         }
@@ -592,14 +593,26 @@ fn lower_tcgen05<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         if first == "commit" {
             // an arrive-on operation on the mbarrier (the memory family's mbarrier objects)
             // .cta_group::2 arrives on the given mbarrier as ::1 does (the model)
+            let shared = m.iter().any(|x| x.starts_with("shared"));
+            let (sp, sfx) = if shared { (StateSpace::Shared, "") } else { (StateSpace::Generic, "_g") };
             if m.iter().any(|x| x.starts_with("multicast")) {
-                return Err("tcgen05.commit .multicast needs thread-block clusters".into());
+                // .multicast::cluster{::16b, ::32b}: the arrive on the mbarrier at the same offset in each CTA of
+                // ctaMask
+                if ops.len() != 2 || !ops[0].addr {
+                    return Err("tcgen05.commit .multicast operands".into());
+                }
+                return Ok(Call::new(format!("mbar_arrive_mc{sfx}"))
+                    .src_space(ops[0].op.clone(), ScalarType::B64, sp)
+                    .imm(1)
+                    .imm(0)
+                    .src(ops[1].op.clone(), ScalarType::B32)
+                    .imm(0)
+                    .build()
+                    .unwrap()?);
             }
             if ops.len() != 1 || !ops[0].addr {
                 return Err("tcgen05.commit operands".into());
             }
-            let shared = m.iter().any(|x| x.starts_with("shared"));
-            let (sp, sfx) = if shared { (StateSpace::Shared, "") } else { (StateSpace::Generic, "_g") };
             return Ok(Call::new(format!("mbar_arrive_nd{sfx}"))
                 .src_space(ops[0].op.clone(), ScalarType::B64, sp)
                 .imm(1)

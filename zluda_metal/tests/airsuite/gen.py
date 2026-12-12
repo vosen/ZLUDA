@@ -1497,6 +1497,12 @@ def build():
     gen_mmasp.build(sys.modules[__name__], random.Random(20261226))
     import gen_wgmma
     gen_wgmma.build(sys.modules[__name__], random.Random(20261227))
+    import gen_tcldst
+    gen_tcldst.build(sys.modules[__name__], random.Random(20261228))
+    import gen_tccp
+    gen_tccp.build(sys.modules[__name__], random.Random(20261229))
+    import gen_tcmma
+    gen_tcmma.build(sys.modules[__name__], random.Random(20261230))
     return CASES
 
 

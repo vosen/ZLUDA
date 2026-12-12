@@ -2512,10 +2512,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 perCtaCalls.push_back(ci);
             }
     perCtaBytes = alignTo(perCtaBytes, 1024);
-    // (on the Metal path a cluster runs as one threadgroup, so its CTAs would share one region)
-    if (!perCtaCalls.empty() && !g_portable_air &&
-        info.clusterDims[0] * info.clusterDims[1] * info.clusterDims[2] > 1)
-        fail("kernel " + info.name + " needs per-CTA global memory in a cluster, which only the AGX backend provides");
+    // On the Metal path a cluster runs as one threadgroup: its region is that of the threadgroup, and the helpers
+    // ask for the regions of all the cluster's CTAs (tensor.inc tn_base: TN_PERCTA * cluster_size(), CTA r's at
+    // r * TN_PERCTA; the wgmma scratch by thread index in the threadgroup).
     if (!perCtaCalls.empty())
         info.perCtaBytes = perCtaBytes;
 

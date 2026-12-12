@@ -14,7 +14,8 @@ element bits): K-major, no swizzle ((8,m),(T,2)):((T,SBO),(1,LBO)); K-major, 32B
 swizzled ((T,g,m),(8,k)):((1,T,LBO),(gT,SBO)); then Swizzle<b,4,3> (b = 1 / 2 / 3) on the byte address: bits 4.. of
 the address XOR bits 7.. (b bits). LBO / SBO are drawn from the layouts that do not overlap; with a swizzle they are
 multiples of the swizzle atom (8 rows of 32 / 64 / 128 bytes) and a K-major tile may start 32 / 64 / 96 bytes into its
-first row. .tf32 elements are f32 values with random low 13 bits, which the instruction "will truncate".
+first row. The tiles fit in 31 KB (the device has 32 KB of threadgroup memory); a mode whose layout does not (rows of
+128 bytes for 32 bytes of K and N = 256) falls back to a narrower swizzle. .tf32 elements are f32 values with random low 13 bits, which the instruction "will truncate".
 
 Register fragments (Figures 151 to 158 are not in the ISA text): warp w of the warpgroup holds rows 16w .. 16w + 15 of
 A and D; within a warp A is laid out as the m16n8k{K} mma A fragment of its type, and D as the mma m16n8 accumulator
@@ -36,7 +37,7 @@ WIDTH = {"f16": 16, "bf16": 16, "tf32": 32, "e4m3": 8, "e5m2": 8, "s8": 8, "u8":
 KDIM = {"f16": 16, "bf16": 16, "tf32": 8, "e4m3": 32, "e5m2": 32, "s8": 32, "u8": 32, "b1": 256}
 N_ALL = list(range(8, 257, 8))
 N_INT = [8, 16, 24, 32] + list(range(48, 257, 16))
-SMEM_MAX = 48 * 1024
+SMEM_MAX = 31 * 1024  # the device has 32 KB of threadgroup memory; the implementation uses a few bytes
 
 
 def swz(z, a):
@@ -214,7 +215,23 @@ def case(G, rng, n, dt, at, bt, areg, z_a, z_b, tr_a, tr_b, sc_a, sc_b, scd, sat
                 z_a = z
             else:
                 z_b = z
-        lbo, sbo, start, size = choose_strides(rng, z, km, w, len(M), len(M[0]), SMEM_MAX - top)
+        # a mode whose layout does not fit the device's shared memory (rows of 128 bytes for a few bytes of K) falls
+        # back to narrower ones
+        for zz in [z] + [x for x in (3, 2, 0) if x != z]:
+            if km and zz != 0 and len(M[0]) * w > 128 * {1: 8, 2: 4, 3: 2}[zz]:
+                continue
+            try:
+                lbo, sbo, start, size = choose_strides(rng, zz, km, w, len(M), len(M[0]), SMEM_MAX - top)
+            except ValueError:
+                continue
+            z = zz
+            break
+        else:
+            raise ValueError("no layout fits")
+        if mat == "a":
+            z_a = z
+        else:
+            z_b = z
         place(img, top, z, km, w, M, lbo, sbo, start, enc(t))
         desc[mat] = (top + start, lbo, sbo, z)
         top = (top + size + 1023) // 1024 * 1024
@@ -353,18 +370,19 @@ def case(G, rng, n, dt, at, bt, areg, z_a, z_b, tr_a, tr_b, sc_a, sc_b, scd, sat
 
 
 def build(G, rng):
-    st = {"i": 0}
+    st = {}
 
     def nxt(vals):
-        st["i"] += 1
-        return vals[st["i"] % len(vals)]
+        """the next of vals, cycling (a counter per tuple, so that calls for one case do not move in lockstep)"""
+        st[vals] = st.get(vals, -1) + 1
+        return vals[st[vals] % len(vals)]
     # every shape of every template: the descriptor and the register form of A
     for areg in (False, True):
         for at, bt, dts in (("f16", "f16", ("f16", "f32")), ("bf16", "bf16", ("f32",)), ("tf32", "tf32", ("f32",))):
             for i, n in enumerate(N_ALL):
                 tr = at in ("f16", "bf16")
                 case(G, rng, n, dts[i % len(dts)], at, bt, areg, nxt((0, 1, 2, 3)), nxt((3, 2, 1, 0)),
-                     0 if areg or not tr else (i // 2) % 2, (i // 4) % 2 if tr else 0, nxt((1, -1)), nxt((-1, 1, 1)),
+                     0 if areg or not tr else (i // 4) % 2, (i // 8) % 2 if tr else 0, nxt((1, -1)), nxt((-1, 1, 1)),
                      i % 5 != 4)
         pairs = (("e4m3", "e4m3"), ("e4m3", "e5m2"), ("e5m2", "e4m3"), ("e5m2", "e5m2"))
         for i, n in enumerate(N_ALL):
@@ -384,7 +402,7 @@ def build(G, rng):
             for i, n in enumerate(N_ALL):
                 tr = at in ("f16", "bf16")
                 case(G, rng, n, dts[i % len(dts)], at, bt, areg, nxt((0, 1, 2, 3)), nxt((3, 2, 1, 0)),
-                     0 if areg or not tr else (i // 2) % 2, (i // 4) % 2 if tr else 0, nxt((1, -1)), nxt((-1, 1, 1)),
+                     0 if areg or not tr else (i // 4) % 2, (i // 8) % 2 if tr else 0, nxt((1, -1)), nxt((-1, 1, 1)),
                      i % 5 != 4, sparse=(i // 3) % 2)
         pairs = (("e4m3", "e4m3"), ("e4m3", "e5m2"), ("e5m2", "e4m3"), ("e5m2", "e5m2"))
         for i, n in enumerate(N_ALL):

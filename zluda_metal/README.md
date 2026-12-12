@@ -114,6 +114,35 @@ CC=clang CXX=clang++ cargo test
 CC=clang CXX=clang++ tests/e2e/run.sh
 ```
 
+The `ptx` crate's own tests are in the main workspace and link the HIP / ROCm
+libraries. Without ROCm they build against the system LLVM and stand-in
+libraries: one whose HIP calls all return `hipErrorNoDevice`, and empty ones for
+the rest.
+
+```bash
+mkdir -p /tmp/hipstub && cd /tmp/hipstub
+printf '#define F(n) int n() { return 100; }\nF(hipInit) F(hipMalloc) F(hipFree) F(hipMemcpyAsync) F(hipMemcpyWithStream) F(hipMemset) F(hipModuleLoadData) F(hipModuleUnload) F(hipModuleGetFunction) F(hipModuleLaunchKernel) F(hipStreamCreate) F(hipStreamSynchronize) F(hipGetDevicePropertiesR0600)\n' > stub.c
+clang -shared -fPIC -o libamdhip64.so stub.c
+for l in rocm_smi64 rocsparse hipfft MIOpen hipblaslt rocblas; do echo > e.c; clang -shared -fPIC -o lib$l.so e.c; done
+```
+
+```bash
+ZLUDA_SYSTEM_LLVM_CONFIG=llvm-config-18 LIBRARY_PATH=/tmp/hipstub LD_LIBRARY_PATH=/tmp/hipstub CC=clang CXX=clang++ cargo test -p ptx
+```
+
+The parser and pass tests then pass. The `_cuda` and `_amdgpu` tests need a
+GPU. The `_llvm` tests compare with LLVM IR printed by the ROCm LLVM on Windows
+(attribute syntax, and an `llvm.amdgcn.s.dcache.inv` call ZLUDA emits on Windows
+only), so they cannot match a Linux build. Of their 193 files, 148 match once
+numbering, attribute lines and that call are left out. The other 45 differ
+where this branch lowers an instruction differently: the exact helpers of
+`ptx_parser/src/helper_table` (half and directed-rounding arithmetic, `cvt`,
+the approximate functions, `bar.red`, video instructions, `bmsk`), `rem` by zero
+and of `INT_MIN` by -1, the `sub.cc` borrow, and `ld.global.nc` as an
+invariant load. `_Z9vectorAddPKfS0_Pfi_ptx` stops at an internal error; that
+file and `vectorAdd_kernel64.ptx` look like NVIDIA compiler output, which this
+branch is not developed or tested against (see `CLAUDE.md`).
+
 `run.sh` compiles `tests/e2e/kernels.cu` to PTX with
 `clang -x cuda --cuda-device-only -nocudainc -nocudalib` (the tiny
 `clang_cuda.h` prelude replaces the CUDA headers), builds the C host program

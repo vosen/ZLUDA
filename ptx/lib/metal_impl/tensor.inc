@@ -627,6 +627,12 @@ extern "C++"
     TN_LDST(32)
     TN_LDST(64)
     TN_LDST(128)
+    // tcgen05.ld.red .x128: 128 values and the reduction value
+    typedef uint32_t tn_u32x136 __attribute__((ext_vector_type(136)));
+    tn_u32x136 FUNC(tcgen05_ld_136)(uint32_t ta, uint32_t h, uint32_t off, uint64_t ctl)
+    {
+        return tn_ld<tn_u32x136, 136>(ta, h, off, ctl);
+    }
 
     // ---------------------------------------------------------------- tcgen05.mma
 #define TN_S16 14

@@ -1301,6 +1301,10 @@
         for (uint32_t m = cl_mask(mask); m; m &= m - 1)
             __zluda_ptx_impl_mbar_arrive_nd((SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)a, __builtin_ctz(m)), count, tx, drop);
     }
+    void FUNC(mbar_arrive_mc_g)(uint64_t *a, uint32_t count, uint32_t tx, uint32_t mask, uint32_t drop)
+    {
+        __zluda_ptx_impl_mbar_arrive_mc(MB_G(a), count, tx, mask, drop);
+    }
     void FUNC(mbar_tx_mc)(SHARED_SPACE uint64_t *a, uint32_t n, uint32_t mask, uint32_t complete)
     {
         for (uint32_t m = cl_mask(mask); m; m &= m - 1)

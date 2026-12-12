@@ -34,7 +34,7 @@ def build(G, rng):
         name = "mma_%s_%s_sel%d" % (var.replace("::", "_"), "_".join(x.replace("::", "_") for x in q), sel)
         if scale:
             name += "_bs%d%d%d%d" % ssel
-        MM.mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, sparse=sel, fam="mma_sp", spec=SPEC,
+        MM.mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, sat=sat, sparse=sel, fam="mma_sp", spec=SPEC,
                     scale=scale[:5] if scale else None)
         MM.KIND[0] = False
     VARS = ("sp", "sp::ordered_metadata")

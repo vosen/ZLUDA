@@ -114,6 +114,23 @@ any other result fails the run. `--update-expected` records the current results.
   - `gen_ldmatrix.py`: `ldmatrix` in every shape, `.num`, `.trans`, state space and type / format (`.b16`, `.b8`,
     `.b8x16.b6x16_p32`, `.b8x16.b4x16_p64`, `.s8.s4`) and `stmatrix` in every shape, `.num`, `.trans` and state
     space, rows at scattered addresses (`ldmatrix`).
+  - `gen_tcldst.py`: `tcgen05.ld` / `tcgen05.st` in every `.shape` and `.num` of Tables 59 / 61, with and without
+    `.pack::16b` / `.unpack::16b` and the `.16x32bx2` split offset, `tcgen05.ld.red` (`.min` / `.max`; `.abs`,
+    `.NaN` on `.f32`; `.u32`, `.s32`) and `tcgen05.ld{.red}.spcompress`; tensor memory filled with a hash of lane and
+    column (an f32 Inf / NaN about once in 32), each warp in its own lanes; the fragment layouts are the formal
+    model's (`tcgen05`).
+  - `gen_tccp.py`: `tcgen05.cp` in every shape and multicast, with and without decompression (`.b8x16.b6x16_p32`,
+    `.b8x16.b4x16_p64`), from a descriptor in every swizzle mode (none, 128B with 32B atomicity, 128B, 64B, 32B), and
+    `tcgen05.shift.down`; `.cta_group::1` and `::2` (two CTAs of a cluster), `tcgen05.alloc` / `dealloc` `.exclusive`
+    and not, with a `.shared::cta` or generic destination, and `tcgen05.commit` to a `.shared::cluster` or generic
+    mbarrier, with and without `.multicast::cluster{::16b, ::32b}` (`tcgen05`).
+  - `gen_tcmma.py`: `tcgen05.mma.cta_group::1` with M = 128 in each `.kind` without block scaling (`::f16` with
+    `.f16` / `.f32` D and `.f16` / `.bf16` inputs, `::tf32`, `::f8f6f4` with `.e4m3` / `.e5m2` inputs, `.f16` / `.f32`
+    D and Dense K = 32 / 64, `::i8` with every `.u8` / `.s8` pair, with and without saturate, `::ti16` with non-negative `.s1z4m11`); A from a descriptor or
+    tensor memory; K-major and MN-major A and B in every swizzle mode Table 65 allows them; negate A / B,
+    enable-input-d, scale-input-d, disable-output-lane, the collector usages (a `::fill` and then a `::use` /
+    `::lastuse` instruction accumulating onto it); a guard column on each side of D. FP6 / FP4 inputs, M = 64,
+    `.cta_group::2`, `.ws`, `.sp` and block scaling are not generated: their layouts are figures only (`tcgen05`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
