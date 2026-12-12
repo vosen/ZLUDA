@@ -429,6 +429,50 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
         let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
         return csrmv(v.rows, s_, &one, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, y.values);
     }
+    // skewed rows (some far longer than the average, which sizes every row's cluster: the long ones run serially on
+    // it): where the longest row exceeds max(16 avg, 512), rows over C entries cut into virtual rows of C (C =
+    // ZLUDA_SPMV_CHUNK, default max(2 avg, 128)), every row's slices into a scratch P (alpha A x, beta 0), then y = (P
+    // summed per row) + beta y as a CSR of ones over P (ZLUDA_SPMV_SKEW=0 disables). Simulated, 65536 rows: 1 / row
+    // and 32 rows of 16384 1661.0 -> 41.8 us, 4 / row and 256 of 2048 239.4 -> 47.2, Zipf(1.6) lengths 1797.1 -> 219.3
+    // (C = max(16 avg, 256): 28.9, 83.5, 293.8; 1024: 242.8, -, 321.4)
+    if v.rows >= 2 && std::env::var("ZLUDA_SPMV_SKEW").as_deref() != Ok("0") {
+        let c = std::env::var("ZLUDA_SPMV_CHUNK").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or((2 * avg).max(128)).max(1);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let maxl = ptr.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        if maxl > (16 * avg).max(512) && maxl > c {
+            let mut vr: Vec<i32> = Vec::with_capacity(v.rows as usize + (a.nnz / c) as usize + 1);
+            let mut srp: Vec<i32> = Vec::with_capacity(v.rows as usize + 1);
+            srp.push(0);
+            for w in ptr.windows(2) {
+                let (b, e) = (w[0], w[1]);
+                let k = ((e - b + c - 1) / c).max(1);
+                for q in 0..k {
+                    vr.push((b + q * c) as i32);
+                }
+                srp.push(vr.len() as i32);
+            }
+            vr.push(ptr[v.rows as usize] as i32);
+            let np = vr.len() as i64 - 1;
+            let vrp = Tmp::from_i32(&vr)?;
+            let pbuf = Tmp::new(np as u64 * e)?;
+            let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+            let lanes = lanes_of(a.nnz / np.max(1));
+            let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+            launch(&name, (np * lanes) as u64, &[
+                i32v(np), Arg::Value(al.clone()), Arg::Value(zero), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
+                Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1), Arg::Addr(pbuf.0),
+                i32v(0), i32v(1),
+            ])?;
+            let sci: Vec<i32> = (0..np as i32).collect();
+            let ones: Vec<i32> = if e == 4 {
+                vec![1f32.to_bits() as i32; np as usize]
+            } else {
+                (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+            };
+            let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+            return csrmv(v.rows, np / v.rows, &one, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, y.values);
+        }
+    }
     csrmv(v.rows, avg, &al, v.rowptr, v.colind, avals, v.perm, v.usep, v.base, x.values, y.values)
 }
 

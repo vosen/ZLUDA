@@ -67,8 +67,13 @@ def tol(dt):
 
 
 def random_sparse(m, n, density, dt):
+    """(a negative density: that density plus two full rows and a full column, skewed rows for op(A) and its
+    transpose: SpMV's split of long rows)"""
     a = np.zeros((m, n), np.float64)
-    mask = rng.random((m, n)) < density
+    mask = rng.random((m, n)) < abs(density)
+    if density < 0:
+        mask[[5, 17], :] = True
+        mask[:, 7] = True
     if m > 2:
         mask[1, :] = False  # an empty row
     if n > 2:
@@ -125,7 +130,7 @@ def case(f):
 SHAPES = ((1, 1, 1.0), (7, 5, 0.5), (64, 48, 0.1), (300, 200, 0.02), (1000, 1000, 0.003), (8, 20000, 0.4))
 for dt in (np.float32, np.float64):
     vt = R32F if dt == np.float32 else R64F
-    for (m, n, dens) in SHAPES:
+    for (m, n, dens) in SHAPES + ((2000, 3000, -0.001),):
         for fmt in ("csr", "csc", "coo"):
             for op in (0, 1):
                 for itype, base in ((I32, 0), (I64, 1)):
