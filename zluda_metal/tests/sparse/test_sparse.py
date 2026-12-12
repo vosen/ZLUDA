@@ -424,6 +424,36 @@ def transpose_sizes(s):
 
 
 @case
+def transpose_types(s):
+    """Csr2cscEx2 with f64 and complex values (8- and 16-byte entries), the pattern only (action 0: the values are
+    not written), 1-based, nnz = 0 (all column pointers at the base)"""
+    a0 = rmat(37, 29, 0.2, np.float64)
+    csc0 = a0.tocsc()
+    csc0.sort_indices()
+    for vt, base, action in ((R64F, 1, 1), (C32F, 0, 1), (C64F, 1, 1), (C64F, 0, 0)):
+        a = a0.astype(DT[vt])
+        if vt in (C32F, C64F):
+            a.data = a.data + 1j * rng.standard_normal(a.nnz)
+        csc = a.tocsc()
+        csc.sort_indices()
+        pp, pi = s.dev((a.indptr + base).astype(np.int32)), s.dev((a.indices + base).astype(np.int32))
+        pv = s.dev(a.data.astype(DT[vt]))
+        marker = np.full(a.nnz, 7, DT[vt])
+        cv, cp, ci = s.dev(marker), s.dev(np.zeros(30, np.int32)), s.dev(np.zeros(a.nnz, np.int32))
+        s.ok(s.l.cusparseCsr2cscEx2(s.h, 37, 29, a.nnz, pv, pp, pi, cv, cp, ci, vt, action, base, 1, None),
+             "csr2csc vt %d" % vt)
+        assert np.array_equal(s.get(cp, np.int32, 30), csc0.indptr + base), vt
+        assert np.array_equal(s.get(ci, np.int32, a.nnz), csc0.indices + base), vt
+        want = csc.data.astype(DT[vt]) if action else marker
+        assert np.array_equal(s.get(cv, DT[vt], a.nnz), want), vt
+    for base in (0, 1):
+        cp = s.dev(np.full(9, 99, np.int32))
+        s.ok(s.l.cusparseCsr2cscEx2(s.h, 5, 8, 0, 0, s.dev(np.full(6, base, np.int32)), 0, 0, cp, 0, R32F, 1, base,
+                                    1, None), "csr2csc nnz 0")
+        assert np.array_equal(s.get(cp, np.int32, 9), np.full(9, base)), base
+
+
+@case
 def errors(s):
     d = c_void_p()
     assert s.l.cusparseCreateDnMat(ctypes.byref(d), 10, 10, 5, 0, R32F, COL) == 3  # ld < rows

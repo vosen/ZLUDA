@@ -240,6 +240,22 @@ def toi32(it):
     return k.text()
 
 
+def set_i32():
+    """out[p] = v"""
+    k = Kernel("set_i32", [("n", "i32"), ("v", "i32"), ("out", buf("i32"))])
+    with k.grid_loop("n") as p:
+        k.store("v", "out", p)
+    return k.text()
+
+
+def widen():
+    """out[p] = a[p] + base as i64"""
+    k = Kernel("widen", [("n", "i32"), ("a", buf("i32")), ("base", "i32"), ("out", buf("i64"))])
+    with k.grid_loop("n") as p:
+        k.store(k.cast("extsi", k.add(k.load("a", p), "base"), "i64"), "out", p)
+    return k.text()
+
+
 def count(it):
     """counts[key[p] - base] += 1"""
     k = Kernel("count_" + it, [("nnz", "i32"), ("keys", buf(it)), ("base", "i32"), ("counts", buf("i32"))])
@@ -456,7 +472,7 @@ def dense2csr(v, it):
 
 
 def main():
-    funcs = [scan()]
+    funcs = [scan(), set_i32(), widen()]
     for it in ITYPES:
         funcs += [expand(it), rowptr(it), count(it), toi32(it)]
     for v in VTYPES:

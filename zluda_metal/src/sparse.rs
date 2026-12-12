@@ -14,7 +14,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::Arg;
-use crate::mlirlib::{f32a, f64a, grid1, i32a, ptr, read, read_slice, trace, valid, write_slice, DevLib, Fault, Tmp};
+use crate::mlirlib::{f32a, f64a, grid1, i32a, ptr, read, trace, valid, write_slice, DevLib, Fault, Tmp};
 use std::os::raw::{c_char, c_int, c_void};
 
 pub type cusparseStatus_t = c_int;
@@ -69,10 +69,34 @@ fn launch(name: &str, n: u64, args: &[Arg]) -> R {
 }
 
 fn tmp(bytes: u64) -> R<Tmp> {
-    let t = Tmp::new(bytes).map_err(|e| fail(e, CUSPARSE_STATUS_ALLOC_FAILED))?;
-    // zeroed (counts start at 0)
-    unsafe { write_slice(t.0, &vec![0u8; bytes.max(16) as usize]) }.ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    Tmp::new(bytes).map_err(|e| fail(e, CUSPARSE_STATUS_ALLOC_FAILED))
+}
+
+/// `n` i32 counters at 0
+fn counters(n: i32) -> R<Tmp> {
+    let t = tmp(n as u64 * 4)?;
+    set_i32(n, 0, t.0)?;
     Ok(t)
+}
+
+/// out[0..n) = v (i32)
+fn set_i32(n: i32, v: i32, out: u64) -> R {
+    launch("set_i32", n as u64, &[i32a(n), i32a(v), ptr(out)])
+}
+
+/// out[p] = a[p] + add for p < n (i32 or, with `wide`, i64 out); a copy of n words when add = 0
+fn shift_i32(n: i32, a: u64, add: i32, out: u64, wide: bool) -> R {
+    if n == 0 {
+        return Ok(());
+    }
+    if !valid(out, n as u64 * if wide { 8 } else { 4 }) {
+        return Err(fail("output array is not device memory", CUSPARSE_STATUS_INVALID_VALUE));
+    }
+    if wide {
+        launch("widen", n as u64, &[i32a(n), ptr(a), i32a(add), ptr(out)])
+    } else {
+        launch("toi32_i32", n as u64, &[i32a(n), ptr(a), i32a(-add), ptr(out)])
+    }
 }
 
 fn n32(v: i64) -> R<i32> {
@@ -311,14 +335,11 @@ fn expand_rows(m: i32, nnz: i32, ptr_a: u64, it: &str, base: i32, obase: i32) ->
 /// CSR (row offsets, columns, values; i32, 0-based) of the entries (major[p], minor[p], vals[p]), `nmajor` rows:
 /// counting sort by major, rows sorted by minor. copy = false: the pattern only.
 fn counting_sort(nnz: i32, nmajor: i32, major: u64, minor: u64, vals: u64, vt: VT, copy: bool) -> R<(Tmp, Tmp, Tmp)> {
-    let counts = tmp((nmajor as u64 + 1) * 4)?;
+    let counts = counters(nmajor + 1)?;
     launch("count_i32", nnz as u64, &[i32a(nnz), ptr(major), i32a(0), ptr(counts.0)])?;
     launch_g("scan", 1, 1024, &[i32a(nmajor), ptr(counts.0)])?;
     let cursor = tmp(nmajor as u64 * 4)?;
-    unsafe {
-        let c = read_slice::<i32>(counts.0, nmajor as usize).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-        write_slice(cursor.0, &c).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-    }
+    shift_i32(nmajor, counts.0, 0, cursor.0, false)?;
     let mo = tmp(nnz as u64 * 4)?;
     let vo = tmp(nnz as u64 * vt.size())?;
     let p = vt.p();
@@ -993,22 +1014,20 @@ entry! {
         }
         let vt = VT::of(vt)?;
         let copy = action == 1;
+        if !valid(colptr as u64, (n as u64 + 1) * 4) {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
         if nnz == 0 {
-            let z = vec![base; n as usize + 1];
-            return write_slice(colptr as u64, &z).ok_or(CUSPARSE_STATUS_INVALID_VALUE);
+            return set_i32(n + 1, base, colptr as u64);
         }
         let rows = expand_rows(m, nnz, rowptr as u64, "i32", base, 0)?;
         let cols = to_i32(nnz, colind as u64, "i32", base)?;
         let (cp, ri, cv) = counting_sort(nnz, n, cols.0, rows.0, vals as u64, vt, copy)?;
-        let mut p = read_slice::<i32>(cp.0, n as usize + 1).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-        let mut r = read_slice::<i32>(ri.0, nnz as usize).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-        p.iter_mut().for_each(|x| *x += base);
-        r.iter_mut().for_each(|x| *x += base);
-        write_slice(colptr as u64, &p).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-        write_slice(rowind as u64, &r).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        shift_i32(n + 1, cp.0, base, colptr as u64, false)?;
+        shift_i32(nnz, ri.0, base, rowind as u64, false)?;
         if copy {
-            let v = read_slice::<u8>(cv.0, (nnz as u64 * vt.size()) as usize).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-            write_slice(cscvals as u64, &v).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+            // the values as words
+            shift_i32(n32(nnz as i64 * vt.size() as i64 / 4)?, cv.0, 0, cscvals as u64, false)?;
         }
         Ok(())
     }
@@ -1065,20 +1084,8 @@ entry! {
             i32a(m), i32a(n), ptr(a.vals as u64), i32a(rs), i32a(cs), ptr(counts.0),
         ])?;
         launch_g("scan", 1, 1024, &[i32a(m), ptr(counts.0)])?;
-        let off = read_slice::<i32>(counts.0, m as usize + 1).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-        let base = b.base;
-        match it_of(b.a_type)? {
-            "i32" => {
-                let v: Vec<i32> = off.iter().map(|&x| x + base).collect();
-                write_slice(b.a as u64, &v)
-            }
-            _ => {
-                let v: Vec<i64> = off.iter().map(|&x| (x + base) as i64).collect();
-                write_slice(b.a as u64, &v)
-            }
-        }
-        .ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-        b.nnz = off[m as usize] as i64;
+        shift_i32(m + 1, counts.0, b.base, b.a as u64, it_of(b.a_type)? == "i64")?;
+        b.nnz = read::<i32>(counts.0 + m as u64 * 4).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)? as i64;
         Ok(())
     }
     fn cusparseDenseToSparse_convert(handle: cusparseHandle_t, a: cusparseDnMatDescr_t, b: cusparseSpMatDescr_t,
