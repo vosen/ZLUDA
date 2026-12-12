@@ -736,8 +736,18 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
     // (length, radix, Ns, stride, twiddles, second table): radix 0 = {pre}fft_small on a whole contiguous axis;
     // -1 / -2 = the two halves of a split long axis (Ns = n2)
     let mut passes: Vec<Pass> = Vec::new();
-    for (i, a) in p.axes.iter().enumerate() {
+    let mut i = 0;
+    while i < p.axes.len() {
+        let a = &p.axes[i];
+        // the contiguous axis and the next one, both powers of two whose planes fit threadgroup memory: one
+        // {pre}fft_small2 launch (radix -8; Ns = the second axis's length, the second table its twiddles)
+        if let Some(b) = p.axes.get(i + 1).filter(|b| small_ok && small2_ok(a, b, e == 8)) {
+            passes.push((a.n * b.n, -8, b.n, 1, a.tw.0, b.tw.0));
+            i += 2;
+            continue;
+        }
         passes.extend(axis_passes(a, i, e == 8, small_ok));
+        i += 1;
     }
     // all axes of length 1: a copy (radix 1). A pass in place goes to a work buffer, scattered back below.
     let one = if passes.is_empty() { Some(twiddles(1, e == 8)?) } else { None };
@@ -766,6 +776,15 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         ])?;
     }
     Ok(())
+}
+
+/// Axes a (contiguous) and b (the next, at stride a.n) transformed as planes in one {pre}fft_small2 launch
+fn small2_ok(a: &Axis, b: &Axis, double: bool) -> bool {
+    let p2 = |x: &Axis| x.n >= 4 && x.n & (x.n - 1) == 0 && x.blue.is_none() && x.split.is_none();
+    // one butterfly a thread: at most 2048 points (512 threads); two a thread (spills) measured slower than two
+    // launches (64 x 64: 35.5 us against 22.2)
+    a.s == 1 && b.s == a.n && p2(a) && p2(b) && a.n * b.n <= small_max(double).min(2048)
+        && std::env::var_os("ZLUDA_FFT_NO_2D").is_none()
 }
 
 /// A pass of an axis: (length, radix, Ns, stride, twiddles, second table). Radix 0 = {pre}fft_small on a whole
@@ -965,6 +984,19 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
             args.push(Arg::Addr(tw2));
         }
         launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if r == -6 { "_c" } else { "_t" }), grid, block, &args)?;
+        return Ok(());
+    }
+    // two axes as planes of n = nA nB points (Ns = nB; tables tw, tw2): C planes a workgroup, C n / 4 threads
+    if r == -8 {
+        let (nb, na) = (ns, n / ns);
+        let c = pow2_floor((small_max(double) / n).min((total / n) & -(total / n)).min((tile_points() / n).max(1)));
+        let block = (c * n / 4) as u32;
+        let grid = ((total / n / c) as u64).clamp(1, 1 << 16) as u32;
+        launch_block(&format!("{pre}fft_small2{}", med_suffix(c * n)), grid, block, &[
+            i32v(total), i32v(na.trailing_zeros() as i64), i32v(nb.trailing_zeros() as i64), Arg::Addr(cur),
+            Arg::Addr(dst), Arg::Addr(tw), Arg::Addr(tw2), Arg::Value(sgn.to_vec()), i32v(c),
+            i32v(c.trailing_zeros() as i64),
+        ])?;
         return Ok(());
     }
     if r <= 0 {
