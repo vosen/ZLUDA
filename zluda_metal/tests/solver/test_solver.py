@@ -436,6 +436,36 @@ def eig_svd_hard(s):
 
 
 @case
+def gesvd_tall(s):
+    """gesvd of 4100 x 6 (B of 4096 rows or more: a workgroup per column pair) and of the same with a zero column (U
+    completed on the host)"""
+    for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
+        r = np.random.default_rng(5)
+        m, n = 4100, 6
+        a0 = r.standard_normal((m, n)) * np.array([1.0, 3.0, 0.5, 10.0, 1.0, 2.0])
+        a1 = a0.copy()
+        a1[:, 2] = 0.0
+        for k, a in enumerate((a0, a1)):
+            a = a.astype(dt)
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            for ju, jv in ((b"S", b"S"), (b"N", b"N")):
+                pa = s.put(a)
+                ps, pu, pvt, inf = (s.cu.alloc(bytes(n * a.itemsize)), s.cu.alloc(bytes(m * n * a.itemsize)),
+                                    s.cu.alloc(bytes(n * n * a.itemsize)), s.info())
+                s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, ju, jv, m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
+                     "gesvd")
+                what = "%sgesvd tall %d %s%s" % (p, k, ju.decode(), jv.decode())
+                sv = s.get(ps, (n,), dt).astype(np.float64)
+                close(sv, ref, tol * 64, what + " values")
+                if ju == b"S":
+                    u = s.get(pu, (m, n), dt).astype(np.float64)
+                    vt = s.get(pvt, (n, n), dt).astype(np.float64)
+                    close(u.T @ u, np.eye(n), tol * 64, what + " U orthonormal")
+                    close(vt @ vt.T, np.eye(n), tol * 64, what + " VT orthogonal")
+                    close(u @ np.diag(sv) @ vt, a.astype(np.float64), tol * 64, what + " U S VT = A")
+
+
+@case
 def generic_64bit(s):
     l = s.l
     for name in ("cusolverDnXgetrf", "cusolverDnXgetrs", "cusolverDnXpotrf", "cusolverDnXpotrs", "cusolverDnXgeqrf",
