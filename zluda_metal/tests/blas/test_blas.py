@@ -166,7 +166,9 @@ for dt in (np.float32, np.float64):
         return max(e, rel(b.get(py, y0), wy2)), 0 if e == 0 else 1e-30
 
     # (the last two: few rows of a long dot product, split into column chunks with a remainder)
-    for trans, m, n, lda in ((N, 100, 70, 100), (T, 64, 129, 80), (N, 1, 300, 5), (T, 9001, 40, 9003), (N, 30, 8500, 31)):
+    for trans, m, n, lda in ((N, 100, 70, 100), (T, 64, 129, 80), (N, 1, 300, 5), (T, 9001, 40, 9003), (N, 30, 8500, 31),
+                                  # (short contiguous rows over many rows: gemv_n, lanes over rows)
+                                  (T, 16, 3000, 18)):
         @case
         def gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda):
             A = rng.standard_normal((n, lda)).astype(dt)  # column-major m x n with leading dimension lda: A[j, i]
@@ -203,7 +205,7 @@ for dt in (np.float32, np.float64):
                                   # (m or n of 1: a GEMV; a long k its column-split path)
                                   (N, N, 1, 70, 33, 0.5), (T, N, 1, 40, 100, 0.0), (N, T, 1, 20, 9000, 1.0),
                                   (T, T, 1, 300, 50, -0.5), (N, N, 90, 1, 20, 1.0), (T, N, 64, 1, 128, 0.0),
-                                  (N, T, 33, 1, 8200, 0.5), (T, T, 45, 1, 17, 2.0), (N, T, 1, 1, 10000, 0.5)):
+                                  (N, T, 33, 1, 8200, 0.5), (T, T, 45, 1, 17, 2.0), (N, T, 1, 1, 10000, 0.5), (N, N, 1, 2500, 20, 0.5)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3
