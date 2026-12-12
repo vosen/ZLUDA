@@ -271,8 +271,10 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
   transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass). Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
-  The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms gather to complex, transform
-  and scatter the Hermitian half.
+  The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
+  transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the
+  reverse; imaginary parts of the DC and Nyquist bins are ignored), reading and writing contiguous user data
+  directly (`ZLUDA_FFT_NO_HALF=1`: as below); odd lengths gather to complex, transform and scatter the half.
 * **cuRAND** host API (`src/rand.rs`, `rand/gen_kernels.py`): generators (device and host), seeds, offsets,
   orderings, `Generate`, `GenerateLongLong`, uniform, normal, log-normal (f32 / f64) and Poisson. Every
   pseudo-random type is our own Philox4x32-10 stream (counter-based, so offsets skip exactly; the streams are

@@ -150,7 +150,8 @@ def radix_pass(p, t, R):
 def gather(p, t):
     """work[e] for e over batch x n0 x n1 x n2 (contiguous complex) from the user's input.
     mode 0: complex input, 1: real input (imaginary part 0), 2: Hermitian half spectrum (the last dimension holds
-    n2 / 2 + 1 elements; the others are the conjugates of their mirror images, C2R).
+    n2 / 2 + 1 elements; the others are the conjugates of their mirror images, C2R), 3: real input packed in pairs
+    (element i2 = x[2 i2] + i x[2 i2 + 1]; n2 is half the real length).
     The input element (b, i0, i1, i2) is at b * idist + ((i0 * e1 + i1) * e2 + i2) * stride (in elements of the
     input type: complex or real)."""
     k = Kernel("%sfft_gather" % p, [
@@ -174,12 +175,17 @@ def gather(p, t):
         m2 = k.sub("n2", i2)
         j0 = k.select(mirror, m0, i0)
         j1 = k.select(mirror, m1, i1)
-        j2 = k.select(mirror, m2, i2)
+        packed = k.cmpi("eq", "mode", 3)
+        j2 = k.select(mirror, m2, k.select(packed, k.add(i2, i2), i2))
         off = k.add(k.mul(b, "dist"), k.mul(k.add(k.mul(k.add(k.mul(j0, "e1"), j1), "e2"), j2), "stride"))
         isreal = k.cmpi("eq", "mode", 1)
-        with k.if_(isreal, [t, t]) as f:
+        with k.if_(k.bor(isreal, packed), [t, t]) as f:
             re = k.load("src", off)
-            k.yield_(re, k.const(0.0, t))
+            with k.if_(packed, [t]) as g:
+                k.yield_(k.load("src", k.add(off, "stride")))
+                g.else_()
+                k.yield_(k.const(0.0, t))
+            k.yield_(re, g.results[0])
             f.else_()
             c = load_cx(k, "src", off)
             ni = k.neg(c.im)
@@ -191,7 +197,8 @@ def gather(p, t):
 
 def scatter(p, t):
     """the user's output from work (contiguous complex batch x n0 x n1 x n2). mode 0: complex output, 1: the
-    Hermitian half spectrum (the last dimension's first n2 / 2 + 1 elements, R2C), 2: real parts (C2R). Output
+    Hermitian half spectrum (the last dimension's first n2 / 2 + 1 elements, R2C), 2: real parts (C2R), 3: real
+    pairs (element i2 to the reals 2 i2 and 2 i2 + 1; n2 is half the real length). Output
     element (b, i0, i1, i2) at b * odist + ((i0 * e1 + i1) * e2 + i2) * stride."""
     k = Kernel("%sfft_scatter" % p, [
         ("n0", "i32"), ("n1", "i32"), ("n2", "i32"), ("batch", "i32"), ("mode", "i32"),
@@ -210,10 +217,15 @@ def scatter(p, t):
         i2 = k.remu(r1, m2)
         w = k.add(k.mul(k.add(k.mul(k.add(k.mul(b, "n0"), i0), "n1"), i1), "n2"), i2)
         c = load_cx(k, "src", w)
-        off = k.add(k.mul(b, "dist"), k.mul(k.add(k.mul(k.add(k.mul(i0, "e1"), i1), "e2"), i2), "stride"))
+        packed = k.cmpi("eq", "mode", 3)
+        o2 = k.select(packed, k.add(i2, i2), i2)
+        off = k.add(k.mul(b, "dist"), k.mul(k.add(k.mul(k.add(k.mul(i0, "e1"), i1), "e2"), o2), "stride"))
         isreal = k.cmpi("eq", "mode", 2)
-        with k.if_(isreal) as f:
+        with k.if_(k.bor(isreal, packed)) as f:
             k.store(c.re, "dst", off)
+            with k.if_(packed):
+                k.store(c.im, "dst", k.add(off, "stride"))
+                k.yield_()
             f.else_()
             store_cx(k, c, "dst", off)
     return k.text()
@@ -337,12 +349,58 @@ def smem(p, t):
     return k.text()
 
 
+def rpost(p, t):
+    """R2C by a half-length transform: Z (rows x h) is the FFT of z_j = x_2j + i x_2j+1; y (rows x (h + 1)) gets
+    X_k = E_k + w^k O_k, E_k = (Z_k + conj Z_(h-k)) / 2, O_k = -i (Z_k - conj Z_(h-k)) / 2 (indices mod h),
+    w^k = tw[k] = exp(-2 pi i k / 2h)"""
+    k = Kernel("%sfft_rpost" % p, [("h", "i32"), ("rows", "i32"), ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))])
+    h1 = k.add("h", 1)
+    half = k.const(0.5, t)
+    with k.grid_loop(k.mul("rows", h1)) as e:
+        r = k.divu(e, h1)
+        kk = k.remu(e, h1)
+        base = k.mul(r, "h")
+        a = load_cx(k, "x", k.add(base, k.remu(kk, "h")))
+        bm = load_cx(k, "x", k.add(base, k.remu(k.sub("h", kk), "h")))
+        # E = (a + conj b) / 2, O = -i (a - conj b) / 2 = ((a.im + b.im), -(a.re - b.re)) / 2
+        E = Cx(k.mul(k.add(a.re, bm.re), half), k.mul(k.sub(a.im, bm.im), half))
+        O = Cx(k.mul(k.add(a.im, bm.im), half), k.mul(k.sub(bm.re, a.re), half))
+        w = load_cx(k, "tw", kk)
+        store_cx(k, cadd(k, E, cmul(k, w, O)), "y", e)
+    return k.text()
+
+
+def rpre(p, t):
+    """C2R by a half-length transform: from X (rows x (h + 1), Hermitian halves after the other axes' inverse
+    transforms) Z_k = (A + B) + i (A - B) conj(w^k) for k < h, A = X_k, B = conj X_(h-k) (k = 0: the real parts of
+    X_0 and X_h), whose unnormalized inverse of length h is 2h (x_2j + i x_2j+1)"""
+    k = Kernel("%sfft_rpre" % p, [("h", "i32"), ("rows", "i32"), ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))])
+    h1 = k.add("h", 1)
+    zero = k.const(0.0, t)
+    with k.grid_loop(k.mul("rows", "h")) as e:
+        r = k.divu(e, "h")
+        kk = k.remu(e, "h")
+        base = k.mul(r, h1)
+        a = load_cx(k, "x", k.add(base, kk))
+        b = load_cx(k, "x", k.add(base, k.sub("h", kk)))
+        k0 = k.cmpi("eq", kk, 0)
+        A = Cx(a.re, k.select(k0, zero, a.im))
+        B = Cx(b.re, k.select(k0, zero, k.neg(b.im)))
+        E = cadd(k, A, B)
+        D = Cx(k.sub(A.re, B.re), k.sub(A.im, B.im))
+        w = load_cx(k, "tw", kk)
+        O = cmul(k, D, Cx(w.re, k.neg(w.im)))
+        # E + i O
+        store_cx(k, Cx(k.sub(E.re, O.im), k.add(E.im, O.re)), "y", e)
+    return k.text()
+
+
 def main():
     funcs = []
     for p, t in TYPES.items():
         for R in RADICES:
             funcs.append(radix_pass(p, t, R))
-        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem):
+        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, rpost, rpre):
             funcs.append(f(p, t))
     print(module("zluda_fft", funcs))
 

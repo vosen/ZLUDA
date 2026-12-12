@@ -133,13 +133,18 @@ def r2c(f, dims, batch, double, in_place=False):
     assert e < tol(double, int(np.prod(dims))), "relative error %g" % e
 
 
-def c2r(f, dims, batch, double, in_place=False):
+def c2r(f, dims, batch, double, in_place=False, junk_imag=False):
     ty = Z2D if double else C2R
     rdt = np.float64 if double else np.float32
     axes = tuple(range(1, len(dims) + 1))
     # a Hermitian spectrum: the transform of real data
     spec = np.fft.rfftn(rng.standard_normal((batch,) + tuple(dims)), axes=axes)
     cdt = np.complex128 if double else np.complex64
+    if junk_imag:
+        # imaginary parts on the DC and Nyquist bins are ignored (as by numpy's irfft)
+        spec[..., 0] += 3j
+        if dims[-1] % 2 == 0:
+            spec[..., -1] -= 5j
     spec = spec.astype(cdt)
     h = f.plan(list(dims), ty, batch)
     half = dims[-1] // 2 + 1
@@ -236,6 +241,41 @@ def real_2d_3d(f):
     c2r(f, [4, 6, 5], 1, False)
     r2c(f, [8, 8], 1, True)
     c2r(f, [8, 8], 1, True)
+
+
+@case
+def real_half_length(f):
+    """even last lengths run as complex transforms of half the length: the half a Bluestein length (34, 2018), one
+    (2), at the threadgroup-memory limit (4096) and past it (8192), with another axis, in place, in double, and
+    C2R input with imaginary parts on the DC and Nyquist bins"""
+    for dims, batch, double in (([34], 2, False), ([2018], 1, False), ([2], 5, False), ([4096], 1, False),
+                                ([8192], 1, True), ([6, 34], 2, False), ([5, 3, 8], 1, True), ([2048], 2, True)):
+        r2c(f, dims, batch, double)
+        c2r(f, dims, batch, double)
+        c2r(f, dims, batch, double, junk_imag=True)
+    r2c(f, [34], 2, False, in_place=True)
+    c2r(f, [34], 2, False, in_place=True)
+    r2c(f, [6, 10], 1, True, in_place=True)
+    c2r(f, [6, 10], 1, True, in_place=True, junk_imag=True)
+    c2r(f, [9], 2, False, junk_imag=True)
+    # strided real data (stride 3, distance 50) both ways, the spectrum with stride 2, distance 20
+    n, batch = 16, 3
+    x = rrand((batch, 50), False)
+    nn, ie, oe = (c_int * 1)(n), (c_int * 1)(50), (c_int * 1)(20)
+    hf, hb = c_int(), c_int()
+    f.ok(f.l.cufftPlanMany(ctypes.byref(hf), 1, nn, ie, 3, 50, oe, 2, 20, R2C, batch), "plan R2C")
+    f.ok(f.l.cufftPlanMany(ctypes.byref(hb), 1, nn, oe, 2, 20, ie, 3, 50, C2R, batch), "plan C2R")
+    pi, ps = f.dev(x), f.dev(np.zeros(20 * batch, np.complex64))
+    f.ok(f.l.cufftExecR2C(hf.value, pi, ps), "R2C")
+    spec = f.get(ps, np.complex64, 20 * batch).reshape(batch, 20)[:, 0:2 * (n // 2 + 1):2]
+    want = np.fft.rfft(x[:, 0:3 * n:3].astype(np.float64), axis=1)
+    assert rel(spec, want) < 1e-5, rel(spec, want)
+    po = f.dev(np.zeros((batch, 50), np.float32))
+    f.ok(f.l.cufftExecC2R(hb.value, ps, po), "C2R")
+    back = f.get(po, np.float32, 50 * batch).reshape(batch, 50)[:, 0:3 * n:3]
+    assert rel(back, n * x[:, 0:3 * n:3]) < 1e-5, rel(back, n * x[:, 0:3 * n:3])
+    f.destroy(hf.value)
+    f.destroy(hb.value)
 
 
 @case

@@ -6,9 +6,10 @@
 //! gather (the user's layout: strides, distances, embeddings; real, complex or Hermitian half-spectrum data) into a
 //! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13)
 //! along each dimension, ping-ponging between two work buffers, and scatter into the user's output. Lengths with a
-//! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms are
-//! complex transforms of the real data (R2C keeps the first n/2 + 1 outputs of the last dimension; C2R rebuilds the
-//! full Hermitian spectrum first). Twiddle factors and Bluestein's tables are computed on the host in double
+//! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms of an
+//! even last length n are complex transforms of length n / 2 of the reals in pairs, split into the n / 2 + 1
+//! outputs (C2R: merged from them) by one kernel (exec_half); odd lengths are complex transforms of the real data
+//! (R2C keeps the first n/2 + 1 outputs of the last dimension; C2R rebuilds the full Hermitian spectrum first). Twiddle factors and Bluestein's tables are computed on the host in double
 //! precision when the plan is made. Transforms are not normalized (as cuFFT). Execution is synchronous; the stream
 //! of a plan is recorded only.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
@@ -122,6 +123,9 @@ struct Plan {
     work: [Tmp; 2],
     /// Bluestein's scratch, 2 x the largest transforms x m
     scratch: Option<[Tmp; 2]>,
+    /// real transforms of an even last length n2: the last axis is a complex transform of length n2 / 2 of the
+    /// reals taken in pairs; this is w^k = exp(-2 pi i k / n2), k <= n2 / 2, for splitting its result
+    half: Option<Tmp>,
     stream: *mut c_void,
 }
 unsafe impl Send for Plan {}
@@ -325,9 +329,17 @@ unsafe fn make(
     LIB.load().map_err(|e| fail(e, CUFFT_SETUP_FAILED))?;
     let mut axes = vec![];
     let mut scratch_elems = 0u64;
+    let halved = kind != Kind::C2C && dims[2] % 2 == 0 && std::env::var_os("ZLUDA_FFT_NO_HALF").is_none();
+    let half = if halved {
+        let tw: Vec<(f64, f64)> = (0..=dims[2] as u64 / 2).map(|k| root(k, dims[2] as u64)).collect();
+        Some(to_device(&tw, double).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?)
+    } else {
+        None
+    };
     for a in (0..3).rev() {
-        if dims[a] > 1 {
-            let ax = axis(dims[a], double).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?;
+        let len = if a == 2 && halved { dims[2] / 2 } else { dims[a] };
+        if len > 1 {
+            let ax = axis(len, double).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?;
             if let Axis::Bluestein(b) = &ax {
                 scratch_elems = scratch_elems.max(vol * batch as u64 / b.n as u64 * b.m as u64);
             }
@@ -341,7 +353,7 @@ unsafe fn make(
     let alloc = |b: u64| Tmp::new(b).map_err(|e| fail(e, CUFFT_ALLOC_FAILED));
     let work = [alloc(vol * batch as u64 * cb)?, alloc(vol * batch as u64 * cb)?];
     let scratch = if scratch_elems > 0 { Some([alloc(scratch_elems * cb)?, alloc(scratch_elems * cb)?]) } else { None };
-    Ok(Plan { kind, double, dims, batch, advanced, axes, work, scratch, stream: std::ptr::null_mut() })
+    Ok(Plan { kind, double, dims, batch, advanced, axes, work, scratch, half, stream: std::ptr::null_mut() })
 }
 
 // ---------------------------------------------------------------------------------------------------- execution
@@ -365,10 +377,19 @@ impl Plan {
     /// The stages of a transform, in order: every Stockham pass of every axis (last axis first), and Bluestein's
     /// convolution as one stage for an axis whose length has a large prime factor
     fn stages(&self) -> Vec<Stage> {
-        let total: u64 = self.dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
+        self.stages_in(self.dims, |_| true)
+    }
+
+    /// The stages of the axes `pick` accepts over data of dimensions `dims` (the plan's, or with the last one
+    /// halved for real transforms)
+    fn stages_in(&self, dims: [u32; 3], pick: impl Fn(usize) -> bool) -> Vec<Stage> {
+        let total: u64 = dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
         let mut out = vec![];
         for (ai, (a, ax)) in self.axes.iter().enumerate() {
-            let inner: u32 = self.dims[a + 1..].iter().product();
+            if !pick(*a) {
+                continue;
+            }
+            let inner: u32 = dims[a + 1..].iter().product();
             match ax {
                 // contiguous axes only: a workgroup reading one strided transform would not coalesce
                 Axis::Chain(c) if inner == 1 && self.smem_ok(c) => {
@@ -535,6 +556,9 @@ impl Plan {
             return Ok(());
         }
         let i32c = |v: i64| i32::try_from(v).map_err(|_| CUFFT_INVALID_SIZE);
+        if let Some(tw) = &self.half {
+            return self.exec_half(tw.0, input, output, il, ol);
+        }
         launch(&format!("{p}fft_gather"), total, &[
             i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(gmode), ptr(input), i32a(i32c(il.stride)?),
             i32a(i32c(il.dist)?), i32a(i32c(il.e1)?), i32a(i32c(il.e2)?), ptr(self.work[0].0),
@@ -544,6 +568,94 @@ impl Plan {
             i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(smode), ptr(res), ptr(output),
             i32a(i32c(ol.stride)?), i32a(i32c(ol.dist)?), i32a(i32c(ol.e1)?), i32a(i32c(ol.e2)?),
         ])
+    }
+}
+
+impl Plan {
+    /// A real transform with an even last length n2 = 2h. R2C: the reals in pairs as h complex values, the last
+    /// axis's length-h transform, the split into the n2 / 2 + 1 outputs (fft_rpost), then the other axes over the
+    /// half spectrum. C2R: the other axes' inverses over the half spectrum, the merge into h values (fft_rpre),
+    /// the last axis's inverse, the pairs out as reals.
+    unsafe fn exec_half(&self, tw: u64, input: u64, output: u64, il: Layout, ol: Layout) -> R {
+        let p = self.p();
+        let [n0, n1, n2] = self.dims;
+        let h = n2 / 2;
+        let rows = n0 as u64 * n1 as u64 * self.batch as u64;
+        let w = [self.work[0].0, self.work[1].0];
+        let other = |b: u64| if b == w[0] { w[1] } else { w[0] };
+        let i32c = |v: i64| i32::try_from(v).map_err(|_| CUFFT_INVALID_SIZE);
+        let lay = |l: Layout| -> R<[Arg<'static>; 4]> {
+            Ok([i32a(i32c(l.stride)?), i32a(i32c(l.dist)?), i32a(i32c(l.e1)?), i32a(i32c(l.e2)?)])
+        };
+        let (last, rest) = (|a: usize| a == 2, |a: usize| a != 2);
+        let (dh, dh1) = ([n0, n1, h], [n0, n1, h + 1]);
+        let dims = |d: [u32; 3]| vec![i32a(d[0] as i32), i32a(d[1] as i32), i32a(d[2] as i32), i32a(self.batch as i32)];
+        // contiguous user data is used in place of a work buffer (the reals in pairs are the packed complex values),
+        // unless the transform is in place
+        let vol = |d: [u32; 3]| d.iter().map(|&x| x as i64).product::<i64>();
+        let real = Layout { stride: 1, dist: vol(self.dims), e1: n1 as i64, e2: n2 as i64 };
+        let herm = Layout { stride: 1, dist: vol(dh1), e1: n1 as i64, e2: h as i64 + 1 };
+        let user = |a: u64| w.contains(&a);
+        let apart = input != output && !user(input) && !user(output);
+        if self.kind == Kind::R2C {
+            let (rest_st, last_st) = (self.stages_in(dh1, rest), self.stages_in(dh, last));
+            let src = if apart && il == real {
+                input
+            } else {
+                let [a, b, c, d] = lay(il)?;
+                let mut args = dims(dh);
+                args.extend([i32a(3), ptr(input), a, b, c, d, ptr(w[0])]);
+                launch(&format!("{p}fft_gather"), rows * h as u64, &args)?;
+                w[0]
+            };
+            let z = self.run_stages(&last_st, 1.0, src, None)?;
+            let direct = apart && ol == herm;
+            let y = if direct && rest_st.is_empty() { output } else if user(z) { other(z) } else { w[0] };
+            launch(&format!("{p}fft_rpost"), rows * (h as u64 + 1), &[
+                i32a(h as i32), i32a(rows as i32), ptr(z), ptr(y), ptr(tw),
+            ])?;
+            if y == output {
+                return Ok(());
+            }
+            if direct {
+                self.run_stages(&rest_st, 1.0, y, Some(output))?;
+                return Ok(());
+            }
+            let res = self.run_stages(&rest_st, 1.0, y, None)?;
+            let [a, b, c, d] = lay(ol)?;
+            let mut args = dims(dh1);
+            args.extend([i32a(0), ptr(res), ptr(output), a, b, c, d]);
+            launch(&format!("{p}fft_scatter"), rows * (h as u64 + 1), &args)
+        } else {
+            let (rest_st, last_st) = (self.stages_in(dh1, rest), self.stages_in(dh, last));
+            let src = if apart && il == herm {
+                input
+            } else {
+                let [a, b, c, d] = lay(il)?;
+                let mut args = dims(dh1);
+                args.extend([i32a(0), ptr(input), a, b, c, d, ptr(w[0])]);
+                launch(&format!("{p}fft_gather"), rows * (h as u64 + 1), &args)?;
+                w[0]
+            };
+            let x = self.run_stages(&rest_st, -1.0, src, None)?;
+            let direct = apart && ol == real;
+            let y = if direct && last_st.is_empty() { output } else if user(x) { other(x) } else { w[0] };
+            launch(&format!("{p}fft_rpre"), rows * h as u64, &[
+                i32a(h as i32), i32a(rows as i32), ptr(x), ptr(y), ptr(tw),
+            ])?;
+            if y == output {
+                return Ok(());
+            }
+            if direct {
+                self.run_stages(&last_st, -1.0, y, Some(output))?;
+                return Ok(());
+            }
+            let res = self.run_stages(&last_st, -1.0, y, None)?;
+            let [a, b, c, d] = lay(ol)?;
+            let mut args = dims(dh);
+            args.extend([i32a(3), ptr(res), ptr(output), a, b, c, d]);
+            launch(&format!("{p}fft_scatter"), rows * h as u64, &args)
+        }
     }
 }
 
