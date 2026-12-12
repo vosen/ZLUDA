@@ -1011,7 +1011,8 @@ for seed in range(12):
     def gemm_mma_edges(b, seed=seed):
         """random shapes (most not multiples of the tile or of 8 in k), transposes, leading dimensions and beta on
         the SIMD-group matrix kernel's epilogue form: S, GemmEx f16 / bf16 with an f16 / bf16 or f32 C. Matrices are
-        allocated exactly (a read beyond them faults), and C's rows beyond m must stay as they were."""
+        allocated exactly (a read beyond them faults), C's rows beyond m must stay as they were, and with beta = 0
+        C holds NaN (it must not be read)."""
         r = np.random.default_rng(1000 + seed)
         m, n, k = (int(x) for x in r.integers(16, 90, 3))
         k = int(r.integers(8, 70))
@@ -1024,6 +1025,8 @@ for seed in range(12):
         Af = r.standard_normal((ca, lda)).astype(np.float32)
         Bf = r.standard_normal((cb, ldb)).astype(np.float32)
         Cf = r.standard_normal((n, ldc)).astype(np.float32)
+        if beta == 0.0:
+            Cf[:, :m] = np.nan  # beta = 0: C is not read
         if kind == "S":
             A, B, C = Af, Bf, Cf
             val = cval = lambda x: x.astype(np.float64)
@@ -1049,7 +1052,8 @@ for seed in range(12):
                    c_void_p(pc), ct, ldc, 68, 0)
         Am, Bm = val(A)[:, :ra].T, val(B)[:, :rb].T
         want = cval(c0).copy()
-        want[:, :m] = (1.25 * (Am if ta == N else Am.T) @ (Bm if tb == N else Bm.T) + beta * want[:, :m].T).T
+        prod = 1.25 * (Am if ta == N else Am.T) @ (Bm if tb == N else Bm.T)
+        want[:, :m] = (prod + beta * want[:, :m].T).T if beta else prod.T
         got = cval(b.get(pc, c0))
         assert np.array_equal(got[:, m:], cval(c0)[:, m:]), "C beyond m changed"
         t = {"S": tol(np.float32, k), "f16": 2e-3, "bf16": 1.6e-2, "f16f32": 2e-5 * np.sqrt(k)}[kind]
