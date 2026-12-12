@@ -7,6 +7,7 @@ made (one JSON line per launch). Results are not checked here (tests/blas/test_b
   bench_blas.py [--lib LIB] [-k SUBSTR] [--json OUT]
 """
 import argparse
+import collections
 import ctypes
 import json
 import os
@@ -124,7 +125,11 @@ def main():
         lines = [json.loads(x) for x in open(STATS)]
         t = sum(x["time_us"] or 0 for x in lines)
         res[name] = t
-        print("%-24s %10.1f us  (%d launches: %s)%s" % (name, t, len(lines), ", ".join(sorted({x["kernel"] for x in lines})),
+        per = collections.Counter()
+        for x in lines:
+            per[x["kernel"]] += x["time_us"] or 0
+        print("%-24s %10.1f us  (%d launches: %s)%s" % (name, t, len(lines),
+                                                         ", ".join("%s %.1f" % kv for kv in per.most_common()),
                                                          "" if st == 0 else "  status %d" % st), flush=True)
     if a.json:
         json.dump(res, open(a.json, "w"), indent=1)

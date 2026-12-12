@@ -177,7 +177,15 @@ def cases():
                 "geqrf": lambda: b.l.cusolverDnSgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(tau), None, 0, c_void_p(inf)),
                 "syevd": lambda: b.l.cusolverDnSsyevd(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(w), None, 0,
                                                       c_void_p(inf)),
+                # Q from geqrf (setup), then Q^T C for an n x n C
+                "orgqr": lambda: b.l.cusolverDnSorgqr(b.dn, n, n, n, c_void_p(pa), n, c_void_p(tau), None, 0,
+                                                      c_void_p(inf)),
+                "ormqr": lambda: b.l.cusolverDnSormqr(b.dn, 0, 1, n, n, n, c_void_p(pa), n, c_void_p(tau),
+                                                      c_void_p(pc), n, None, 0, c_void_p(inf)),
             }
+            if fn in ("orgqr", "ormqr"):
+                pc = b.dev(rng.standard_normal(n * n).astype(np.float32))
+                calls["geqrf"]()
             return calls[fn]
         out.append(("solver %s %d" % (fn, n), run))
 
@@ -185,6 +193,8 @@ def cases():
         solver(fn, 64)
         solver(fn, 192)
     solver("syevd", 48)
+    solver("orgqr", 192)
+    solver("ormqr", 192)
     return out
 
 

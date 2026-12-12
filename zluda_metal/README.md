@@ -304,7 +304,8 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   reduction (31 shuffles) and builds T as it goes (f32). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
-  orgqr / ormqr apply the reflectors one at a time (dorg2r / dorm2r). syevd (cyclic Jacobi) and gesvd (one-sided
+  orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr: T from VᵀV on the host,
+  three gemms per block; orgqr applies them to the identity). syevd (cyclic Jacobi) and gesvd (one-sided
   Jacobi, m >= n) run in f64 on the host over shared memory. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
   64-bit `Xgesvd`.
 * **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,

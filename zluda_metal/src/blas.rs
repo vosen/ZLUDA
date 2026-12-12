@@ -676,6 +676,13 @@ unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl:
     Ok(t)
 }
 
+/// Into dst, a rows x cols copy (leading dimension rows) of the unit lower trapezoid of `a` (ones on the diagonal, zeros
+/// above it): the reflectors V of a QR factorization
+pub(crate) unsafe fn unit_lower<T: Elem>(rows: i32, cols: i32, a: u64, lda: i32, dst: u64) -> R {
+    let mode = G_FULL | smode(false, FILL_LOWER, DIAG_UNIT);
+    geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, 0, 0, T::default(), a, 0, 0, 0, dst, 0, 1, rows)
+}
+
 /// A contiguous copy of a vector
 unsafe fn vec_copy<T: Elem>(n: i32, x: u64, incx: i32) -> Result<Tmp, cublasStatus_t> {
     let t = Tmp::new(n.max(1) as u64 * std::mem::size_of::<T>() as u64)?;

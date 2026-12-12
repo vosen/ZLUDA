@@ -451,39 +451,36 @@ unsafe fn geqr_column<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T
     wr(tau.add(j as usize), T::from_f64(t))
 }
 
-/// H = I - tau v v^T applied to the rows r.. (left) or columns r.. (right) of C (m x n); v = (1, A(r+1.., j))
-unsafe fn apply_h<T: Elem>(bh: cublasHandle_t, left: bool, a: *const T, lda: c_int, j: c_int, r: c_int, tau: f64,
-                           m: c_int, n: c_int, c: *mut T, ldc: c_int) -> R {
-    if tau == 0.0 {
-        return Ok(());
-    }
-    let len = if left { m - r } else { n - r };
-    if len <= 0 {
-        return Ok(());
-    }
+/// The compact WY form of reflectors j0 .. j0 + jb of a QR factorization in A (LAPACK's dlarft):
+/// H_j0 ... H_(j0+jb-1) = I - V T V^T, V (rows x jb, from row j0) unit lower trapezoidal, T upper triangular.
+/// T from the Gram matrix V^T V (a GEMM, read back) on the host: T(i, i) = tau_i,
+/// T(0:i, i) = -tau_i T(0:i, 0:i) (V^T V)(0:i, i)
+unsafe fn wy<T: Elem>(bh: cublasHandle_t, a: *const T, lda: c_int, j0: c_int, jb: c_int, rows: c_int, taus: &[T])
+                      -> R<(Tmp, Tmp)> {
     let sz = std::mem::size_of::<T>() as u64;
-    let v = Tmp::new(len as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
-    let vp = v.0 as *mut T;
-    if len > 1 {
-        bl(blas::copy_swap::<T>(bh, len - 1, at(a as *mut T, lda, j + 1, j), 1, vp.add(1), 1, false))?;
+    let v = tmp((rows * jb) as u64 * sz)?;
+    bl(blas::unit_lower::<T>(rows, jb, at(a as *mut T, lda, j0, j0) as u64, lda, v.0))?;
+    let g = tmp((jb * jb) as u64 * sz)?;
+    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
+    let vp = v.0 as *const T;
+    bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, jb, rows, &one, vp, rows, 0, vp, rows, 0, &zero, g.0 as *mut T, jb, 0, 1))?;
+    let gm: Vec<T> = read_slice(g.0, (jb * jb) as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let n = jb as usize;
+    let mut t = vec![0.0f64; n * n];
+    for i in 0..n {
+        let ti = taus[i].to_f64();
+        for r in 0..i {
+            let s: f64 = (r..i).map(|l| t[r + l * n] * gm[l + i * n].to_f64()).sum();
+            t[r + i * n] = -ti * s;
+        }
+        t[i + i * n] = ti;
     }
-    wr(vp, T::from_f64(1.0))?;
-    let (one, zero, mt) = (T::from_f64(1.0), T::from_f64(0.0), T::from_f64(-tau));
-    let other = if left { n } else { m };
-    let w = Tmp::new(other.max(1) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
-    let wp = w.0 as *mut T;
-    if left {
-        let cs = at(c, ldc, r, 0);
-        bl(blas::gemv::<T>(bh, OP_T, len, n, &one, cs, ldc, vp, 1, &zero, wp, 1))?;
-        bl(blas::ger::<T>(bh, len, n, &mt, vp, 1, wp, 1, cs, ldc))
-    } else {
-        let cs = at(c, ldc, 0, r);
-        bl(blas::gemv::<T>(bh, OP_N, m, len, &one, cs, ldc, vp, 1, &zero, wp, 1))?;
-        bl(blas::ger::<T>(bh, m, len, &mt, wp, 1, vp, 1, cs, ldc))
-    }
+    let tt: Vec<T> = t.iter().map(|&x| T::from_f64(x)).collect();
+    Ok((v, Tmp::with(&tt).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?))
 }
 
-/// ormqr: C = op(Q) C (left) or C op(Q) (right), Q = H_0 ... H_{k-1} from geqrf
+/// ormqr: C = op(Q) C (left) or C op(Q) (right), Q = H_0 ... H_{k-1} from geqrf; 32 reflectors at a time as
+/// I - V T V^T (LAPACK's dormqr / dlarfb): three GEMMs each
 unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: *const T, lda: c_int,
                          tau: *const T, c: *mut T, ldc: c_int) -> R {
     let nq = if side == LEFT { m } else { n };
@@ -492,46 +489,68 @@ unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n:
     {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
     let bh = h.bh();
     let taus: Vec<T> = read_slice(tau as u64, k as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
     let left = side == LEFT;
-    // left N and right T apply H_{k-1} first
-    let backward = left == (trans == OP_N);
-    let order: Vec<c_int> = if backward { (0..k).rev().collect() } else { (0..k).collect() };
-    for j in order {
-        apply_h(bh, left, a, lda, j, j, taus[j as usize].to_f64(), m, n, c, ldc)?;
+    let tr = trans != OP_N;
+    // left N and right T apply the last block first
+    let backward = left != tr;
+    let mut blocks: Vec<c_int> = (0..k).step_by(NB as usize).collect();
+    if backward {
+        blocks.reverse();
+    }
+    let sz = std::mem::size_of::<T>() as u64;
+    let (one, zero, mone) = (T::from_f64(1.0), T::from_f64(0.0), T::from_f64(-1.0));
+    // block B = I - V T V^T: left C = B C or B^T C, right C B or C B^T (op(T) = T or T^T)
+    let opt = if tr { OP_T } else { OP_N };
+    for j0 in blocks {
+        let jb = NB.min(k - j0);
+        let rows = nq - j0;
+        let (v, t) = wy(bh, a, lda, j0, jb, rows, &taus[j0 as usize..])?;
+        let (vp, tp) = (v.0 as *const T, t.0 as *const T);
+        let other = if left { n } else { m };
+        let w1 = tmp((jb * other) as u64 * sz)?;
+        let w2 = tmp((jb * other) as u64 * sz)?;
+        let (w1p, w2p) = (w1.0 as *mut T, w2.0 as *mut T);
+        if left {
+            // W1 = V^T C, W2 = op(T) W1, C -= V W2 (rows j0..)
+            let cs = at(c, ldc, j0, 0);
+            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, n, rows, &one, vp, rows, 0, cs, ldc, 0, &zero, w1p, jb, 0, 1))?;
+            bl(blas::gemm::<T>(bh, opt, OP_N, jb, n, jb, &one, tp, jb, 0, w1p, jb, 0, &zero, w2p, jb, 0, 1))?;
+            bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, n, jb, &mone, vp, rows, 0, w2p, jb, 0, &one, cs, ldc, 0, 1))?;
+        } else {
+            // W1 = C V, W2 = W1 op(T), C -= W2 V^T (columns j0..)
+            let cs = at(c, ldc, 0, j0);
+            bl(blas::gemm::<T>(bh, OP_N, OP_N, m, jb, rows, &one, cs, ldc, 0, vp, rows, 0, &zero, w1p, m, 0, 1))?;
+            bl(blas::gemm::<T>(bh, OP_N, opt, m, jb, jb, &one, w1p, m, 0, tp, jb, 0, &zero, w2p, m, 0, 1))?;
+            bl(blas::gemm::<T>(bh, OP_N, OP_T, m, rows, jb, &mone, w2p, m, 0, vp, rows, 0, &one, cs, ldc, 0, 1))?;
+        }
     }
     Ok(())
 }
 
-/// orgqr: the first n columns of Q = H_0 ... H_{k-1} in place of A (LAPACK's dorg2r)
+/// orgqr: the first n columns of Q = H_0 ... H_{k-1} in place of A: Q applied to the first n columns of the
+/// identity (blocked ormqr), then copied over A
 unsafe fn orgqr<T: Elem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: *mut T, lda: c_int, tau: *const T) -> R {
     if m < 0 || n < 0 || n > m || k < 0 || k > n || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    if n == 0 {
+        return Ok(());
+    }
+    let mut id = vec![T::from_f64(0.0); (m * n) as usize];
+    for j in 0..n as usize {
+        id[j + j * m as usize] = T::from_f64(1.0);
+    }
+    let q = Tmp::with(&id).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    ormqr::<T>(h, LEFT, OP_N, m, n, k, a, lda, tau, q.0 as *mut T, m)?;
     let bh = h.bh();
-    let taus: Vec<T> = read_slice(tau as u64, k as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
-    let zeros = vec![T::from_f64(0.0); m as usize];
-    for j in k..n {
-        write_slice(at(a, lda, 0, j) as u64, &zeros).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
-        wr(at(a, lda, j, j), T::from_f64(1.0))?;
-    }
-    for i in (0..k).rev() {
-        let t = taus[i as usize].to_f64();
-        if i + 1 < n {
-            // H_i applied to A(i:m, i+1:n), v = (1, A(i+1:m, i))
-            apply_h(bh, true, a, lda, i, i, t, m, n - i - 1, at(a, lda, 0, i + 1), lda)?;
-        }
-        if i + 1 < m {
-            let s = T::from_f64(-t);
-            bl(blas::scal::<T>(bh, m - i - 1, &s, at(a, lda, i + 1, i), 1))?;
-        }
-        wr(at(a, lda, i, i), T::from_f64(1.0 - t))?;
-        if i > 0 {
-            write_slice(at(a, lda, 0, i) as u64, &zeros[..i as usize]).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
-        }
-    }
-    Ok(())
+    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
+    let qp = q.0 as *const T;
+    bl(blas::geam::<T>(bh, OP_N, OP_N, m, n, &one, qp, m, &zero, qp, m, a, lda))
 }
 
 // ------------------------------------------------------------------------------------- eigenvalues and SVD

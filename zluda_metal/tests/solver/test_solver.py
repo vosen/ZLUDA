@@ -226,6 +226,50 @@ def geqrf_orgqr_ormqr(s):
 
 
 @case
+def ormqr_orgqr_match_lapack(s):
+    """ormqr (both sides, both transposes, rectangular C, padded leading dimensions) and orgqr (k <= n) on
+    LAPACK's own geqrf output against LAPACK's ormqr / orgqr; k below and above the 32-reflector blocks"""
+    import scipy.linalg.lapack as la
+    r = np.random.default_rng(9)
+    for p, dt, tol in TYPES:
+        geqrf, ormqr, orgqr = la.get_lapack_funcs(("geqrf", "ormqr", "orgqr"), dtype=dt)
+        for (nq, k, nc) in ((7, 3, 5), (40, 33, 9), (100, 70, 31), (65, 64, 1), (33, 1, 40)):
+            qr, tau, _, _ = geqrf(r.standard_normal((nq, k)).astype(dt))
+            lda = nq + 2
+            st = np.zeros((lda, k), dt)
+            st[:nq] = qr
+            pa, ptau, inf = s.put(st), s.put(tau.astype(dt)), s.info()
+            for side, sd in ((LEFT, "L"), (RIGHT, "R")):
+                for trans, tc in ((OP_N, "N"), (OP_T, "T")):
+                    c = r.standard_normal((nq, nc) if side == LEFT else (nc, nq)).astype(dt)
+                    m, n = c.shape
+                    ldc = m + 1
+                    cs = np.zeros((ldc, n), dt)
+                    cs[:m] = c
+                    pc = s.put(cs)
+                    s.ok(s.f("cusolverDn%sormqr" % p)(s.h, side, trans, m, n, k, c_void_p(pa), lda, c_void_p(ptau),
+                                                       c_void_p(pc), ldc, None, 0, c_void_p(inf)), "ormqr")
+                    got = s.get(pc, (ldc, n), dt)
+                    want, _, info = ormqr(sd, tc, qr, tau, c, max(1, n if side == LEFT else m) * 64)
+                    assert info == 0
+                    close(got[:m].astype(np.float64), want.astype(np.float64), tol,
+                          "%sormqr %s%s nq %d k %d C %dx%d" % (p, sd, tc, nq, k, m, n))
+                    assert np.all(got[m:] == 0), "ormqr wrote C's padding"
+            for n in sorted({k, min(nq, k + 3)}):
+                full = np.zeros((nq, n), dt)
+                full[:, :k] = qr
+                st = np.zeros((lda, n), dt)
+                st[:nq] = full
+                pq = s.put(st)
+                s.ok(s.f("cusolverDn%sorgqr" % p)(s.h, nq, n, k, c_void_p(pq), lda, c_void_p(ptau), None, 0,
+                                                   c_void_p(inf)), "orgqr")
+                want, _, info = orgqr(full, tau, max(1, n) * 64)
+                assert info == 0
+                close(s.get(pq, (lda, n), dt)[:nq].astype(np.float64), want.astype(np.float64), tol,
+                      "%sorgqr %dx%d k %d" % (p, nq, n, k))
+
+
+@case
 def geqrf_matches_lapack(s):
     """the packed factor (R and the reflectors) and tau equal LAPACK's geqrf: panels factored in threadgroup memory
     (a thread per row: up to 1024 rows in f32, 512 in f64) and panels too tall for it, wide matrices, lda padding
