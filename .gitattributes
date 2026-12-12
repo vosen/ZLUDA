@@ -1,3 +1,6 @@
 ext/** linguist-vendored
 *.dll filter=lfs diff=lfs merge=lfs -text
 *.bc filter=lfs diff=lfs merge=lfs -text
+
+# LLVM prints LF on every platform. Preserve its byte-exact test fixtures.
+ptx/src/test/ll/*.ll text eol=lf
