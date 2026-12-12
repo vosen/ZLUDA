@@ -970,6 +970,42 @@ for dt in (np.float32, np.float64):
                 return e, tol(dt, k) * 4
 
 
+for dt in (np.float32, np.float64):
+    @case
+    def alpha_zero(b, dt=dt):
+        """alpha = 0 (as the reference BLAS): A, B and x are not read (NaN there stays out of the result), C = beta C;
+        with beta = 0 as well C is not read either: gemm (aligned and not, batched), gemv both ways, symm, trmm
+        and trsm (X = 0)"""
+        nan = lambda *sh: np.full(sh, np.nan, dt)
+        z, two = ptr(0.0, ctype(dt)), ptr(2.0, ctype(dt))
+        for n in (8, 40, 64):
+            pa, pb = b.dev(nan(n * n))[0], b.dev(nan(n * n))[0]
+            C = rng.standard_normal(2 * n * n).astype(dt)
+            for beta, want in ((two, 2 * C), (z, np.zeros_like(C))):
+                pc, c0 = b.dev(C if beta is two else nan(2 * n * n))
+                b.call("cublas%sgemmStridedBatched" % P(dt), b.h, N, T, n, n, n, z[0], c_void_p(pa), n, c_int64(0),
+                       c_void_p(pb), n, c_int64(0), beta[0], c_void_p(pc), n, c_int64(n * n), 2)
+                assert np.array_equal(b.get(pc, c0), want), ("gemm", n)
+                pc, c0 = b.dev(C if beta is two else nan(2 * n * n))
+                b.call("cublas%ssymm_v2" % P(dt), b.h, LEFT, LOWER, n, n, z[0], c_void_p(pa), n, c_void_p(pb), n,
+                       beta[0], c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0)[:n * n], want[:n * n]), ("symm", n)
+                for t in (N, T):
+                    pc, c0 = b.dev(C[:n] if beta is two else nan(n))
+                    b.call("cublas%sgemv_v2" % P(dt), b.h, t, n, n, z[0], c_void_p(pa), n, c_void_p(pb), 1, beta[0],
+                           c_void_p(pc), 1)
+                    assert np.array_equal(b.get(pc, c0), want[:n]), ("gemv", n, t)
+            for side in (LEFT, RIGHT):
+                pc, c0 = b.dev(nan(n * n))
+                b.call("cublas%strsm_v2" % P(dt), b.h, side, UPPER, N, 0, n, n, z[0], c_void_p(pa), n, c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0), np.zeros_like(c0)), ("trsm", n, side)
+                pc, c0 = b.dev(nan(n * n))
+                b.call("cublas%strmm_v2" % P(dt), b.h, side, UPPER, N, 0, n, n, z[0], c_void_p(pa), n, c_void_p(pb), n,
+                       c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0), np.zeros_like(c0)), ("trmm", n, side)
+        return 0.0, 1.0
+
+
 for seed in range(12):
     @case
     def gemm_mma_edges(b, seed=seed):

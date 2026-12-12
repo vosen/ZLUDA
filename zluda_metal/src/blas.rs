@@ -349,6 +349,8 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if m == 0 || n == 0 || batch == 0 {
         return Ok(());
     }
+    // alpha = 0: C = beta C, A and B not read (as the reference BLAS): a GEMM with no k
+    let k = if zero_scalar(&alpha, if alpha.len() == 4 || name.starts_with('c') { 4 } else { 8 }) { 0 } else { k };
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
@@ -609,6 +611,16 @@ pub(crate) unsafe fn lt_epi_launch(ty: &str, m: i32, n: i32, mode: i32, c: u64, 
     ])
 }
 
+/// Whether a scalar (the bytes of an f32 / f64, or of a complex pair of them: `w` bytes per part) is +-0
+fn zero_scalar(bytes: &[u8], w: usize) -> bool {
+    bytes.chunks(w).all(|c| {
+        let mut c = c.to_vec();
+        let last = c.len() - 1;
+        c[last] &= 0x7f; // the sign bit
+        c.iter().all(|&b| b == 0)
+    })
+}
+
 fn elems(rows: i32, cols: i32) -> Result<i32, cublasStatus_t> {
     let v = rows as i64 * cols as i64;
     if v > i32::MAX as i64 {
@@ -867,6 +879,8 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     if big(sa) || big(sx) || big(sy) || big(sa * batch as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
+    // alpha = 0: y = beta y, A and x not read
+    let cols = if zero_scalar(&al.bytes(), if T::P == "s" || T::P == "c" { 4 } else { 8 }) { 0 } else { cols };
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
     // a SIMD group per row where rows are contiguous or few, else 32 rows (lanes) by 8 column groups per block
@@ -1010,6 +1024,11 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
     }
     elems(lda, k)?;
     elems(ldb, n)?;
+    if zero_scalar(&al.bytes(), if T::P == "s" || T::P == "c" { 4 } else { 8 }) {
+        // alpha = 0: X = 0, A and B not read
+        return geam_launch::<T>(m, n, 0, T::default(), b as u64, 0, 1, ldb, 0, 0, T::default(), b as u64, 0, 1, ldb,
+                                b as u64, 0, 1, ldb);
+    }
     let unit = diag == DIAG_UNIT;
     let (rs, cs) = strides(trans, lda);
     let lower = (uplo == FILL_LOWER) != (trans != OP_N);
