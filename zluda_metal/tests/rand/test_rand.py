@@ -250,6 +250,43 @@ def errors(r):
 
 
 @case
+def generator_settings(r):
+    """ordering, GenerateSeeds, streams and properties: accepted where cuRAND accepts them, and none changes the
+    numbers of a seeded generator"""
+    r.l.curandSetGeneratorOrdering.argtypes = [c_void_p, ctypes.c_int]
+    r.l.curandSetStream.argtypes = [c_void_p, c_void_p]
+    r.l.curandGenerateSeeds.argtypes = [c_void_p]
+    want = r.run(r.gen(100, seed=1234), "curandGenerate", np.uint32, 1000)
+    for order in (100, 101, 102, 103, 104):
+        g = r.gen(100, seed=1234)
+        r.ok(r.l.curandSetGeneratorOrdering(g, order), "ordering %d" % order)
+        r.ok(r.l.curandGenerateSeeds(g), "GenerateSeeds")
+        r.ok(r.l.curandSetStream(g, None), "SetStream")
+        assert np.array_equal(r.run(g, "curandGenerate", np.uint32, 1000), want), order
+        r.l.curandDestroyGenerator(g)
+    g = r.gen(100)
+    for bad in (99, 105, 201):
+        assert r.l.curandSetGeneratorOrdering(g, bad) == 104, bad
+    r.l.curandDestroyGenerator(g)
+    g = r.gen(SOBOL32)
+    r.ok(r.l.curandSetGeneratorOrdering(g, 201), "quasi ordering")
+    assert r.l.curandSetGeneratorOrdering(g, 101) == 104
+    r.ok(r.l.curandGenerateSeeds(g), "GenerateSeeds (quasi)")
+    r.l.curandDestroyGenerator(g)
+    assert r.l.curandGenerateSeeds(None) != 0
+    v = ctypes.c_int()
+    got = []
+    for ty in (0, 1, 2):
+        r.ok(r.l.curandGetProperty(ty, ctypes.byref(v)), "GetProperty")
+        got.append(v.value)
+    ver = ctypes.c_int()
+    r.ok(r.l.curandGetVersion(ctypes.byref(ver)), "version")
+    # the version number is major * 1000 + minor * 100 + patch
+    assert ver.value == got[0] * 1000 + got[1] * 100 + got[2], (ver.value, got)
+    assert r.l.curandGetProperty(3, ctypes.byref(v)) != 0
+
+
+@case
 def stream_continuation_all_kinds(r):
     """every distribution continues its stream across calls (one call of a + b = calls of a and b), including
     odd counts (normals come in Box-Muller pairs; cuRAND needs an even count for them) and 64-bit values"""

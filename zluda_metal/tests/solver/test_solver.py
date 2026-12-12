@@ -391,6 +391,55 @@ def errors(s):
 
 
 @case
+def handles_and_sizes(s):
+    """a second handle's stream and destruction, the 64-bit forms' buffer sizes, version properties"""
+    l = s.l
+    h = c_void_p()
+    s.ok(l.cusolverDnCreate(ctypes.byref(h)), "Create")
+    st = c_void_p(1)
+    s.ok(l.cusolverDnGetStream(h, ctypes.byref(st)), "GetStream")
+    assert not st.value
+    s.ok(l.cusolverDnSetStream(h, None), "SetStream")
+    assert l.cusolverDnGetStream(h, None) != 0
+    # the second handle works and is independent of the first
+    a = s.mat(8, 8, np.float64, spd=True)
+    pa, inf = s.put(a), s.info()
+    s.ok(l.cusolverDnDpotrf(h, LOWER, 8, c_void_p(pa), 8, None, 0, c_void_p(inf)), "potrf (second handle)")
+    L = np.tril(s.get(pa, (8, 8), np.float64))
+    close(L @ L.T, a, 1e-10, "potrf (second handle)")
+    s.ok(l.cusolverDnDestroy(h), "Destroy")
+    params = c_void_p()
+    s.ok(l.cusolverDnCreateParams(ctypes.byref(params)), "CreateParams")
+    s.ok(l.cusolverDnSetAdvOptions(params, 0, 0), "SetAdvOptions")
+    assert l.cusolverDnSetAdvOptions(None, 0, 0) != 0
+    dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+    sz = [c_void_p, c_void_p]
+    for name, args in (("cusolverDnXgetrf_bufferSize", [c_int64, c_int64, c_int, c_void_p, c_int64, c_int]),
+                       ("cusolverDnXpotrf_bufferSize", [c_int, c_int64, c_int, c_void_p, c_int64, c_int]),
+                       ("cusolverDnXgeqrf_bufferSize", [c_int64, c_int64, c_int, c_void_p, c_int64, c_int, c_void_p,
+                                                        c_int]),
+                       ("cusolverDnXsyevd_bufferSize", [c_int, c_int, c_int64, c_int, c_void_p, c_int64, c_int,
+                                                        c_void_p, c_int])):
+        f = getattr(l, name)
+        f.argtypes = [c_void_p, c_void_p] + args + sz
+        vals = {"cusolverDnXgetrf_bufferSize": (50, 50, 1, None, 50, 1),
+                "cusolverDnXpotrf_bufferSize": (LOWER, 50, 1, None, 50, 1),
+                "cusolverDnXgeqrf_bufferSize": (60, 50, 1, None, 60, 1, None, 1),
+                "cusolverDnXsyevd_bufferSize": (1, LOWER, 50, 1, None, 50, 1, None, 1)}[name]
+        dev.value = host.value = 1 << 60
+        s.ok(f(s.h, params, *vals, ctypes.byref(dev), ctypes.byref(host)), name)
+        assert dev.value < 1 << 40 and host.value < 1 << 40, name
+    s.ok(l.cusolverDnDestroyParams(params), "DestroyParams")
+    v, ver = c_int(), c_int()
+    got = []
+    for ty in (0, 1, 2):
+        s.ok(l.cusolverGetProperty(ty, ctypes.byref(v)), "GetProperty")
+        got.append(v.value)
+    s.ok(l.cusolverGetVersion(ctypes.byref(ver)), "GetVersion")
+    assert ver.value == got[0] * 1000 + got[1] * 100 + got[2], (ver.value, got)
+
+
+@case
 def cublas_batched(s):
     """cuBLAS's getrf / getrs / getri / matinv / geqrfBatched (src/solver.rs), on a cuBLAS handle"""
     l = s.l

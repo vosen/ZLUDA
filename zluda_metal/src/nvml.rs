@@ -194,8 +194,7 @@ entry! {
         if bus.is_null() {
             return Err(NVML_ERROR_INVALID_ARGUMENT);
         }
-        let s = CStr::from_ptr(bus).to_string_lossy().to_ascii_lowercase();
-        if !BUS_ID.ends_with(s.trim_start_matches('0')) && s != BUS_ID {
+        if pci_fields(&CStr::from_ptr(bus).to_string_lossy()) != pci_fields(BUS_ID) {
             return Err(NVML_ERROR_NOT_FOUND);
         }
         out(device, &DEVICE as nvmlDevice_t)
@@ -341,6 +340,35 @@ entry! {
         dev(a)?;
         dev(b)?;
         out(status, 4) // NVML_P2P_STATUS_NOT_SUPPORTED
+    }
+}
+
+/// (domain, bus, device, function) of a PCI bus id, "[domain:]bus:device.function" in hex, any zero padding
+fn pci_fields(s: &str) -> Option<[u32; 4]> {
+    let (head, func) = s.trim().rsplit_once('.')?;
+    let parts: Vec<&str> = head.split(':').collect();
+    let hex = |t: &str| (!t.is_empty() && t.len() <= 8).then(|| u32::from_str_radix(t, 16).ok()).flatten();
+    let (d, b, v) = match parts[..] {
+        [b, v] => (0, hex(b)?, hex(v)?),
+        [d, b, v] => (hex(d)?, hex(b)?, hex(v)?),
+        _ => return None,
+    };
+    Some([d, b, v, hex(func)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pci_fields;
+
+    #[test]
+    fn pci_bus_ids() {
+        assert_eq!(pci_fields("00000000:00:00.0"), Some([0; 4]));
+        assert_eq!(pci_fields("0000:00:00.0"), Some([0; 4]));
+        assert_eq!(pci_fields("00:00.0"), Some([0; 4]));
+        assert_eq!(pci_fields("0001:0A:1f.3"), Some([1, 10, 31, 3]));
+        for bad in ["", "0", "00.0", ":00.0", "00:00", "x:00.0", "0:0:0:0.0"] {
+            assert_eq!(pci_fields(bad), None, "{bad:?}");
+        }
     }
 }
 

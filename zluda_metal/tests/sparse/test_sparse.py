@@ -463,6 +463,223 @@ def degenerate_shapes(s):
 
 
 @case
+def descriptors(s):
+    """getters / setters of the generic API's descriptors, buffer sizes, handle state, legacy matrix descriptors"""
+    l, P, I64p, Ip = s.l, ctypes.POINTER, ctypes.POINTER(c_int64), ctypes.POINTER(c_int)
+    vt, dt = R32F, np.float32
+    a = rmat(12, 9, 0.3, dt)
+    idx = a.indptr.astype(np.int32), a.indices.astype(np.int32)
+    pp, pi, pv = s.dev(idx[0]), s.dev(idx[1]), s.dev(a.data)
+    for create in ("cusparseCreateCsr", "cusparseCreateConstCsr"):
+        A = c_void_p()
+        getattr(l, create).argtypes = l.cusparseCreateCsr.argtypes
+        s.ok(getattr(l, create)(ctypes.byref(A), 12, 9, a.nnz, pp, pi, pv, I32, I32, 1, vt), create)
+        rows, cols, nnz = c_int64(), c_int64(), c_int64()
+        p0, p1, p2 = c_void_p(), c_void_p(), c_void_p()
+        t0, t1, base, v = c_int(), c_int(), c_int(), c_int()
+        s.ok(l.cusparseCsrGet(A, ctypes.byref(rows), ctypes.byref(cols), ctypes.byref(nnz), ctypes.byref(p0),
+                              ctypes.byref(p1), ctypes.byref(p2), ctypes.byref(t0), ctypes.byref(t1),
+                              ctypes.byref(base), ctypes.byref(v)), "CsrGet")
+        assert (rows.value, cols.value, nnz.value) == (12, 9, a.nnz)
+        assert (p0.value, p1.value, p2.value) == (pp, pi, pv)
+        assert (t0.value, t1.value, base.value, v.value) == (I32, I32, 1, vt)
+        f = c_int()
+        s.ok(l.cusparseSpMatGetFormat(A, ctypes.byref(f)), "GetFormat")
+        assert f.value == 1, f.value
+        s.ok(l.cusparseSpMatGetIndexBase(A, ctypes.byref(base)), "GetIndexBase")
+        assert base.value == 1
+        s.ok(l.cusparseSpMatGetValues(A, ctypes.byref(p2)), "GetValues")
+        assert p2.value == pv
+        # attributes: fill mode (0) and diagonal type (1) round trip
+        for attr, val in ((0, 1), (1, 1), (0, 0)):
+            x = c_int(val)
+            l.cusparseSpMatSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+            l.cusparseSpMatGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+            s.ok(l.cusparseSpMatSetAttribute(A, attr, ctypes.byref(x), 4), "SetAttribute")
+            y = c_int(-1)
+            s.ok(l.cusparseSpMatGetAttribute(A, attr, ctypes.byref(y), 4), "GetAttribute")
+            assert y.value == val
+        assert l.cusparseSpMatGetAttribute(A, 7, ctypes.byref(c_int()), 4) != 0
+        l.cusparseDestroySpMat(A)
+
+    # SetValues / CsrSetPointers: SpMV uses the new arrays
+    A = make_spmat(s, "csr", a, I32, 0, vt)
+    x = rvec(9, dt)
+    dx, px = dnvec(s, x, vt)
+    dy, py = dnvec(s, np.zeros(12, dt), vt)
+    al, alp = scal(vt, 1.0)
+    be, bep = scal(vt, 0.0)
+
+    def spmv():
+        s.ok(l.cusparseSpMV(s.h, OPN, alp, A, dx, bep, dy, vt, 0, None), "SpMV")
+        return s.get(py, dt, 12)
+    nv = rvec(a.nnz, dt)
+    l.cusparseSpMatSetValues.argtypes = [c_void_p, u64]
+    s.ok(l.cusparseSpMatSetValues(A, s.dev(nv)), "SetValues")
+    b = a.copy()
+    b.data = nv
+    assert rel(spmv(), b @ x) < 2e-5, "SpMV after SetValues"
+    # another pattern with as many entries (nnz is not one of the pointers)
+    c = rmat(12, 9, 0.3, dt)
+    assert c.nnz == a.nnz
+    l.cusparseCsrSetPointers.argtypes = [c_void_p, u64, u64, u64]
+    s.ok(l.cusparseCsrSetPointers(A, s.dev(c.indptr.astype(np.int32)), s.dev(c.indices.astype(np.int32)),
+                                  s.dev(c.data)), "CsrSetPointers")
+    assert rel(spmv(), c @ x) < 2e-5, "SpMV after CsrSetPointers"
+    # buffer sizes: callable, and SpMV's (with and without preprocess) accepted with that buffer
+    sz = c_size_t(12345)
+    l.cusparseSpMV_bufferSize.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                          c_int, P(c_size_t)]
+    s.ok(l.cusparseSpMV_bufferSize(s.h, OPN, alp, A, dx, bep, dy, vt, 0, ctypes.byref(sz)), "SpMV_bufferSize")
+    assert sz.value < 1 << 40
+    buf = s.dev(np.zeros(max(sz.value, 8), np.uint8))
+    l.cusparseSpMV_preprocess.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                          c_int, u64]
+    s.ok(l.cusparseSpMV_preprocess(s.h, OPN, alp, A, dx, bep, dy, vt, 0, buf), "SpMV_preprocess")
+    s.ok(l.cusparseSpMatSetValues(A, s.dev(nv)), "SetValues")
+    s.ok(l.cusparseCsrSetPointers(A, pp, pi, s.dev(nv)), "CsrSetPointers")
+    assert rel(spmv(), b @ x) < 2e-5, "SpMV after CsrSetPointers (back)"
+
+    # dense vector / matrix descriptors
+    size, p0, v = c_int64(), c_void_p(), c_int()
+    s.ok(l.cusparseDnVecGet(dx, ctypes.byref(size), ctypes.byref(p0), ctypes.byref(v)), "DnVecGet")
+    assert (size.value, p0.value, v.value) == (9, px, vt)
+    x2 = rvec(9, dt)
+    l.cusparseDnVecSetValues.argtypes = [c_void_p, u64]
+    s.ok(l.cusparseDnVecSetValues(dx, s.dev(x2)), "DnVecSetValues")
+    s.ok(l.cusparseDnVecGetValues(dx, ctypes.byref(p0)), "DnVecGetValues")
+    assert p0.value != px
+    assert rel(spmv(), b @ x2) < 2e-5, "SpMV after DnVecSetValues"
+    D = c_void_p()
+    pd = s.dev(np.zeros(4 * 6, dt))
+    s.ok(l.cusparseCreateDnMat(ctypes.byref(D), 3, 5, 4, pd, vt, COL), "dnmat")
+    r, cc, ld, o = c_int64(), c_int64(), c_int64(), c_int()
+    s.ok(l.cusparseDnMatGet(D, ctypes.byref(r), ctypes.byref(cc), ctypes.byref(ld), ctypes.byref(p0), ctypes.byref(v),
+                            ctypes.byref(o)), "DnMatGet")
+    assert (r.value, cc.value, ld.value, p0.value, v.value, o.value) == (3, 5, 4, pd, vt, COL)
+    l.cusparseDnMatSetValues.argtypes = [c_void_p, u64]
+    s.ok(l.cusparseDnMatSetValues(D, px), "DnMatSetValues")
+    s.ok(l.cusparseDnMatGetValues(D, ctypes.byref(p0)), "DnMatGetValues")
+    assert p0.value == px
+    l.cusparseDestroyDnMat(D)
+
+    # sparse vector descriptor
+    X, ind, vals, pvv = spvec(s, R64F, I64, 1, 30, 7)
+    nnz, it = c_int64(), c_int()
+    p1 = c_void_p()
+    s.ok(l.cusparseSpVecGet(X, ctypes.byref(size), ctypes.byref(nnz), ctypes.byref(p0), ctypes.byref(p1),
+                            ctypes.byref(it), ctypes.byref(base), ctypes.byref(v)), "SpVecGet")
+    assert (size.value, nnz.value, p1.value, it.value, base.value, v.value) == (30, 7, pvv, I64, 1, R64F)
+    l.cusparseSpVecSetValues.argtypes = [c_void_p, u64]
+    s.ok(l.cusparseSpVecSetValues(X, px), "SpVecSetValues")
+    s.ok(l.cusparseSpVecGetValues(X, ctypes.byref(p1)), "SpVecGetValues")
+    assert p1.value == px
+    l.cusparseDestroySpVec(X)
+
+    # COO / CSC descriptors
+    co = a.tocoo()
+    C = c_void_p()
+    pr, pc, pv2 = s.dev(co.row.astype(np.int64)), s.dev(co.col.astype(np.int64)), s.dev(co.data)
+    l.cusparseCreateConstCoo.argtypes = l.cusparseCreateCoo.argtypes
+    s.ok(l.cusparseCreateConstCoo(ctypes.byref(C), 12, 9, co.nnz, pr, pc, pv2, I64, 0, vt), "CreateConstCoo")
+    p2 = c_void_p()
+    s.ok(l.cusparseCooGet(C, ctypes.byref(r), ctypes.byref(cc), ctypes.byref(nnz), ctypes.byref(p0), ctypes.byref(p1),
+                          ctypes.byref(p2), ctypes.byref(it), ctypes.byref(base), ctypes.byref(v)), "CooGet")
+    assert (r.value, cc.value, nnz.value, p0.value, p1.value, p2.value, it.value, base.value) == \
+        (12, 9, co.nnz, pr, pc, pv2, I64, 0)
+    s.ok(l.cusparseSpMatGetFormat(C, ctypes.byref(o)), "GetFormat")
+    assert o.value == 3
+    # new values through CooSetPointers
+    l.cusparseCooSetPointers.argtypes = [c_void_p, u64, u64, u64]
+    s.ok(l.cusparseCooSetPointers(C, pr, pc, s.dev(-co.data)), "CooSetPointers")
+    A2, A = A, C
+    assert rel(spmv(), -(a @ x2)) < 2e-5, "SpMV after CooSetPointers"
+    A = A2
+    l.cusparseDestroySpMat(C)
+    cs = a.tocsc()
+    cs.sort_indices()
+    S = c_void_p()
+    l.cusparseCreateConstCsc.argtypes = l.cusparseCreateCsc.argtypes
+    s.ok(l.cusparseCreateConstCsc(ctypes.byref(S), 12, 9, cs.nnz, s.dev(cs.indptr.astype(np.int32)),
+                                  s.dev(cs.indices.astype(np.int32)), s.dev(cs.data), I32, I32, 0, vt), "ConstCsc")
+    s.ok(l.cusparseSpMatGetFormat(S, ctypes.byref(o)), "GetFormat")
+    assert o.value == 2
+    l.cusparseCscSetPointers.argtypes = [c_void_p, u64, u64, u64]
+    s.ok(l.cusparseCscSetPointers(S, s.dev(cs.indptr.astype(np.int32)), s.dev(cs.indices.astype(np.int32)),
+                                  s.dev(2 * cs.data)), "CscSetPointers")
+    A2 = A
+    A = S
+    assert rel(spmv(), 2 * (a @ x2)) < 2e-5, "SpMV after CscSetPointers"
+    A = A2
+    l.cusparseDestroySpMat(S)
+    l.cusparseCreateConstDnVec.argtypes = l.cusparseCreateDnVec.argtypes
+    l.cusparseCreateConstDnMat.argtypes = l.cusparseCreateDnMat.argtypes
+    l.cusparseCreateConstSpVec.argtypes = l.cusparseCreateSpVec.argtypes
+    V, M, W = c_void_p(), c_void_p(), c_void_p()
+    s.ok(l.cusparseCreateConstDnVec(ctypes.byref(V), 9, px, vt), "ConstDnVec")
+    s.ok(l.cusparseCreateConstDnMat(ctypes.byref(M), 3, 3, 3, px, vt, ROW), "ConstDnMat")
+    s.ok(l.cusparseCreateConstSpVec(ctypes.byref(W), 9, 2, pi, px, I32, 0, vt), "ConstSpVec")
+    l.cusparseDestroyDnVec(V)
+    l.cusparseDestroyDnMat(M)
+    l.cusparseDestroySpVec(W)
+
+    # other buffer sizes
+    l.cusparseSpVV_bufferSize.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_int, P(c_size_t)]
+    X, _, _, _ = spvec(s, vt, I32, 0, 9, 3)
+    res = np.zeros(1, dt)
+    s.ok(l.cusparseSpVV_bufferSize(s.h, OPN, X, dx, res.ctypes.data_as(c_void_p), vt, ctypes.byref(sz)), "SpVV_bs")
+    l.cusparseDestroySpVec(X)
+    Bm, Cm = c_void_p(), c_void_p()
+    s.ok(l.cusparseCreateDnMat(ctypes.byref(Bm), 9, 2, 9, s.dev(rvec(18, dt)), vt, COL), "dnmat")
+    pcm = s.dev(np.zeros(24, dt))
+    s.ok(l.cusparseCreateDnMat(ctypes.byref(Cm), 12, 2, 12, pcm, vt, COL), "dnmat")
+    l.cusparseSpMM_bufferSize.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+                                          c_int, c_int, P(c_size_t)]
+    s.ok(l.cusparseSpMM_bufferSize(s.h, OPN, OPN, alp, A, Bm, bep, Cm, vt, 0, ctypes.byref(sz)), "SpMM_bs")
+    l.cusparseSpMM_preprocess.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+                                          c_int, c_int, u64]
+    s.ok(l.cusparseSpMM_preprocess(s.h, OPN, OPN, alp, A, Bm, bep, Cm, vt, 0, buf), "SpMM_preprocess")
+    l.cusparseSparseToDense_bufferSize.argtypes = [c_void_p, c_void_p, c_void_p, c_int, P(c_size_t)]
+    l.cusparseDenseToSparse_bufferSize.argtypes = [c_void_p, c_void_p, c_void_p, c_int, P(c_size_t)]
+    s.ok(l.cusparseSparseToDense_bufferSize(s.h, A, Cm, 0, ctypes.byref(sz)), "S2D_bs")
+    s.ok(l.cusparseDenseToSparse_bufferSize(s.h, Cm, A, 0, ctypes.byref(sz)), "D2S_bs")
+    l.cusparseCsr2cscEx2_bufferSize.argtypes = [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int,
+                                                c_int, c_int, c_int, P(c_size_t)]
+    s.ok(l.cusparseCsr2cscEx2_bufferSize(s.h, 12, 9, a.nnz, pv, pp, pi, pv, pp, pi, vt, 1, 0, 1, ctypes.byref(sz)),
+         "Csr2cscEx2_bs")
+    for o_ in (Bm, Cm):
+        l.cusparseDestroyDnMat(o_)
+    l.cusparseDestroySpMat(A)
+    l.cusparseDestroyDnVec(dx)
+    l.cusparseDestroyDnVec(dy)
+
+    # handle state
+    mode = c_int(-1)
+    s.ok(l.cusparseGetPointerMode(s.h, ctypes.byref(mode)), "GetPointerMode")
+    assert mode.value == 0
+    st = c_void_p(1)
+    s.ok(l.cusparseGetStream(s.h, ctypes.byref(st)), "GetStream")
+    assert not st.value
+    s.ok(l.cusparseSetStream(s.h, None), "SetStream")
+    l.cusparseGetErrorString.restype = ctypes.c_char_p
+    assert l.cusparseGetErrorString(0) and l.cusparseGetErrorString(3)
+    ver = c_int()
+    s.ok(l.cusparseGetProperty(0, ctypes.byref(ver)), "GetProperty")
+    assert ver.value > 0
+    assert l.cusparseGetProperty(9, ctypes.byref(ver)) != 0
+    # legacy matrix descriptors
+    md = c_void_p()
+    s.ok(l.cusparseCreateMatDescr(ctypes.byref(md)), "CreateMatDescr")
+    l.cusparseSetMatType.argtypes = l.cusparseSetMatIndexBase.argtypes = [c_void_p, c_int]
+    l.cusparseSetMatFillMode.argtypes = l.cusparseSetMatDiagType.argtypes = [c_void_p, c_int]
+    for f_, val in (("cusparseSetMatType", 0), ("cusparseSetMatIndexBase", 1), ("cusparseSetMatFillMode", 1),
+                    ("cusparseSetMatDiagType", 1)):
+        s.ok(getattr(l, f_)(md, val), f_)
+    l.cusparseDestroyMatDescr.argtypes = [c_void_p]
+    s.ok(l.cusparseDestroyMatDescr(md), "DestroyMatDescr")
+
+
+@case
 def random_sweep(s):
     """seeded random formats, types, index widths, bases, ops, shapes and densities"""
     r = np.random.default_rng(13)

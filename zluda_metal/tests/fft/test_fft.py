@@ -342,6 +342,86 @@ def create_make_plan(f):
 
 
 @case
+def make_plan_forms(f):
+    """cufftCreate + MakePlan2d / 3d / Many / Many64 (work sizes against GetSize, Estimate*, GetSize*), a caller's
+    work area with auto allocation off"""
+    P = ctypes.POINTER(c_size_t)
+    ll = ctypes.c_longlong
+    forms = [
+        ("2d", (12, 20), C2C, 1),
+        ("3d", (4, 6, 10), Z2Z, 1),
+        ("many", (16, 9), R2C, 3),
+        ("many64", (30,), D2Z, 5),
+        ("many", (8, 8, 8), C2C, 2),
+    ]
+    for form, dims, ty, batch in forms:
+        h = c_int()
+        f.ok(f.l.cufftCreate(ctypes.byref(h)), "cufftCreate")
+        f.ok(f.l.cufftSetAutoAllocation(h.value, 0), "cufftSetAutoAllocation")
+        ws, est, gs = c_size_t(), c_size_t(), c_size_t()
+        rank = len(dims)
+        n = (c_int * rank)(*dims)
+        n64 = (ll * rank)(*dims)
+        if form == "2d":
+            f.ok(f.l.cufftGetSize2d(h.value, dims[0], dims[1], ty, ctypes.byref(gs)), "GetSize2d")
+            f.ok(f.l.cufftMakePlan2d(h.value, dims[0], dims[1], ty, ctypes.byref(ws)), "MakePlan2d")
+            f.ok(f.l.cufftEstimate2d(dims[0], dims[1], ty, ctypes.byref(est)), "Estimate2d")
+        elif form == "3d":
+            f.ok(f.l.cufftGetSize3d(h.value, *dims, ty, ctypes.byref(gs)), "GetSize3d")
+            f.ok(f.l.cufftMakePlan3d(h.value, *dims, ty, ctypes.byref(ws)), "MakePlan3d")
+            f.ok(f.l.cufftEstimate3d(*dims, ty, ctypes.byref(est)), "Estimate3d")
+        elif form == "many":
+            f.ok(f.l.cufftGetSizeMany(h.value, rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(gs)),
+                 "GetSizeMany")
+            f.ok(f.l.cufftMakePlanMany(h.value, rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(ws)),
+                 "MakePlanMany")
+            f.ok(f.l.cufftEstimateMany(rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(est)), "EstimateMany")
+        else:
+            f.l.cufftGetSizeMany64.argtypes = [c_int, c_int, ctypes.c_void_p, c_void_p, ll, ll, c_void_p, ll, ll, c_int,
+                                               ll, P]
+            f.l.cufftMakePlanMany64.argtypes = f.l.cufftGetSizeMany64.argtypes
+            f.ok(f.l.cufftGetSizeMany64(h.value, rank, n64, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(gs)),
+                 "GetSizeMany64")
+            f.ok(f.l.cufftMakePlanMany64(h.value, rank, n64, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(ws)),
+                 "MakePlanMany64")
+            f.ok(f.l.cufftEstimateMany(rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(est)), "EstimateMany")
+        g2 = c_size_t()
+        f.ok(f.l.cufftGetSize(h.value, ctypes.byref(g2)), "GetSize")
+        assert g2.value == ws.value > 0, (form, g2.value, ws.value)
+        # estimates bound the plan's size from above
+        assert est.value >= ws.value and gs.value >= ws.value, (form, est.value, gs.value, ws.value)
+        area = f.dev(np.zeros(ws.value, np.uint8))
+        f.ok(f.l.cufftSetWorkArea(h.value, c_void_p(area)), "SetWorkArea")
+        double = ty in (Z2Z, D2Z)
+        x = (crand if ty in (C2C, Z2Z) else rrand)((batch,) + dims, double)
+        axes = tuple(range(1, rank + 1))
+        pi = f.dev(x)
+        if ty in (C2C, Z2Z):
+            po = f.dev(np.zeros_like(x))
+            f.ok((f.l.cufftExecZ2Z if double else f.l.cufftExecC2C)(h.value, pi, po, FWD), "exec")
+            want = np.fft.fftn(x.astype(np.complex128), axes=axes)
+            cdt = x.dtype
+        else:
+            cdt = np.complex128 if double else np.complex64
+            want = np.fft.rfftn(x.astype(np.float64), axes=axes)
+            po = f.dev(np.zeros(want.shape, cdt))
+            f.ok((f.l.cufftExecD2Z if double else f.l.cufftExecR2C)(h.value, pi, po), "exec")
+        got = f.get(po, cdt, want.size).reshape(want.shape)
+        f.destroy(h.value)
+        e = rel(got, want)
+        assert e < tol(double, int(np.prod(dims))), "%s: relative error %g" % (form, e)
+    # sizes of bad requests
+    ws = c_size_t()
+    assert f.l.cufftEstimate2d(0, 4, C2C, ctypes.byref(ws)) == 8
+    assert f.l.cufftEstimate1d(4, 0x77, 1, ctypes.byref(ws)) == 3
+    assert f.l.cufftGetSize2d(987654, 4, 4, C2C, ctypes.byref(ws)) == 1
+    v = c_int()
+    for ty in (0, 1, 2):
+        f.ok(f.l.cufftGetProperty(ty, ctypes.byref(v)), "GetProperty")
+    assert f.l.cufftGetProperty(5, ctypes.byref(v)) != 0
+
+
+@case
 def errors(f):
     h = c_int()
     assert f.l.cufftPlan1d(ctypes.byref(h), 0, C2C, 1) == 8  # CUFFT_INVALID_SIZE
