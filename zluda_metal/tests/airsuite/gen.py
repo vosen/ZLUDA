@@ -1442,6 +1442,8 @@ def build():
     gen_misc.build(sys.modules[__name__], random.Random(20261214))
     import gen_surf
     gen_surf.build(sys.modules[__name__], random.Random(20261215))
+    import gen_tex
+    gen_tex.build(sys.modules[__name__], random.Random(20261216))
     return CASES
 
 

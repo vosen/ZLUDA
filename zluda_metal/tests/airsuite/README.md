@@ -18,8 +18,9 @@ none comes from running ZLUDA.
    - `.tol ULP REL ABS`: for `.approx` instructions, the result may be off by up to the ISA's error bound.
 
    A case whose launch must fail (`trap`, `brkpt`, a surface access out of bounds with `.trap`) says so with a
-   comment line `// expect-launch-error: REGEX`, which the launch error must match. `PTXCONF_DUMP=1` prints every
-   element that differs to stderr.
+   comment line `// expect-launch-error: REGEX`, which the launch error must match. A case that compiles slowly
+   asks for a longer limit with `// timeout: SECONDS`. `PTXCONF_DUMP=1` prints every element that differs to
+   stderr.
 2. **AIR.** `ptx2metallib --emit-air` compiles the module. Each kernel must pass LLVM's verifier (`llvm-dis` |
    `llvm-as`) and `check_air`, which requires:
    - the air64 triple and the `!air.*` metadata
@@ -68,13 +69,19 @@ any other result fails the run. `--update-expected` records the current results.
   - `gen_surf.py`: `suld` / `sust.b` in every geometry, element size and vector length, with `.trap` in bounds and
     `.clamp` / `.zero` in and out of bounds; `sust.p` into every surface format (UNORM, SNORM, UINT, SINT, FLOAT of
     8 to 32 bits); `sured.b` / `sured.p` with every operation and type; `suq` of every query (`surface`).
+  - `gen_tex.py`: `tex` in every geometry (with arrays, cube maps and multisample), mip mode (`.base`, `.level`,
+    `.grad`), destination type (`.u32`, `.s32`, `.f16`, `.f32`, `.f16x2`) and coordinate type, with explicit samplers,
+    offsets and the destination predicate; `tld4` of every component and geometry; `txq` of every query (`tex`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
 
   A new generator is checked by corrupting its expected values: a copy of a case with one expected bit flipped must
   fail. Where it can, it is also checked against a broken implementation (for example `alloca` ignoring its
-  alignment, `tensormap.replace` doing nothing): the cases must then fail.
+  alignment, `tensormap.replace` doing nothing, `tex` ignoring its offsets or LOD, `tld4` returning its footprint
+  out of order): the cases must then fail. When a broken implementation still passes, the generator is changed
+  until the property is observable (for `tex`, offsets that keep the unoffset texel in range so clamping cannot hide
+  them, and cube maps whose levels differ).
 * `synqual.py` measures coverage against the ISA's syntax blocks (`isa_syntax.json`): every value of every
   qualifier set of every instruction template counts once. Values that a Description forbids in their template are
   listed in its `EXCLUDED` table, with the reason, and are not counted. `python3 synqual.py --list` prints what no

@@ -189,7 +189,9 @@ def main():
     results = {}
 
     def one(f):
-        r = ptxconf.child(f, a.lib, a.timeout, env)
+        # `// timeout: N`: a case that needs longer than the default (a slow compile), N seconds at least
+        tm = re.search(r"^//\s*timeout:\s*(\d+)\s*$", open(f, errors="replace").read(), re.M)
+        r = ptxconf.child(f, a.lib, max(a.timeout, int(tm.group(1))) if tm else a.timeout, env)
         out = {"run": r["status"], "run_detail": r["detail"]}
         # `// expect-launch-error: REGEX`: the program's last launch must fail (trap), with an error matching REGEX;
         # the .expect directives before it must hold
