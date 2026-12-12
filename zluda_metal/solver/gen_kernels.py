@@ -184,29 +184,34 @@ def potf2(p, t):
             k.yield_(zero)
         v0.append(f.results[0])
     with k.for_(0, "jb", 1, v0 + [k.const(0, "i32")]) as (j, vz):
+        # the row rotates with the column: position q holds column (j + q) % 32, column j is at 0. Entries above
+        # the diagonal are never stored nor broadcast, so only columns left of j (from position lim) are masked
         v, iz = vz[:NB], vz[NB]
         ok = k.cmpi("eq", iz, 0)
-        vj = pick(k, v, j, C)
+        vj = v[0]
+        lim = k.sub(k.const(NB, "i32"), j)
         d = bcast(k, vj, j, t)
         good = k.band(ok, k.cmpf("ogt", d, zero))
         with k.if_(good, [t] * NB) as f:
             sq = k.math("sqrt", d)
             nvj = k.select(k.cmpi("sgt", i, j), k.divf(vj, sq), k.select(k.cmpi("eq", i, j), sq, vj))
-            out = []
-            for c in range(NB):
-                # A(i, c) -= L(i, j) L(c, j) for j < c <= i
-                upd = k.sub(v[c], k.mul(nvj, bcast(k, nvj, C[c], t)))
-                inside = k.band(k.cmpi("sgt", C[c], j), k.band(k.cmpi("sle", C[c], i), k.cmpi("sgt", i, j)))
-                out.append(k.select(k.cmpi("eq", C[c], j), nvj, k.select(inside, upd, v[c])))
-            k.yield_(*out)
+            # A(i, c) -= L(i, j) L(c, j) for c = j + q > j: lane c's L(c, j) is lane q's after rotating the lanes
+            # by j. All the shuffles first, then the products (one SIMD group: nothing else hides the latency)
+            rot = bcast(k, nvj, k.band(k.add(i, j), k.const(NB - 1, "i32")), t)
+            L = [bcast(k, rot, C[q], t) for q in range(1, NB)]
+            mn = k.neg(nvj)
+            upd = [k.fma(mn, L[q - 1], v[q]) for q in range(1, NB)]
+            k.yield_(nvj, *[k.select(k.cmpi("slt", C[q], lim), upd[q - 1], v[q]) for q in range(1, NB)])
             f.else_()
             k.yield_(*v)
         iz2 = k.select(k.band(ok, k.bxor(good, k.const(1, "i1"))), k.add(j, 1), iz)
-        k.yield_(*f.results, iz2)
+        r = f.results
+        k.yield_(*(r[1:] + r[:1]), iz2)
     v, iz = k._last_for.results[:NB], k._last_for.results[NB]
-    for c in range(NB):
-        with k.if_(k.band(act, k.cmpi("sle", C[c], i))):
-            k.store(v[c], "a", gidx(i, C[c]))
+    for q in range(NB):
+        c = k.band(k.add("jb", C[q]), k.const(NB - 1, "i32"))  # position q's column
+        with k.if_(k.band(act, k.cmpi("sle", c, i))):
+            k.store(v[q], "a", gidx(i, c))
             k.yield_()
     with k.if_(k.band(k.cmpi("eq", i, 0), k.cmpi("ne", iz, 0))):
         with k.if_(k.cmpi("eq", k.load("info", 0), 0)):
@@ -217,7 +222,7 @@ def potf2(p, t):
 
 def getf2r(p, t):
     """{p}getf2r: getf2 with the panel's rows in registers, a thread per row (T >= m - j0 threads, up to 1024): the
-    row's 32 values are carried through the column loop (picked by the column with selects, so the loop stays
+    row's 32 values are carried through the column loop (rotating, so that column jj is the first: the loop stays
     small enough for the instruction cache). Per column: the pivot (subgroup reductions, then one more over the
     SIMD groups' results), the pivot row and row jj through threadgroup memory (the swap, and the pivot row for
     every row's update): two barriers a column. Then (laswp) the panel's row swaps on columns [0, nsw) outside
