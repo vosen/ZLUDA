@@ -257,6 +257,9 @@ and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse,s
 is no `mlir-opt`; `build.rs` compiles a library again only when its generated MLIR or `mlir-opt` changed). Calls
 are synchronous: each first waits for the work already submitted to the context's streams (a busy stream queues
 copies and kernels), so it sees them in stream order (`tests/libs/test_stream_order.py`); streams are recorded.
+Calls are not captured into graphs: one that works on device data during a stream capture of the calling thread
+(or a global one) returns the library's `NOT_SUPPORTED` status (cuRAND: `LAUNCH_FAILURE`) and invalidates the
+capture; handle, plan and descriptor calls still work.
 `ZLUDA_LIB_TRACE=1` prints why a call failed.
 
 * **cuBLASLt** (`src/blaslt.rs`): `cublasLtMatmul` with its descriptors, layouts, preferences and

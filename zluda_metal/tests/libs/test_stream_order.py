@@ -5,12 +5,18 @@ A host function that sleeps keeps a stream busy, so the copy submitted after it 
 library call that follows on the same stream (cublasSetStream, cufftSetStream, curandSetStream,
 cusparseSetStream, cusolverDnSetStream) must see the copied data, and the copy back after it the call's result.
 
+The libraries run their kernels at once rather than recording them, so a call that works on device data during
+a stream capture (of this thread, or a global one) is refused with the library's NOT_SUPPORTED status and the
+capture is invalidated; handle, plan and descriptor calls still work. Threads with their own handles and streams
+call the libraries at once.
+
   test_stream_order.py [--lib LIB] [-k SUBSTR]
 """
 import argparse
 import ctypes
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -166,6 +172,162 @@ def cusolver(e):
     L = np.tril(got)
     assert np.max(np.abs(L @ L.T - a.T)) < 1e-10
     e.l.cusolverDnDestroy(h)
+
+
+CAPTURE_INVALIDATED = 901
+
+
+def begin_capture(e, s, mode):
+    assert e.l.cuStreamBeginCapture_v2(s, mode) == 0
+
+
+def end_capture(e, s):
+    g = c_void_p()
+    return e.l.cuStreamEndCapture(s, ctypes.byref(g))
+
+
+@case
+def capture_refused(e):
+    s = e.stream()
+    h = c_void_p()
+    assert e.l.cublasCreate_v2(ctypes.byref(h)) == 0
+    px = e.cu.alloc(np.ones(64, np.float32).tobytes())
+    for mode in (0, 1, 2):  # global, thread local, relaxed: all captures of this thread
+        begin_capture(e, s, mode)
+        # handle management still works
+        assert e.l.cublasSetStream_v2(h, s) == 0
+        assert e.l.cublasSetPointerMode_v2(h, 0) == 0
+        a = ctypes.c_float(2.0)
+        assert e.l.cublasSscal_v2(h, 64, ctypes.byref(a), c_void_p(px), 1) == 15  # CUBLAS_STATUS_NOT_SUPPORTED
+        assert end_capture(e, s) == CAPTURE_INVALIDATED
+    # the refused call did not run
+    out = np.zeros(64, np.float32)
+    assert e.l.cuMemcpyDtoH_v2(out.ctypes.data, px, out.nbytes) == 0
+    assert np.all(out == 1)
+    # after the capture, calls run again
+    assert e.l.cublasSscal_v2(h, 64, ctypes.byref(ctypes.c_float(3.0)), c_void_p(px), 1) == 0
+    assert np.array_equal(e.download(s, px, out), np.full(64, 3, np.float32))
+    e.l.cublasDestroy_v2(h)
+
+    # the other libraries' statuses
+    begin_capture(e, s, 0)
+    plan = c_int()
+    assert e.l.cufftPlan1d(ctypes.byref(plan), 64, 0x29, 1) == 0  # plans may be made during a capture
+    e.l.cufftExecC2C.argtypes = [c_int, u64, u64, c_int]
+    assert e.l.cufftExecC2C(plan.value, px, px, -1) == 16  # CUFFT_NOT_SUPPORTED
+    g = c_void_p()
+    assert e.l.curandCreateGenerator(ctypes.byref(g), 100) == 0
+    e.l.curandGenerate.argtypes = [c_void_p, u64, c_size_t]
+    assert e.l.curandGenerate(g, px, 64) == 201  # CURAND_STATUS_LAUNCH_FAILURE
+    sh = c_void_p()
+    assert e.l.cusparseCreate(ctypes.byref(sh)) == 0
+    dh = c_void_p()
+    assert e.l.cusolverDnCreate(ctypes.byref(dh)) == 0
+    e.l.cusolverDnSpotrf.argtypes = [c_void_p, c_int, c_int, u64, c_int, c_void_p, c_int, u64]
+    assert e.l.cusolverDnSpotrf(dh, 0, 8, px, 8, None, 0, px) == 9  # CUSOLVER_STATUS_NOT_SUPPORTED
+    assert end_capture(e, s) == CAPTURE_INVALIDATED
+    e.l.cufftDestroy(plan.value)
+    e.l.curandDestroyGenerator(g)
+    e.l.cusparseDestroy(sh)
+    e.l.cusolverDnDestroy(dh)
+
+
+@case
+def capture_other_thread(e):
+    """a thread-local capture of another thread does not refuse this thread's calls (on another stream)"""
+    s, s2 = e.stream(), e.stream()
+    ctx = c_void_p()
+    assert e.l.cuCtxGetCurrent(ctypes.byref(ctx)) == 0
+    began, done = threading.Event(), threading.Event()
+    res = {}
+
+    def capture():
+        assert e.l.cuCtxSetCurrent(ctx) == 0
+        begin_capture(e, s, 1)
+        began.set()
+        done.wait(30)
+        res["end"] = end_capture(e, s)
+
+    t = threading.Thread(target=capture)
+    t.start()
+    try:
+        assert began.wait(30)
+        h = c_void_p()
+        assert e.l.cublasCreate_v2(ctypes.byref(h)) == 0
+        assert e.l.cublasSetStream_v2(h, s2) == 0
+        x = np.arange(64, dtype=np.float32)
+        px = e.cu.alloc(x.tobytes())
+        assert e.l.cublasSscal_v2(h, 64, ctypes.byref(ctypes.c_float(2.0)), c_void_p(px), 1) == 0
+        assert np.array_equal(e.download(s2, px, x), 2 * x)
+        e.l.cublasDestroy_v2(h)
+    finally:
+        done.set()
+        t.join()
+    assert res["end"] == 0, res
+
+
+@case
+def threads(e):
+    """four threads, each with its own handle, stream and plan, call cuBLAS, cuFFT and cuRAND at once"""
+    ctx = c_void_p()
+    assert e.l.cuCtxGetCurrent(ctypes.byref(ctx)) == 0
+    errs = []
+    e.l.cublasSgemm_v2.argtypes = [c_void_p, c_int, c_int, c_int, c_int, c_int, c_void_p, u64, c_int, u64, c_int,
+                                   c_void_p, u64, c_int]
+    e.l.cufftExecC2C.argtypes = [c_int, u64, u64, c_int]
+    e.l.curandGenerateUniform.argtypes = [c_void_p, u64, c_size_t]
+
+    def work(i):
+        try:
+            assert e.l.cuCtxSetCurrent(ctx) == 0
+            s = e.stream()
+            rng = np.random.default_rng(i)
+            h = c_void_p()
+            assert e.l.cublasCreate_v2(ctypes.byref(h)) == 0
+            assert e.l.cublasSetStream_v2(h, s) == 0
+            plan = c_int()
+            assert e.l.cufftPlan1d(ctypes.byref(plan), 128, 0x29, 4) == 0
+            assert e.l.cufftSetStream(plan.value, s) == 0
+            g = c_void_p()
+            assert e.l.curandCreateGenerator(ctypes.byref(g), 100) == 0
+            assert e.l.curandSetPseudoRandomGeneratorSeed(g, ctypes.c_uint64(i)) == 0
+            e.l.curandSetStream.argtypes = [c_void_p, c_void_p]
+            assert e.l.curandSetStream(g, s) == 0
+            for it in range(3):
+                n = 40 + 8 * i + it
+                a = rng.standard_normal((n, n)).astype(np.float32)
+                b = rng.standard_normal((n, n)).astype(np.float32)
+                pa, pb = e.cu.alloc(a.T.tobytes()), e.cu.alloc(b.T.tobytes())
+                pc = e.cu.alloc(bytes(4 * n * n))
+                al, be = ctypes.c_float(1.0), ctypes.c_float(0.0)
+                assert e.l.cublasSgemm_v2(h, 0, 0, n, n, n, ctypes.byref(al), pa, n, pb, n, ctypes.byref(be), pc,
+                                          n) == 0
+                c = e.download(s, pc, np.zeros((n, n), np.float32)).T
+                assert np.max(np.abs(c - a @ b)) < 1e-3 * n, ("gemm", i, it)
+                x = (rng.standard_normal(512) + 1j * rng.standard_normal(512)).astype(np.complex64)
+                px = e.cu.alloc(x.tobytes())
+                assert e.l.cufftExecC2C(plan.value, px, px, -1) == 0
+                got = e.download(s, px, x)
+                want = np.fft.fft(x.reshape(4, 128).astype(np.complex128), axis=1).ravel()
+                assert np.max(np.abs(got - want)) < 1e-4 * np.max(np.abs(want)), ("fft", i, it)
+                pu = e.cu.alloc(bytes(4 * 1000))
+                assert e.l.curandGenerateUniform(g, pu, 1000) == 0
+                u = e.download(s, pu, np.zeros(1000, np.float32))
+                assert np.all((u > 0) & (u <= 1)) and abs(u.mean() - 0.5) < 0.05, ("rand", i, it)
+                for p in (pa, pb, pc, px, pu):
+                    e.l.cuMemFree_v2(u64(p))
+            e.l.cublasDestroy_v2(h)
+            e.l.cufftDestroy(plan.value)
+            e.l.curandDestroyGenerator(g)
+        except Exception as ex:  # noqa: BLE001
+            errs.append((i, repr(ex), traceback.format_exc()))
+
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errs, errs
 
 
 def main():

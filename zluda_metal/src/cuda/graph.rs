@@ -275,6 +275,23 @@ pub(crate) fn unsafe_during_capture() -> Result<(), CUresult> {
     r
 }
 
+/// A library call that works on device data (cuBLAS, cuFFT, ...) while a capture by this thread (or a global
+/// capture, unless this thread's mode is relaxed) is active in context `ctx`: the libraries run their kernels at
+/// once on the calling thread, so the call would be missing from the graph. It is refused instead, and the
+/// capture is invalidated (cuStreamEndCapture then fails).
+pub(crate) fn library_during_capture(ctx: usize) -> bool {
+    let relaxed = THREAD_MODE.with(|m| m.get()) == MODE_RELAXED;
+    let me = std::thread::current().id();
+    let mut r = false;
+    for sess in active_sessions() {
+        if sess.ctx == ctx && (sess.thread == me || (sess.mode == MODE_GLOBAL && !relaxed)) {
+            invalidate(&sess);
+            r = true;
+        }
+    }
+    r
+}
+
 unsafe fn begin_capture(stream: *mut Stream, mode: c_int) -> CUresult {
     let c = tri!(context::current());
     if !(MODE_GLOBAL..=MODE_RELAXED).contains(&mode) {

@@ -470,7 +470,9 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cusparseStatus_t {
-            crate::cuda::library_sync();
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUSPARSE_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};

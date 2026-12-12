@@ -44,7 +44,7 @@ pub const CUSOLVER_STATUS_ALLOC_FAILED: cusolverStatus_t = 2;
 pub const CUSOLVER_STATUS_INVALID_VALUE: cusolverStatus_t = 3;
 pub const CUSOLVER_STATUS_EXECUTION_FAILED: cusolverStatus_t = 6;
 pub const CUSOLVER_STATUS_INTERNAL_ERROR: cusolverStatus_t = 7;
-pub const CUSOLVER_STATUS_NOT_SUPPORTED: cusolverStatus_t = 15;
+pub const CUSOLVER_STATUS_NOT_SUPPORTED: cusolverStatus_t = 9;
 
 const OP_N: c_int = 0;
 const OP_T: c_int = 1;
@@ -814,7 +814,9 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cusolverStatus_t {
-            crate::cuda::library_sync();
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUSOLVER_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};
@@ -1403,13 +1405,17 @@ macro_rules! cublas_sd {
         #[no_mangle]
         pub unsafe extern "system" fn $s($($a: $t),*) -> c_int {
             type E = f32;
-            crate::cuda::library_sync();
+            if !crate::cuda::library_sync(stringify!($s)) {
+                return 15; // CUBLAS_STATUS_NOT_SUPPORTED
+            }
             cublas_status($f::<E>($($call),*))
         }
         #[no_mangle]
         pub unsafe extern "system" fn $d($($a: $t),*) -> c_int {
             type E = f64;
-            crate::cuda::library_sync();
+            if !crate::cuda::library_sync(stringify!($d)) {
+                return 15;
+            }
             cublas_status($f::<E>($($call),*))
         }
     )*};

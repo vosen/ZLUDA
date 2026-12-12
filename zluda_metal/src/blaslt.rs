@@ -358,7 +358,9 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> St {
-            crate::cuda::library_sync();
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return NOT_SUPPORTED;
+            }
             match (|| -> R { $body })() {
                 Ok(()) => SUCCESS,
                 Err(e) => e,

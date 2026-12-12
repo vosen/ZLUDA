@@ -342,13 +342,20 @@ pub(crate) fn synchronize_context(c: &Context) -> CUresult {
 
 /// At the start of a library call (cuBLAS, cuFFT, cuRAND, cuSPARSE, cuSOLVER: they run on the calling thread,
 /// launching and reading memory directly): the work already submitted to the current context's streams, which an
-/// idle stream runs at once but a busy one queues, so that the call sees it in stream order
-pub(crate) fn library_sync() {
+/// idle stream runs at once but a busy one queues, so that the call sees it in stream order.
+///
+/// Returns false when the call must not run: `name` works on device data and a stream capture is active (see
+/// `graph::library_during_capture`).
+pub(crate) fn library_sync(name: &str) -> bool {
     // a host function on a stream may not call CUDA; it must not wait for its own stream either
     if std::thread::current().name() == Some("zluda-stream") {
-        return;
+        return true;
     }
     if let Some(c) = context::top() {
+        if library_device_work(name) && graph::library_during_capture(c.key()) {
+            eprintln!("[zluda] {name} during stream capture: library calls are not captured into graphs");
+            return false;
+        }
         for s in context_streams(c) {
             let n = s.submitted();
             if s.done() < n {
@@ -356,6 +363,22 @@ pub(crate) fn library_sync() {
             }
         }
     }
+    true
+}
+
+/// Whether a library entry point reads or writes device data in stream order (not handle, plan, descriptor or
+/// size management)
+pub(crate) fn library_device_work(name: &str) -> bool {
+    if (name.starts_with("cublasSet") || name.starts_with("cublasGet")) && (name.contains("Vector") || name.contains("Matrix")) {
+        return true;
+    }
+    const MANAGEMENT: &[&str] = &[
+        "Create", "Destroy", "Version", "Property", "Stream", "PointerMode", "MathMode", "AtomicsMode", "Workspace",
+        "SmCount", "Logger", "Plan", "Estimate", "GetSize", "WorkArea", "AutoAllocation", "Seed", "Offset",
+        "Ordering", "Dimensions", "SetMat", "Get", "SetValues", "SetPointers", "SetAttribute", "bufferSize", "Params",
+        "AdvOptions",
+    ];
+    !MANAGEMENT.iter().any(|m| name.contains(m))
 }
 
 /// Wait until all streams of all contexts are idle (before freeing memory or unloading modules)
