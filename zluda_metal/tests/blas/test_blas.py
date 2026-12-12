@@ -605,6 +605,32 @@ for dt in (np.float32, np.float64):
                     e = max(e, rel(b.get(pc, c0), want))
                 return e, tol(dt, k)
 
+    @case
+    def syrk_edge_scalars(b, dt=dt):
+        """beta 0 does not read C (NaN there stays out), alpha 0 or k 0 only scale the triangle, the other
+        triangle is never written"""
+        n, k = 37, 5
+        A, Am = colmajor(n, k, n, dt)
+        pa, _ = b.dev(A)
+        e = 0.0
+        for uplo in (LOWER, UPPER):
+            mask = np.triu(np.ones((n, n), bool)) if uplo == UPPER else np.tril(np.ones((n, n), bool))
+            for alpha, beta, kk in ((1.5, 0.0, k), (0.0, 2.0, k), (1.0, -0.5, 0), (0.0, 0.0, k)):
+                C, Cm = colmajor(n, n, n, dt)
+                if beta == 0.0:
+                    C[mask.T] = np.nan  # column-major storage: the triangle as stored
+                pc, c0 = b.dev(C)
+                b.call("cublas%ssyrk_v2" % P(dt), b.h, uplo, N, n, kk, ptr(alpha, ctype(dt))[0], c_void_p(pa), n,
+                       ptr(beta, ctype(dt))[0], c_void_p(pc), n)
+                upd = Am @ Am.T if kk else np.zeros((n, n))
+                cm = np.nan_to_num(Cm) if beta == 0.0 else Cm
+                want = np.where(mask, alpha * upd + beta * cm, Cm).T
+                got = b.get(pc, c0)
+                assert np.array_equal(np.isnan(got), np.isnan(want)), "NaN pattern (alpha %g beta %g k %d)" % (
+                    alpha, beta, kk)
+                e = max(e, rel(np.nan_to_num(got), np.nan_to_num(want)))
+        return e, tol(dt, k)
+
     for ta, tb in ((N, N), (T, N), (N, T), (T, T)):
         @case
         def geam(b, dt=dt, ta=ta, tb=tb):

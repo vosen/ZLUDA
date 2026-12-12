@@ -408,10 +408,11 @@ def getrf_matches_lapack(s):
     import scipy.linalg
     r = np.random.default_rng(5)
     # panels of up to 1024 rows (f64: 512) are factored with a thread per row in registers, taller ones in device
-    # memory: (530, 70) and (1050, 64) have both
+    # memory: (530, 70) and (1050, 64) have both. The register kernel also swaps the other columns' rows up to
+    # n = 1024, beyond that laswp does: (40, 1060), (70, 1030)
     for p, dt, tol, shapes in (("D", np.float64, 1e-10, ((33, 33), (100, 64), (64, 100), (130, 130), (1, 7), (7, 1),
-                                                         (530, 70))),
-                               ("S", np.float32, 2e-4, ((1050, 64), (40, 40)))):
+                                                         (530, 70), (40, 1060))),
+                               ("S", np.float32, 2e-4, ((1050, 64), (40, 40), (300, 300), (70, 1030), (65, 1024)))):
         for (m, n) in shapes:
             a = r.standard_normal((m, n)).astype(dt)
             lda = m + 3

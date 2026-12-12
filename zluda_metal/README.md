@@ -221,7 +221,7 @@ onto the kernels:
   finish (an atomic count) combines them in block order (deterministic).
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
-  tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
+  tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
 * trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
   owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory). Systems of at
   most 32 unknowns (the blocked factorizations' trsm) are solved in registers: lane l loads its unknown and its
@@ -293,8 +293,11 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
   of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
   holding the row in registers (up to 1024 rows, f64 512; taller LU panels in device memory, taller QR panels
-  column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel and
-  cuBLAS's trsm and gemm / syrk on the trailing matrix. QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+  column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
+  the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
+  cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
+  row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
+  reduction (31 shuffles) and builds T as it goes (f32). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
   orgqr / ormqr apply the reflectors one at a time (dorg2r / dorm2r). syevd (cyclic Jacobi) and gesvd (one-sided

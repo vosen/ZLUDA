@@ -163,10 +163,14 @@ unsafe fn getrf_panels<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut 
         } else {
             (format!("{p}getf2"), 256)
         };
-        klaunch(&kname, 1, threads, &[
-            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(pv.0), ptr(inf.0),
-        ])?;
-        if n > jb {
+        // getf2r also swaps the rows of the other columns when they are few for its threads (else laswp)
+        let fused = kname.ends_with('r') && n <= 1024;
+        let mut args = vec![i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(pv.0), ptr(inf.0)];
+        if kname.ends_with('r') {
+            args.push(i32a(if fused { n } else { 0 }));
+        }
+        klaunch(&kname, 1, threads, &args)?;
+        if n > jb && !fused {
             klaunch(&format!("{p}laswp"), grid1(n as u64, 256), 256, &[
                 i32a(n), i32a(lda), i32a(jj), i32a(jb), ptr(a as u64), ptr(pv.0),
             ])?;

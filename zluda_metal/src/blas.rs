@@ -1087,7 +1087,7 @@ unsafe fn symm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n
 }
 
 /// syrk / syr2k / syrkx: the triangle uplo of C = alpha op(A) op(B)^T [+ alpha op(B) op(A)^T] + beta C, by GEMMs
-/// into a copy of C and a copy of its triangle back
+/// into a workspace W and the triangle of W + beta C written back in place (C is not read where beta is 0)
 pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
                         lda: c_int, b: *const T, ldb: c_int, beta: *const T, c: *mut T, ldc: c_int, two: bool) -> R {
     check(h)?;
@@ -1100,19 +1100,20 @@ pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int,
         return Ok(());
     }
     elems(ldc, n)?;
-    let w = Tmp::new(elems(n, n)? as u64 * std::mem::size_of::<T>() as u64)?;
-    let zero = be.to_f64() == 0.0;
-    if !zero {
-        geam_launch::<T>(n, n, 0, T::from_f64(1.0), c as u64, 0, 1, ldc, 0, 0, T::default(), c as u64, 0, 0, 0, w.0, 0, 1, n)?;
+    let mask = if uplo == FILL_UPPER { G_WRITE_UPPER } else { G_WRITE_LOWER };
+    if k == 0 || al.to_f64() == 0.0 {
+        return geam_launch::<T>(n, n, mask, T::default(), c as u64, 0, 1, ldc, 0, 0, be, c as u64, 0, 1, ldc, c as u64, 0, 1,
+                                ldc);
     }
+    let w = Tmp::new(elems(n, n)? as u64 * std::mem::size_of::<T>() as u64)?;
     let (ta, tb) = if trans == OP_N { (OP_N, OP_T) } else { (OP_T, OP_N) };
     let name = format!("{}gemm", T::P);
-    gemm_launch(&name, ta, tb, n, n, k, al.bytes(), a as u64, lda, 0, b as u64, ldb, 0, be.bytes(), w.0, n, 0, 1)?;
+    gemm_launch(&name, ta, tb, n, n, k, al.bytes(), a as u64, lda, 0, b as u64, ldb, 0, T::default().bytes(), w.0, n, 0, 1)?;
     if two {
         gemm_launch(&name, ta, tb, n, n, k, al.bytes(), b as u64, ldb, 0, a as u64, lda, 0, T::from_f64(1.0).bytes(), w.0, n, 0, 1)?;
     }
-    let mask = if uplo == FILL_UPPER { G_WRITE_UPPER } else { G_WRITE_LOWER };
-    geam_launch::<T>(n, n, mask, T::from_f64(1.0), w.0, 0, 1, n, 0, 0, T::default(), w.0, 0, 0, 0, c as u64, 0, 1, ldc)
+    // each element reads its own C before writing it: in place is safe
+    geam_launch::<T>(n, n, mask, T::from_f64(1.0), w.0, 0, 1, n, 0, 0, be, c as u64, 0, 1, ldc, c as u64, 0, 1, ldc)
 }
 
 /// trmm: C = alpha op(A) B (left) or alpha B op(A) (right), A triangular

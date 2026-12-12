@@ -140,6 +140,18 @@ def bcast(k, x, src, t):
     return r
 
 
+def lane_bits(k, lane):
+    """lane's 5 bits as predicates, lowest first"""
+    return [k.cmpi("ne", k.band(lane, k.const(1 << b, "i32")), k.const(0, "i32")) for b in range(5)]
+
+
+def mux(k, vals, bits):
+    """vals[lane] (32 values) by a tree of selects on the lane's bits: depth 5 rather than a chain of 32"""
+    for b in bits:
+        vals = [k.select(b, vals[i + 1], vals[i]) for i in range(0, len(vals), 2)]
+    return vals[0]
+
+
 def pick(k, vals, j, C):
     """vals[j] for a run-time j (selects)"""
     r = vals[0]
@@ -208,10 +220,11 @@ def getf2r(p, t):
     row's 32 values are carried through the column loop (picked by the column with selects, so the loop stays
     small enough for the instruction cache). Per column: the pivot (subgroup reductions, then one more over the
     SIMD groups' results), the pivot row and row jj through threadgroup memory (the swap, and the pivot row for
-    every row's update): two barriers a column."""
+    every row's update): two barriers a column. Then (laswp) the panel's row swaps on columns [0, nsw) outside
+    the panel: each moved row gathers its new contents."""
     INT_MAX = 0x7FFFFFFF
     k = Kernel("%sgetf2r" % p, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
-                                ("piv", buf("i32")), ("info", buf("i32"))],
+                                ("piv", buf("i32")), ("info", buf("i32")), ("nsw", "i32")],
                workgroup=[("sv", "memref<32x%s, 3>" % t), ("si", "memref<32xi32, 3>"),
                           ("prow", "memref<%dx%s, 3>" % (NB, t)), ("orow", "memref<%dx%s, 3>" % (NB, t))])
     k.ids()
@@ -220,6 +233,7 @@ def getf2r(p, t):
     lane = k.remu(tid, 32)
     grp = k.divu(tid, 32)
     ngrp = k.divu(T, 32)
+    bits = lane_bits(k, lane)
     rows = k.sub("m", "j0")
     act = k.cmpi("slt", tid, rows)
     row = k.add("j0", k.select(act, tid, k.const(0, "i32")))
@@ -232,11 +246,11 @@ def getf2r(p, t):
             f.else_()
             k.yield_(zero)
         v0.append(f.results[0])
-    with k.for_(0, "jb", 1, v0 + [k.const(0, "i32")]) as (jj, vz):
-        v, iz = vz[:NB], vz[NB]
+    with k.for_(0, "jb", 1, v0 + [k.const(0, "i32"), k.const(0, "i32")]) as (jj, vz):
+        # the row rotates with the column: position q holds column (jj + q) % 32, so column jj is at 0
+        v, iz, pvl = vz[:NB], vz[NB], vz[NB + 1]
         vj = v[0]
-        for c in range(1, NB):
-            vj = k.select(k.cmpi("eq", jj, C[c]), v[c], vj)
+        lim = k.sub(k.const(NB, "i32"), jj)  # positions from lim on hold columns left of jj
         cand_ok = k.band(act, k.cmpi("sge", tid, jj))
         av = k.select(cand_ok, k.math("absf", vj), k.const(-1.0, t))
         mx = k.op("gpu.subgroup_reduce maxnumf %%%s : (%s) -> %s" % (av, t, t), t)
@@ -269,10 +283,7 @@ def getf2r(p, t):
             per lane"""
             with k.if_(k.cmpi("eq", grp, k.divu(owner, 32))):
                 src = k.remu(owner, 32)
-                acc = zero
-                for c in range(NB):
-                    acc = k.select(k.cmpi("eq", lane, C[c]), bcast(v[c], src), acc)
-                k.store(acc, mem, lane)
+                k.store(mux(k, [bcast(v[c], src) for c in range(NB)], bits), mem, lane)
                 k.yield_()
 
         put_row(pr, "prow")
@@ -284,7 +295,7 @@ def getf2r(p, t):
         # the pivot row in every lane: a threadgroup load per lane, then broadcasts (lane c has column c)
         pl = k.load("prow", lane)
         P = [bcast(pl, C[c]) for c in range(NB)]
-        pivot = bcast(pl, jj)
+        pivot = P[0]
         nonzero = k.cmpf("une", pivot, zero)
         with k.if_(k.cmpi("eq", tid, 0)):
             k.store(k.add(k.add("j0", pr), 1), "piv", k.add("j0", jj))
@@ -293,49 +304,115 @@ def getf2r(p, t):
         iz = k.select(k.band(k.cmpi("eq", iz, 0), k.bxor(nonzero, k.const(1, "i1"))), k.add(jj, 1), iz)
         # the swap (row jj takes the pivot row, the pivot row row jj), then below row jj the multiplier
         # l = A(i, jj) / pivot and A(i, c) -= l A(jj, c) for c > jj
-        with k.if_(swap, [t] * NB) as f:
-            ol = k.load("orow", lane)
-            k.yield_(*[bcast(ol, C[c]) for c in range(NB)])
+        # only the SIMD groups of rows jj and pr change (a group-uniform branch: the shuffles need every lane)
+        mine = k.bor(k.cmpi("eq", grp, k.divu(jj, 32)), k.cmpi("eq", grp, k.divu(pr, 32)))
+        with k.if_(mine, [t] * NB) as f:
+            with k.if_(swap, [t] * NB) as g:
+                ol = k.load("orow", lane)
+                k.yield_(*[bcast(ol, C[c]) for c in range(NB)])
+                g.else_()
+                k.yield_(*v)
+            O = g.results
+            k.yield_(*[k.select(is_j, P[c], k.select(is_p, O[c], v[c])) for c in range(NB)])
             f.else_()
             k.yield_(*v)
-        O = f.results
-        w = [k.select(is_j, P[c], k.select(is_p, O[c], v[c])) for c in range(NB)]
+        w = f.results
         below = k.band(k.band(act, k.cmpi("sgt", tid, jj)), nonzero)
         with k.if_(below, [t] * NB) as f:
-            wj = w[0]
+            l = k.mul(w[0], k.divf(one, pivot))
+            out = [l]
             for c in range(1, NB):
-                wj = k.select(k.cmpi("eq", jj, C[c]), w[c], wj)
-            l = k.mul(wj, k.divf(one, pivot))
-            out = []
-            for c in range(NB):
-                upd = k.sub(w[c], k.mul(l, P[c]))
-                out.append(k.select(k.cmpi("sgt", C[c], jj), upd, k.select(k.cmpi("eq", C[c], jj), l, w[c])))
+                out.append(k.select(k.cmpi("slt", C[c], lim), k.sub(w[c], k.mul(l, P[c])), w[c]))
             k.yield_(*out)
             f.else_()
             k.yield_(*w)
-        k.yield_(*f.results, iz)
-    v, iz = k._last_for.results[:NB], k._last_for.results[NB]
+        r = f.results
+        pvl = k.select(k.cmpi("eq", lane, jj), k.add("j0", pr), pvl)  # lane jj: column jj's pivot row
+        k.yield_(*(r[1:] + r[:1]), iz, pvl)
+    v, iz, pvl = k._last_for.results[:NB], k._last_for.results[NB], k._last_for.results[NB + 1]
     with k.if_(k.band(k.cmpi("eq", tid, 0), k.cmpi("ne", iz, 0))):
         with k.if_(k.cmpi("eq", k.load("info", 0), 0)):
             k.store(k.add("j0", iz), "info", 0)
             k.yield_()
         k.yield_()
-    for c in range(NB):
-        with k.if_(k.band(act, k.cmpi("slt", C[c], "jb"))):
-            k.store(v[c], "a", at(k, row, k.add("j0", C[c])))
+    for q in range(NB):
+        c = k.band(k.add("jb", C[q]), k.const(NB - 1, "i32"))  # position q's column
+        with k.if_(k.band(act, k.cmpi("slt", c, "jb"))):
+            k.store(v[q], "a", at(k, row, k.add("j0", c)))
             k.yield_()
+    # the swaps on the other columns, in order (the pivots to every lane while all are active)
+    prs = []
+    for q in range(NB):
+        r = k.fresh("pv")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : i32" % (r, r, pvl, C[q], k.const(32, "i32")))
+        k.types[r] = "i32"
+        prs.append(r)
+    # this row's content after the swaps came from row src (the swaps applied backwards): a gather by the rows
+    # that change, 32 columns at a time (all loads, a barrier, all stores)
+    src = row
+    for q in reversed(range(NB)):
+        j = k.add("j0", C[q])
+        ok = k.cmpi("slt", C[q], "jb")
+        src = k.select(k.band(ok, k.cmpi("eq", src, j)), prs[q],
+                       k.select(k.band(ok, k.cmpi("eq", src, prs[q])), j, src))
+    moved = k.band(act, k.cmpi("ne", src, row))
+    for lo, hi in ((0, k.select(k.cmpi("slt", "j0", "nsw"), "j0", "nsw")), (k.add("j0", "jb"), "nsw")):
+        with k.for_(lo, hi, NB) as c0:
+            with k.if_(moved, [t] * NB) as f:
+                last = k.sub(hi, 1)
+                cols = [k.select(k.cmpi("slt", k.add(c0, C[q]), hi), k.add(c0, C[q]), last) for q in range(NB)]
+                k.yield_(*[k.load("a", at(k, src, cols[q])) for q in range(NB)])
+                f.else_()
+                k.yield_(*[zero] * NB)
+            vals = f.results
+            k.barrier()
+            with k.if_(moved):
+                for q in range(NB):
+                    cq = k.add(c0, C[q])
+                    with k.if_(k.cmpi("slt", cq, hi)):
+                        k.store(vals[q], "a", at(k, row, cq))
+                        k.yield_()
+                k.yield_()
     return k.text()
+
+def xshfl(k, x, mask, t):
+    """the value of x in lane ^ mask"""
+    r = k.fresh("sx")
+    k.emit("%%%s, %%%s_ok = gpu.shuffle xor %%%s, %%%s, %%%s : %s" % (r, r, x, k.const(mask, "i32"), k.const(32, "i32"), t))
+    k.types[r] = t
+    return r
+
+
+def transpose_sum(k, vals, lane, t):
+    """vals[c] summed over the SIMD group's lanes, ending in lane c (32 values): recursive halving, each lane
+    keeping the half its lane bit selects and receiving the partner's sums of it (31 shuffles in all)"""
+    n = len(vals)
+    assert n == 32
+    for s in (16, 8, 4, 2, 1):
+        hi = k.cmpi("ne", k.band(lane, k.const(s, "i32")), k.const(0, "i32"))
+        nxt = []
+        for c in range(s):
+            lo_v, hi_v = vals[c], vals[c + s]
+            send = k.select(hi, lo_v, hi_v)
+            keep = k.select(hi, hi_v, lo_v)
+            nxt.append(k.add(keep, xshfl(k, send, s, t)))
+        vals = nxt
+    return vals[0]
+
 
 def geqr2r(p, t):
     """{p}geqr2r: a thread per row (up to 1024 rows, f64 512) holding the row in registers. Per column:
     the norm (a block reduction, also carrying alpha), then w_c = v^T A(:, c) (c > jj) and z_c = v^T V(:, c)
-    (c < jj, the Gram matrix's column jj) in one reduction (SIMD-group sums, a store per lane, shuffles), the
-    update in registers: two barriers a column. T is built at the end by one SIMD group from the Gram matrix."""
+    (c < jj, the Gram matrix's column jj) in one reduction (a transposing SIMD-group sum, a store per lane, the
+    groups' partial sums), the update in registers: two barriers a column. T's column jj (dlarft) follows from
+    z: in f32 every lane r carries T's row r through the loop; in f64 (registers) one SIMD group builds T at the
+    end from the Gram matrix."""
+    t_in_loop = t == "f32"
+    wg = [("sv", "memref<32x%s, 3>" % t), ("al", "memref<1x%s, 3>" % t), ("part", "memref<%dx%s, 3>" % (32 * NB, t))]
+    if not t_in_loop:
+        wg += [("gm", "memref<%dx%s, 3>" % (NB * NB, t)), ("tv", "memref<%dx%s, 3>" % (NB, t))]
     k = Kernel("%sgeqr2r" % p, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
-                                ("tau", buf(t)), ("v", buf(t)), ("tt", buf(t))],
-               workgroup=[("sv", "memref<32x%s, 3>" % t), ("al", "memref<1x%s, 3>" % t),
-                          ("part", "memref<%dx%s, 3>" % (32 * NB, t)), ("gm", "memref<%dx%s, 3>" % (NB * NB, t)),
-                          ("tv", "memref<%dx%s, 3>" % (NB, t))])
+                                ("tau", buf(t)), ("v", buf(t)), ("tt", buf(t))], workgroup=wg)
     k.ids()
     tid = k.from_index(k.tid)
     T = k.from_index(k.bdim)
@@ -359,8 +436,12 @@ def geqr2r(p, t):
             f.else_()
             k.yield_(zero)
         v0.append(f.results[0])
-    with k.for_(0, "jb", 1, v0) as (jj, v):
-        x = pick(k, v, jj, C)
+    carried = v0 + ([zero] * NB if t_in_loop else [])
+    with k.for_(0, "jb", 1, carried) as (jj, state):
+        # rows rotate with the column: position q holds column (jj + q) % 32 (T's rows too), column jj is at 0
+        v, tr = state[:NB], state[NB:]
+        x = v[0]
+        lim = k.sub(k.const(NB, "i32"), jj)  # positions from lim on hold columns left of jj
         is_j = k.cmpi("eq", tid, jj)
         below = k.band(act, k.cmpi("sgt", tid, jj))
         # |x|^2 below the diagonal and alpha = A(jj, jj)
@@ -379,18 +460,12 @@ def geqr2r(p, t):
         nz = k.cmpf("une", xn2, zero)
         tau = k.select(nz, k.divf(k.sub(beta, alpha), beta), zero)
         scale = k.divf(one, k.sub(alpha, beta))
-        # this row's reflector entry (1 on the diagonal)
+        # this row's reflector entry (1 on the diagonal, 0 above it)
         vi = k.select(is_j, one, k.select(k.band(below, nz), k.mul(x, scale), x))
         vi = k.select(k.band(act, k.cmpi("sge", tid, jj)), vi, zero)
-        # products with the columns: A(i, c) right of jj, V(i, c) left of it
-        prods = []
-        for c in range(NB):
-            vc = k.select(k.cmpi("sgt", tid, C[c]), v[c], k.select(k.cmpi("eq", tid, C[c]), one, zero))
-            other = k.select(k.cmpi("sgt", C[c], jj), v[c], k.select(k.cmpi("slt", C[c], jj), vc, zero))
-            prods.append(ssum(k.mul(vi, other)))
-        mine = zero
-        for c in range(NB):
-            mine = k.select(k.cmpi("eq", lane, C[c]), prods[c], mine)
+        # products with the columns: A(i, c) right of jj, V(i, c) left of it. vi is 0 above row jj, where
+        # V(:, c < jj) would need masking, so the registers serve as they are; column jj's own sum is unused
+        mine = transpose_sum(k, [k.mul(vi, v[c]) for c in range(NB)], lane, t)
         k.store(mine, "part", k.add(k.mul(grp, 32), lane))
         k.barrier()
         with k.for_(0, ngrp, 1, [zero]) as (g, (acc,)):
@@ -399,27 +474,52 @@ def geqr2r(p, t):
         W = [bcast(k, tot, C[c], t) for c in range(NB)]
         with k.if_(k.cmpi("eq", tid, 0)):
             k.store(tau, "tau", k.add("j0", jj))
-            k.store(tau, "tv", jj)
+            if not t_in_loop:
+                k.store(tau, "tv", jj)
             k.yield_()
-        # the Gram matrix's column jj (rows c < jj), for T
-        with k.if_(k.band(k.cmpi("eq", grp, 0), k.cmpi("slt", lane, jj))):
-            k.store(tot, "gm", k.add(lane, k.mul(jj, NB)))
-            k.yield_()
+        if t_in_loop:
+            # T(r, jj) = -tau sum_{l<jj} T(r, l) z_l (row r's entries are 0 left of r and from jj on, and
+            # position 0, column jj, is still 0)
+            acc = zero
+            for l in range(NB):
+                acc = k.fma(tr[l], W[l], acc)
+            tval = k.select(k.cmpi("slt", lane, jj), k.mul(k.neg(tau), acc),
+                            k.select(k.cmpi("eq", lane, jj), tau, zero))
+            tr = [tval] + list(tr[1:])
+        else:
+            # the Gram matrix's column jj (rows c < jj: lanes from lim on), for T
+            with k.if_(k.band(k.cmpi("eq", grp, 0), k.cmpi("sge", lane, lim))):
+                c = k.band(k.add(jj, lane), k.const(NB - 1, "i32"))
+                k.store(tot, "gm", k.add(c, k.mul(jj, NB)))
+                k.yield_()
         # A(i, c) -= tau v_i w_c for c > jj; column jj: beta on the diagonal, the reflector below
         tvi = k.mul(tau, vi)
-        out = []
-        for c in range(NB):
-            upd = k.sub(v[c], k.mul(tvi, W[c]))
-            colj = k.select(is_j, k.select(nz, beta, v[c]), k.select(below, vi, v[c]))
-            out.append(k.select(k.cmpi("sgt", C[c], jj), upd, k.select(k.cmpi("eq", C[c], jj), colj, v[c])))
-        k.yield_(*out)
-    v = k._last_for.results
-    for c in range(NB):
-        with k.if_(k.band(act, k.cmpi("slt", C[c], "jb"))):
-            k.store(v[c], "a", at(k, row, k.add("j0", C[c])))
-            vv = k.select(k.cmpi("sgt", tid, C[c]), v[c], k.select(k.cmpi("eq", tid, C[c]), one, zero))
-            k.store(vv, "v", k.add(tid, k.mul(C[c], rows)))
+        colj = k.select(is_j, k.select(nz, beta, x), k.select(below, vi, x))
+        out = [colj]
+        for c in range(1, NB):
+            out.append(k.select(k.cmpi("slt", C[c], lim), k.sub(v[c], k.mul(tvi, W[c])), v[c]))
+        tr = list(tr)
+        k.yield_(*(out[1:] + out[:1] + tr[1:] + tr[:1]))
+    res = k._last_for.results
+    v = res[:NB]
+    cols = [k.band(k.add("jb", C[q]), k.const(NB - 1, "i32")) for q in range(NB)]  # position q's column
+    for q in range(NB):
+        c = cols[q]
+        with k.if_(k.band(act, k.cmpi("slt", c, "jb"))):
+            k.store(v[q], "a", at(k, row, k.add("j0", c)))
+            vv = k.select(k.cmpi("sgt", tid, c), v[q], k.select(k.cmpi("eq", tid, c), one, zero))
+            k.store(vv, "v", k.add(tid, k.mul(c, rows)))
             k.yield_()
+    if t_in_loop:
+        tr = res[NB:]
+        with k.if_(k.cmpi("eq", grp, 0)):
+            for q in range(NB):
+                c = cols[q]
+                with k.if_(k.band(k.cmpi("slt", lane, "jb"), k.cmpi("slt", c, "jb"))):
+                    k.store(tr[q], "tt", k.add(lane, k.mul(c, "jb")))
+                    k.yield_()
+            k.yield_()
+        return k.text()
     k.barrier()
     # T (dlarft): column i: T(r, i) = -tau_i sum_{l=r}^{i-1} T(r, l) G(l, i), T(i, i) = tau_i; lane r holds row r
     with k.if_(k.cmpi("eq", grp, 0)):
@@ -428,8 +528,7 @@ def geqr2r(p, t):
             gl = k.select(k.cmpi("slt", lane, i), k.load("gm", k.add(lane, k.mul(i, NB))), zero)
             acc = zero
             for l in range(NB):
-                term = k.mul(tr[l], bcast(k, gl, C[l], t))
-                acc = k.select(k.band(k.cmpi("sge", C[l], lane), k.cmpi("slt", C[l], i)), k.add(acc, term), acc)
+                acc = k.fma(tr[l], bcast(k, gl, C[l], t), acc)
             ti = k.load("tv", i)
             val = k.select(k.cmpi("slt", lane, i), k.mul(k.neg(ti), acc), k.select(k.cmpi("eq", lane, i), ti, zero))
             k.yield_(*[k.select(k.cmpi("eq", i, C[c]), val, tr[c]) for c in range(NB)])
