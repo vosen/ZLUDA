@@ -829,7 +829,9 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         }
     }
     // (a strided axis too: element l of transform b at (b / s) n s + b % s + l s; 100 x 128 R2C 26.0 -> 21.8 us, C2C 360 x 64 32.1 -> 23.7)
-    if small_ok && (a.s == 1 || std::env::var_os("ZLUDA_FFT_NO_SMIX_S").is_none()) && a.n >= 8
+    // (also a contiguous axis under 8 points of two radices, one launch instead of one a radix: 6 x 8192 12.0 -> 10.3
+    // us; not one radix, 4 x 16384 6.8 -> 11.4, 5 x 5 x 5 x 64 16.1 -> 32.8, nor strided, 3 x 256 x 64 17.4 -> 20.4)
+    if small_ok && (a.s == 1 || std::env::var_os("ZLUDA_FFT_NO_SMIX_S").is_none()) && (a.n >= 8 || a.s == 1 && rs.len() > 1)
         && a.n <= small_max(double) / 2 && rs.len() <= 6
         && rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r))
     {
