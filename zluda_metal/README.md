@@ -282,6 +282,8 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   PTRS, in f32 (lambda as two f32 words; the acceptance test in a form without cancellation), each element's
   loop ending when it has its value. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
   from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF.
+  Sobol 32 points come a SIMD group at a time: the group's first point from its Gray code's bits (one direction
+  number per lane, an XOR reduction), the others by the Gray code's one-bit steps (an XOR scan over the lanes).
 * **cuSPARSE** generic API (`src/sparse.rs`, `sparse/gen_kernels.py`): `SpMV`, `SpMM`, `Axpby`, `Gather`,
   `Scatter`, `SpVV`, `SparseToDense`, `DenseToSparse` (CSR), `Xcoo2csr`, `Xcsr2coo`, `Csr2cscEx2`, and the
   descriptors (CSR, CSC, COO; 32 / 64-bit indices; zero- or one-based; s / d / c / z values; const forms).

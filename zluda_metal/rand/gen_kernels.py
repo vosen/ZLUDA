@@ -265,40 +265,85 @@ def sobol(width, out):
         args += [("mode", "i32"), ("mean", ot), ("std", ot)]
     k = Kernel("sobol%d_%s" % (width, out), args + [("out", buf(ot))])
     per = k.divu("n", "dims")
-    with k.grid_loop("n") as e:
-        d = k.divu(e, per)
-        j = k.remu(e, per)
+    gi, gn = k.ids()
+    lane = k.remu(gi, 32)  # blocks of 256: the SIMD group's lanes are consecutive points
+    zero = k.const(0, it)
+
+    def by_bits(gray, base):
+        """the XOR of the direction numbers of gray's set bits (bits from the width on have none), up to its top
+        set bit (Sobol32 in 32-bit arithmetic)"""
+        g0 = k.cast("trunci", gray, "i32") if width == 32 else gray
+        with k.while_([g0, k.const(0, "i32"), zero]) as w:
+            g, b, acc = w.args
+            w.do(k.band(k.cmpi("ne", g, k.const(0, it)), k.cmpi("slt", b, k.const(width, "i32"))))
+            g, b, acc = w.args
+            x = k.bxor(acc, k.load("dirs", k.add(base, b)))
+            odd = k.cmpi("ne", k.band(g, k.const(1, it)), k.const(0, it))
+            k.yield_(k.shru(g, k.const(1, it)), k.add(b, 1), k.select(odd, x, acc))
+        return w.results[2]
+
+    # SIMD group by SIMD group (every lane runs the loop: the fast path's shuffles need them all)
+    with k.for_(k.sub(gi, lane), "n", gn) as eb:
+        e = k.add(eb, lane)
+        valid = k.cmpi("slt", e, "n")
+        ec = k.select(valid, e, k.sub("n", 1))
+        d = k.divu(ec, per)
+        j = k.remu(ec, per)
         i = k.add("off", k.cast("extui", j, "i64"))
         gray = k.bxor(i, k.shru(i, k.const(1, "i64")))
         base = k.mul(d, width)
-        zero = k.const(0, it)
-        with k.for_(0, width, 1, [zero]) as (b, (acc,)):
-            bit = k.band(k.shru(gray, k.cast("extui", b, "i64")), k.const(1, "i64"))
-            v = k.load("dirs", k.add(base, b))
-            x = k.bxor(acc, v)
-            k.yield_(k.select(k.cmpi("ne", bit, k.const(0, "i64")), x, acc))
-        x = k.bxor(k._last_for.results[0], k.load("scr", d))
-        if out == "u":
-            k.store(x, "out", e)
-            continue_store = False
+        if width == 32:
+            # 32 consecutive points of one dimension: point i_0's value from its bits (lane b: direction b), then
+            # x(i) = x(i - 1) ^ dirs[ctz(i)] (the Gray code steps), an XOR scan over the lanes
+            last = k.add(eb, k.const(31, "i32"))
+            fast = k.band(k.cmpi("slt", last, "n"), k.cmpi("eq", k.divu(eb, per), k.divu(last, per)))
+            with k.if_(fast, ["i32"]) as f:
+                i0 = k.add("off", k.cast("extui", k.remu(eb, per), "i64"))
+                g0 = k.cast("trunci", k.bxor(i0, k.shru(i0, k.const(1, "i64"))), "i32")
+                mine = k.cmpi("ne", k.band(k.shru(g0, lane), k.const(1, "i32")), k.const(0, "i32"))
+                c = k.select(mine, k.load("dirs", k.add(base, lane)), zero)
+                x0 = k.op("gpu.subgroup_reduce xor %%%s : (i32) -> i32" % c, "i32")
+                il = k.cast("trunci", i, "i32")
+                low = k.band(il, k.sub(k.const(0, "i32"), il))
+                ctz = k.sub(k.shru(k.cast("bitcast", k.cast("uitofp", low, "f32"), "i32"), k.const(23, "i32")),
+                            k.const(127, "i32"))
+                step = k.load("dirs", k.add(base, k.select(k.cmpi("ne", low, zero), ctz, k.const(0, "i32"))))
+                t = k.select(k.cmpi("eq", lane, 0), x0, k.select(k.cmpi("ne", low, zero), step, zero))
+                for off in (1, 2, 4, 8, 16):
+                    r = k.fresh("sx")
+                    k.emit("%%%s, %%%s_ok = gpu.shuffle up %%%s, %%%s, %%%s : i32" % (
+                        r, r, t, k.const(off, "i32"), k.const(32, "i32")))
+                    k.types[r] = "i32"
+                    t = k.select(k.cmpi("uge", lane, k.const(off, "i32")), k.bxor(t, r), t)
+                k.yield_(t)
+                f.else_()
+                k.yield_(by_bits(gray, base))
+            xv = f.results[0]
         else:
-            continue_store = True
-        if continue_store:
-            # (x + 1/2) 2^-width in (0, 1), from the top bits of the type's precision
-            if ot == "f32":
-                m = k.shru(x, 8) if width == 32 else k.cast("trunci", k.shru(x, k.const(40, "i64")), "i32")
-                u = k.mul(k.add(k.cast("uitofp", m, "f32"), k.const(0.5, "f32")), k.const(2.0 ** -24, "f32"))
+            xv = by_bits(gray, base)
+        with k.if_(valid):
+            x = k.bxor(xv, k.load("scr", d))
+            if out == "u":
+                k.store(x, "out", e)
             else:
-                if width == 32:
+                # (x + 1/2) 2^-width in (0, 1), from the top bits of the type's precision
+                if ot == "f32":
+                    m = k.shru(x, 8) if width == 32 else k.cast("trunci", k.shru(x, k.const(40, "i64")), "i32")
+                    u = k.mul(k.add(k.cast("uitofp", m, "f32"), k.const(0.5, "f32")), k.const(2.0 ** -24, "f32"))
+                elif width == 32:
                     m = k.cast("extui", x, "i64")
                     u = k.mul(k.add(k.cast("uitofp", m, "f64"), k.const(0.5, "f64")), k.const(2.0 ** -32, "f64"))
                 else:
                     m = k.shru(x, k.const(11, "i64"))
                     u = k.mul(k.add(k.cast("uitofp", m, "f64"), k.const(0.5, "f64")), k.const(2.0 ** -53, "f64"))
-            nz = inv_normal(k, u, ot)
-            v = k.fma(nz, "std", "mean")
-            normal = k.select(k.cmpi("eq", "mode", 2), k.math("exp", v), v)
-            k.store(k.select(k.cmpi("eq", "mode", 0), u, normal), "out", e)
+                # the normal transform only where asked (mode is uniform: a branch, not a select)
+                with k.if_(k.cmpi("eq", "mode", 0), [ot]) as g:
+                    k.yield_(u)
+                    g.else_()
+                    v = k.fma(inv_normal(k, u, ot), "std", "mean")
+                    k.yield_(k.select(k.cmpi("eq", "mode", 2), k.math("exp", v), v))
+                k.store(g.results[0], "out", e)
+            k.yield_()
     return k.text()
 
 
