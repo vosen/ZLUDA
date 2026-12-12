@@ -41,6 +41,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cmath>
@@ -710,6 +711,14 @@ orc::LLJIT &jit()
     {
         InitializeNativeTarget();
         InitializeNativeTargetAsmPrinter();
+        // X86 domain reassignment (AVX-512 hosts) is quadratic in practice on the large straight-line kernels of
+        // the strict texture sampler: minutes for one tex.grad / tex.level; the code is as good without it
+        {
+            auto &opts = cl::getRegisteredOptions();
+            auto it = opts.find("disable-x86-domain-reassignment");
+            if (it != opts.end())
+                static_cast<cl::opt<bool> *>(it->second)->setValue(true);
+        }
         auto j = orc::LLJITBuilder().create();
         if (!j)
             fail("cannot create LLJIT: " + toString(j.takeError()));
@@ -885,6 +894,14 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
             pb.crossRegisterProxies(lam, fam, cgam, mam);
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
             mpm.run(*m, mam);
+        }
+        // ZLUDA_SW_DUMP=PATH: the optimized host module of each kernel as textual IR (PATH.<id>.ll), for debugging
+        if (const char *dump = getenv("ZLUDA_SW_DUMP"))
+        {
+            std::error_code ec;
+            raw_fd_ostream os(std::string(dump) + "." + std::to_string(id) + ".ll", ec);
+            if (!ec)
+                m->print(os, nullptr);
         }
 
         orc::JITDylib &jd = J.getExecutionSession().createBareJITDylib("zsw_kernel_" + std::to_string(id));
