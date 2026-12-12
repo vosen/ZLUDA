@@ -4,8 +4,8 @@
 //!
 //! The device code is MLIR (fft/gen_kernels.py, compiled like cuBLAS's, src/mlirlib.rs). A transform runs as:
 //! gather (the user's layout: strides, distances, embeddings; real, complex or Hermitian half-spectrum data) into a
-//! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13)
-//! along each dimension, ping-ponging between two work buffers, and scatter into the user's output. Lengths with a
+//! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13;
+//! the largest power of two by max_radix) along each dimension, ping-ponging between two work buffers, and scatter into the user's output. Lengths with a
 //! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms of an
 //! even last length n are complex transforms of length n / 2 of the reals in pairs, split into the n / 2 + 1
 //! outputs (C2R: merged from them) by one kernel (exec_half); odd lengths are complex transforms of the real data
@@ -175,9 +175,17 @@ fn to_device(v: &[(f64, f64)], double: bool) -> Result<Tmp, String> {
 }
 
 /// The radices of n's Stockham passes, or None if n has a prime factor above 13
-fn factor(mut n: u32) -> Option<Vec<u32>> {
+fn factor(n: u32) -> Option<Vec<u32>> {
+    factor_max(n, 16)
+}
+
+/// factor with power-of-two radices up to `lim`
+fn factor_max(mut n: u32, lim: u32) -> Option<Vec<u32>> {
     let mut r = vec![];
     for p in [16, 8, 4, 2, 3, 5, 7, 11, 13] {
+        if p > lim && p.is_power_of_two() {
+            continue;
+        }
         while n % p == 0 {
             r.push(p);
             n /= p;
@@ -186,8 +194,23 @@ fn factor(mut n: u32) -> Option<Vec<u32>> {
     (n == 1).then_some(r)
 }
 
+/// The largest power-of-two radix for a length (simulated M2 Max): f64 (emulated) butterflies beyond radix 2 cost
+/// more than the passes they save (z2z 4096: 1170 us with radix 16, 190 us with 4, 134 us with 2); in threadgroup
+/// memory, f32 radix 8 (more threads per transform: c2c 256 16.0 -> 11.9 us, 256 x 128 25.9 -> 19.0 us); f32 passes
+/// over the whole GPU radix 16 (c2c 4096: 32.5 us, 36.3 us with radix 8). ZLUDA_FFT_MAX_RADIX overrides.
+fn max_radix(n: u32, double: bool) -> u32 {
+    if let Some(v) = std::env::var("ZLUDA_FFT_MAX_RADIX").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    match (double, n <= SMEM_MAX[0]) {
+        (true, _) => 2,
+        (false, true) => 8,
+        (false, false) => 16,
+    }
+}
+
 fn chain(n: u32, double: bool) -> Result<Chain, String> {
-    let radices = factor(n).ok_or("length with a large prime factor")?;
+    let radices = factor_max(n, max_radix(n, double)).ok_or("length with a large prime factor")?;
     let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
     let ip = n > SMEM_MAX[double as usize] && n <= SMEM_IP_MAX[double as usize];
     let rev = if ip { Some(Tmp::with(&digit_reversal(n, &radices))?) } else { None };

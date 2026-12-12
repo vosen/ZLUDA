@@ -267,7 +267,9 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   `Estimate*`, `GetSize*`, work areas; `ExecC2C/Z2Z/R2C/D2Z/C2R/Z2D` in place or out of place, batched, advanced
   layouts (`inembed` / `onembed`, strides, distances). Each axis is a chain of Stockham autosort passes of radix 16,
   8, 4, 2, 3, 5, 7, 11 or 13 (a thread per butterfly, twiddles from a table computed in f64 on the host, exact at
-  quarter turns); other prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
+  quarter turns; power-of-two radices up to 16 for f32 passes over the whole GPU, 8 in threadgroup memory, 2 for
+  f64, whose emulated butterflies cost more than the passes they save; `ZLUDA_FFT_MAX_RADIX` overrides); other
+  prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
   A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
   transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass); f64 up to 2048 points in place there
   (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).

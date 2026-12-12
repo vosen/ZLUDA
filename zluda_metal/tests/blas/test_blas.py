@@ -996,6 +996,77 @@ def set_get_matrix(b):
     return rel(out[:, :rows], a[:, :rows]), 1e-30
 
 
+@case
+def entry_points_64(b):
+    """the _64 forms (int64 dimensions) against numpy: level 1 with results (host and device pointer mode, the
+    index as an int64), gemv, gemm, gemmStridedBatched; a dimension beyond 2^31 is NOT_SUPPORTED"""
+    L = ctypes.c_int64
+    errs = []
+    for dt in (np.float32, np.float64):
+        p, ct = P(dt), ctype(dt)
+        n = 37
+        x = rng.standard_normal(n).astype(dt)
+        y = rng.standard_normal(n).astype(dt)
+        px, _ = b.dev(x)
+        py, _ = b.dev(y)
+        r = ct()
+        b.call("cublas%sdot_v2_64" % p, b.h, L(n), c_void_p(px), L(1), c_void_p(py), L(1), ctypes.byref(r))
+        errs.append(abs(r.value - float(np.dot(x.astype(np.float64), y))) / np.sum(np.abs(x * y)))
+        b.call("cublas%snrm2_v2_64" % p, b.h, L(n), c_void_p(px), L(1), ctypes.byref(r))
+        errs.append(abs(r.value - float(np.linalg.norm(x.astype(np.float64)))) / np.linalg.norm(x))
+        idx = L(-1)
+        b.call("cublasI%samax_v2_64" % p.lower(), b.h, L(n), c_void_p(px), L(1), ctypes.byref(idx))
+        errs.append(float(idx.value != int(np.argmax(np.abs(x))) + 1))
+        # device pointer mode: an int64 index in device memory, the bytes after it untouched
+        pr = b.cu.alloc(b"\xab" * 16)
+        b.set_pointer_mode(1)
+        try:
+            b.call("cublasI%samin_v2_64" % p.lower(), b.h, L(n), c_void_p(px), L(1), c_void_p(pr))
+        finally:
+            b.set_pointer_mode(0)
+        raw = b.cu.read(pr, 16)
+        errs.append(float(np.frombuffer(raw[:8], np.int64)[0] != int(np.argmin(np.abs(x))) + 1))
+        errs.append(float(raw[8:] != b"\xab" * 8))
+        al, _ = ptr(0.5, ct)
+        b.call("cublas%saxpy_v2_64" % p, b.h, L(n), al, c_void_p(px), L(1), c_void_p(py), L(1))
+        errs.append(rel(b.get(py, y), 0.5 * x.astype(np.float64) + y))
+        m, k, nn = 9, 7, 5
+        A = rng.standard_normal((k, m)).astype(dt)  # column-major m x k, lda m
+        B = rng.standard_normal((nn, k)).astype(dt)
+        C = rng.standard_normal((nn, m)).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        pc, _ = b.dev(C)
+        be, _ = ptr(-1.0, ct)
+        b.call("cublas%sgemm_v2_64" % p, b.h, 0, 0, L(m), L(nn), L(k), al, c_void_p(pa), L(m), c_void_p(pb), L(k), be,
+               c_void_p(pc), L(m))
+        want = 0.5 * (A.T.astype(np.float64) @ B.T) - C.T
+        errs.append(rel(b.get(pc, C).T, want) / tol(dt, k) * tol(np.float32))
+        xv = rng.standard_normal(k).astype(dt)
+        pxv, _ = b.dev(xv)
+        yv = np.zeros(m, dt)
+        pyv, _ = b.dev(yv)
+        b.call("cublas%sgemv_v2_64" % p, b.h, 0, L(m), L(k), al, c_void_p(pa), L(m), c_void_p(pxv), L(1), be,
+               c_void_p(pyv), L(1))
+        errs.append(rel(b.get(pyv, yv), 0.5 * (A.T.astype(np.float64) @ xv)) / tol(dt, k) * tol(np.float32))
+        batch = 3
+        As = rng.standard_normal((batch, k, m)).astype(dt)
+        Bs = rng.standard_normal((batch, nn, k)).astype(dt)
+        Cs = np.zeros((batch, nn, m), dt)
+        pas, _ = b.dev(As)
+        pbs, _ = b.dev(Bs)
+        pcs, _ = b.dev(Cs)
+        zero, _ = ptr(0.0, ct)
+        b.call("cublas%sgemmStridedBatched_64" % p, b.h, 0, 0, L(m), L(nn), L(k), al, c_void_p(pas), L(m), L(m * k),
+               c_void_p(pbs), L(k), L(k * nn), zero, c_void_p(pcs), L(m), L(m * nn), L(batch))
+        got = b.get(pcs, Cs)
+        for i in range(batch):
+            errs.append(rel(got[i].T, 0.5 * (As[i].T.astype(np.float64) @ Bs[i].T)) / tol(dt, k) * tol(np.float32))
+        st = getattr(b.l, "cublas%sscal_v2_64" % p)(b.h, L(1 << 33), al, c_void_p(px), L(1))
+        errs.append(float(st != 15))  # CUBLAS_STATUS_NOT_SUPPORTED
+    return max(errs), tol(np.float32, 64)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
