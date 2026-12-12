@@ -31,6 +31,8 @@ mod stream;
 
 pub use context::Context;
 pub use stream::{Event, Stream};
+pub use context::{cuCtxSetCurrent, cuDevicePrimaryCtxRetain};
+pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
 
 pub type CUresult = c_uint;
 pub type CUdevice = c_int;

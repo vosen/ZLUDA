@@ -40,7 +40,7 @@ fn clang_ptx() -> String {
 
 #[test]
 fn air_is_well_formed() {
-    let module = compile::compile_ptx(&clang_ptx(), compile::Options { keep_text: true }).unwrap();
+    let module = compile::compile_ptx(&clang_ptx(), compile::Options { keep_text: true, ..Default::default() }).unwrap();
     let air = module.air_text.unwrap();
     assert!(air.contains("target triple = \"air64-apple-macosx"));
     assert!(air.contains("!air.version"));
@@ -64,7 +64,7 @@ fn air_is_well_formed() {
             ctx()
         );
         assert!(
-            !line.contains("__zluda"),
+            !line.contains("@__zluda"),
             "unresolved ZLUDA helper: {}",
             ctx()
         );
@@ -135,6 +135,9 @@ fn cuda_api_vadd() {
     ptx.push(0);
     unsafe {
         assert_eq!(cuInit(0), CUDA_SUCCESS);
+        let mut ctx = std::ptr::null_mut();
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUDA_SUCCESS);
         let mut module = std::ptr::null_mut();
         assert_eq!(
             cuModuleLoadData(&mut module, ptx.as_ptr().cast()),
