@@ -291,7 +291,7 @@ fn tensor_rank(m: &[&str]) -> Option<u64> {
 /// `[tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords]` (9.7.10.28.5.2) as the operands of the
 /// tma helpers: the base address override (0: none), vector A (the coordinates, then the im2colInfo values; with
 /// .override_attribute the lower strides), vector B (the sizes, the upper strides, the ctaMask, then ctrl)
-fn tensor_operands<'i>(
+pub(super) fn tensor_operands<'i>(
     m: &[&str],
     h: &HOp<'i>,
     info: Option<&Op<'i>>,

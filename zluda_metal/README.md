@@ -139,9 +139,11 @@ where this branch lowers an instruction differently: the exact helpers of
 `ptx_parser/src/helper_table` (half and directed-rounding arithmetic, `cvt`,
 the approximate functions, `bar.red`, video instructions, `bmsk`), `rem` by zero
 and of `INT_MIN` by -1, the `sub.cc` borrow, and `ld.global.nc` as an
-invariant load. `_Z9vectorAddPKfS0_Pfi_ptx` stops at an internal error; that
-file and `vectorAdd_kernel64.ptx` look like NVIDIA compiler output, which this
-branch is not developed or tested against (see `CLAUDE.md`).
+invariant load. Upstream's whole-module tests used three NVIDIA-compiled
+vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
+`debug_module_hand.ptx` (a `.target sm_80, debug` module with a local stack
+frame, a `.param` call block, `.file` / `.loc` with `inlined_at` and the DWARF
+`.section` forms of ISA 11.6.2) take their place, written by hand.
 
 `run.sh` compiles `tests/e2e/kernels.cu` to PTX with
 `clang -x cuda --cuda-device-only -nocudainc -nocudalib` (the tiny

@@ -150,6 +150,16 @@ any other result fails the run. `--update-expected` records the current results.
     `.kind::mxf8f6f4` FP8 and `.kind::mxf4*` SparsityVersion v0; SparsityVersion v1 (2:4, Sparse K = 128 and 192, one
     metadata index per row) and FP4 / FP6 A under `.kind::mxf8f6f4` / `::f8f6f4` `.sp` (2:4, a constant A whose bytes
     read the same under any packing) (`tcgen05`).
+  - `gen_fabric.py`: the fabric instructions of 9.7.11 (`fabric`): `try_get`, `try_put` (`.multimem`, `.cp_mask`,
+    `.counted::bytes`), `try_red` and `try_pullred` in every `.redOp` / type of their templates (`.acc::f16`,
+    `.acc::f32`), `try_atom` (`.b128` `exch` / `cas`, `f16x2` / `bf16x2` lanes), `fabric.submit` (`.op_restrict::fetching`,
+    `.commit_group`) with `fabric.wait.sync_restrict::read N` and the deprecated `::reads`, and the tensor forms of rank
+    1 to 5 with `.override::global_address` alone or with `.override::global_dim` / `global_dim_stride`, `.multimem`
+    and `.counted::bytes`. The host's logical endpoints are the harness directive `.fabric ID .size N { B0, ... }`
+    (one buffer: unicast; several: the member devices of a multicast endpoint). Checked: the data, the complete-tx
+    counts (bytes, or 16-byte units: one `arrive.expect_tx` of their sum, also for several kinds of operation on one
+    mbarrier), the counters, and a report left unchanged by operations that succeed (predicate and value zero, the
+    conditional phase advanced).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
@@ -167,8 +177,10 @@ any other result fails the run. `--update-expected` records the current results.
   per opcode; a set standing for a chain of qualifiers, `.cp_qualifiers`, is written in place). Values that a
   Description forbids in their template are
   listed in its `EXCLUDED` table, with the reason, and are not counted. Forms whose effect the text does not give
-  (`UNSPECIFIED`: the fabric operations, whose handles the host binds through the driver API) stay counted as not
-  covered and are listed with the reason. A set of
+  (`UNSPECIFIED`, empty now) would stay counted as not covered and be listed with the reason; where the text leaves
+  part of a form open, the cases choose operands that make that part moot instead (the `.cta_group::2` split of A
+  and B, the bit order of `.decompress::lut::b`'s indices). A set named by a chain of qualifiers (`.sem.sco =
+  { .relaxed.sys }`) is one set. A set of
   sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
   each of its values. `python3 synqual.py --list` prints what no case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
@@ -208,6 +220,9 @@ any other result fails the run. `--update-expected` records the current results.
     launch, a 32-bit read its low half), `%is_explicit_cluster` and `%cluster_ctaid` / `%cluster_nctaid` in 1-D and
     2-D clusters, `%clock_hi`, `%pm*` and `%pm*_64`, `%envreg*`, `%globaltimer_lo` / `_hi`, the shared memory sizes
     and reserved offsets, `%current_graph_exec` and `%locality_domain_*`.
+  - a module for the debug platform (batch 14, `dbg_build_shape`): `.target sm_80, debug`, `.file` / `.loc` with
+    `function_name` and `inlined_at`, the DWARF `.section` forms, and an unoptimized build's shape (a `.local` stack
+    frame, generic loads and stores through it, a `.func` called inside a `{ .param ... }` block), run and checked.
 
 `coverage.py` lists the instructions of the PTX ISA chapter by chapter (9.7.1 to 9.7.19), the special registers of
 chapter 10 and the directives of chapter 11, and reports which ones no case uses. At present every one is used,

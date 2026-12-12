@@ -739,14 +739,23 @@ fn metadata_section<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(
     Err(ErrMode::from_error_kind(stream, ErrorKind::Verify))
 }
 
+/// a dwarf-line of `.section` (11.6.2): `label:`, `.b8 / .b16 / .b32 / .b64` lists of integers (negative ones
+/// included, 64-bit ones in `.b64` lines), `.b32 / .b64 label`, `label+imm` (a signed offset) and `label1-label2`
 fn section_dwarf_line<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
     alt((
         (section_label, Token::Colon).void(),
-        (Token::DotB32, section_label, opt((Token::Add, u32))).void(),
-        (Token::DotB64, section_label, opt((Token::Add, u32))).void(),
+        (
+            alt((Token::DotB32, Token::DotB64)),
+            section_label,
+            opt(alt((
+                (Token::Plus, int_immediate).void(),
+                (Token::Minus, alt((section_label, int_immediate.void()))).void(),
+            ))),
+        )
+            .void(),
         (
             any_bit_type,
-            separated::<_, _, (), _, _, _, _>(1.., u32, Token::Comma),
+            separated::<_, _, (), _, _, _, _>(1.., int_immediate, Token::Comma),
         )
             .void(),
     ))
@@ -5092,6 +5101,47 @@ mod tests {
             errors[0],
             PtxError::UnrecognizedDirective(".global .bad_type foo;")
         ));
+    }
+
+    #[test]
+    fn section_spec_example() {
+        // the example of PTX ISA 11.6.2
+        let text = "
+.version 7.5
+.target sm_80, debug
+.address_size 64
+.section .debug_pubnames
+{
+    .b32    LpubNames_end0-LpubNames_begin0
+  LpubNames_begin0:
+    .b8     0x2b, 0x00, 0x00, 0x00, 0x02, 0x00
+    .b32    .debug_info
+  info_label1:
+    .b32    0x000006b5, 0x00000364, 0x61395a5f, 0x5f736f63
+    .b32    0x6e69616d, 0x63613031, 0x6150736f, 0x736d6172
+    .b8     0x00, 0x00, 0x00, 0x00, 0x00
+  LpubNames_end0:
+}
+.section .debug_info
+{
+    .b32 11430
+    .b8 2, 0
+    .b32 .debug_abbrev
+    .b8 8, 1, 108, 103, 101, 110, 102, 101, 58, 32, 69, 68, 71, 32, 52, 46, 49
+    .b8 0
+    .b32 3, 37, 176, -99
+    .b32 info_label1
+    .b32 .debug_loc+0x4
+    .b8 -11, 11, 112, 97
+    .b32 info_label1+12
+    .b64 -1
+    .b16 -5, -65535
+    .b64 0x123456789, 0xFFFFFFFFFFFFFFFF
+    .b64 info_label1-LpubNames_begin0
+}";
+        if let Err(e) = parse_module_checked(text) {
+            panic!("{:?}", e);
+        }
     }
 
     #[test]

@@ -1517,6 +1517,8 @@ def build():
     gen_tcmmabs.build_sp(sys.modules[__name__], random.Random(20261235))
     gen_tcmmabs.build_sp_sub(sys.modules[__name__], random.Random(20261243))
     gen_tcmmabs.build_coll(sys.modules[__name__], random.Random(20261237))
+    import gen_fabric
+    gen_fabric.build(sys.modules[__name__], random.Random(20261244))
     return CASES
 
 

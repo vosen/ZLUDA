@@ -91,13 +91,10 @@ for _ti in (5, 6, 8, 9):
 
 
 # Values a template admits whose effect the ISA text does not give, so that no case can state an expected result:
-# still counted (as not covered), and listed apart with their reason. (section prefix, template index or None,
-# value or None) -> reason
-UNSPECIFIED = [
-    ("9.7.11.", None, None, "fabric operations act on CUDA Fabric Transport handles (logical endpoints) that the host "
-                            "creates and binds through the CUDA Driver API; the PTX text does not define a handle's "
-                            "resources, so no result follows from PTX alone"),
-]
+# still counted (as not covered), and listed apart with their reason: (section prefix, template index or None,
+# value or None, reason). Empty: the fabric operations (9.7.11) were here until the harness directive .fabric
+# stood for the host's logical endpoints.
+UNSPECIFIED = []
 # Covered with operands that make the open part moot (gen_tcmma.case_cg2, build_lut, build_ashlast): .cta_group::2
 # tcgen05.mma (how A and B are split between the CTA pair is not given), .decompress::lut::b (the bit order of the
 # 3-bit indices), ::lastuse with .ashift (whether the shift applies to the buffered A)
@@ -126,8 +123,12 @@ def parse_block(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     # prose about defaults under a set (`    defaults to .b3210` in vadd4 / vset4), not a template
     text = re.sub(r"\n[ \t]+(\.\w+[ \t]+)?defaults to[^\n]*", "", text)
-    # a template continued on an indented line that starts with a qualifier (applypriority.async.bulk.tensor)
-    text = re.sub(r"\n[ \t]+(?=\.[\w:]+[{.\s])", "", text)
+    # a template continued on an indented line that starts with a qualifier or an optional one
+    # (applypriority.async.bulk.tensor, fabric.try_get.async.tensor)
+    text = re.sub(r"\n[ \t]+(?=\{?\.[\w:]+[{}.\s])", "", text)
+    # a set named by a chain of qualifiers, `.sem.sco = { .relaxed.sys }` (fabric.try_atom): one set name
+    for m in re.finditer(r"^[ \t]*((?:\.\w+){2,})[ \t]*=", text, re.M):
+        text = text.replace(m.group(1), "." + m.group(1).lstrip(".").replace(".", "_"))
     # a set written in place, `sust.b.{1d,2d,3d}{.cop}...`: a set of its own, defined after every template
     inline = []
 
