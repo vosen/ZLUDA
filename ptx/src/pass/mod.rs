@@ -891,6 +891,7 @@ impl<T: ast::Operand<Ident = SpirvWord>> Statement<ast::Instruction<T>, T> {
                 packed,
                 mut unpacked,
                 relaxed_type_check,
+                widen,
             }) => {
                 let (packed, unpacked) = if is_extract {
                     for ident in unpacked.iter_mut().flatten() {
@@ -937,6 +938,7 @@ impl<T: ast::Operand<Ident = SpirvWord>> Statement<ast::Instruction<T>, T> {
                     packed,
                     unpacked,
                     relaxed_type_check,
+                    widen,
                 })
             }
             Statement::FunctionPointer(FunctionPointerDetails { dst, src }) => {
@@ -1054,6 +1056,8 @@ struct RepackVectorDetails {
     // None discards an extracted lane without allocating a destination register.
     unpacked: Vec<Option<SpirvWord>>,
     relaxed_type_check: bool,
+    // the vector operand of a helper call: narrower registers are zero-extended into its elements
+    widen: bool,
 }
 
 impl std::fmt::Display for RepackVectorDetails {

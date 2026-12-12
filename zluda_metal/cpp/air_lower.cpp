@@ -529,15 +529,23 @@ static void resolveGenericWindows(Module &m)
                     casts.push_back(asc);
         for (AddrSpaceCastInst *asc : casts)
         {
-            Value *src = asc->getPointerOperand();
             bool sh = asc->getSrcAddressSpace() == amd::Shared;
-            Value *obj = getUnderlyingObject(src);
+            Value *obj = getUnderlyingObject(asc->getPointerOperand());
             if (sh && !shBase)
                 shBase = obj;
             if (!sh && !loBase)
                 loBase = obj;
+        }
+        // the window holds the address relative to the window's base object as a signed 24-bit offset (absolute
+        // 32-bit addresses need not fit the window: the software device's threadgroup objects are host memory)
+        for (AddrSpaceCastInst *asc : casts)
+        {
+            Value *src = asc->getPointerOperand();
+            bool sh = asc->getSrcAddressSpace() == amd::Shared;
+            Value *base = sh ? shBase : loBase;
             IRBuilder<> b(asc);
-            Value *off = b.CreateZExt(b.CreatePtrToInt(src, i32), i64);
+            Value *rel = b.CreateSub(b.CreatePtrToInt(src, i32), b.CreatePtrToInt(base, i32));
+            Value *off = b.CreateZExt(b.CreateAnd(rel, ConstantInt::get(i32, GW_SIZE - 1)), i64);
             Value *g = b.CreateIntToPtr(b.CreateAdd(off, ConstantInt::get(i64, sh ? GW_SHARED : GW_LOCAL)), asc->getType());
             asc->replaceAllUsesWith(g);
             asc->eraseFromParent();
@@ -589,7 +597,7 @@ static void resolveGenericWindows(Module &m)
                 Value *rel = tb.CreateSub(x, ConstantInt::get(i64, wb));
                 tb.CreateCondBr(tb.CreateICmpULT(rel, ConstantInt::get(i64, GW_SIZE)), hit, next);
                 IRBuilder<> hb(hit);
-                Value *boff = hb.CreateSub(hb.CreateTrunc(rel, i32), hb.CreatePtrToInt(base, i32));
+                Value *boff = hb.CreateAShr(hb.CreateShl(hb.CreateTrunc(rel, i32), 8), 8);
                 Value *q = hb.CreateGEP(i8, base, hb.CreateSExt(boff, i64));
                 if (q->getType()->getPointerAddressSpace() != as)
                     q = hb.CreateAddrSpaceCast(q, PointerType::get(c, as));

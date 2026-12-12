@@ -1432,6 +1432,12 @@ def build():
     gen_bulk.build(sys.modules[__name__], random.Random(20261218))
     import gen_mm
     gen_mm.build(sys.modules[__name__], random.Random(20261219))
+    import gen_tensor
+    gen_tensor.build(sys.modules[__name__], random.Random(20261220))
+    import gen_tmrep
+    gen_tmrep.build(sys.modules[__name__], random.Random(20261212))
+    import gen_sp
+    gen_sp.build(sys.modules[__name__], random.Random(20261213))
     return CASES
 
 

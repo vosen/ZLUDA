@@ -59,6 +59,8 @@ fn run_statement<'input>(
     statement: UnconditionalStatement,
 ) -> Result<(), TranslateError> {
     let mut visitor = FlattenArguments::new(resolver, result);
+    // a helper's vector operands take registers of other widths as its scalar operands do (relaxed rules)
+    visitor.helper = matches!(statement, Statement::Instruction(ast::Instruction::Helper { .. }));
     let new_statement = statement.visit_map(&mut visitor)?;
     visitor.result.push(new_statement);
     Ok(())
@@ -68,6 +70,7 @@ struct FlattenArguments<'a, 'input> {
     result: &'a mut Vec<ExpandedStatement>,
     resolver: &'a mut GlobalStringIdentResolver2<'input>,
     post_stmts: Vec<ExpandedStatement>,
+    helper: bool,
 }
 
 impl<'a, 'input> FlattenArguments<'a, 'input> {
@@ -79,6 +82,7 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
             result,
             resolver,
             post_stmts: Vec::new(),
+            helper: false,
         }
     }
 
@@ -281,7 +285,8 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
             typ: scalar_t,
             packed: temporary_vector,
             unpacked: vector_elements,
-            relaxed_type_check,
+            relaxed_type_check: relaxed_type_check || self.helper,
+            widen: self.helper && !is_dst,
         });
         if is_dst {
             self.post_stmts.push(statement);

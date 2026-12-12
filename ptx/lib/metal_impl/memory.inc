@@ -879,34 +879,13 @@
             mb_report_on(mb);
         __zluda_ptx_impl_mbar_tx(mb, n, 1);
     }
-    void FUNC(tma_load)(SHARED_SPACE uint8_t *dst, uint64_t tmap, I32x8 cs, SHARED_SPACE uint64_t *mb, I32x8 inf, uint32_t ctrl)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            tma_load_impl(dst, &t, cs, mb, inf, ctrl);
-        })
-    }
-    // .override::global_address
-    void FUNC(tma_load_ga)(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 cs, SHARED_SPACE uint64_t *mb, uint32_t ctrl)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            t.w[3] = ga;
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            tma_load_impl(dst, &t, cs, mb, inf, ctrl);
-        })
-    }
 
     // cp.async.bulk.tensor stores / cp.reduce.async.bulk.tensor (global <- shared::cta). ctrl: bits 0-3 op (0 store,
     // 1 add, 2 min, 3 max, 4 inc, 5 dec, 6 and, 7 or, 8 xor), bits 4-5 mode (0 tile, 1 scatter4, 2 im2col_no_offs,
     // 3 im2col_no_offs::w)
-    void FUNC(tma_store)(uint64_t tmap, I32x8 cs, SHARED_SPACE uint8_t *src, uint32_t ctrl)
+    static inline void tma_store_impl(Tm t, I32x8 cs, SHARED_SPACE uint8_t *src, uint32_t ctrl)
     {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
+        {
             uint32_t op = ctrl & 15, mode = (ctrl >> 4) & 3;
             uint32_t eb = tm_eb(&t), c = tm_etc(&t), md = tm_effmode(&t);
             uint32_t base = (uint32_t)(uintptr_t)src;
@@ -954,7 +933,7 @@
                     v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
                 g_wr((uint64_t)ga, eb, v);
             }
-        })
+        }
     }
 
     // tensormap.replace.tile.field [addr], {ord,} value (tmReplace of ptx_tma.sail); field codes: 0 global_address,
@@ -983,27 +962,64 @@
         default: break;
         }
     }
-    void FUNC(tensormap_replace)(uint64_t a, uint32_t f, uint32_t o, uint64_t v)
+    // the allocation class (tensormap.replace .alloc_class, tensormap.query.alloc_class_large): w[14] bits 56-63,
+    // 0 small, 1 large. Field 11: the class alone (v); .global_address sets it from o (0 small, 1 large, 2 unchanged)
+    static inline void tm_replace_all(uint64_t *w, uint32_t f, uint32_t o, uint64_t v)
     {
-        MEM_SERIAL({
-            uint32_t i = f == 0 ? 3 : f == 1 ? 2 : f == 2 ? (o < 4 ? 13 : 14) : f == 3 ? 4 + (o & 7) : f == 4 ? 9 + (o & 3)
-                       : f == 5 ? 15 : f == 6 ? 1 : 14;
-            uint64_t w[16];
-            w[i] = g_rd(a + 8 * i, 8);
+        uint64_t cls = f == 11 ? v : f == 0 ? o : 2;
+        if (f != 11)
             tm_replace(w, f, o, v);
-            g_wr(a + 8 * i, 8, w[i]);
+        if (cls < 2)
+            w[14] = (w[14] & ~(255ull << 56)) | (cls << 56);
+    }
+    // tensormap.replace: "a weak memory operation, on the entire 1024-bit opaque tensor-map object"
+    void FUNC(tensormap_rep)(GLOBAL_SPACE uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
+    {
+        GLOBAL_SPACE uint64_t *p = (GLOBAL_SPACE uint64_t *)a;
+        MEM_SERIAL({
+            uint64_t w[16];
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile GLOBAL_SPACE uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile GLOBAL_SPACE uint64_t *)p)[i] = w[i];
         })
     }
-    void FUNC(tensormap_replace_s)(SHARED_SPACE uint8_t *s, uint32_t f, uint32_t o, uint64_t v)
+    void FUNC(tensormap_rep_s)(SHARED_SPACE uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
     {
+        SHARED_SPACE uint64_t *p = (SHARED_SPACE uint64_t *)a;
         MEM_SERIAL({
-            uint32_t i = f == 0 ? 3 : f == 1 ? 2 : f == 2 ? (o < 4 ? 13 : 14) : f == 3 ? 4 + (o & 7) : f == 4 ? 9 + (o & 3)
-                       : f == 5 ? 15 : f == 6 ? 1 : 14;
             uint64_t w[16];
-            w[i] = s_rd((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8);
-            tm_replace(w, f, o, v);
-            s_wr((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8, w[i]);
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile SHARED_SPACE uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile SHARED_SPACE uint64_t *)p)[i] = w[i];
         })
+    }
+    // generic: the .global or .shared::cta window (resolved by the AIR lowering)
+    void FUNC(tensormap_rep_g)(uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
+    {
+        uint64_t *p = (uint64_t *)a;
+        MEM_SERIAL({
+            uint64_t w[16];
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile uint64_t *)p)[i] = w[i];
+        })
+    }
+    bool FUNC(tensormap_qlarge)(GLOBAL_SPACE uint8_t *a) { return ((((volatile GLOBAL_SPACE uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_s)(SHARED_SPACE uint8_t *a) { return ((((volatile SHARED_SPACE uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_g)(uint8_t *a) { return ((((volatile uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_c)(const __attribute__((address_space(4))) uint8_t *a)
+    {
+        return ((((const __attribute__((address_space(4))) uint64_t *)a)[14] >> 56) & 255) == 1;
+    }
+    bool FUNC(tensormap_qlarge_p)(const __attribute__((address_space(4))) uint8_t *a)
+    {
+        return ((((const __attribute__((address_space(4))) uint64_t *)a)[14] >> 56) & 255) == 1;
     }
     // tensormap.cp_fenceproxy: 128 bytes shared -> global
     void FUNC(tensormap_cp)(uint64_t d, SHARED_SPACE uint8_t *s)
@@ -1013,8 +1029,6 @@
                 g_wr(d + 8 * i, 8, s_rd((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8));
         })
     }
-    void FUNC(tensormap_replace32)(uint64_t a, uint32_t f, uint32_t o, uint32_t v) { __zluda_ptx_impl_tensormap_replace(a, f, o, v); }
-    void FUNC(tensormap_replace32_s)(SHARED_SPACE uint8_t *s, uint32_t f, uint32_t o, uint32_t v) { __zluda_ptx_impl_tensormap_replace_s(s, f, o, v); }
 
     // ---------------------------------------------------------------- cp.async.bulk / cp.reduce.async.bulk
     // ctrl: bits 0-3 reduction op (red_elem), 4-7 element type code, 8-11 element bytes, 12-15 report pattern, 16 cp_mask
@@ -1097,30 +1111,6 @@
     }
     void FUNC(mem_fence)() {}
 
-    // .override::global_address.override::global_dim{_stride} (tmOv of ptx_tma.sail): v holds the n coordinates, the
-    // n dims, then the n - 1 lower strides; stride = (lower + ((upper >> 4i) & 15) << 32) << 4
-    static inline void tma_load_ov(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 v, SHARED_SPACE uint64_t *mb,
-                                   uint16_t up, int n)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            t.w[3] = ga;
-            I32x8 cs = {0, 0, 0, 0, 0, 0, 0, 0};
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < 3; i++) if (i < n)
-            {
-                cs[i] = v[i];
-                t.w[4 + i] = (uint32_t)v[n + i];
-            }
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) if (i < n - 1)
-                t.w[9 + i] = ((uint64_t)(uint32_t)v[2 * n + i] + ((uint64_t)((up >> (4 * i)) & 15) << 32)) << 4;
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            tma_load_impl(dst, &t, cs, mb, inf, 0);
-        })
-    }
-    void FUNC(tma_load_ov1)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 1); }
-    void FUNC(tma_load_ov2)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 2); }
-    void FUNC(tma_load_ov3)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 3); }
 
     // ---------------------------------------------------------------- atom / red outside the grammar
     // ctrl: bits 0-3 op (1 add, 2 min, 3 max, 4 inc, 5 dec, 6 and, 7 or, 8 xor, 9 exch, 10 cas), 4-7 type code
@@ -1250,6 +1240,8 @@
         SHARED_SPACE uint8_t *p = (SHARED_SPACE uint8_t *)(uint8_t *)a;
         return (uint64_t)(uintptr_t)(uint8_t *)cl_map(p, r);
     }
+    // .u32 generic addresses (.address_size 32): the generic window offsets fit in 32 bits
+    uint32_t FUNC(mapa_g32)(uint32_t a, uint32_t r) { return (uint32_t)__zluda_ptx_impl_mapa_g64((uint64_t)a, r); }
     uint32_t FUNC(getctarank_c32)(uint32_t a) { return cl_rank_of(a); }
     uint32_t FUNC(getctarank_c64)(uint64_t a) { return cl_rank_of((uint32_t)a); }
     uint32_t FUNC(getctarank_g64)(uint64_t a)
@@ -1257,6 +1249,7 @@
         SHARED_SPACE uint8_t *p = (SHARED_SPACE uint8_t *)(uint8_t *)a;
         return cl_rank_of((uint32_t)(uintptr_t)p);
     }
+    uint32_t FUNC(getctarank_g32)(uint32_t a) { return __zluda_ptx_impl_getctarank_g64((uint64_t)a); }
     // barrier.cluster: the cluster is one threadgroup; arrive is part of wait
     void FUNC(barrier_cluster_wait)() { air_wg_barrier(3, 1); }
 
@@ -1287,21 +1280,63 @@
             __zluda_ptx_impl_bulk_g2s(cl_map(d, r), s, n, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, r), ctrl);
         }
     }
-    // TMA multicast: ctrl bit 8 .cta_group::2 (the complete-tx goes to the mbarrier of the CTA pair's member of the
-    // mbarrier operand's parity, tmBarLocs of ptx_tma.sail)
-    void FUNC(tma_load_mc)(SHARED_SPACE uint8_t *dst, uint64_t tmap, I32x8 cs, SHARED_SPACE uint64_t *mb, uint32_t mask, uint32_t ctrl)
+    // the tma helpers of every form (memory.rs tensor_operands): a holds the coordinates, then the im2colInfo values
+    // (with .override_attribute: the lower strides); b the sizes, the upper strides, the ctaMask, ctrl. ctrl: bits
+    // 0-7 as tma_load / tma_store, 8 .cta_group::2, 9 .multicast, 10 .override_attribute, 11
+    // .override::global_address, 12-14 the rank
+    static inline void tm_override(Tm *t, uint64_t ga, I32x8 a, I32x8 b, uint32_t ctrl, I32x8 *cs)
+    {
+        if ((ctrl >> 11) & 1)
+            t->w[3] = ga;
+        if ((ctrl >> 10) & 1)
+        {
+            // 9.7.10.28.5.2.2: 8-bit sizes (in the low half of a .b16 register); global_stride[i] =
+            // (lower[i] + (upper[i] << 32)) << 4, the 4-bit upper values packed in one .b16
+            uint32_t n = (ctrl >> 12) & 7, up = (uint32_t)b[5];
+            _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++) if (i < n)
+                t->w[4 + i] = (uint32_t)b[i] & 255u;
+            _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 4; i++) if (i + 1 < n)
+                t->w[9 + i] = ((uint64_t)(uint32_t)a[i] + ((uint64_t)((up >> (4 * i)) & 15u) << 32)) << 4;
+            I32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};
+            *cs = z;
+        }
+    }
+    void FUNC(tma_load_x)(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 a, I32x8 b, SHARED_SPACE uint64_t *mb)
     {
         MEM_SERIAL({
+            uint32_t ctrl = (uint32_t)b[7];
             Tm t;
             tm_read(tmap, &t);
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            uint32_t par = cl_rank_of((uint32_t)(uintptr_t)mb) % 2;
-            for (uint32_t m = cl_mask(mask); m; m &= m - 1)
+            I32x8 cs = a;
+            tm_override(&t, ga, a, b, ctrl, &cs);
+            I32x8 inf = {a[5], a[6], a[7], 0, 0, 0, 0, 0};
+            uint32_t lc = ctrl & 255;
+            if ((ctrl >> 9) & 1)
             {
-                uint32_t r = __builtin_ctz(m);
-                uint32_t rb = (ctrl >> 8) & 1 ? r - r % 2 + par : r;
-                tma_load_impl(cl_map(dst, r), &t, cs, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, rb), inf, ctrl & 255);
+                // multicast: the same offset in each CTA of the mask; .cta_group::2 signals the mbarrier of the CTA
+                // pair's member with the parity of the CTA holding mbar (tmBarLocs of ptx_tma.sail)
+                uint32_t par = cl_rank_of((uint32_t)(uintptr_t)mb) % 2;
+                for (uint32_t m = cl_mask((uint32_t)b[6]); m; m &= m - 1)
+                {
+                    uint32_t r = __builtin_ctz(m);
+                    uint32_t rb = (ctrl >> 8) & 1 ? r - r % 2 + par : r;
+                    Tm t2 = t;
+                    tma_load_impl(cl_map(dst, r), &t2, cs, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, rb), inf, lc);
+                }
             }
+            else
+                tma_load_impl(dst, &t, cs, mb, inf, lc);
+        })
+    }
+    void FUNC(tma_store_x)(uint64_t tmap, uint64_t ga, I32x8 a, I32x8 b, SHARED_SPACE uint8_t *src)
+    {
+        MEM_SERIAL({
+            uint32_t ctrl = (uint32_t)b[7];
+            Tm t;
+            tm_read(tmap, &t);
+            I32x8 cs = a;
+            tm_override(&t, ga, a, b, ctrl, &cs);
+            tma_store_impl(t, cs, src, ctrl & 255);
         })
     }
     // st.async / red.async: the store (or reduction) into the shared memory of a CTA of the cluster, then a

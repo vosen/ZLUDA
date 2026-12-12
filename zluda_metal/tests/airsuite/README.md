@@ -46,6 +46,32 @@ any other result fails the run. `--update-expected` records the current results.
   - Families: `int`, `bits`, `cmp`, `f32`, `f64`, `f16`, `bf16`, `approx`, `cvt`, `mixed` (the mixed-precision
     `add`/`sub`/`fma.f32.f16`/`.bf16` forms in every rounding mode, with `.sat`), `video` (`vadd`, `vsub`,
     `vabsdiff`, `vmin`, `vmax`, `vshl`, `vshr`, `vmad`, `vset` and the SIMD forms `v*2`, `v*4`, `vavrg2/4`).
+* More generators fill `cases/gen/` with whole programs per instruction form. They are called from `gen.build()`,
+  and each one's docstring states its model of the ISA text and what it leaves out:
+  - `gen_alu.py`, `gen_cvt.py`: qualifier combinations of the integer, floating-point and conversion sections
+    (`alu_*`, `cvt_fmt`).
+  - `gen_mem.py`: `ld` / `st` / `ldu` / `mov` in every state space, with every `.sem` / `.scope` / cache / eviction
+    qualifier; `cvta` and `isspacep` in every space, also with 32-bit generic addresses (`.address_size 32`);
+    `mapa` / `getctarank`; `prefetch`, `createpolicy`, `discard`, `applypriority` (`mem_*`).
+  - `gen_bulk.py`: `cp.async.bulk`, `cp.reduce.async.bulk` and their `.shared::cluster` / multicast /
+    report-mechanism forms (`mem_bulk`).
+  - `gen_mm.py`: `multimem.ld_reduce` / `st` / `red` (`mem_mm`).
+  - `gen_tensor.py`: `cp.async.bulk.tensor` loads, stores and reductions in tile, gather4 / scatter4 and im2col
+    modes, every swizzle mode, OOB fill, multicast, `.cta_group::2`, the `.override*` forms, prefetch and
+    `applypriority` (`mem_tensor`).
+  - `gen_tmrep.py`: `tensormap.replace` of every field and ordinal, in `.global`, `.shared::cta` and generic
+    addressing, with `fence.proxy.tensormap` and `tensormap.cp_fenceproxy`, and the allocation class with
+    `tensormap.query.alloc_class_large` in every state space (`mem_tmrep`). The map holds one wrong field; the
+    replace must restore it before a tile load through the map.
+  - `gen_sp.py`: `spcompress` and `spdecompress` with every operand size (`.x1` to `.x64`), element type, selection
+    operation and `.spfactor` (`sparse`).
+
+  A new generator is checked by corrupting its expected values: a copy of a case with one expected bit flipped must
+  fail.
+* `synqual.py` measures coverage against the ISA's syntax blocks (`isa_syntax.json`): every value of every
+  qualifier set of every instruction template counts once. Values that a Description forbids in their template are
+  listed in its `EXCLUDED` table, with the reason, and are not counted. `python3 synqual.py --list` prints what no
+  case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
   only computes the longer `.expect` lists. They cover:
   - special registers in 3-D grids and vector memory access

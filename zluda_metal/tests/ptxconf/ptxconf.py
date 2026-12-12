@@ -40,7 +40,7 @@ import concurrent.futures as cf
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LIB = os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so")
 
-HARNESS = ("buffer", "launch", "print", "expect", "patch", "append", "tensormap", "texture", "sampler", "surface",
+HARNESS = ("buffer", "launch", "print", "expect", "patch", "append", "copyglobal", "tensormap", "texture", "sampler", "surface",
            "multimem", "fabric", "memmodel", "ub", "occupancy", "cooplaunch", "convergence", "isacheck")
 # .ub strict: the model's undefined-behaviour checking; the programs that enable it expect their normal results (an
 # undefined behaviour the model would report is not detected here)
@@ -245,17 +245,18 @@ class Buffer:
         self.ptr = None
 
 
-# .tensormap NAME .type BUFFER .dims {..} .strides {..} .box {..} .swizzle Z [.im2col {lower} {upper} .estrides {..}];
+# .tensormap NAME .type BUFFER .dims {..} .strides {..} .box {..} .swizzle Z [.im2col {lower} {upper}] [.estrides {..}]
+#            [.rank N] [.interleave N];  (.rank: the rank field when it differs from the number of dims)
 # builds the 128-byte tensor-map object in PTX-formalization's encoding (sail/ptx/ptx_tma.sail tmBlob / harness_tma):
 # 16 little-endian u64 words: 0 magic, 1 element type (tensormap.replace.elemtype numbering) | im2col lower corners
 # << 8, 2 rank | im2col upper corners << 8, 3 global address, 4-8 dims, 9-12 strides of dims 1-4, 13 box 0-3 (16 bits
 # each), 14 box 4 | swizzle mode << 16 | fill mode << 24 | interleave << 32 | im2col flag << 40 | swizzle atomicity
-# << 48, 15 element strides (8 bits each).
+# << 48 | allocation class << 56 (0 small, 1 large), 15 element strides (8 bits each).
 TM_ETYPE = {"u8": 0, "u16": 1, "u32": 2, "s32": 3, "u64": 4, "s64": 5, "f16": 6, "f32": 7, "f64": 9, "bf16": 10,
             "tf32": 11}
 
 
-def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None):
+def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None, estrides=None, rank=None, interleave=None):
     nth = lambda l, i: l[i] if i < len(l) else 0
     zm = z & 255
     mode = 3 if 3 <= zm <= 6 else zm
@@ -264,13 +265,19 @@ def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None):
         [nth(ss, i) for i in range(4)] + \
         [nth(bs, 0) | nth(bs, 1) << 16 | nth(bs, 2) << 32 | nth(bs, 3) << 48,
          nth(bs, 4) | mode << 16 | (z >> 8) << 24 | atom << 48, 0x0101010101010101]
+    pack = lambda l, wd, off: sum((v + off) << (wd * i) for i, v in enumerate(l))
     if im2col is not None:
-        ls, us, es = im2col
-        pack = lambda l, wd, off: sum((v + off) << (wd * i) for i, v in enumerate(l))
+        ls, us = im2col
         w[1] |= pack(ls, 16, 32768) << 8
         w[2] |= pack(us, 16, 32768) << 8
         w[14] |= 1 << 40
-        w[15] = pack(es, 8, 0)
+    if estrides is not None:
+        # unlisted dimensions: 1 (tile mode), 0 (im2col maps, as before)
+        w[15] = pack(estrides + ([] if im2col is not None else [1] * (8 - len(estrides))), 8, 0)
+    if rank is not None:
+        w[2] = (w[2] & ~255) | rank
+    if interleave is not None:
+        w[14] |= interleave << 32
     return [x & (2 ** 64 - 1) for x in w]
 
 
@@ -281,13 +288,22 @@ def parse_tensormap(body):
         raise Unsupported("tensormap syntax")
     ints = lambda t: [int(x, 0) for x in split_list(t)]
     name, ty, buf, ds, ss, bs, z, rest = m.groups()
-    im2col = None
-    if rest.strip():
-        mi = re.match(r"\.im2col\s*\{([^}]*)\}\s*\{([^}]*)\}\s*\.estrides\s*\{([^}]*)\}\s*$", rest.strip(), re.S)
+    opts = {"im2col": None, "estrides": None, "rank": None, "interleave": None}
+    rest = rest.strip()
+    while rest:
+        mi = (re.match(r"\.(im2col)\s*\{([^}]*)\}\s*\{([^}]*)\}\s*", rest) or
+              re.match(r"\.(estrides)\s*\{([^}]*)\}\s*", rest) or re.match(r"\.(rank|interleave)\s+(\w+)\s*", rest))
         if not mi:
             raise Unsupported("tensormap syntax")
-        im2col = tuple(ints(x) for x in mi.groups())
-    return name, ty, buf, ints(ds), ints(ss), ints(bs), int(z, 0), im2col
+        k = mi.group(1)
+        if k == "im2col":
+            opts[k] = (ints(mi.group(2)), ints(mi.group(3)))
+        elif k == "estrides":
+            opts[k] = ints(mi.group(2))
+        else:
+            opts[k] = int(mi.group(2), 0)
+        rest = rest[mi.end():]
+    return name, ty, buf, ints(ds), ints(ss), ints(bs), int(z, 0), opts
 
 
 # .texture N .T BUF .dims { w, h, d } .attrs { ... };  .surface N .T BUF .dims { .. } .attrs { .. };
@@ -441,11 +457,11 @@ def run_program(path, lib):
                 data = pack_vals(vals, ty).ljust(count * SIZES[ty], b"\0")
                 bufs[name] = last = Buffer(name, ty, data)
             elif d == "tensormap":
-                name, ty, buf, ds, ss, bs, z, im2col = parse_tensormap(body)
+                name, ty, buf, ds, ss, bs, z, opts = parse_tensormap(body)
                 b = bufs[buf]
                 if b.ptr is None:
                     b.ptr = cuda.alloc(bytes(b.data))
-                words = tensormap_words(ty, b.ptr, ds, ss, bs, z, im2col)
+                words = tensormap_words(ty, b.ptr, ds, ss, bs, z, **opts)
                 bufs[name] = last = Buffer(name, "u64", pack_vals(words, "u64"))
             elif d in ("texture", "surface", "sampler"):
                 if d == "sampler":
@@ -514,6 +530,18 @@ def run_program(path, lib):
                 m = re.match(r"(\w+)\s+\.(\w+)\s*=\s*(\{.*\})\s*$", body, re.S)
                 b = bufs[m.group(1)]
                 b.data += pack_vals([parse_value(v, m.group(2)) for v in split_list(m.group(3))], m.group(2))
+            elif d == "copyglobal":
+                # .copyglobal SYMBOL = BUF;  the buffer's current bytes into a module variable (e.g. a .const one)
+                m = re.match(r"(\w+)\s*=\s*(\w+)\s*$", body)
+                if not m:
+                    raise Unsupported("copyglobal syntax")
+                gp, gs = ctypes.c_uint64(), ctypes.c_size_t()
+                cuda.check(cuda.cuModuleGetGlobal_v2(ctypes.byref(gp), ctypes.byref(gs), mod, m.group(1).encode()),
+                           "cuModuleGetGlobal " + m.group(1))
+                b = bufs[m.group(2)]
+                data = cuda.read(b.ptr, len(b.data)) if b.ptr is not None else bytes(b.data)
+                data = data[:gs.value]
+                cuda.check(cuda.cuMemcpyHtoD_v2(gp.value, data, len(data)), "copyglobal")
             elif d == "patch":
                 m = re.match(r"(\w+)\s+\.(\w+)\s*@\s*(\w+)\s*=\s*(\{.*\})\s*$", body, re.S)
                 name, ty, off, init = m.groups()
@@ -538,6 +566,11 @@ def run_program(path, lib):
                         if b.ptr is None:
                             b.ptr = cuda.alloc(bytes(b.data))
                         v = b.ptr.to_bytes(8, "little")
+                    elif a.startswith("@") and a[1:] in bufs and i < len(ptys) and ptys[i][1] is not None:
+                        # @BUF: an array parameter (a struct passed by value) holding the buffer's current bytes
+                        b = bufs[a[1:]]
+                        n = ptys[i][1] * SIZES.get(ptys[i][0], 1)
+                        v = (cuda.read(b.ptr, len(b.data)) if b.ptr is not None else bytes(b.data))[:n].ljust(n, b"\0")
                     elif i < len(ptys) and ptys[i][1] is not None:
                         # an array parameter (a struct passed by value): {e0, e1, ...} of the element type, the
                         # rest zero

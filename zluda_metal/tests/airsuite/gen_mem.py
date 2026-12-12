@@ -642,10 +642,7 @@ def build_addr(G, rng):
     spec = "9.7.10.23 Data Movement and Conversion Instructions: cvta"
     for sz in (64, 32):
         for sp in ADDR_SPACES:
-            if sz == 32 and sp not in ("global", "const"):
-                # .u32 needs 32-bit generic addresses (.address_size 32): the pipeline's generic addresses of the
-                # .local, .shared and .param windows do not fit in 32 bits (README: limits)
-                continue
+            # .u32: 32-bit generic addresses (.address_size 32)
             v = var.get(sp.split("::")[0], "sv")
             u = "u%d" % sz
             ldsp = sp.split("::")[0] if not sp.startswith("shared") else sp
@@ -750,6 +747,26 @@ def build_addr(G, rng):
               ".reg .%s %%off;" % u, ".shared .align 4 .u32 sv[33];"],
              [("D", "u32", len(exp))], ["D"], [("D", "u32", exp)],
              grid=4, cluster=2, how="each CTA's values, read from the other CTA of its cluster")
+    # the generic forms with .u32 (32-bit generic addresses: .address_size 32)
+    body = ["mov.u32 %r0, %cluster_ctarank;", "xor.b32 %r1, %r0, 1;", "mov.u32 %r2, %clusterid.x;",
+            "mad.lo.u32 %r3, %r0, 1000, %tid;", "mad.lo.u32 %r3, %r2, 100000, %r3;",
+            "mov.u32 %r4, sv;", "mad.lo.u32 %r4, %tid, 4, %r4;", "st.shared.u32 [%r4], %r3;",
+            "barrier.cluster.arrive;", "barrier.cluster.wait;",
+            "cvta.shared.u32 %g0, sv;", "mapa.u32 %g1, %g0, %r1;", "mad.lo.u32 %g1, %tid, 4, %g1;",
+            "ld.u32 %r5, [%g1];", "getctarank.u32 %r6, %g1;", "getctarank.u32 %r7, %g0;",
+            "barrier.cluster.arrive;", "barrier.cluster.wait;",
+            "ld.param.u32 %pd, [p_d];", "cvta.to.global.u32 %pd, %pd;", "mad.lo.u32 %pd, %i, 12, %pd;",
+            "st.global.u32 [%pd], %r5;", "st.global.u32 [%pd+4], %r6;", "st.global.u32 [%pd+8], %r7;"]
+    exp = []
+    for i in range(4 * BLK):
+        cta, tid = i // BLK, i % BLK
+        rank, other = cta % 2, (cta % 2) ^ 1
+        exp += [(cta // 2) * 100000 + other * 1000 + tid, other, rank]
+    emit(G, "mem_addr", "mapa_getctarank_generic_u32",
+         "mapa.u32 and getctarank.u32 on 32-bit generic addresses (.address_size 32) of .shared, in clusters of 2 "
+         "CTAs", spec, body, [".reg .u32 %r<8>, %g<2>;", ".shared .align 4 .u32 sv[33];"],
+         [("D", "u32", len(exp))], ["D"], [("D", "u32", exp)], grid=4, cluster=2, asz=32,
+         how="each CTA's values, read from the other CTA of its cluster")
 
 
 

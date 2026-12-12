@@ -598,6 +598,7 @@ fn get_input_argument_type(
         ast::StateSpace::ParamEntry
         | ast::StateSpace::Shared
         | ast::StateSpace::Global
+        | ast::StateSpace::Const
         | ast::StateSpace::Generic => {
             Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) })
         }

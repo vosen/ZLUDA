@@ -335,11 +335,16 @@ impl<'a, 'input> InsertMemSSAVisitor<'a, 'input> {
                     let generic_var = self
                         .resolver
                         .register_unnamed(Some((data.typ.clone(), ast::StateSpace::Reg)));
+                    // the address's size is the mov's (mov.u32 under .address_size 32)
+                    let size = match &data.typ {
+                        ast::Type::Scalar(t) if t.size_of() == 4 => 32,
+                        _ => 64,
+                    };
                     self.pre.push(ast::Instruction::Cvta {
                         data: ast::CvtaDetails {
                             state_space: *new_space,
                             direction: ast::CvtaDirection::ExplicitToGeneric,
-                            size: 64,
+                            size,
                         },
                         arguments: ast::CvtaArgs {
                             dst: generic_var,
@@ -400,6 +405,15 @@ impl<'a, 'input> ast::VisitorMap<SpirvWord, SpirvWord, TranslateError>
             ) = (remap, is_dst, type_space)
             {
                 return Ok(*name);
+            }
+            // a kernel parameter as a .param::entry pointer operand of a helper function
+            // (tensormap.query.alloc_class_large.param [kparam])
+            if let (RemapAction::LDStSpaceChange { name, new_space, .. }, false, Some((_, space))) =
+                (remap, is_dst, type_space)
+            {
+                if space == *new_space && space == ast::StateSpace::ParamEntry {
+                    return Ok(*name);
+                }
             }
             match remap {
                 RemapAction::PreLdPostSt { name, type_ } => {

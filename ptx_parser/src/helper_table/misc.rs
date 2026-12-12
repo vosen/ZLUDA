@@ -339,39 +339,48 @@ fn spc<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         "sp::4:16" => (4, 16),
         _ => (2, 4),
     };
+    // the helpers take vectors of n = 8, 16, .., 128 words (the operands padded with zeros)
+    let width = |k: usize| -> u8 { (k.max(8)).next_power_of_two() as u8 };
+    let pad = |mut v: Vec<Option<ast::RegOrImmediate<&'i str>>>, n: u8| {
+        while v.len() < n as usize {
+            v.push(None);
+        }
+        ast::ParsedOperand::VecPack(v)
+    };
     if base == "spcompress" {
+        // Table 37: data 2 * num, cdata num, mdata ceil(num * idxsize / elemsize) registers
         let [mv, cv, dv, sd] = ops else { return err("spcompress operands") };
         let (mi, ci, di) = (vec_items(&mv.op), vec_items(&cv.op), vec_items(&dv.op));
-        if mi.len() + ci.len() > 8 || di.len() > 8 {
+        if di.len() as u64 != 2 * num || ci.len() as u64 != num || mi.len() as u64 != (num * ib).div_ceil(es) {
             return err("spcompress vector sizes");
         }
-        let ctrl = es | ib << 5 | (di.len() as u64) << 8 | (mi.len() as u64) << 12 | (ci.len() as u64) << 16;
+        let ctrl = es | ib << 5 | (di.len() as u64) << 8 | (mi.len() as u64) << 16;
         let mut out = mi;
         out.extend(ci);
-        while out.len() < 8 {
-            out.push(None);
-        }
-        return Call::new("spcompress")
-            .dst_vec(ast::ParsedOperand::VecPack(out), 8, ScalarType::B32)
-            .src_vec(ast::ParsedOperand::VecPack(di), 8, ScalarType::B32)
+        let n = width(out.len().max(di.len()));
+        return Call::new(format!("spcompress_{n}"))
+            .dst_vec(pad(out, n), n, ScalarType::B32)
+            .src_vec(ast::ParsedOperand::VecPack(di), n, ScalarType::B32)
             .src(sd.op.clone(), ScalarType::B32)
             .imm(ctrl)
             .build();
     }
+    // Table 39: mdata ceil(num_src * idxsize * num / 32), cdata ceil(num_src * elemsize * num / 32), data
+    // ceil(num_target * elemsize * num / 32) registers
     let [dv, mv, cv] = ops else { return err("spdecompress operands") };
     let (di, mi, ci) = (vec_items(&dv.op), vec_items(&mv.op), vec_items(&cv.op));
-    if di.len() > 8 || mi.len() > 4 || ci.len() > 4 {
+    if mi.len() as u64 != (ns * ib * num).div_ceil(32)
+        || ci.len() as u64 != (ns * es * num).div_ceil(32)
+        || di.len() as u64 != (nt * es * num).div_ceil(32)
+    {
         return err("spdecompress vector sizes");
     }
-    let ctrl = es | ib << 5 | (di.len() as u64) << 8 | num << 12 | ns << 20 | nt << 24;
-    let mut d = di;
-    while d.len() < 8 {
-        d.push(None);
-    }
-    Call::new("spdecompress")
-        .dst_vec(ast::ParsedOperand::VecPack(d), 8, ScalarType::B32)
-        .src_vec(ast::ParsedOperand::VecPack(mi), 4, ScalarType::B32)
-        .src_vec(ast::ParsedOperand::VecPack(ci), 4, ScalarType::B32)
+    let ctrl = es | ib << 5 | (di.len() as u64) << 8 | num << 16 | ns << 23 | nt << 26;
+    let n = width(di.len().max(mi.len()).max(ci.len()));
+    Call::new(format!("spdecompress_{n}"))
+        .dst_vec(pad(di, n), n, ScalarType::B32)
+        .src_vec(ast::ParsedOperand::VecPack(mi), n, ScalarType::B32)
+        .src_vec(ast::ParsedOperand::VecPack(ci), n, ScalarType::B32)
         .imm(ctrl)
         .build()
 }

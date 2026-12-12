@@ -68,6 +68,10 @@ EXCLUDED = {
     ("9.7.10.11", 3): [(".ss", ["local", "param", "param::func"], ".relaxed / .release: .global and .shared only")],
     ("9.7.10.11", 4): [(".ss", ["local", "param", "param::func"], ".relaxed / .release: .global and .shared only")],
     ("9.7.10.28.4.2", 0): [(".type", ["b64"], "the table of .redOp / element types has no .b64 for .shared::cluster")],
+    ("9.7.10.29", 0): [(".type", ["b64"], ".type must be .b32 except for .global_address / .global_stride")],
+    ("9.7.10.29", 2): [(".type", ["b64"], ".type must be .b32 except for .global_address / .global_stride")],
+    ("9.7.10.29", 3): [(".type", ["b32"], ".global_address takes a .b64 new_val")],
+    ("9.7.10.29", 4): [(".alloc_class", ["alloc_same"], "without a field only .alloc_small / .alloc_large")],
 }
 
 
@@ -85,6 +89,8 @@ def parse_block(text):
     the like per group of templates), else the nearest one before it"""
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    # a template continued on an indented line that starts with a qualifier (applypriority.async.bulk.tensor)
+    text = re.sub(r"\n[ \t]+(?=\.[\w:]+[{.\s])", "", text)
     defs = []  # (position, name, values)
     nested = {}  # set name -> optional sets nested in its values (`.a{.b}`: .b may follow .a)
     for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.S):
@@ -145,8 +151,14 @@ def lookup(name, at, defs):
     return before[-1][2] if before else None
 
 
+# sets a syntax block uses without defining them, with the values other blocks and the Description give them
+UNDEFINED = {".level::cache_hint": ["L2::cache_hint"]}
+
+
 def expand(name, at, defs, seen=()):
     vals = lookup(name, at, defs)
+    if vals is None and name in UNDEFINED:
+        return UNDEFINED[name]
     if vals is None or name in seen:
         return [name.lstrip(".")]
     out = []

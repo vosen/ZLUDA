@@ -403,7 +403,6 @@
     void FUNC(fabric_tx)(SHARED_SPACE uint64_t *mb, uint32_t n) { __zluda_ptx_impl_mbar_tx(mb, n, 1); }
 
     // ---------------------------------------------------------------- spcompress / spdecompress (ptx_spc.sail)
-    typedef uint32_t SpU8 __attribute__((ext_vector_type(8)));
     // the element of type t (sd bits 2-4) and size es as an XF value
     static inline XF spc_val(uint32_t t, uint32_t es, uint64_t b)
     {
@@ -441,76 +440,86 @@
         if (ni)
             return false;
         int c = xf_cmp(fj, fi);
+        // "The operation treats -0.0 < +0.0" (MAX / MIN; the magnitudes of MAXABS / MINABS are both +0.0)
+        if (c == 0 && xf_zero(fj) && xf_zero(fi) && fj.s != fi.s)
+            c = fj.s ? -1 : 1;
         return (op < 2 ? c > 0 : c < 0) || (c == 0 && j < i);
     }
-    // ctrl: 0-4 element bits, 5-7 index bits, 8-11 data words, 12-15 metadata words, 16-19 compressed words
-    SpU8 FUNC(spcompress)(SpU8 d, uint32_t sd, uint32_t ctrl)
-    {
-        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 15, nm = (ctrl >> 12) & 15, nc = (ctrl >> 16) & 15;
-        uint32_t op = sd & 3, t = (sd >> 2) & 7;
-        uint32_t ne = nd * 32 / es;
-        uint64_t em = (1ull << es) - 1;
-        uint32_t mw[8] = {0, 0, 0, 0, 0, 0, 0, 0}, cw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint32_t km = 0, kc = 0; // bit positions in the metadata and compressed streams
-        for (uint32_t g = 0; g + 4 <= ne; g += 4)
-        {
-            uint64_t el[4];
-            XF fv[4];
-            for (int i = 0; i < 4; i++)
-            {
-                uint32_t bit = (g + i) * es;
-                el[i] = (d[bit / 32] >> (bit % 32)) & em;
-                fv[i] = spc_val(t, es, el[i]);
-            }
-            for (int i = 0; i < 4; i++)
-            {
-                int r = 0;
-                for (int j = 0; j < 4; j++)
-                    if (j != i && spc_before(op, fv[j], fv[i], j, i))
-                        r++;
-                if (r < 2)
-                {
-                    if (kc / 32 < 8)
-                        cw[kc / 32] |= (uint32_t)(el[i] << (kc % 32));
-                    kc += es;
-                    if (km / 32 < 8)
-                        mw[km / 32] |= (uint32_t)i << (km % 32);
-                    km += ib;
-                }
-            }
-        }
-        SpU8 r = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t i = 0; i < nm && i < 8; i++)
-            r[i] = mw[i];
-        for (uint32_t i = 0; i < nc && nm + i < 8; i++)
-            r[nm + i] = cw[i];
-        return r;
+    // spcompress_N: ctrl 0-4 element bits, 5-7 index bits, 8-15 data words, 16-23 metadata words. The result: the
+    // metadata words, then the compressed words. In each group of 4 the two chosen elements keep their order (the
+    // lower index first, as in the ISA's Figure 43), metadata and elements packed from bit 0.
+    // spdecompress_N: ctrl 0-4 element bits, 5-7 index bits, 8-15 destination words, 16-22 .num, 23-25 num_src,
+    // 26-30 num_target. "data[mdata[N][S]] = cdata[N][S]" in order (a later element replaces an earlier one at the
+    // same index); an index past num_target (implementation-specific) is not written.
+#define SPC_DEF(N)                                                                                     \
+    typedef uint32_t SpV##N __attribute__((ext_vector_type(N)));                                        \
+    SpV##N FUNC(spcompress_##N)(SpV##N d, uint32_t sd, uint32_t ctrl)                                   \
+    {                                                                                                  \
+        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 255, nm = (ctrl >> 16) & 255; \
+        uint32_t op = sd & 3, t = (sd >> 2) & 7;                                                       \
+        uint32_t ne = nd * 32 / es;                                                                    \
+        uint64_t em = (1ull << es) - 1;                                                                \
+        SpV##N r = 0;                                                                                  \
+        uint32_t km = 0, kc = 0;                                                                       \
+        for (uint32_t g = 0; g + 4 <= ne; g += 4)                                                      \
+        {                                                                                              \
+            uint64_t el[4];                                                                            \
+            XF fv[4];                                                                                  \
+            for (int i = 0; i < 4; i++)                                                                \
+            {                                                                                          \
+                uint32_t bit = (g + i) * es;                                                           \
+                el[i] = (d[bit / 32] >> (bit % 32)) & em;                                              \
+                fv[i] = spc_val(t, es, el[i]);                                                         \
+            }                                                                                          \
+            for (int i = 0; i < 4; i++)                                                                \
+            {                                                                                          \
+                int rk = 0;                                                                            \
+                for (int j = 0; j < 4; j++)                                                            \
+                    if (j != i && spc_before(op, fv[j], fv[i], j, i))                                  \
+                        rk++;                                                                          \
+                if (rk < 2)                                                                            \
+                {                                                                                      \
+                    uint32_t wc = nm + kc / 32, wm = km / 32;                                          \
+                    if (wc < N)                                                                        \
+                        r[wc] |= (uint32_t)(el[i] << (kc % 32));                                       \
+                    kc += es;                                                                          \
+                    if (wm < N)                                                                        \
+                        r[wm] |= (uint32_t)i << (km % 32);                                             \
+                    km += ib;                                                                          \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        return r;                                                                                      \
+    }                                                                                                  \
+    SpV##N FUNC(spdecompress_##N)(SpV##N mv, SpV##N cv, uint32_t ctrl)                                  \
+    {                                                                                                  \
+        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, num = (ctrl >> 16) & 127, ns = (ctrl >> 23) & 7, \
+                 nt = (ctrl >> 26) & 31;                                                               \
+        uint64_t em = (1ull << es) - 1, im = (1ull << ib) - 1;                                         \
+        SpV##N r = 0;                                                                                  \
+        for (uint32_t n = 0; n < num; n++)                                                             \
+            for (uint32_t s = 0; s < ns; s++)                                                          \
+            {                                                                                          \
+                uint32_t k = n * ns + s;                                                               \
+                uint32_t cb = k * es, mb = k * ib;                                                     \
+                if (cb / 32 >= N || mb / 32 >= N)                                                      \
+                    continue;                                                                          \
+                uint32_t v = (uint32_t)((cv[cb / 32] >> (cb % 32)) & em);                              \
+                uint32_t idx = (uint32_t)((mv[mb / 32] >> (mb % 32)) & im);                            \
+                if (idx >= nt)                                                                         \
+                    continue;                                                                          \
+                uint32_t pos = (n * nt + idx) * es;                                                    \
+                if (pos / 32 < N)                                                                      \
+                    r[pos / 32] = (r[pos / 32] & ~(uint32_t)(em << (pos % 32))) | (v << (pos % 32));   \
+            }                                                                                          \
+        return r;                                                                                      \
     }
-    // ctrl: 0-4 element bits, 5-7 index bits, 8-11 destination words, 12-19 groups (.xN), 20-23 kept, 24-29 group size
-    SpU8 FUNC(spdecompress)(TxU4 mv, TxU4 cv, uint32_t ctrl)
-    {
-        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 15, num = (ctrl >> 12) & 255, ns = (ctrl >> 20) & 15,
-                 nt = (ctrl >> 24) & 63;
-        uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint64_t em = (1ull << es) - 1, im = (1ull << ib) - 1;
-        for (uint32_t n = 0; n < num; n++)
-            for (uint32_t s = 0; s < ns; s++)
-            {
-                uint32_t k = n * ns + s;
-                uint32_t cb = k * es, mb = k * ib;
-                if (cb / 32 >= 4 || mb / 32 >= 4)
-                    continue;
-                uint64_t v = (cv[cb / 32] >> (cb % 32)) & em;
-                uint32_t idx = (uint32_t)((mv[mb / 32] >> (mb % 32)) & im);
-                uint32_t pos = (n * nt + idx) * es;
-                if (pos / 32 < 8)
-                    out[pos / 32] |= (uint32_t)(v << (pos % 32));
-            }
-        SpU8 r = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t i = 0; i < nd && i < 8; i++)
-            r[i] = out[i];
-        return r;
-    }
+    SPC_DEF(8)
+    SPC_DEF(16)
+    SPC_DEF(32)
+    SPC_DEF(64)
+    SPC_DEF(128)
+#undef SPC_DEF
 
     // multimem.cp.async.bulk / multimem.cp.reduce.async.bulk: the shared bytes copied into (or reduced with) the same
     // offset of every buffer of the window; ctrl as bulk_red's (memory.inc). An address outside a window is UB: it is
