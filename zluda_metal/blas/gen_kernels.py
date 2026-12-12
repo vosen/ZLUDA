@@ -1572,6 +1572,103 @@ def comb(name, vm, im, vt, it, count, t):
 """.format(n=name, vm=vm, im=im, vt=vt, it=it, cnt=count, t=t)
 
 
+def lt_epi(t):
+    """cublasLtMatmul's matrix work around the GEMM, on D (column-major storage: %m rows (inner), %n columns, D(i, j)
+    = d[i + j dld + z ds] for batch z = grid z): with mode bit 3, D = C first (C(i, j) = c[i + j cld + z cs]); bit 2
+    adds the bias (bias[z bs + i], or + j with bit 4: a row-major D), then bit 0 ReLU, bit 1 GELU (the
+    tanh form). Half types work in f32."""
+    w = "f64" if t == "f64" else "f32"
+    ext = (lambda v, o: "%{o} = arith.extf %{v} : {t} to f32".format(v=v, o=o, t=t)) if t in ("f16", "bf16") else \
+        (lambda v, o: "%{o} = arith.addf %{v}, %zero : {w}".format(v=v, o=o, w=w))
+    trunc = (lambda v, o: "%{o} = arith.truncf %{v} : f32 to {t}".format(v=v, o=o, t=t)) if t in ("f16", "bf16") else \
+        (lambda v, o: "%{o} = arith.addf %{v}, %zero : {w}".format(v=v, o=o, w=w))
+    return """    gpu.func @lt_epi_{t}(%m: i32, %n: i32, %mode: i32, %c: memref<?x{t}, 1>, %cld: i32, %cs: i32, %d: memref<?x{t}, 1>, %dld: i32, %ds: i32, %bias: memref<?x{t}, 1>, %bs: i32) kernel {{
+{g2d}      %bz = gpu.block_id z
+      %z = arith.index_cast %bz : index to i32
+      %c0 = arith.constant 0 : i32
+      %zero = arith.constant 0.0 : {w}
+      %half = arith.constant 0.5 : {w}
+      %one = arith.constant 1.0 : {w}
+      %two = arith.constant 2.0 : {w}
+      %k0 = arith.constant 0.7978845608028654 : {w}
+      %k1 = arith.constant 0.044715 : {w}
+      %m1 = arith.constant 1 : i32
+      %m2 = arith.constant 2 : i32
+      %m4 = arith.constant 4 : i32
+      %m8 = arith.constant 8 : i32
+      %m16 = arith.constant 16 : i32
+      %b1 = arith.andi %mode, %m1 : i32
+      %relu = arith.cmpi ne, %b1, %c0 : i32
+      %b2 = arith.andi %mode, %m2 : i32
+      %gelu = arith.cmpi ne, %b2, %c0 : i32
+      %b4 = arith.andi %mode, %m4 : i32
+      %hasb = arith.cmpi ne, %b4, %c0 : i32
+      %b8 = arith.andi %mode, %m8 : i32
+      %copy = arith.cmpi ne, %b8, %c0 : i32
+      %b16 = arith.andi %mode, %m16 : i32
+      %brow = arith.cmpi ne, %b16, %c0 : i32
+      %zds = arith.muli %z, %ds : i32
+      %zcs = arith.muli %z, %cs : i32
+      %zbs = arith.muli %z, %bs : i32
+      %inm = arith.cmpi slt, %i, %m : i32
+      scf.if %inm {{
+        scf.for %j = %j0 to %n step %js : i32 {{
+          %dj = arith.muli %j, %dld : i32
+          %dij = arith.addi %dj, %i : i32
+          %dix = arith.addi %dij, %zds : i32
+          %di = arith.index_cast %dix : i32 to index
+          %src = scf.if %copy -> ({t}) {{
+            %cjo = arith.muli %j, %cld : i32
+            %cij = arith.addi %cjo, %i : i32
+            %cix = arith.addi %cij, %zcs : i32
+            %ci = arith.index_cast %cix : i32 to index
+            %cv = memref.load %c[%ci] : memref<?x{t}, 1>
+            scf.yield %cv : {t}
+          }} else {{
+            %dv = memref.load %d[%di] : memref<?x{t}, 1>
+            scf.yield %dv : {t}
+          }}
+          {ext_src}
+          %x1 = scf.if %hasb -> ({w}) {{
+            %bk = arith.select %brow, %j, %i : i32
+            %bkz = arith.addi %bk, %zbs : i32
+            %bi = arith.index_cast %bkz : i32 to index
+            %bv = memref.load %bias[%bi] : memref<?x{t}, 1>
+            {ext_b}
+            %xb = arith.addf %x0, %bw : {w}
+            scf.yield %xb : {w}
+          }} else {{
+            scf.yield %x0 : {w}
+          }}
+          %x2 = arith.maximumf %x1, %zero : {w}
+          %x3 = arith.select %relu, %x2, %x1 : {w}
+          %x4 = scf.if %gelu -> ({w}) {{
+            // 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), tanh(y) = 1 - 2 / (exp(2 y) + 1)
+            %xx = arith.mulf %x3, %x3 : {w}
+            %xxx = arith.mulf %xx, %x3 : {w}
+            %in0 = math.fma %k1, %xxx, %x3 : {w}
+            %y = arith.mulf %k0, %in0 : {w}
+            %y2 = arith.mulf %two, %y : {w}
+            %ex = math.exp %y2 : {w}
+            %ex1 = arith.addf %ex, %one : {w}
+            %q = arith.divf %two, %ex1 : {w}
+            %th = arith.subf %one, %q : {w}
+            %th1 = arith.addf %th, %one : {w}
+            %hx = arith.mulf %half, %x3 : {w}
+            %g = arith.mulf %hx, %th1 : {w}
+            scf.yield %g : {w}
+          }} else {{
+            scf.yield %x3 : {w}
+          }}
+          {trunc_out}
+          memref.store %out, %d[%di] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(t=t, w=w, g2d=g2d(), ext_src=ext("src", "x0"), ext_b=ext("bv", "bw"), trunc_out=trunc("x4", "out"))
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -1592,6 +1689,8 @@ def main():
         for c in sorted({a, "f32"}):
             out.append(gemm_mma("gemm_mmae_%s_%s" % (a, c), a, tc=c))
             out.append(gemm_mma("gemm_mmae32_%s_%s" % (a, c), a, 4, 4, tc=c))
+    for t in ("f32", "f16", "bf16", "f64"):
+        out.append(lt_epi(t))
     out.append(ftr())
     print("".join(out))
 

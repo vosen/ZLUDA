@@ -6,14 +6,14 @@
 //! f16 and bf16 (f16 / bf16 outputs, or f32 output from f16 / bf16 inputs), column- or row-major layouts in any
 //! mix (a row-major matrix is the transpose of a column-major one, so every case is one column-major GEMM), strided
 //! batches (a batch count of 1 with stride 0 broadcasts A or B), host or device alpha / beta. The epilogues
-//! DEFAULT, RELU, BIAS, RELU_BIAS, GELU and GELU_BIAS (GELU's tanh form) run on D after the GEMM, on the host over
-//! device memory (shared storage). The other epilogues (auxiliary outputs, gradients), the tiled int8 orders and
+//! DEFAULT, RELU, BIAS, RELU_BIAS, GELU and GELU_BIAS (GELU's tanh form) run on D after the GEMM, one kernel
+//! (blas/gen_kernels.py lt_epi_*, which also copies C into D when they differ). The other epilogues (auxiliary outputs, gradients), the tiled int8 orders and
 //! FP8 scaling answer CUBLAS_STATUS_NOT_SUPPORTED. Algorithms: one, reported by cublasLtMatmulAlgoGetHeuristic;
 //! the workspace is not used.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::blas::{self, half_to_f32};
-use crate::mlirlib::{read_slice, trace, write_slice};
+use crate::blas;
+use crate::mlirlib::trace;
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_void};
 
@@ -173,73 +173,6 @@ fn i32of(v: i64) -> R<c_int> {
     c_int::try_from(v).map_err(|_| NOT_SUPPORTED)
 }
 
-/// round to nearest even
-fn f32_to_half(x: f32) -> u16 {
-    let b = x.to_bits();
-    let s = ((b >> 16) & 0x8000) as u16;
-    let e = ((b >> 23) & 0xff) as i32;
-    let m = b & 0x7f_ffff;
-    if e == 0xff {
-        return s | 0x7c00 | if m != 0 { 0x200 } else { 0 };
-    }
-    let e16 = e - 127 + 15;
-    if e16 >= 31 {
-        return s | 0x7c00;
-    }
-    if e16 <= 0 {
-        if e16 < -10 {
-            return s;
-        }
-        let mm = m | 0x80_0000;
-        let shift = (14 - e16) as u32;
-        let half = 1u32 << (shift - 1);
-        let r = mm >> shift;
-        let rem = mm & ((1 << shift) - 1);
-        let r = if rem > half || (rem == half && r & 1 == 1) { r + 1 } else { r };
-        return s | r as u16;
-    }
-    let r = (e16 as u32) << 10 | (m >> 13);
-    let rem = m & 0x1fff;
-    let r = if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) { r + 1 } else { r };
-    s | r as u16
-}
-
-fn f32_to_bf16(x: f32) -> u16 {
-    let b = x.to_bits();
-    if x.is_nan() {
-        return ((b >> 16) | 0x40) as u16;
-    }
-    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
-}
-
-unsafe fn load(ty: u32, addr: u64, n: usize) -> R<Vec<f64>> {
-    let bad = || INVALID_VALUE;
-    Ok(match ty {
-        CUDA_R_32F => read_slice::<f32>(addr, n).ok_or_else(bad)?.into_iter().map(|v| v as f64).collect(),
-        CUDA_R_64F => read_slice::<f64>(addr, n).ok_or_else(bad)?,
-        CUDA_R_16F => read_slice::<u16>(addr, n).ok_or_else(bad)?.into_iter().map(|v| half_to_f32(v) as f64).collect(),
-        CUDA_R_16BF => {
-            read_slice::<u16>(addr, n).ok_or_else(bad)?.into_iter().map(|v| f32::from_bits((v as u32) << 16) as f64).collect()
-        }
-        _ => return Err(NOT_SUPPORTED),
-    })
-}
-
-unsafe fn store(ty: u32, addr: u64, v: &[f64]) -> R {
-    match ty {
-        CUDA_R_32F => write_slice(addr, &v.iter().map(|&x| x as f32).collect::<Vec<_>>()),
-        CUDA_R_64F => write_slice(addr, v),
-        CUDA_R_16F => write_slice(addr, &v.iter().map(|&x| f32_to_half(x as f32)).collect::<Vec<_>>()),
-        CUDA_R_16BF => write_slice(addr, &v.iter().map(|&x| f32_to_bf16(x as f32)).collect::<Vec<_>>()),
-        _ => return Err(NOT_SUPPORTED),
-    }
-    .ok_or(INVALID_VALUE)
-}
-
-fn gelu(x: f64) -> f64 {
-    0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
-}
-
 unsafe fn matmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const c_void, a: *const c_void,
                  ad: cublasLtMatrixLayout_t, b: *const c_void, bd: cublasLtMatrixLayout_t, beta: *const c_void,
                  c: *const c_void, cd: cublasLtMatrixLayout_t, d: *mut c_void, dd: cublasLtMatrixLayout_t) -> R {
@@ -273,7 +206,7 @@ unsafe fn matmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const 
         }
     }
     let stride = |x: &Mat| if x.batch == 1 && batch > 1 { 0 } else { x.stride };
-    let esz = elem_size(dm.ty)?;
+    elem_size(dm.ty)?;
     // C into D first when they differ (the GEMM then accumulates in D)
     let pointer_mode: i32 = ds.get(DESC_POINTER_MODE);
     if pointer_mode > 1 {
@@ -281,16 +214,19 @@ unsafe fn matmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const 
     }
     let bh = &mut *h.blas as *mut blas::Handle;
     blas::cublasSetPointerMode_v2(bh, pointer_mode);
+    let kty = match dm.ty {
+        CUDA_R_32F => "f32",
+        CUDA_R_64F => "f64",
+        CUDA_R_16F => "f16",
+        CUDA_R_16BF => "bf16",
+        _ => return Err(NOT_SUPPORTED),
+    };
+    // the storage of D (and C): inner x outer, column-major
+    let (inner, outer) = if dm.row { (n, m) } else { (m, n) };
+    let (ii, io, bt) = (i32of(inner)?, i32of(outer)?, batch);
     if c as u64 != d as u64 && m > 0 && n > 0 {
-        let (inner, outer) = if dm.row { (n, m) } else { (m, n) };
-        for bi in 0..batch as i64 {
-            for o in 0..outer {
-                let src = c as u64 + ((bi * stride(&cm) + o * cm.ld) as u64) * esz as u64;
-                let dst = d as u64 + ((bi * dm.stride + o * dm.ld) as u64) * esz as u64;
-                let col = read_slice::<u8>(src, inner as usize * esz).ok_or(INVALID_VALUE)?;
-                write_slice(dst, &col).ok_or(INVALID_VALUE)?;
-            }
-        }
+        blas::lt_epi_launch(kty, ii, io, 8, c as u64, i32of(cm.ld)?, i32of(stride(&cm))?, d as u64, i32of(dm.ld)?,
+                            i32of(dm.stride)?, d as u64, 0, bt)?;
     }
     let compute: c_int = ds.get(DESC_COMPUTE_TYPE);
     let ab_type = am.ty;
@@ -328,30 +264,16 @@ unsafe fn matmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const 
     } else {
         None
     };
-    let (inner, outer) = if dm.row { (n, m) } else { (m, n) };
-    for bi in 0..batch as i64 {
-        let bv = match bias {
-            Some((p, s)) => Some(load(dm.ty, p + (bi * s) as u64 * esz as u64, m as usize)?),
-            None => None,
-        };
-        for o in 0..outer {
-            let addr = d as u64 + ((bi * dm.stride + o * dm.ld) as u64) * esz as u64;
-            let mut v = load(dm.ty, addr, inner as usize)?;
-            for (i, x) in v.iter_mut().enumerate() {
-                if let Some(bv) = &bv {
-                    // the row of D: i in a column (column-major), o (row-major)
-                    *x += bv[if dm.row { o as usize } else { i }];
-                }
-                *x = match epi {
-                    EPI_RELU | EPI_RELU_BIAS => x.max(0.0),
-                    EPI_GELU | EPI_GELU_BIAS => gelu(*x),
-                    _ => *x,
-                };
-            }
-            store(dm.ty, addr, &v)?;
-        }
-    }
-    Ok(())
+    let mode = match epi {
+        EPI_RELU => 1,
+        EPI_GELU => 2,
+        EPI_BIAS => 4,
+        EPI_RELU_BIAS => 5,
+        _ => 6, // GELU_BIAS
+    } | if dm.row { 16 } else { 0 };
+    let (bp, bs) = bias.unwrap_or((d as u64, 0));
+    blas::lt_epi_launch(kty, ii, io, mode, d as u64, 0, 0, d as u64, i32of(dm.ld)?, i32of(dm.stride)?, bp, i32of(bs)?, bt)
+        
 }
 
 macro_rules! entry {

@@ -25,6 +25,7 @@ c_void_p, c_int, c_int64, c_uint64, c_size_t = (ctypes.c_void_p, ctypes.c_int, c
 R32F, R64F, R16F, R16BF = 0, 1, 2, 14
 COMPUTE_32F, COMPUTE_64F = 68, 70
 DESC_POINTER_MODE, DESC_TRANSA, DESC_TRANSB, DESC_EPILOGUE, DESC_BIAS_POINTER = 2, 3, 4, 7, 8
+DESC_BIAS_BATCH_STRIDE = 10
 LAYOUT_ORDER, LAYOUT_BATCH_COUNT, LAYOUT_STRIDED_BATCH_OFFSET = 1, 5, 6
 EPI = {"default": 1, "relu": 2, "bias": 4, "relu_bias": 6, "gelu": 32, "gelu_bias": 36}
 CASES = []
@@ -111,12 +112,13 @@ class Lt:
 
 
 def matmul(s, m, n, k, ab_ty=R32F, cd_ty=R32F, compute=COMPUTE_32F, ta=0, tb=0, orders=(False,) * 4, batch=1,
-           bcast_a=False, alpha=1.5, beta=0.5, same_cd=False, epi="default", device_scalars=False):
+           bcast_a=False, alpha=1.5, beta=0.5, same_cd=False, epi="default", device_scalars=False, bias_batched=False,
+           scale_in=1.0):
     rng = s.rng
     a_rows, a_cols = (m, k) if ta == 0 else (k, m)
     b_rows, b_cols = (k, n) if tb == 0 else (n, k)
     na = 1 if bcast_a else batch
-    A = TY[ab_ty][2](TY[ab_ty][1](rng.standard_normal((na, a_rows, a_cols))))
+    A = TY[ab_ty][2](TY[ab_ty][1](scale_in * rng.standard_normal((na, a_rows, a_cols))))
     B = TY[ab_ty][2](TY[ab_ty][1](rng.standard_normal((batch, b_rows, b_cols))))
     C = TY[cd_ty][2](TY[cd_ty][1](rng.standard_normal((batch, m, n))))
     lay = []
@@ -141,9 +143,11 @@ def matmul(s, m, n, k, ab_ty=R32F, cd_ty=R32F, compute=COMPUTE_32F, ta=0, tb=0, 
     if epi != "default":
         s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_EPILOGUE, ctypes.c_uint32(EPI[epi]))
     if "bias" in epi:
-        bias = TY[cd_ty][2](TY[cd_ty][1](rng.standard_normal(m)))
+        bias = TY[cd_ty][2](TY[cd_ty][1](rng.standard_normal((batch if bias_batched else 1, m))))
         bp = s.cu.alloc(TY[cd_ty][1](bias).tobytes())
         s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_BIAS_POINTER, c_uint64(bp))
+        if bias_batched:
+            s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_BIAS_BATCH_STRIDE, ctypes.c_int64(m))
     sdt = np.float64 if scale_ty == R64F else np.float32
     al, be = np.array([alpha], dtype=sdt), np.array([beta], dtype=sdt)
     if device_scalars:
@@ -164,7 +168,7 @@ def matmul(s, m, n, k, ab_ty=R32F, cd_ty=R32F, compute=COMPUTE_32F, ta=0, tb=0, 
     opB = B if tb == 0 else B.transpose(0, 2, 1)
     ref = alpha * np.matmul(opA, opB) + beta * C
     if bias is not None:
-        ref = ref + bias[None, :, None]
+        ref = ref + bias[:, :, None]
     if "relu" in epi:
         ref = np.maximum(ref, 0)
     if "gelu" in epi:
@@ -214,6 +218,18 @@ def epilogues(s):
         matmul(s, 14, 11, 9, epi=epi, beta=0.0)
         matmul(s, 14, 11, 9, epi=epi, orders=(True,) * 4)
     matmul(s, 14, 11, 9, R16F, R16F, epi="relu_bias")
+
+
+@case
+def epilogue_batches_types(s):
+    """the epilogue kernel: a bias per batch (its batch stride), row-major D, f64 / bf16 / f16 GELU, and large values
+    (the tanh form's exp overflows to infinity: GELU(x) is x, or 0)"""
+    matmul(s, 37, 20, 16, epi="relu_bias", batch=3, bias_batched=True)
+    matmul(s, 37, 20, 16, epi="gelu_bias", batch=2, bias_batched=True, orders=(True,) * 4)
+    matmul(s, 21, 33, 12, R64F, R64F, COMPUTE_64F, epi="gelu_bias", batch=2, bias_batched=True)
+    matmul(s, 21, 33, 12, R16BF, R16BF, epi="gelu")
+    matmul(s, 40, 17, 24, R16F, R16F, epi="gelu_bias", orders=(False, True, True, True))
+    matmul(s, 30, 30, 30, epi="gelu", scale_in=30.0, beta=0.0)
 
 
 @case

@@ -268,7 +268,7 @@ capture; handle, plan and descriptor calls still work.
   `MatmulAlgoGetHeuristic` (one algorithm), on cuBLAS's GemmEx kernels: f32, f64, f16 and bf16 (f16 / bf16 or f32
   output), column- and row-major layouts in any mix (each case is one column-major GEMM), strided batches with
   broadcast operands, host or device scalars, and the `DEFAULT`, `RELU`, `BIAS`, `RELU_BIAS`, `GELU`, `GELU_BIAS`
-  epilogues (applied to D on the host, over shared memory). Not supported: auxiliary-output and gradient epilogues,
+  epilogues (one kernel over D after the GEMM, `lt_epi_*`; C is copied into D by the same kernel). Not supported: auxiliary-output and gradient epilogues,
   the tiled int8 orders, FP8.
 * **cuFFT** (`src/fft.rs`, `fft/gen_kernels.py`): plans `Plan1d/2d/3d/Many`, `MakePlan*` (and `Many64`),
   `Estimate*`, `GetSize*`, work areas; `ExecC2C/Z2Z/R2C/D2Z/C2R/Z2D` in place or out of place, batched, advanced

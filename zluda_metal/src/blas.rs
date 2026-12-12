@@ -363,7 +363,6 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
         "gemm_bf16_bf16" => Some(("bf16", Some("bf16"))),
         _ => None,
     };
-    let aligned = m % 16 == 0 && n % 16 == 0 && k % 8 == 0;
     let use_mma = m >= 16 && n >= 16 && k >= 8 && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none();
     if let Some((at, half)) = mma.filter(|_| use_mma) {
         return gemm_mma(at, half, &g, m, n, k, &alpha, &beta);
@@ -593,6 +592,20 @@ unsafe fn geam_launch<T: Elem>(m: i32, n: i32, mode: i32, alpha: T, a: u64, ao: 
         i32v(m), i32v(n), i32v(mode), Arg::Value(alpha.bytes()), Arg::Addr(a), i32v(ao), i32v(ars), i32v(acs), i32v(kl),
         i32v(ku), Arg::Value(beta.bytes()), Arg::Addr(b), i32v(bo), i32v(brs), i32v(bcs), Arg::Addr(c), i32v(co),
         i32v(crs), i32v(ccs),
+    ])
+}
+
+/// cublasLtMatmul's work on D (lt_epi_<ty>, `ty` f32 / f16 / bf16 / f64): m x n column-major storage per batch;
+/// mode bit 3 copies C into D, bit 2 adds the bias (by row, or by column with bit 4), bit 0 ReLU, bit 1 GELU
+pub(crate) unsafe fn lt_epi_launch(ty: &str, m: i32, n: i32, mode: i32, c: u64, cld: i32, cs: i32, d: u64, dld: i32, ds: i32,
+                                   bias: u64, bs: i32, batch: i32) -> Result<(), cublasStatus_t> {
+    if m <= 0 || n <= 0 || batch <= 0 {
+        return Ok(());
+    }
+    let gy = ((n as u32).div_ceil(4)).clamp(1, 1024);
+    launch(&format!("lt_epi_{ty}"), [(m as u32).div_ceil(64), gy, batch as u32], [64, 4, 1], &[
+        i32v(m), i32v(n), i32v(mode), Arg::Addr(c), i32v(cld), i32v(cs), Arg::Addr(d), i32v(dld), i32v(ds),
+        Arg::Addr(bias), i32v(bs),
     ])
 }
 
