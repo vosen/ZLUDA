@@ -256,6 +256,36 @@ for double in (False, True):
         f.destroy(h)
         return e, tol(double, n)
 
+    for dims, rd, re_, hd, hs, he in (((60,), 70, 70, 33, 1, 33), ((6, 20), 6 * 22 + 4, 22, 6 * 11 * 2, 2, 11)):
+        @case
+        def advanced_r2c_c2r_pad(f, dims=dims, rd=rd, re_=re_, hd=hd, hs=hs, he=he, double=double, rk=rk, ik=ik,
+                                 name="%s_advanced_r2c_c2r_pad_%s" % (tag, "x".join(map(str, dims)))):
+            # 3 transforms: the reals in padded rows (embed re_, dist rd), the half spectra at stride hs in rows of
+            # he (dist hd); C2R back with the same layouts
+            b, n = 3, dims[-1]
+            h = n // 2 + 1
+            rows = int(np.prod(dims[:-1]))
+            cdt = np.complex128 if double else np.complex64
+            x = real((b, rd), double)
+            ie = list(dims[:-1]) + [re_]
+            oe = list(dims[:-1]) + [he]
+            hf = f.plan_many(list(dims), rk, b, ie, 1, rd, oe, hs, hd)
+            hi = f.plan_many(list(dims), ik, b, oe, hs, hd, ie, 1, rd)
+            xs = x[:, :rows * re_].reshape((b, rows, re_))[:, :, :n].reshape((b,) + dims)
+            pi = f.dev(x)
+            po = f.dev(np.zeros(b * hd, cdt))
+            f.exec(hf, rk, pi, po)
+            X = f.get(po, b * hd * 2, x.dtype).view(cdt).reshape(b, hd)[:, :rows * he * hs:hs]
+            X = X.reshape((b, rows, he))[:, :, :h].reshape((b,) + dims[:-1] + (h,))
+            e = rel(X, np.fft.rfftn(xs, axes=tuple(range(1, len(dims) + 1))))
+            pr = f.dev(np.zeros_like(x))
+            f.exec(hi, ik, po, pr)
+            got = f.get(pr, x.size, x.dtype).reshape(x.shape)[:, :rows * re_].reshape((b, rows, re_))[:, :, :n]
+            e = max(e, rel(got.reshape((b,) + dims), xs * np.prod(dims)))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, np.prod(dims))
+
     @case
     def advanced_2d_embed(f, double=double, ck=ck, name="%s2%s_advanced_2d_embed" % (tag, tag)):
         # 12 x 10 transforms inside 14 x 16 arrays, 2 of them, dist 14 * 16 + 3

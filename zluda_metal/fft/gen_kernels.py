@@ -25,6 +25,8 @@ that and the user's layout. src/fft.rs launches them.
   n / 2 + 1 elements, the others are the conjugates of their mirror elements).
 * {p}fft_scatter: contiguous complex -> the user's layout. mode 0 complex, 1 the real part (C2R output), 2 the half
   spectrum (R2C output: last-axis indices up to n / 2).
+* {p}fft_rpost / {p}fft_rpre: an even-length real transform as a half-length complex one over the pairs of reals:
+  the half-length spectrum to the half spectrum (R2C) and back (C2R).
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
@@ -1258,6 +1260,100 @@ def scatter(p, t):
         "      %c2 = arith.constant 2 : i32\n", "      %c2 = arith.constant 2 : i32\n      %true = arith.constant true\n", 1)
 
 
+def rpack(p, t):
+    """{p}fft_rpost / {p}fft_rpre: an even n = 2 m point real transform as an m-point complex one over the pairs
+    z[j] = x[2 j] + i x[2 j + 1]. rpost (R2C): rows of Z (m points, contiguous) -> rows of the half spectrum (m + 1),
+    X[k] = E + w^k O with E = (Z[k] + conj Z[m - k]) / 2, O = (Z[k] - conj Z[m - k]) / 2i, w = exp(-2 pi i / n) (the
+    n-point table). rpre (C2R): rows of the half spectrum -> rows of Z for the inverse m-point transform,
+    Z[k] = (X[k] + conj X[m - k]) + i (X[k] - conj X[m - k]) conj(w^k), the imaginary parts of X[0] and X[m]
+    ignored. total = rows (m + 1) for rpost, rows m for rpre."""
+    ld = """        %{v}2 = arith.addi %{v}o, %{v}o : i32
+        %{v}3 = arith.addi %{v}2, %c1 : i32
+        %{v}2x = arith.index_cast %{v}2 : i32 to index
+        %{v}3x = arith.index_cast %{v}3 : i32 to index
+        %{v}r = memref.load %{src}[%{v}2x] : memref<?x{t}, 1>
+        %{v}i0 = memref.load %{src}[%{v}3x] : memref<?x{t}, 1>
+"""
+    head = """    gpu.func @{p}fft_{name}(%total: i32, %m: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %half = arith.constant 0.5 : {t}
+      %zero = arith.constant 0.0 : {t}
+      %h = arith.addi %m, %c1 : i32
+      scf.for %g = %i to %total step %stride : i32 {{
+"""
+    post = head.format(p=p, t=t, name="rpost", gid=gid()) + """        %row = arith.divui %g, %h : i32
+        %rh = arith.muli %row, %h : i32
+        %k = arith.subi %g, %rh : i32
+        %base = arith.muli %row, %m : i32
+        %km = arith.cmpi eq, %k, %m : i32
+        %ka = arith.select %km, %c0, %k : i32
+        %k0 = arith.cmpi eq, %k, %c0 : i32
+        %mk = arith.subi %m, %k : i32
+        %kb = arith.select %k0, %c0, %mk : i32
+        %ao = arith.addi %base, %ka : i32
+        %bo = arith.addi %base, %kb : i32
+""" + ld.format(v="a", src="x", t=t) + ld.format(v="b", src="x", t=t) + ld.format(v="w", src="w", t=t).replace("%wo, %wo", "%k, %k") + """        %sr = arith.addf %ar, %br : {t}
+        %si = arith.subf %ai0, %bi0 : {t}
+        %dr = arith.subf %br, %ar : {t}
+        %di = arith.addf %ai0, %bi0 : {t}
+        %er = arith.mulf %sr, %half : {t}
+        %ei = arith.mulf %si, %half : {t}
+        %or = arith.mulf %di, %half : {t}
+        %oi = arith.mulf %dr, %half : {t}
+        %t0 = arith.mulf %wr, %or : {t}
+        %t1 = arith.mulf %wi0, %oi : {t}
+        %t2 = arith.subf %t0, %t1 : {t}
+        %xr = arith.addf %er, %t2 : {t}
+        %t3 = arith.mulf %wr, %oi : {t}
+        %t4 = arith.mulf %wi0, %or : {t}
+        %t5 = arith.addf %t3, %t4 : {t}
+        %xi = arith.addf %ei, %t5 : {t}
+        %d0 = arith.addi %g, %g : i32
+        %d1 = arith.addi %d0, %c1 : i32
+        %d0x = arith.index_cast %d0 : i32 to index
+        %d1x = arith.index_cast %d1 : i32 to index
+        memref.store %xr, %y[%d0x] : memref<?x{t}, 1>
+        memref.store %xi, %y[%d1x] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(t=t)
+    pre = head.format(p=p, t=t, name="rpre", gid=gid()) + """        %row = arith.divui %g, %m : i32
+        %rm = arith.muli %row, %m : i32
+        %k = arith.subi %g, %rm : i32
+        %base = arith.muli %row, %h : i32
+        %k0 = arith.cmpi eq, %k, %c0 : i32
+        %mk = arith.subi %m, %k : i32
+        %ao = arith.addi %base, %k : i32
+        %bo = arith.addi %base, %mk : i32
+""" + ld.format(v="a", src="x", t=t) + ld.format(v="b", src="x", t=t) + ld.format(v="w", src="w", t=t).replace("%wo, %wo", "%k, %k") + """        %ai = arith.select %k0, %zero, %ai0 : {t}
+        %bi = arith.select %k0, %zero, %bi0 : {t}
+        %pr = arith.addf %ar, %br : {t}
+        %pi = arith.subf %ai, %bi : {t}
+        %dr = arith.subf %ar, %br : {t}
+        %di = arith.addf %ai, %bi : {t}
+        %t0 = arith.mulf %dr, %wr : {t}
+        %t1 = arith.mulf %di, %wi0 : {t}
+        %qr = arith.addf %t0, %t1 : {t}
+        %t2 = arith.mulf %di, %wr : {t}
+        %t3 = arith.mulf %dr, %wi0 : {t}
+        %qi = arith.subf %t2, %t3 : {t}
+        %zr = arith.subf %pr, %qi : {t}
+        %zi = arith.addf %pi, %qr : {t}
+        %d0 = arith.addi %g, %g : i32
+        %d1 = arith.addi %d0, %c1 : i32
+        %d0x = arith.index_cast %d0 : i32 to index
+        %d1x = arith.index_cast %d1 : i32 to index
+        memref.store %zr, %y[%d0x] : memref<?x{t}, 1>
+        memref.store %zi, %y[%d1x] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(t=t)
+    return post + pre
+
+
 # f64: math.fma as mulf + addf (each a soft-float operation; the fma's 106-bit product and variable addend cost
 # more than the two)
 FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+) : f64$", re.M)
@@ -1290,7 +1386,7 @@ def sgn_xor(f):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (stage, dftp, gather, scatter):
+        for f in (stage, dftp, gather, scatter, rpack):
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))

@@ -448,6 +448,9 @@ pub struct Plan {
     inl: Option<Layout>,
     outl: Option<Layout>,
     axes: Vec<Axis>,
+    /// a real transform of even length n = 2 m on its last axis: the m-point complex axis its pairs are transformed
+    /// over ({pre}fft_rpost / _rpre)
+    rhalf: Option<Axis>,
     stream: *mut c_void,
     work: u64,
     auto_alloc: bool,
@@ -572,6 +575,11 @@ unsafe fn make_plan(
         }
         s *= len;
     }
+    let rhalf = if kind != CUFFT_C2C && kind != CUFFT_Z2Z && dims[2] % 2 == 0 && dims[2] >= 4 {
+        Some(make_axis(dims[2] / 2, 1, double)?)
+    } else {
+        None
+    };
     Ok(Plan {
         kind,
         dims,
@@ -579,6 +587,7 @@ unsafe fn make_plan(
         inl,
         outl,
         axes,
+        rhalf,
         stream: std::ptr::null_mut(),
         work: 0,
         auto_alloc: true,
@@ -711,6 +720,114 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                 cur = dst;
             }
             return last_axis(cur, odata);
+        }
+    }
+    // R2C / D2Z (C2R / Z2D) of an even last axis n = 2 m otherwise: the real pairs as m complex points, the m-point
+    // transform, then {pre}fft_rpost to the half spectrum (before it, {pre}fft_rpre from the half spectrum) and the
+    // other axes over the n / 2 + 1 columns only, instead of the n-point complex transform of the gathered reals
+    // and every axis over all n columns
+    if let (true, Some(rh)) = (in_mode != 0 && std::env::var_os("ZLUDA_FFT_NO_RPACK").is_none(), &p.rhalf) {
+        let n = dims[2];
+        let (m, h) = (n / 2, n / 2 + 1);
+        let (rl, hl) = if in_mode == 1 { (&inl, &outl) } else { (&outl, &inl) };
+        let flat = dims[0] * dims[1] == 1;
+        if rl.stride == 1 && (p.batch == 1 || rl.dist % 2 == 0) && (flat || rl.e2 % 2 == 0) {
+            let zl = Layout { stride: 1, dist: rl.dist / 2, e1: rl.e1, e2: if flat { m } else { rl.e2 / 2 } };
+            let zdims = [dims[0], dims[1], m];
+            let hdims = [dims[0], dims[1], h];
+            // contiguous rows of `d` points (the embeds of a single transform's absent axes ignored)
+            let dense = |l: &Layout, d: [i64; 3]| {
+                let v = d.iter().product::<i64>();
+                l.stride == 1 && (flat || l.e2 == d[2] && (dims[0] == 1 || l.e1 == d[1])) && (p.batch == 1 || l.dist == v)
+            };
+            let rows = total / n;
+            let (zt, ht) = (rows * m, rows * h);
+            let bytes = (zt.max(ht) * 2 * e as i64) as u64;
+            let ts = [Tmp::new(bytes)?, Tmp::new(bytes)?];
+            let free = |c: u64| if c == ts[0].0 { ts[1].0 } else { ts[0].0 };
+            let sgn: Vec<u8> = if e == 8 {
+                (if in_mode == 2 { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
+            } else {
+                (if in_mode == 2 { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+            };
+            let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+            let zp = axis_passes(rh, 0, e == 8, small_ok);
+            let mut hp: Vec<Pass> = Vec::new();
+            for (i, b) in p.axes.iter().enumerate().skip(1) {
+                let hs = b.s / n * h;
+                hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                    |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
+            }
+            let zpass = |q: &Pass, x: u64, y: u64| -> R {
+                if q.1 == -4 {
+                    run_blue(pre, e == 8, rh.blue.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?, m, zt, x, y, &sgn, in_mode == 2)
+                } else {
+                    run_pass(pre, e == 8, q, zt, x, y, &sgn)
+                }
+            };
+            let tw = p.axes[0].tw.0;
+            if in_mode == 1 {
+                let mut cur = if dense(&zl, zdims) {
+                    idata
+                } else {
+                    launch(&format!("{pre}fft_gather"), zt as u64, &[
+                        i32v(zt), i32v(zdims[0]), i32v(zdims[1]), i32v(zdims[2]), Arg::Addr(idata), i32v(1),
+                        i32v(zl.dist), i32v(zl.e1), i32v(zl.e2), i32v(0), Arg::Addr(ts[0].0),
+                    ])?;
+                    ts[0].0
+                };
+                for q in &zp {
+                    let dst = free(cur);
+                    zpass(q, cur, dst)?;
+                    cur = dst;
+                }
+                let hout = dense(hl, hdims);
+                let dst = if hp.is_empty() && hout { odata } else { free(cur) };
+                launch(&format!("{pre}fft_rpost"), ht as u64, &[i32v(ht), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
+                cur = dst;
+                for (k, q) in hp.iter().enumerate() {
+                    let dst = if k + 1 == hp.len() && hout { odata } else { free(cur) };
+                    run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                    cur = dst;
+                }
+                if cur != odata {
+                    launch(&format!("{pre}fft_scatter"), ht as u64, &[
+                        i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                        i32v(hl.stride), i32v(hl.dist), i32v(hl.e1), i32v(if flat { h } else { hl.e2 }), i32v(0),
+                    ])?;
+                }
+                return Ok(());
+            }
+            let mut cur = if dense(hl, hdims) {
+                idata
+            } else {
+                launch(&format!("{pre}fft_gather"), ht as u64, &[
+                    i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(idata), i32v(hl.stride),
+                    i32v(hl.dist), i32v(hl.e1), i32v(if flat { h } else { hl.e2 }), i32v(0), Arg::Addr(ts[0].0),
+                ])?;
+                ts[0].0
+            };
+            for q in &hp {
+                let dst = free(cur);
+                run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                cur = dst;
+            }
+            let dst = free(cur);
+            launch(&format!("{pre}fft_rpre"), zt as u64, &[i32v(zt), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
+            cur = dst;
+            let zout = dense(&zl, zdims);
+            for (k, q) in zp.iter().enumerate() {
+                let dst = if k + 1 == zp.len() && zout { odata } else { free(cur) };
+                zpass(q, cur, dst)?;
+                cur = dst;
+            }
+            if cur != odata {
+                launch(&format!("{pre}fft_scatter"), zt as u64, &[
+                    i32v(zt), i32v(zdims[0]), i32v(zdims[1]), i32v(zdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                    i32v(1), i32v(zl.dist), i32v(zl.e1), i32v(zl.e2), i32v(0),
+                ])?;
+            }
+            return Ok(());
         }
     }
     let cbytes = total as u64 * 2 * e;
@@ -1094,6 +1211,7 @@ fn empty_plan() -> Plan {
         inl: None,
         outl: None,
         axes: Vec::new(),
+        rhalf: None,
         stream: std::ptr::null_mut(),
         work: 0,
         auto_alloc: true,
