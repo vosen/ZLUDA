@@ -264,6 +264,8 @@ def tex_case(G, rng, geom, dtype, ctype, mip, name):
     rank = GEOM_RANK[geom]
     arr = geom in ("a1d", "a2d", "acube", "a2dms")
     levels = rng.randint(2, 4) if mip in ("level", "grad") or (mip == "base" and rng.random() < 0.7) else 1
+    if ms:  # (a multisample texture has one level)
+        levels = 1
     norm = 1 if (ctype == "f32" and (levels > 1 or rng.random() < 0.4)) else 0
     if cube:
         norm = 1
@@ -290,9 +292,10 @@ def tex_case(G, rng, geom, dtype, ctype, mip, name):
             lodw[0] = lv if ctype == "s32" else f32b(float(lv))
         elif mip == "grad":
             lv = rng.randrange(tx.levels)
-            g = 2.0 ** lv
-            dx = [g / tx.w, 0, 0, 0] if rank >= 2 or geom == "3d" else [g / tx.w, 0, 0, 0]
-            dy = [0, g / tx.h, 0, 0] if rank >= 2 else [g / tx.w, 0, 0, 0]
+            g = 2.0 ** lv  # texels; in normalized coordinates 2^lv / size
+            sw, sh = (tx.w, tx.h) if nrm else (1, 1)
+            dx = [g / sw, 0, 0, 0]
+            dy = [0, g / sh, 0, 0] if rank >= 2 else [g / sw, 0, 0, 0]
             if cube:  # any gradient: the faces are the same on every level
                 dx = [rng.uniform(-0.1, 0.1) for _ in range(4)]
                 dy = [rng.uniform(-0.1, 0.1) for _ in range(4)]
@@ -519,14 +522,13 @@ def build(G, rng):
             for ctype in ctypes:
                 tex_case(G, rng, geom, dtype, ctype, "", "_%d" % n)
                 n += 1
-        if geom in ("2dms", "a2dms"):
-            continue
-        for mip in ("base", "level", "grad"):
+        # (.level and .grad: "Geometries .2dms and .a2dms are not supported in this mode")
+        for mip in ("base",) if geom in ("2dms", "a2dms") else ("base", "level", "grad"):
             for dtype in ("u32", "s32", "f16", "f32", "f16x2"):
-                tex_case(G, rng, geom, dtype, rng.choice(ctypes) if mip != "grad" else "f32", mip, "_%d" % n)
+                tex_case(G, rng, geom, dtype, rng.choice(ctypes), mip, "_%d" % n)
                 n += 1
             for ctype in ctypes:
-                tex_case(G, rng, geom, rng.choice(["u32", "f32"]), ctype if mip != "grad" else "f32", mip, "_%d" % n)
+                tex_case(G, rng, geom, rng.choice(["u32", "f32"]), ctype, mip, "_%d" % n)
                 n += 1
     for geom in ("2d", "a2d", "cube", "acube"):
         for dtype in ("u32", "s32", "f32"):

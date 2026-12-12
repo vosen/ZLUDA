@@ -76,7 +76,11 @@ EXCLUDED = {
     ("9.7.10.29", 2): [(".type", ["b64"], ".type must be .b32 except for .global_address / .global_stride")],
     ("9.7.10.29", 3): [(".type", ["b32"], ".global_address takes a .b64 new_val")],
     ("9.7.10.29", 4): [(".alloc_class", ["alloc_same"], "without a field only .alloc_small / .alloc_large")],
+    ("9.7.16.5.15", 2): [(".num", ["x4"], "with .shape .m16n16 only .x1 and .x2 are valid")],
 }
+# tex .level / .grad (templates 5, 6, 8, 9): "Geometries .2dms and .a2dms are not supported in this mode"
+for _ti in (5, 6, 8, 9):
+    EXCLUDED[("9.7.12.3", _ti)] = [(".geom", ["2dms", "a2dms"], ".level / .grad: no .2dms / .a2dms")]
 
 
 def excluded(sec, ti, name, v):
@@ -106,6 +110,7 @@ def parse_block(text):
     text += "\n" + "\n".join(inline) + "\n"
     defs = []  # (position, name, values)
     nested = {}  # set name -> optional sets nested in its values (`.a{.b}`: .b may follow .a)
+    chains = {}  # set name -> the chain of qualifiers it stands for
     for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.S):
         body = m.group(2)
         inner = re.findall(r"\{\s*(\.[\w:]+)\s*\}", body)
@@ -114,10 +119,18 @@ def parse_block(text):
         body = re.sub(r"(\.?[\w:]+)\{([^{}]*)\}", lambda g: ", ".join(
             [g.group(1)] + [g.group(1) + x.strip() for x in g.group(2).split(",")]), body)
         vals = [v.strip().lstrip(".") for v in body.replace("\n", " ").split(",")]
+        # a set whose one value is a chain of qualifiers and sets (`.cp_qualifiers = { .global.shared::cta }`):
+        # written in place in the templates that use it
+        if len(vals) == 1 and "." in vals[0] and not inner:
+            for name in re.findall(r"\.[\w:]+", m.group(1)):
+                chains[name] = "." + vals[0]
         for name in re.findall(r"\.[\w:]+", m.group(1)):
             defs.append((m.start(), name, [v for v in vals if re.match(r"^[\w:]+$", v)]))
             if inner:
                 nested[(m.start(), name)] = inner
+    # an opcode set, `vop = { vadd, vsub, ... };`: the templates written with vop stand for each of its opcodes
+    opsets = {m.group(1): re.findall(r"[a-z]\w*", m.group(2))
+              for m in re.finditer(r"^\s*([a-z]\w*)\s*=\s*\{([^}]*)\}", text, re.M)}
     templates = []
     pos = 0
     for line in text.split("\n"):
@@ -125,6 +138,8 @@ def parse_block(text):
         pos += len(line) + 1
         if re.match(r"^\s*\.[\w:]+\s*=", line):
             continue
+        for _ in range(4):
+            line = re.sub(r"\.[\w:]+", lambda g: chains.get(g.group(0), g.group(0)), line)
         m = re.match(r"^\s*([a-z][a-z0-9_]*((?:\{?\.[\w:]+\}?)*))\s", line + " ")
         if not m or m.group(1) in ("where", "if", "for", "else", "and", "or"):
             continue
@@ -141,7 +156,8 @@ def parse_block(text):
                     elems.append((q, True, None, lpos))
             else:
                 elems.append((em.group(2), False, None, lpos))
-        templates.append(elems)
+        for opc in opsets.get(op, [op]):
+            templates.append([("op", False, [opc])] + elems[1:])
     # the nested optional sets: after the element whose set holds them
     for t in templates:
         k = 1

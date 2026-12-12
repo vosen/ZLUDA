@@ -72,6 +72,38 @@ any other result fails the run. `--update-expected` records the current results.
   - `gen_tex.py`: `tex` in every geometry (with arrays, cube maps and multisample), mip mode (`.base`, `.level`,
     `.grad`), destination type (`.u32`, `.s32`, `.f16`, `.f32`, `.f16x2`) and coordinate type, with explicit samplers,
     offsets and the destination predicate; `tld4` of every component and geometry; `txq` of every query (`tex`).
+  - `gen_atom.py`: `atom` and `red` in every combination of `.sem`, `.scope`, state space (also generic addresses of
+    global and of shared memory), operation, type, vector length, `.noftz` and `.L2::cache_hint` that the syntax and
+    the type / operation tables allow, each thread on its own location (old and new values checked); and the same
+    forms under contention, 64 threads on one location, with `atom.cas` retry loops of every size (`atom`).
+  - `gen_mbar.py`: `mbarrier` `init`, `inval`, `expect_tx`, `complete_tx`, `arrive`, `arrive_drop`, `test_wait`,
+    `try_wait`, `pending_count` and `check_layout` in every combination of `.sem`, `.scope`, state space,
+    `.noComplete`, `.expect_tx`, `.parity`, `.phase_type`, report destinations, time hints, `.layout` and
+    `.multicast::cluster`, as one thread's sequences whose results the instruction text determines (`mbarrier`).
+  - `gen_sync.py`: `bar` / `barrier` in every combination of `.cta`, `.aligned`, `.sync` / `.arrive` / `.red.popc` /
+    `.red.and` / `.red.or`, immediate and register operands, with and without a thread count (groups of warps on
+    their own barriers, producers and consumers, negated predicates); the deprecated `vote` (also with exited
+    threads); `match.sync.b64`; `red.async` of every operation and type (in a cluster of two CTAs, completed on the
+    other CTA's mbarrier, and the `.release` / `.mmio` global forms); `try_cancel` with `.multicast::cluster::all`
+    (`sync`). `gen_mm.py` also covers `multimem.red.async`.
+  - `gen_tf32.py`: `cvt.rna{.satfinite}.tf32.f32` and `cvt.{rn,rz}{.satfinite}{.relu}{.pzo}.tf32.f32`, observed through
+    `mma.sync` `.tf32` with an identity matrix (the tf32 layout is implementation-defined): ties of both parities,
+    values that round past the largest tf32, infinite inputs with `.satfinite` (`cvt_tf32`).
+  - `gen_mma.py`: `mma.sync` in every shape, layout and type combination of its templates:
+    `.f16` (`.m8n8k4` with each layout and its four computations), `.bf16`, `.tf32`, `.e4m3` / `.e5m2`,
+    `.kind::f8f6f4` with every pair of 8-, 6- and 4-bit types, `.f64`, `.u8` / `.s8` / `.u4` / `.s4` with and without
+    `.satfinite` (rows that overflow), `.b1` with `.xor` / `.and` `.popc`; fragments placed as the ISA's layouts say,
+    values exact in every accumulation order; block scaling (`.kind::mxf8f6f4`, `.kind::mxf4`, `.kind::mxf4nvf4`
+    with each scale vector size, scale type and byte / thread selector) with one scale per matrix, as the ISA does not
+    give the scale-to-row mapping in text (`mma`).
+  - `gen_wmma.py`: `wmma.load.{a,b,c}` / `wmma.mma` / `wmma.store.d` in every shape and type of their templates
+    (`.f16` with each pair of accumulator types, `.bf16`, `.tf32`, `.f64` with each rounding, `.u8` / `.s8` / `.u4` /
+    `.s4` with and without `.satfinite`, `.b1` `.xor` / `.and`), each layout of A and B, from every state space,
+    with and without strides; checked through memory only (fragments are unspecified), padding left as it was
+    (`wmma`).
+  - `gen_ldmatrix.py`: `ldmatrix` in every shape, `.num`, `.trans`, state space and type / format (`.b16`, `.b8`,
+    `.b8x16.b6x16_p32`, `.b8x16.b4x16_p64`, `.s8.s4`) and `stmatrix` in every shape, `.num`, `.trans` and state
+    space, rows at scattered addresses (`ldmatrix`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
@@ -79,11 +111,15 @@ any other result fails the run. `--update-expected` records the current results.
   A new generator is checked by corrupting its expected values: a copy of a case with one expected bit flipped must
   fail. Where it can, it is also checked against a broken implementation (for example `alloca` ignoring its
   alignment, `tensormap.replace` doing nothing, `tex` ignoring its offsets or LOD, `tld4` returning its footprint
-  out of order): the cases must then fail. When a broken implementation still passes, the generator is changed
+  out of order, `mbarrier.arrive_drop` not lowering the expected count, a phase completing with transactions still
+  pending, `match.sync.b64` comparing 32 bits, `bar.red` ignoring `!c`, `red.async` swapping its operands): the
+  cases must then fail. When a broken implementation still passes, the generator is changed
   until the property is observable (for `tex`, offsets that keep the unoffset texel in range so clamping cannot hide
   them, and cube maps whose levels differ).
 * `synqual.py` measures coverage against the ISA's syntax blocks (`isa_syntax.json`): every value of every
-  qualifier set of every instruction template counts once. Values that a Description forbids in their template are
+  qualifier set of every instruction template counts once (a template written with an opcode set, `vop`, counts once
+  per opcode; a set standing for a chain of qualifiers, `.cp_qualifiers`, is written in place). Values that a
+  Description forbids in their template are
   listed in its `EXCLUDED` table, with the reason, and are not counted. `python3 synqual.py --list` prints what no
   case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python

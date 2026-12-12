@@ -5,7 +5,7 @@
 // the rows of matrix m; movmatrix.trans transposes a fragment in registers; stmatrix stores 2 matrices from the
 // fragments of the lanes (plain and .trans), rows addressed by lanes 0-15. Lane l holds in each register row l / 4,
 // columns 2 (l % 4) and 2 (l % 4) + 1 of its matrix (the lower half the first).
-// spec: PTX ISA 9.7.14.5.15 ldmatrix, 9.7.14.5.16 stmatrix, 9.7.14.5.17 movmatrix
+// spec: PTX ISA 9.7.16.5.15 ldmatrix, 9.7.16.5.16 stmatrix, 9.7.16.5.17 movmatrix
 .visible .entry lm(.param .u64 p_src, .param .u64 p_out, .param .u64 p_st, .param .u64 p_stt)
 {
     .shared .align 16 .b16 sm[256];

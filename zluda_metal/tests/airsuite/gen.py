@@ -1080,10 +1080,12 @@ def simd_ref(op, n, dt, at, bt, sat, acc, asel, bsel, mask, a, b, c, cmp=None):
         x, y = el(at, asel[lane]), el(bt, bsel[lane])
         if op == "vset":
             v = int(ICMP[cmp](x, y))
-        elif op == "vavrg":
-            v = (x + y + 1) >> 1 if x + y >= 0 else (x + y) >> 1
         else:
-            v = vprimary(op, x, y)
+            if op == "vavrg":
+                v = (x + y + 1) >> 1 if x + y >= 0 else (x + y) >> 1
+            else:
+                v = vprimary(op, x, y)
+            # (the pseudo-code clamps every operation's lanes, vavrg's included)
             if sat:
                 v = vclamp(v, dt.startswith("s"), w)
         if acc:
@@ -1370,7 +1372,7 @@ def gen_video(rng):
         kind = "h" if n == 2 else "b"
         for op in ("vadd", "vsub", "vavrg", "vabsdiff", "vmin", "vmax"):
             for dt, at, bt in (("u32", "u32", "u32"), ("s32", "s32", "s32"), ("s32", "u32", "s32")):
-                for sat in ((False, True) if op != "vavrg" else (False,)):
+                for sat in (False, True):
                     m = ".sat" if sat else ""
                     nm = "%s%d" % (op, n)
                     add(tag(nm, dt, at, bt, "sat" if sat else ""), "%s.%s.%s.%s%s d, a, b, c" % (nm, dt, at, bt, m),
@@ -1402,6 +1404,37 @@ def gen_video(rng):
                 "%s.s32.s32.%s.add {d0}, {a}, {b}, {c};" % (nm, cmp),
                 lambda a, b, c, n=n, cmp=cmp: simd_ref("vset", n, "u32", "s32", "s32", False, True, None, None, None,
                                                        a, b, c, cmp=cmp))
+        # the accumulate forms in the other type combinations (no .sat with .add), vset with .add on u32
+        for op in ("vadd", "vsub", "vavrg", "vabsdiff", "vmin", "vmax"):
+            nm = "%s%d" % (op, n)
+            for dt, at, bt in (("u32", "u32", "u32"), ("s32", "u32", "s32"), ("u32", "s32", "u32")):
+                add(tag(nm, dt, at, bt, "add"), "%s.%s.%s.%s.add d, a, b, c" % (nm, dt, at, bt),
+                    "%s.%s.%s.%s.add {d0}, {a}, {b}, {c};" % (nm, dt, at, bt),
+                    lambda a, b, c, op=op, n=n, dt=dt, at=at, bt=bt:
+                    simd_ref(op, n, dt, at, bt, False, True, None, None, None, a, b, c))
+        for cmp in ("eq", "lt", "ge"):
+            nm = "vset%d" % n
+            add(tag(nm, "u32", "u32", cmp, "add"), "%s.u32.u32.%s.add d, a, b, c (count)" % (nm, cmp),
+                "%s.u32.u32.%s.add {d0}, {a}, {b}, {c};" % (nm, cmp),
+                lambda a, b, c, n=n, cmp=cmp: simd_ref("vset", n, "u32", "u32", "u32", False, True, None, None, None,
+                                                       a, b, c, cmp=cmp))
+    # vshl / vshr with a secondary operation in every type, mode and .sat; vset with each secondary operation
+    for op in ("vshl", "vshr"):
+        for sec in ("add", "min", "max"):
+            for dt, at, mode, sat in (("s32", "s32", "wrap", True), ("u32", "u32", "clamp", False),
+                                      ("u32", "s32", "wrap", False), ("s32", "u32", "clamp", True)):
+                m = ".sat" if sat else ""
+                add(tag(op, dt, at, "u32", mode, "sat" if sat else "", sec),
+                    "%s.%s.%s.u32%s.%s.%s d, a, b, c" % (op, dt, at, m, mode, sec),
+                    "%s.%s.%s.u32%s.%s.%s {d0}, {a}, {b}, {c};" % (op, dt, at, m, mode, sec),
+                    lambda a, b, c, op=op, dt=dt, at=at, sat=sat, mode=mode, sec=sec:
+                    video_ref(op, dt, at, "u32", sat, sec, None, None, None, a, b, c, clamp=mode == "clamp"), shifts)
+    for sec in ("add", "min", "max"):
+        for at, bt, cmp in (("u32", "u32", "lt"), ("s32", "s32", "ge"), ("s32", "u32", "ne")):
+            add(tag("vset", at, bt, cmp, sec), "vset.%s.%s.%s.%s d, a, b, c" % (at, bt, cmp, sec),
+                "vset.%s.%s.%s.%s {d0}, {a}, {b}, {c};" % (at, bt, cmp, sec),
+                lambda a, b, c, at=at, bt=bt, cmp=cmp, sec=sec: video_ref("vset", "u32", at, bt, False, sec, None,
+                                                                         None, None, a, b, c, cmp=cmp))
 
 
 def ext_reg(v, dt):
@@ -1444,6 +1477,20 @@ def build():
     gen_surf.build(sys.modules[__name__], random.Random(20261215))
     import gen_tex
     gen_tex.build(sys.modules[__name__], random.Random(20261216))
+    import gen_atom
+    gen_atom.build(sys.modules[__name__], random.Random(20261217))
+    import gen_mbar
+    gen_mbar.build(sys.modules[__name__], random.Random(20261218))
+    import gen_sync
+    gen_sync.build(sys.modules[__name__], random.Random(20261221))
+    import gen_tf32
+    gen_tf32.build(sys.modules[__name__], random.Random(20261222))
+    import gen_mma
+    gen_mma.build(sys.modules[__name__], random.Random(20261223))
+    import gen_wmma
+    gen_wmma.build(sys.modules[__name__], random.Random(20261224))
+    import gen_ldmatrix
+    gen_ldmatrix.build(sys.modules[__name__], random.Random(20261225))
     return CASES
 
 
