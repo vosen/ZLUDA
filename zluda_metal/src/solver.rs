@@ -586,6 +586,33 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let tol = T::from_f64(2.0 * eps * (m as f64).sqrt().max(4.0));
     let threads = (m.max(n) as u32).div_ceil(32).clamp(1, 8) * 32;
     let flag = tmp(4)?;
+    // B and V in threadgroup memory: every sweep in one launch (solver/gen_kernels.py JCAP)
+    let cap = if T::P == "s" { 7936 } else { 3968 };
+    let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
+    if small && m * n + if withv { n * n } else { 0 } <= cap {
+        return klaunch(&format!("{}jsmall", T::P), 1, (nn / 2).min(32) as u32 * 32, &[
+            i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()),
+            i32a(60), ptr(flag.0),
+        ]);
+    }
+    let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if jb > 0 {
+        let nblk = (n + jb - 1) / jb;
+        let nblk = (nblk + (nblk & 1)).max(2);
+        for _sweep in 0..60 {
+            write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+            for rnd in 0..nblk - 1 {
+                klaunch(&format!("{}jblock", T::P), (nblk / 2) as u32, jb.min(32) as u32 * 32, &[
+                    i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
+                    i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
+                ])?;
+            }
+            if read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? == 0 {
+                break;
+            }
+        }
+        return Ok(());
+    }
     let name = format!("{}jrot", T::P);
     // up to this many pairs a sweep is one workgroup's (one launch, a SIMD group per pair)
     let one_wg = std::env::var("ZLUDA_SOLVER_JSWEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);

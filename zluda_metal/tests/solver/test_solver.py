@@ -343,8 +343,9 @@ def gesvd(s):
 @case
 def eig_svd_hard(s):
     """syevd: eigenvalue pairs of opposite sign (+-l), repeated eigenvalues, the zero matrix, a diagonal matrix (no
-    rotation), an odd and a larger n, a padded lda, eigenvalues only (jobz 0); gesvd: rank-deficient matrices (zero
-    and repeated columns), U or VT over A (job O), a tall matrix, n = 1, padded leading dimensions"""
+    rotation), an odd and a larger n (the three Jacobi kernels), a padded lda, eigenvalues only (jobz 0); gesvd:
+    rank-deficient matrices (zero and repeated columns), U or VT over A (job O), a tall matrix, n = 1, padded
+    leading dimensions"""
     for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
         r = np.random.default_rng(11)
 
@@ -360,7 +361,9 @@ def eig_svd_hard(s):
         sym.append(np.diag(np.arange(8, 0, -1.0)))
         a = r.standard_normal((65, 65))
         sym.append(a + a.T)
-        a = r.standard_normal((130, 130))
+        # S 130: a launch per round; D 70 and S 65: a sweep per launch; the rest in threadgroup memory
+        big = 130 if p == "S" else 70
+        a = r.standard_normal((big, big))
         sym.append(a + a.T)
         for k, a in enumerate(sym):
             a = a.astype(dt)
