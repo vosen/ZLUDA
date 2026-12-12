@@ -100,6 +100,17 @@ def dft(k, v, R, t):
     return dft_const(k, v, R, t)
 
 
+def sg(k, v):
+    """v * sgn for sgn = +-1 (the kernel's argument): a sign flip, not a multiplication (f64 is emulated)"""
+    if not hasattr(k, "_flip"):
+        t = k.types["sgn"]
+        zero = k.const(0.0, t)
+        k._flip = "flip"
+        k.const_lines.append("      %%flip = arith.cmpf olt, %%sgn, %%%s : %s" % (zero, t))
+        k.types["flip"] = "i1"
+    return k.select(k._flip, k.neg(v), v)
+
+
 def load_cx(k, mem, ci):
     """complex element ci (i32) of an interleaved buffer"""
     i2 = k.mul(ci, 2)
@@ -132,7 +143,7 @@ def radix_pass(p, t, R):
         for r in range(R):
             idx = k.add(base, k.mul(k.add(j, k.mul(nr, r)) if r else j, "inner"))
             x = load_cx(k, "x", idx)
-            x = Cx(x.re, k.mul(x.im, "sgn"))
+            x = Cx(x.re, sg(k, x.im))
             if r:
                 m = k.mul(k.mul(kk, step), r)
                 w_ = load_cx(k, "tw", m)
@@ -143,7 +154,7 @@ def radix_pass(p, t, R):
         for s in range(R):
             o = out[s]
             idx = k.add(base, k.mul(k.add(dst0, k.mul("ns", s)) if s else dst0, "inner"))
-            store_cx(k, Cx(o.re, k.mul(o.im, "sgn")), "y", idx)
+            store_cx(k, Cx(o.re, sg(k, o.im)), "y", idx)
     return k.text()
 
 
@@ -244,7 +255,7 @@ def blu_pre(p, t):
         with k.if_(inside, [t, t]) as f:
             base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
             x = load_cx(k, "x", k.add(base, k.mul(i, "inner")))
-            x = Cx(x.re, k.mul(x.im, "sgn"))
+            x = Cx(x.re, sg(k, x.im))
             c = load_cx(k, "chirp", i)
             r = cmul(k, x, c)
             k.yield_(r.re, r.im)
@@ -280,7 +291,7 @@ def blu_post(p, t):
         c = load_cx(k, "chirp", i)
         r = cmul(k, av, c)
         base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
-        store_cx(k, Cx(r.re, k.mul(r.im, "sgn")), "x", k.add(base, k.mul(i, "inner")))
+        store_cx(k, Cx(r.re, sg(k, r.im)), "x", k.add(base, k.mul(i, "inner")))
     return k.text()
 
 
@@ -307,7 +318,7 @@ def smem(p, t):
         base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
         with k.for_(tid, "n", bdim) as i:
             c = load_cx(k, "x", k.add(base, k.mul(i, "inner")))
-            store_cx(k, Cx(c.re, k.mul(c.im, "sgn")), "sm", i)
+            store_cx(k, Cx(c.re, sg(k, c.im)), "sm", i)
         k.barrier()
         zero = k.const(0, "i32")
         with k.for_(0, "npass", 1, [k.const(1, "i32"), zero, k.const(half, "i32")]) as (q, (ns, so, do)):
@@ -343,7 +354,7 @@ def smem(p, t):
         with k.for_(tid, "n", bdim) as i:
             re = k.load("sm", k.add(fin, k.mul(i, 2)))
             im = k.load("sm", k.add(fin, k.add(k.mul(i, 2), 1)))
-            store_cx(k, Cx(re, k.mul(im, "sgn")), "y", k.add(base, k.mul(i, "inner")))
+            store_cx(k, Cx(re, sg(k, im)), "y", k.add(base, k.mul(i, "inner")))
         # the buffer is reused by the next transform of this workgroup
         k.barrier()
     return k.text()
