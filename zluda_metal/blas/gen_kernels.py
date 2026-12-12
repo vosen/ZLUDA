@@ -355,9 +355,11 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
     k_r x n_r, m_r x n_r (%mr, %nr, %kr: any sizes from 8; %m, %n are the tiled sizes of the grid). Chunks of op(A)
     across or beyond row m_r are loaded from row m_r - 8 (of op(B), from column n_r - 8), so every load is inside
     the matrices; a partial last k step is a window at k_r - 8 times a 0 / 1 diagonal matrix (f32) or gathered with
-    zeros beyond k_r (f16, bf16). A tile inside C is stored as in the plain kernel (f32 C); otherwise the SIMD group
-    stores alpha op(A) op(B) to a threadgroup tile, and each lane adds beta C, converts and stores the elements of
-    the tile that belong to C (rows / columns of the shifted chunks mapped back). No padded or f32 copies.
+    zeros beyond k_r (f16, bf16). An f32 C is stored by matrix stores at the chunks' shifted positions (overlapping
+    chunks hold the same elements; C is read before the first store; but with beta != 0, a tile whose chunks shift
+    into a neighbouring tile goes as a half C does); a half C goes through a threadgroup tile, and
+    each lane adds beta C, converts and stores the elements of the tile that belong to C (rows / columns of the
+    shifted chunks mapped back). No padded or f32 copies.
     """
     th_, tw_ = 8 * rb, 8 * qb
     ctype = tc or "f32"
@@ -404,7 +406,7 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
       %zf = arith.constant 0.0 : f32
       %z = air.simdgroup_matrix_fill %zf : {f}""".format(n=name, ta=ta, big=BIG, am=am, cm=cm, dm=dm, f=f, ct=ctype,
                                                          extra=", %mr: i32, %nr: i32, %kr: i32" if tc else "",
-                                                         wg="workgroup(%%tile: memref<%dxf32, 3>, %%scr: memref<%dx%s, 3>) " % (th_ * tw_, 64 * (rb + qb), ta) if tc else "",
+                                                         wg=("workgroup(%%tile: memref<%dxf32, 3>, %%scr: memref<%dx%s, 3>) " % (th_ * tw_, 64 if ta == "f32" else 64 * (rb + qb), ta) if tc else ""),
                                                          cdef="" if tc else "      %C = memref.reinterpret_cast %c to offset: [%cbi], sizes: [%mi, %ni], strides: [%c1, %ldci] : memref<{big}xf32, 1> to {cm}\n".format(big=BIG, cm=cm),
                                                          parr=parr([("a", "memref<%sx%s, 1>" % (BIG, ta)), ("b", "memref<%sx%s, 1>" % (BIG, ta)), ("c", "memref<%sx%s, 1>" % (BIG, ctype))]),
                                                          th=th_, tw=tw_))
@@ -457,7 +459,7 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
         loop("u", "kf", lambda i: "%z", "u", rows, cols)
         nsl = rb + qb
         sm = "memref<8x8x{ta}, strided<[1, 8], offset: {{o}}>, 3>".format(ta=ta)
-        scr = "memref<%dx%s, 3>" % (64 * nsl, ta)
+        scr = "memref<%dx%s, 3>" % (64 if ta == "f32" else 64 * nsl, ta)
         w.append("      %%r:%d = scf.if %%hasrem -> (%s) {" % (len(tiles), ft))
 
         def lanes(body):
@@ -605,9 +607,18 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
                 oext=("%oe{s} = arith.extf %o{s} : {t} to f32" if tc != "f32" else "%oe{s} = arith.addf %o{s}, %zf : f32").format(s=sfx, t=tc),
                 vt=("%vs{s} = arith.truncf %vv{s} : f32 to {t}" if tc != "f32" else "%vs{s} = arith.addf %vv{s}, %zf : f32").format(s=sfx, t=tc))
 
-        w.append("      scf.if %inside {")
         if tc == "f32":
-            # a tile inside C: matrix stores, as in the plain kernel
+            # matrix stores at the chunks' (shifted) positions: chunks that overlap hold the same elements, so they
+            # store the same values, and every read of C comes before the first store. A tile with fewer than 8 rows
+            # or columns inside C shifts its chunks into the neighbouring tile's, which another SIMD group reads for
+            # beta C: there (beta != 0) the elements go one by one, as for a half C.
+            w.append("""      %cr_i = arith.cmpi ult, %m8, %i0 : index
+      %cr_j = arith.cmpi ult, %n8, %j0 : index
+      %cr = arith.ori %cr_i, %cr_j : i1
+      %byelem = arith.andi %cr, %withc : i1
+      scf.if %byelem {""")
+            w.append(scalar("e", True))
+            w.append("      } else {")
             w.append("      %%C = memref.reinterpret_cast %%c to offset: [%%cbi], sizes: [%%mi, %%ni], strides: [%%c1, %%ldci] : memref<%sxf32, 1> to %s" % (BIG, cm))
             w.append("      %db = air.simdgroup_matrix_load %D[%c8, %c0] : {dm} -> {f}".format(dm=dm, f=f))
             for withc in (True, False):
@@ -617,14 +628,22 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
                     sx = "c" if withc else "n"
                     w.append("        %%d%s%s = air.simdgroup_matrix_multiply_accumulate %%r#%d, %%da, %%z : %s" % (t, sx, idx, f))
                     if withc:
-                        w.append("        %%o%s = air.simdgroup_matrix_load %%C[%%i%d, %%j%d] : %s -> %s" % (t, r + 1, q + 1, cm, f))
+                        w.append("        %%o%s = air.simdgroup_matrix_load %%C[%%ia%d, %%jb%d] : %s -> %s" % (t, r, q, cm, f))
+                if withc:
+                    # (all of C read before the first store)
+                    for idx, (r, q) in enumerate(tiles):
+                        t = "%d_%d" % (r, q)
                         w.append("        %%y%s = air.simdgroup_matrix_multiply_accumulate %%o%s, %%db, %%d%sc : %s" % (t, t, t, f))
-                        w.append("        air.simdgroup_matrix_store %%y%s, %%C[%%i%d, %%j%d] : %s -> %s" % (t, r + 1, q + 1, f, cm))
+                for idx, (r, q) in enumerate(tiles):
+                    t = "%d_%d" % (r, q)
+                    if withc:
+                        w.append("        air.simdgroup_matrix_store %%y%s, %%C[%%ia%d, %%jb%d] : %s -> %s" % (t, r, q, f, cm))
                     else:
-                        w.append("        air.simdgroup_matrix_store %%d%sn, %%C[%%i%d, %%j%d] : %s -> %s" % (t, r + 1, q + 1, f, cm))
-            w.append("      }")
-        else:
-            w.append(scalar("i", False))
+                        w.append("        air.simdgroup_matrix_store %%d%sn, %%C[%%ia%d, %%jb%d] : %s -> %s" % (t, r, q, f, cm))
+            w.append("      }\n      }\n      gpu.return\n    }\n")
+            return "\n".join(w)
+        w.append("      scf.if %inside {")
+        w.append(scalar("i", False))
         w.append("      } else {")
         w.append(scalar("e", True))
         w.append("      }\n      gpu.return\n    }\n")
