@@ -373,6 +373,61 @@ unsafe fn skew_split(rowptr: u64, rows: i64, avg: i64) -> Result<Option<(Vec<i32
     Ok(Some((vr, srp)))
 }
 
+/// How a split's slices P[0, np) are summed per row (one thread adding a row's slices one dependent load after another):
+/// while a row has more than T entries, a level adds its entries in runs of at most T into new slots of P past np
+/// (only those rows; each level a row pointer and column indices over P, and its first slot); then per row the row
+/// pointer and column indices of the final sum over P; and the slots of P in all. T: ZLUDA_SPMV_SUM_T, default 16.
+/// Simulated, 65536 rows of 1 and 32 rows of 16384 (128 slices): SpMV 70.2 -> 51.4 us, SpMM (16 columns) 254.3 ->
+/// 236.9; Zipf(1.6) lengths SpMV 239.3 -> 224.3, SpMM 1608.2 -> 1451.4. (Levels that copied every row as well:
+/// SpMV 56.2, SpMM 276.7; T 32 59.0, 8 62.0)
+struct SumPlan {
+    levels: Vec<(Vec<i32>, Vec<i32>, i64)>,
+    rp: Vec<i32>,
+    ci: Vec<i32>,
+    slots: i64,
+}
+
+fn sum_plan(srp: &[i32]) -> SumPlan {
+    let t = std::env::var("ZLUDA_SPMV_SUM_T").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(16).max(2) as usize;
+    let rows = srp.len() - 1;
+    let np = srp[rows] as i64;
+    // a row's entries: its own range of slices (None) or a list of slots
+    let mut lists: Vec<Option<Vec<i32>>> = vec![None; rows];
+    let len = |l: &Option<Vec<i32>>, r: usize| l.as_ref().map_or((srp[r + 1] - srp[r]) as usize, |v| v.len());
+    let mut slots = np;
+    let mut levels = Vec::new();
+    loop {
+        let long: Vec<usize> = (0..rows).filter(|&r| len(&lists[r], r) > t).collect();
+        if long.is_empty() {
+            break;
+        }
+        let first = slots;
+        let (mut rp, mut ci) = (vec![0i32], Vec::new());
+        for r in long {
+            let l = lists[r].take().unwrap_or_else(|| (srp[r]..srp[r + 1]).collect());
+            let mut nl = Vec::with_capacity(l.len().div_ceil(t));
+            for run in l.chunks(t) {
+                ci.extend_from_slice(run);
+                rp.push(ci.len() as i32);
+                nl.push(slots as i32);
+                slots += 1;
+            }
+            lists[r] = Some(nl);
+        }
+        levels.push((rp, ci, first));
+    }
+    let (mut rp, mut ci) = (Vec::with_capacity(rows + 1), Vec::with_capacity(np as usize));
+    rp.push(0);
+    for (r, l) in lists.iter().enumerate() {
+        match l {
+            Some(v) => ci.extend_from_slice(v),
+            None => ci.extend(srp[r]..srp[r + 1]),
+        }
+        rp.push(ci.len() as i32);
+    }
+    SumPlan { levels, rp, ci, slots }
+}
+
 /// n ones of an element of e bytes, as i32 words
 fn ones_i32(n: i64, e: u64) -> Vec<i32> {
     if e == 4 {
@@ -473,18 +528,31 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
     if let Some((vr, srp)) = skew_split(v.rowptr, v.rows, avg)? {
         let np = vr.len() as i64 - 1;
         let vrp = Tmp::from_i32(&vr)?;
-        let pbuf = Tmp::new(np as u64 * e)?;
+        let sp = sum_plan(&srp);
+        let pbuf = Tmp::new(sp.slots as u64 * e)?;
         let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
         let lanes = lanes_of(a.nnz / np.max(1));
         let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
         launch(&name, (np * lanes) as u64, &[
-            i32v(np), Arg::Value(al.clone()), Arg::Value(zero), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
+            i32v(np), Arg::Value(al.clone()), Arg::Value(zero.clone()), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
             Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1), Arg::Addr(pbuf.0),
             i32v(0), i32v(1),
         ])?;
-        let sci: Vec<i32> = (0..np as i32).collect();
-        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones_i32(np, e))?);
-        return csrmv(v.rows, np / v.rows, &one, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, y.values);
+        let ones = Tmp::from_i32(&ones_i32(sp.slots, e))?;
+        for (rp, ci, first) in &sp.levels {
+            let n2 = rp.len() as i64 - 1;
+            let lanes = lanes_of(ci.len() as i64 / n2.max(1));
+            let (rp, ci) = (Tmp::from_i32(rp)?, Tmp::from_i32(ci)?);
+            let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+            launch(&name, (n2 * lanes) as u64, &[
+                i32v(n2), Arg::Value(one.clone()), Arg::Value(zero.clone()), Arg::Addr(rp.0), Arg::Addr(ci.0),
+                Arg::Addr(ones.0), Arg::Addr(rp.0), i32v(0), i32v(0), Arg::Addr(pbuf.0), i32v(0), i32v(1),
+                Arg::Addr(pbuf.0 + *first as u64 * e), i32v(0), i32v(1),
+            ])?;
+        }
+        let n_last = sp.ci.len() as i64;
+        let (rp, ci) = (Tmp::from_i32(&sp.rp)?, Tmp::from_i32(&sp.ci)?);
+        return csrmv(v.rows, n_last / v.rows, &one, rp.0, ci.0, ones.0, rp.0, false, 0, pbuf.0, y.values);
     }
     csrmv(v.rows, avg, &al, v.rowptr, v.colind, avals, v.perm, v.usep, v.base, x.values, y.values)
 }
@@ -590,12 +658,18 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     if let Some((vr, srp)) = skew_split(v.rowptr, v.rows, avg)? {
         let np = vr.len() as i64 - 1;
         let vrp = Tmp::from_i32(&vr)?;
-        let pbuf = Tmp::new((np * cn) as u64 * e)?;
+        let sp = sum_plan(&srp);
+        let pbuf = Tmp::new((sp.slots * cn) as u64 * e)?;
         let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
         csrmm(np, &al, &zero, vrp.0, v.colind, avals, v.perm, v.usep, v.base, bv, brs, bcs, pbuf.0, cn, 1)?;
-        let sci: Vec<i32> = (0..np as i32).collect();
-        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones_i32(np, e))?);
-        return csrmm(v.rows, &one, &be, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, cn, 1, c.values, crs, ccs);
+        let ones = Tmp::from_i32(&ones_i32(sp.slots, e))?;
+        for (rp, ci, first) in &sp.levels {
+            let n2 = rp.len() as i64 - 1;
+            let (rp, ci) = (Tmp::from_i32(rp)?, Tmp::from_i32(ci)?);
+            csrmm(n2, &one, &zero, rp.0, ci.0, ones.0, rp.0, false, 0, pbuf.0, cn, 1, pbuf.0 + (*first * cn) as u64 * e, cn, 1)?;
+        }
+        let (rp, ci) = (Tmp::from_i32(&sp.rp)?, Tmp::from_i32(&sp.ci)?);
+        return csrmm(v.rows, &one, &be, rp.0, ci.0, ones.0, rp.0, false, 0, pbuf.0, cn, 1, c.values, crs, ccs);
     }
     launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
         i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
