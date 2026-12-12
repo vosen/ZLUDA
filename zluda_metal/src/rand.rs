@@ -496,7 +496,19 @@ entry! {
         if quasi(g.ty) {
             return Err(CURAND_STATUS_TYPE_ERROR);
         }
-        pseudo(g, out as *mut c_void, n, 4, "prng_poisson", 1, vec![f64a(lambda)])
+        // lambda < 12 draws by inversion of this CDF (f64 sums, rounded), F(63) above any uniform
+        let mut cdf = [0f32; 64];
+        if lambda < 12.0 {
+            let (mut p, mut f) = ((-lambda).exp(), 0.0);
+            for (k, c) in cdf.iter_mut().enumerate() {
+                f += p;
+                *c = f as f32;
+                p *= lambda / (k + 1) as f64;
+            }
+            cdf[63] = 2.0;
+        }
+        let t = Tmp::with(&cdf).map_err(|_| CURAND_STATUS_ALLOCATION_FAILED)?;
+        pseudo(g, out as *mut c_void, n, 4, "prng_poisson", 1, vec![f64a(lambda), ptr(t.0)])
     }
 }
 

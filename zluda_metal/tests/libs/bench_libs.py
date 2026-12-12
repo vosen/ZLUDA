@@ -95,8 +95,10 @@ def cases():
     fft(4096, kind="r2c")
     fft(0, dims=[256, 256])
     fft(256, batch=16)
+    fft(256, batch=128)
+    fft(1024, batch=32)
 
-    def rand(fn, n, ty=161, extra=(), dims=None):
+    def rand(fn, n, ty=161, extra=(), dims=None, tag=""):
         def run(b):
             g = c_void_p()
             assert b.l.curandCreateGenerator(ctypes.byref(g), ty) == 0
@@ -104,13 +106,13 @@ def cases():
                 assert b.l.curandSetQuasiRandomGeneratorDimensions(g, dims) == 0
             p = b.cu.alloc(bytes(4 * n))
             return lambda: getattr(b.l, fn)(g, p, n, *extra)
-        out.append(("rand %s %s %d" % ({161: "philox", 201: "sobol32"}[ty], fn[14:] or "u32", n), run))
+        out.append(("rand %s %s%s %d" % ({161: "philox", 201: "sobol32"}[ty], fn[14:] or "u32", tag, n), run))
 
     rand("curandGenerate", 1 << 16)
     rand("curandGenerateUniform", 1 << 16)
     rand("curandGenerateNormal", 1 << 16, extra=(ctypes.c_float(0), ctypes.c_float(1)))
-    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(4.0),))
-    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(100.0),))
+    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(4.0),), tag=" 4")
+    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(100.0),), tag=" 100")
     rand("curandGenerateUniform", 1 << 16, ty=201, dims=4)
     rand("curandGenerateNormal", 1 << 16, ty=201, dims=4, extra=(ctypes.c_float(0), ctypes.c_float(1)))
 

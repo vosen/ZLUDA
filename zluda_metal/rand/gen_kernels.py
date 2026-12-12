@@ -9,9 +9,9 @@ Philox4x32-10 (Salmon, Moraes, Dror, Shaw: "Parallel random numbers: as easy as 
 own substreams: counter (o + e low, o + e high, draw + 1, 0x5049).
 
 Distributions: uniform floats in (0, 1] ((w >> 8) + 1) * 2^-24, doubles ((53 bits) + 1) * 2^-53; normal by the
-Box-Muller transform of a pair of uniforms (log-normal: its exponential); Poisson by inversion of the CDF for
-lambda < 12, otherwise the PTRS transformed rejection (Hoermann, "The transformed rejection method for generating
-Poisson random variables", 1993).
+Box-Muller transform of a pair of uniforms (log-normal: its exponential); Poisson by inversion of the CDF (the
+host's table, a binary search) for lambda < 12, otherwise the PTRS transformed rejection (Hoermann, "The
+transformed rejection method for generating Poisson random variables", 1993).
 
 Quasi-random: Sobol sequences, point i of dimension d is the xor of direction numbers v[d][k] over the set bits k of
 i's Gray code (scrambled: xor a per-dimension constant); results ordered by dimension. Uniform: the point's top
@@ -137,11 +137,12 @@ def prng_normal(t):
 def prng_poisson():
     """Poisson(lambda) per element, from the element's own substream of uniforms. All in f32: lambda is carried as
     a high and a low f32 word and the acceptance test of PTRS is written so that nothing large cancels (see
-    log_pmf). The loops end as soon as the element has its value."""
-    k = Kernel("prng_poisson", PRNG_ARGS + [("lam", "f64"), ("out", buf("i32"))])
+    log_pmf). The PTRS loop ends as soon as the element has its value."""
+    # lambda < 12: cdf is F(0) .. F(63) (src/rand.rs, F(63) above 1)
+    k = Kernel("prng_poisson", PRNG_ARGS + [("lam", "f64"), ("cdf", buf("f32")), ("out", buf("i32"))])
+    small = k.cmpf("olt", "lam", k.const(12.0, "f64"))
     lam = k.cast("truncf", "lam", "f32")
     lam_lo = k.cast("truncf", k.sub("lam", k.cast("extf", lam, "f64")), "f32")
-    small = k.cmpf("olt", "lam", k.const(12.0, "f64"))
     # PTRS constants
     slam = k.math("sqrt", lam)
     loglam = k.math("log", lam)
@@ -150,7 +151,6 @@ def prng_poisson():
     invalpha = k.add(k.divf(k.const(1.1328, "f32"), k.sub(b, k.const(3.4, "f32"))), k.const(1.1239, "f32"))
     vr = k.sub(k.const(0.9277, "f32"), k.divf(k.const(3.6224, "f32"), k.sub(b, k.const(2.0, "f32"))))
     loginva = k.math("log", invalpha)
-    expneg = k.math("exp", k.neg(lam))
     with k.grid_loop("n") as e:
         g = pos(k, e)
         glo, ghi = split64(k, g)
@@ -162,16 +162,14 @@ def prng_poisson():
             return unif_f32(k, w[0]), unif_f32(k, w[1])
 
         with k.if_(small, ["i32"]) as f:
-            # inversion: the smallest k with F(k) >= u (bounded: lambda < 12 reaches F = 1 - 2^-24 long before 64)
+            # inversion: the smallest k with F(k) >= u, the count of F(j) < u, by a branchless binary search of
+            # the table (lambda < 12 reaches F = 1 - 2^-24 long before 63)
             u, _ = draw(k.const(0, "i32"))
-            with k.while_([k.const(0, "i32"), expneg, expneg]) as w:
-                kk, p, cdf = w.args
-                w.do(k.band(k.cmpf("olt", cdf, u), k.cmpi("slt", kk, k.const(64, "i32"))))
-                kk, p, cdf = w.args
-                k1 = k.add(kk, 1)
-                p1 = k.mul(p, k.divf(lam, k.cast("uitofp", k1, "f32")))
-                k.yield_(k1, p1, k.add(cdf, p1))
-            k.yield_(w.results[0])
+            lo = k.const(0, "i32")
+            for st in (32, 16, 8, 4, 2, 1):
+                fv = k.load("cdf", k.add(lo, st - 1))
+                lo = k.select(k.cmpf("olt", fv, u), k.add(lo, st), lo)
+            k.yield_(lo)
             f.else_()
             # PTRS (Hormann 1993), at most 256 rounds
             with k.while_([k.const(0, "i32"), k.const(0, "i32"), k.const(0, "i32")]) as w:
