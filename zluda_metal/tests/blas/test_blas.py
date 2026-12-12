@@ -938,6 +938,56 @@ for ta, tb in ((N, N), (T, T)):
         return e, tol(np.float32, k)
 
 
+for seed in range(12):
+    @case
+    def gemm_mma_edges(b, seed=seed):
+        """random shapes (most not multiples of the tile or of 8 in k), transposes, leading dimensions and beta on
+        the SIMD-group matrix kernel's epilogue form: S, GemmEx f16 / bf16 with an f16 / bf16 or f32 C. Matrices are
+        allocated exactly (a read beyond them faults), and C's rows beyond m must stay as they were."""
+        r = np.random.default_rng(1000 + seed)
+        m, n, k = (int(x) for x in r.integers(16, 90, 3))
+        k = int(r.integers(8, 70))
+        ta, tb = int(r.integers(0, 2)), int(r.integers(0, 2))
+        kind = ["S", "f16", "bf16", "f16f32"][seed % 4]
+        beta = [0.0, 0.75][seed // 4 % 2]
+        ra, ca = (m, k) if ta == N else (k, m)
+        rb, cb = (k, n) if tb == N else (n, k)
+        lda, ldb, ldc = ra + int(r.integers(0, 3)), rb + int(r.integers(0, 3)), m + int(r.integers(0, 3))
+        Af = r.standard_normal((ca, lda)).astype(np.float32)
+        Bf = r.standard_normal((cb, ldb)).astype(np.float32)
+        Cf = r.standard_normal((n, ldc)).astype(np.float32)
+        if kind == "S":
+            A, B, C = Af, Bf, Cf
+            val = cval = lambda x: x.astype(np.float64)
+        else:
+            conv = f16 if kind != "bf16" else bf16_bits
+            val = (lambda x: x.astype(np.float64)) if kind != "bf16" else bf16_val
+            A, B = conv(Af), conv(Bf)
+            C = Cf if kind == "f16f32" else conv(Cf)
+            cval = (lambda x: x.astype(np.float64)) if kind == "f16f32" else val
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        pc, c0 = b.dev(C)
+        al, _k1 = ptr(1.25, ctypes.c_float)
+        be, _k2 = ptr(beta, ctypes.c_float)
+        if kind == "S":
+            b.call("cublasSgemm_v2", b.h, ta, tb, m, n, k, al, c_void_p(pa), lda, c_void_p(pb), ldb, be, c_void_p(pc),
+                   ldc)
+        else:
+            codes = {"f16": 2, "bf16": 14}
+            at = codes["bf16" if kind == "bf16" else "f16"]
+            ct = 0 if kind == "f16f32" else at
+            b.call("cublasGemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), at, lda, c_void_p(pb), at, ldb, be,
+                   c_void_p(pc), ct, ldc, 68, 0)
+        Am, Bm = val(A)[:, :ra].T, val(B)[:, :rb].T
+        want = cval(c0).copy()
+        want[:, :m] = (1.25 * (Am if ta == N else Am.T) @ (Bm if tb == N else Bm.T) + beta * want[:, :m].T).T
+        got = cval(b.get(pc, c0))
+        assert np.array_equal(got[:, m:], cval(c0)[:, m:]), "C beyond m changed"
+        t = {"S": tol(np.float32, k), "f16": 2e-3, "bf16": 1.6e-2, "f16f32": 2e-5 * np.sqrt(k)}[kind]
+        return rel(got, want), t
+
+
 for name, dt, m, n, k in (("S", np.float32, 32, 48, 16), ("S", np.float32, 13, 7, 5), ("S", np.float32, 70, 50, 60),
                           ("D", np.float64, 20, 9, 11), ("Ex", np.float16, 64, 32, 40), ("Ex", np.float16, 33, 40, 100)):
     @case

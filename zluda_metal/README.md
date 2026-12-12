@@ -209,11 +209,12 @@ onto the kernels:
 
 * GEMMs with a float or half C (`Sgemm`, `Hgemm`, f16 / bf16 `GemmEx`) run on AGX's SIMD-group matrix multiply
   (`air.simdgroup_matrix_*`: one SIMD group per 16 x 16 or, when that still gives 256 of them, 32 x 32 tile of an
-  f32 C, k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes the tiles do not divide run on
-  zero-padded copies of op(A), op(B) and C (`pad_*` kernels), an f16 / bf16 C on an f32 copy (`cvt_*`), so every
-  shape from 16 x 16 x 8 up (and, for padded copies, 2^17 multiply-adds) uses the matrix hardware; smaller ones and
-  doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread). `ZLUDA_BLAS_NO_MMA=1` forces it,
-  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
+  f32 C, k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes the tiles do not divide and
+  an f16 / bf16 C run on the kernel's epilogue form, in one launch without copies: 8 x 8 chunks of op(A) and op(B)
+  across the matrices' edges are gathered with bounds checks (zeros beyond), and the tile goes through threadgroup
+  memory to C (bounds checked, beta C added and converted there). Every shape from 16 x 16 x 8 up uses the matrix
+  hardware; smaller ones and doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread).
+  `ZLUDA_BLAS_NO_MMA=1` forces it, `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.

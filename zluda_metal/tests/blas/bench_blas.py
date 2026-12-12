@@ -39,7 +39,20 @@ def cases():
             f = "cublasSgemm_v2" if dt == np.float32 else "cublasDgemm_v2"
             return getattr(b.l, f)(b.h, ta, tb, m, n, k, ctypes.byref(al), c_void_p(pa), lda, c_void_p(pb), ldb,
                                    ctypes.byref(be), c_void_p(pc), m)
-        return ("%sgemm %dx%dx%d" % ("s" if dt == np.float32 else "d", m, n, k), run)
+        t = "" if ta == tb == 0 else " " + "NT"[ta] + "NT"[tb]
+        return ("%sgemm %dx%dx%d%s" % ("s" if dt == np.float32 else "d", m, n, k, t), run)
+
+    def batched(m, n, k, batch):
+        def run(b):
+            pa = b.dev(rng.standard_normal(m * k * batch).astype(np.float32))
+            pb = b.dev(rng.standard_normal(k * n * batch).astype(np.float32))
+            pc = b.dev(np.zeros(m * n * batch, np.float32))
+            al, be = ctypes.c_float(1.0), ctypes.c_float(0.0)
+            ll = ctypes.c_longlong
+            return b.l.cublasSgemmStridedBatched(b.h, 0, 0, m, n, k, ctypes.byref(al), c_void_p(pa), m, ll(m * k),
+                                                 c_void_p(pb), k, ll(k * n), ctypes.byref(be), c_void_p(pc), m,
+                                                 ll(m * n), batch)
+        return ("sgemm batched %dx%dx%d x%d" % (m, n, k, batch), run)
 
     def hgemm(m, n, k):
         def run(b):
@@ -90,7 +103,10 @@ def cases():
     for s in (256, 512, 1024):
         out.append(gemm(np.float32, s, s, s))
     out += [gemm(np.float32, 250, 250, 250), gemm(np.float32, 500, 500, 500), gemm(np.float32, 1000, 1000, 1000),
-            gemm(np.float32, 255, 257, 129), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
+            gemm(np.float32, 255, 257, 129), gemm(np.float32, 40, 40, 40), gemm(np.float32, 100, 100, 100),
+            gemm(np.float32, 50, 41, 70), gemm(np.float32, 512, 512, 512, 1, 0),
+            gemm(np.float32, 512, 512, 512, 0, 1), gemm(np.float32, 512, 512, 512, 1, 1), batched(64, 64, 64, 32),
+            batched(128, 128, 64, 16), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
             hgemm(512, 512, 512), gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
             gemv(np.float64, 1000, 1000, 0), dot(1000000), nrm2(1000000), amax(1000000)]
     return out
