@@ -250,14 +250,18 @@ def main():
         st = call()
         wall = time.time() - t0
         lines = [json.loads(x) for x in open(STATS)]
+        # a launch the timing model refused counts 0: say so
+        untimed = sorted({"%s (%s)" % (x["kernel"], x.get("timing_error") or "?")
+                          for x in lines if x["time_us"] is None})
         t = sum(x["time_us"] or 0 for x in lines)
         per = collections.Counter()
         for x in lines:
             per[x["kernel"]] += x["time_us"] or 0
         top = ", ".join("%s %.1f" % kv for kv in per.most_common(a.top))
         print(json.dumps({"time_us": t, "launches": len(lines), "wall_s": wall}))
-        print("%-34s %10.1f us %5d launches %7.2f s wall  [%s]%s" % (name, t, len(lines), wall, top,
-                                                                    "" if st == 0 else "  status %d" % st), flush=True)
+        note = ("" if st == 0 else "  status %d" % st) + ("  UNTIMED: " + "; ".join(untimed) if untimed else "")
+        print("%-34s %10.1f us %5d launches %7.2f s wall  [%s]%s" % (name, t, len(lines), wall, top, note),
+              flush=True)
 
 
 main()

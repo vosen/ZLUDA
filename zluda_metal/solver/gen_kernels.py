@@ -654,37 +654,8 @@ def jsweep(p, t):
             pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
             valid = k.cmpi("slt", qc, "n")
             qe = k.select(valid, qc, pc)
-            bp, bq = k.mul(pc, "ldb"), k.mul(qe, "ldb")
-            with k.for_(lane, "m", 32, [zero, zero, zero]) as (i, (al, be, ga)):
-                x = k.load("b", k.add(i, bp))
-                y = k.load("b", k.add(i, bq))
-                k.yield_(k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga))
-            parts = k._last_for.results
-            al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
-            big = k.band(valid, k.cmpf("ogt", k.math("absf", ga), k.mul("tol", k.math("sqrt", k.mul(al, be)))))
-            with k.if_(big):
-                zeta = k.divf(k.sub(be, al), k.add(ga, ga))
-                sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
-                tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one))))
-                c = k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
-                sn = k.mul(c, tt)
-                ns = k.neg(sn)
-                with k.for_(lane, "m", 32) as i:
-                    ip, iq = k.add(i, bp), k.add(i, bq)
-                    x = k.load("b", ip)
-                    y = k.load("b", iq)
-                    k.store(k.fma(c, x, k.mul(ns, y)), "b", ip)
-                    k.store(k.fma(sn, x, k.mul(c, y)), "b", iq)
-                with k.if_(wv):
-                    vp, vq = k.mul(pc, "ldv"), k.mul(qe, "ldv")
-                    with k.for_(lane, "n", 32) as i:
-                        ip, iq = k.add(i, vp), k.add(i, vq)
-                        x = k.load("v", ip)
-                        y = k.load("v", iq)
-                        k.store(k.fma(c, x, k.mul(ns, y)), "v", ip)
-                        k.store(k.fma(sn, x, k.mul(c, y)), "v", iq)
-                    k.yield_()
-                k.yield_()
+            big = rotate_pair(k, t, "b", k.mul(pc, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
+                              "v", k.mul(pc, "ldv"), k.mul(qe, "ldv"), "n", wv)
             k.yield_(k.select(big, k.const(1, "i32"), rot))
         k.barrier()
         k.yield_(k._last_for.results[0])
@@ -694,15 +665,26 @@ def jsweep(p, t):
     return k.text()
 
 
-def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, vq=None, vrows=None, wv=None):
+def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, vq=None, vrows=None, wv=None,
+                ru=None):
     """one SIMD group: the dot products of columns at bp and bq (rows entries), and the rotation that makes them
     orthogonal if they are not (and valid), applied to them and to V's columns at vp, vq (wv); returns whether it
-    rotated"""
+    rotated. The row loops take ru rows per lane at a time (indices clamped, loads all issued before use) so their
+    memory latencies overlap"""
+    ru = ru or RU
     zero, one = k.const(0.0, t), k.const(1.0, t)
-    with k.for_(lane, rows, 32, [zero, zero, zero]) as (i, (al, be, ga)):
-        x = k.load(mem, k.add(i, bp))
-        y = k.load(mem, k.add(i, bq))
-        k.yield_(k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga))
+
+    def rows_at(i, n_):
+        rs = [k.add(i, 32 * u) for u in range(ru)]
+        return rs, [k.cmpi("slt", r, n_) for r in rs], [k.mins(r, k.sub(n_, 1)) for r in rs]
+
+    with k.for_(lane, rows, 32 * ru, [zero, zero, zero]) as (i, (al, be, ga)):
+        _, ok, rc = rows_at(i, rows)
+        xs = [k.select(o, k.load(mem, k.add(r, bp)), zero) for o, r in zip(ok, rc)]
+        ys = [k.select(o, k.load(mem, k.add(r, bq)), zero) for o, r in zip(ok, rc)]
+        for x, y in zip(xs, ys):
+            al, be, ga = k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga)
+        k.yield_(al, be, ga)
     parts = k._last_for.results
     al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
     big = k.band(valid, k.cmpf("ogt", k.math("absf", ga), k.mul(tol, k.math("sqrt", k.mul(al, be)))))
@@ -715,12 +697,15 @@ def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, v
         ns = k.neg(sn)
 
         def apply(m_, p_, q_, n_):
-            with k.for_(lane, n_, 32) as i:
-                ip, iq = k.add(i, p_), k.add(i, q_)
-                x = k.load(m_, ip)
-                y = k.load(m_, iq)
-                k.store(k.fma(c, x, k.mul(ns, y)), m_, ip)
-                k.store(k.fma(sn, x, k.mul(c, y)), m_, iq)
+            with k.for_(lane, n_, 32 * ru) as i:
+                _, ok, rc = rows_at(i, n_)
+                xs = [k.load(m_, k.add(r, p_)) for r in rc]
+                ys = [k.load(m_, k.add(r, q_)) for r in rc]
+                for o, r, x, y in zip(ok, rc, xs, ys):
+                    with k.if_(o):
+                        k.store(k.fma(c, x, k.mul(ns, y)), m_, k.add(r, p_))
+                        k.store(k.fma(sn, x, k.mul(c, y)), m_, k.add(r, q_))
+                        k.yield_()
 
         apply(mem, bp, bq, rows)
         if vmem is not None:
@@ -729,6 +714,9 @@ def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, v
                 k.yield_()
         k.yield_()
     return big
+
+
+RU = int(os.environ.get("JRU", "1"))
 
 
 def tournament(k, x, rnd, n1):
@@ -766,9 +754,11 @@ def jblock(p, t):
             g0, g1 = col(tournament(k, pr, ir, w1)), col(tournament(k, k.sub(w1, pr), ir, w1))
             pc, qc = k.mins(g0, g1), k.maxs(g0, g1)
             valid = k.cmpi("slt", qc, "n")
-            qe = k.select(valid, qc, pc)
-            big = rotate_pair(k, t, "b", k.mul(pc, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
-                              "v", k.mul(pc, "ldv"), k.mul(qe, "ldv"), "n", wv)
+            # the last block pads beyond n: both columns may be past it (read column 0 then, not rotated)
+            pe = k.select(k.cmpi("slt", pc, "n"), pc, k.const(0, "i32"))
+            qe = k.select(valid, qc, pe)
+            big = rotate_pair(k, t, "b", k.mul(pe, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
+                              "v", k.mul(pe, "ldv"), k.mul(qe, "ldv"), "n", wv)
             k.yield_(k.select(big, k.const(1, "i32"), rot))
         k.barrier()
         k.yield_(k._last_for.results[0])
@@ -819,38 +809,8 @@ def jsmall(p, t):
                     pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
                     valid = k.cmpi("slt", qc, "n")
                     qe = k.select(valid, qc, pc)
-                    bp, bq = k.mul(pc, "m"), k.mul(qe, "m")
-                    with k.for_(lane, "m", 32, [zero, zero, zero]) as (i, (al, be, ga)):
-                        x = k.load("sh", k.add(i, bp))
-                        y = k.load("sh", k.add(i, bq))
-                        k.yield_(k.fma(x, x, al), k.fma(y, y, be), k.fma(x, y, ga))
-                    parts = k._last_for.results
-                    al, be, ga = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
-                    big = k.band(valid, k.cmpf("ogt", k.math("absf", ga),
-                                               k.mul("tol", k.math("sqrt", k.mul(al, be)))))
-                    with k.if_(big):
-                        zeta = k.divf(k.sub(be, al), k.add(ga, ga))
-                        sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
-                        tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one))))
-                        c = k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
-                        sn = k.mul(c, tt)
-                        ns = k.neg(sn)
-                        with k.for_(lane, "m", 32) as i:
-                            ip, iq = k.add(i, bp), k.add(i, bq)
-                            x = k.load("sh", ip)
-                            y = k.load("sh", iq)
-                            k.store(k.fma(c, x, k.mul(ns, y)), "sh", ip)
-                            k.store(k.fma(sn, x, k.mul(c, y)), "sh", iq)
-                        with k.if_(wv):
-                            vp, vq = k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n"))
-                            with k.for_(lane, "n", 32) as i:
-                                ip, iq = k.add(i, vp), k.add(i, vq)
-                                x = k.load("sh", ip)
-                                y = k.load("sh", iq)
-                                k.store(k.fma(c, x, k.mul(ns, y)), "sh", ip)
-                                k.store(k.fma(sn, x, k.mul(c, y)), "sh", iq)
-                            k.yield_()
-                        k.yield_()
+                    big = rotate_pair(k, t, "sh", k.mul(pc, "m"), k.mul(qe, "m"), lane, "m", valid, "tol",
+                                      "sh", k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n")), "n", wv, ru=1)
                     k.yield_(k.select(big, k.const(1, "i32"), rot))
                 k.barrier()
                 k.yield_(k._last_for.results[0])

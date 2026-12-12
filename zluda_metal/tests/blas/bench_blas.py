@@ -150,6 +150,9 @@ def main():
         open(STATS, "w").close()
         st = run(b)
         lines = [json.loads(x) for x in open(STATS)]
+        for x in lines:
+            if x["time_us"] is None:
+                print("  untimed launch: %s %s" % (x["kernel"], x.get("timing_error", "")), flush=True)
         t = sum(x["time_us"] or 0 for x in lines)
         res[name] = t
         per = collections.Counter()

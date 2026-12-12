@@ -56,10 +56,32 @@ impl DevLib {
             return Ok(());
         }
         let k = self.kernel(name).map_err(Fault::Launch)?;
+        let threads = block.iter().product::<u32>();
+        if threads > max_block(&k) {
+            // the device cannot hold the workgroup (its registers): not run, as Metal would refuse the pipeline
+            return Err(Fault::Launch(format!("{}: {name}: {threads} threads exceed the kernel's limit {}", self.name,
+                                             max_block(&k))));
+        }
         match crate::cuda::launch_result(k.launch_args(grid, block, args, 0)) {
             0 => Ok(()),
             e => Err(Fault::Launch(format!("{}: {name}: launch failed ({e})", self.name))),
         }
+    }
+}
+
+/// The largest workgroup (threads, a multiple of 32) the kernel's registers and threadgroup memory allow
+pub fn max_block(k: &agx::Kernel) -> u32 {
+    let mut t = 1024;
+    while t > 32 && agx::occupancy(k, t, k.static_shared() as u32).0 == 0 {
+        t -= 32;
+    }
+    t
+}
+
+impl DevLib {
+    /// [`max_block`] of `name` (32 if it cannot be loaded: the launch reports that)
+    pub fn max_block(&self, name: &str) -> u32 {
+        self.kernel(name).map_or(32, |k| max_block(&k))
     }
 }
 

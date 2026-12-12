@@ -590,7 +590,8 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let cap = if T::P == "s" { 7936 } else { 3968 };
     let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
     if small && m * n + if withv { n * n } else { 0 } <= cap {
-        return klaunch(&format!("{}jsmall", T::P), 1, (nn / 2).min(32) as u32 * 32, &[
+        let name = format!("{}jsmall", T::P);
+        return klaunch(&name, 1, groups(&name, nn / 2), &[
             i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()),
             i32a(60), ptr(flag.0),
         ]);
@@ -602,7 +603,8 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
         for _sweep in 0..60 {
             write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
             for rnd in 0..nblk - 1 {
-                klaunch(&format!("{}jblock", T::P), (nblk / 2) as u32, jb.min(32) as u32 * 32, &[
+                let name = format!("{}jblock", T::P);
+                klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
                     i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
                     i32a(withv as i32), crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
                 ])?;
@@ -619,7 +621,8 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     for _sweep in 0..60 {
         write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
         if nn / 2 <= one_wg {
-            klaunch(&format!("{}jsweep", T::P), 1, (nn / 2).min(32) as u32 * 32, &[
+            let sweep = format!("{}jsweep", T::P);
+            klaunch(&sweep, 1, groups(&sweep, nn / 2), &[
                 i32a(m), i32a(n), i32a(nn), ptr(b), i32a(m), ptr(v), i32a(n), i32a(withv as i32),
                 crate::agx::Arg::Value(tol.bytes()), ptr(flag.0),
             ])?;
@@ -635,6 +638,11 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
         }
     }
     Ok(())
+}
+
+/// Threads for `want` SIMD groups (1 to 32) of a kernel that loops over its groups: as many as its registers allow
+fn groups(name: &str, want: c_int) -> u32 {
+    (want.clamp(1, 32) as u32 * 32).min(LIB.max_block(name))
 }
 
 /// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle; V = I (n x n); the
