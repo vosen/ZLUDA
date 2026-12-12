@@ -410,6 +410,9 @@ fn round_up(v: i32, t: i32) -> i32 {
 /// beyond), and the tile goes through threadgroup memory to C (bounds checked, converted).
 unsafe fn gemm_mma(at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
+    if let Some(s) = split_k(half, g, m, n, k) {
+        return gemm_split_k(at, g, m, n, k, s, alpha, beta);
+    }
     // 32 x 32 tiles (twice the reuse of each loaded block) where they still give at least 256 SIMD groups
     // (simulated M2 Max: 256^3 17.3 us with 16 x 16 tiles, 22.3 us with 32 x 32; 512^3 60.1 us / 46.4 us), else
     // 16 x 16; ZLUDA_BLAS_MMA_TILE=16 / 32 overrides
@@ -450,6 +453,59 @@ unsafe fn gemm_mma(at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i3
         args.extend([i32v(m), i32v(n), i32v(k)]);
     }
     launch(&mk, [(mp / tile) as u32, (np / tile) as u32, batch as u32], [32, 1, 1], &args)
+}
+
+/// The parts k is split into for a GEMM of few tiles and a long k (one f32 C, not batched, k a multiple of 8): its
+/// SIMD groups each walk k in steps of 8, one memory wait a step, so few groups (C under 64 tiles of 16 x 16) take
+/// k / 8 waits in a row; s parts of k run s times as many groups, then a reduction (ksum_f32) adds them up
+/// (simulated M2 Max, 32 x 192 x 192: 13.7 us in one launch, 5.7 + the reduction in 8 parts).
+/// `ZLUDA_BLAS_SPLIT_K=0` turns it off.
+fn split_k(half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32) -> Option<i32> {
+    if half.is_some() || g.batch != 1 || g.parr.is_some() || k % 8 != 0
+        || std::env::var("ZLUDA_BLAS_SPLIT_K").is_ok_and(|v| v == "0")
+    {
+        return None;
+    }
+    let tiles = ((m + 15) / 16) as i64 * ((n + 15) / 16) as i64;
+    let steps = k / 8;
+    if tiles >= 64 || steps < 24 {
+        return None;
+    }
+    // the most parts up to 16 that keep at least 3 steps each and about 256 groups at most
+    let most = (256 / tiles).clamp(1, 16) as i32;
+    let s = (2..=most).rev().find(|&s| steps % s == 0 && steps / s >= 3)?;
+    // the partial products and the parts' strides must stay 32-bit
+    let kc = (k / s) as i64;
+    let (_, acs) = strides(g.ta, g.lda);
+    let (brs, _) = strides(g.tb, g.ldb);
+    let fits = |v: i64| v <= i32::MAX as i64;
+    (fits(s as i64 * m as i64 * n as i64) && fits(kc * acs as i64) && fits(kc * brs as i64)).then_some(s)
+}
+
+/// C = alpha op(A) op(B) + beta C as s GEMMs over parts of k (one batched launch into a scratch buffer) and their
+/// sum (ksum_f32)
+unsafe fn gemm_split_k(at: &str, g: &Gemm, m: i32, n: i32, k: i32, s: i32, alpha: &[u8], beta: &[u8]) -> R {
+    let kc = k / s;
+    let mn = m as i64 * n as i64;
+    let w = Tmp::new((mn * s as i64 * 4) as u64)?;
+    let (_, acs) = strides(g.ta, g.lda);
+    let (brs, _) = strides(g.tb, g.ldb);
+    let part = Gemm {
+        sa: kc as i64 * acs as i64,
+        sb: kc as i64 * brs as i64,
+        c: w.0,
+        ldc: m,
+        sc: mn,
+        batch: s,
+        ..*g
+    };
+    let (one, zero) = (1f32.to_le_bytes(), 0f32.to_le_bytes());
+    gemm_mma(at, None, &part, m, n, kc, &one, &zero)?;
+    let be = f32::from_le_bytes(beta[..4].try_into().unwrap());
+    launch("ksum_f32", [(mn as u64).div_ceil(256).min(65535) as u32, 1, 1], [256, 1, 1], &[
+        i32v(mn as i32), i32v(m), i32v(s), Arg::Addr(w.0), Arg::Value(alpha[..4].to_vec()),
+        Arg::Value(beta[..4].to_vec()), i32v((be != 0.0) as i32), Arg::Addr(g.c), i32v(0), i32v(g.ldc),
+    ])
 }
 
 /// The register-tiled kernel (4 x 4 elements per thread) on the m x n part of C at element offset co, A and B at

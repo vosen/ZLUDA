@@ -215,6 +215,10 @@ onto the kernels:
   memory to C (bounds checked, beta C added and converted there). Every shape from 16 x 16 x 8 up uses the matrix
   hardware; smaller ones and doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread).
   `ZLUDA_BLAS_NO_MMA=1` forces it, `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
+  A GEMM of few tiles (under 64 of 16 x 16) with a long k (a multiple of 8, 24 steps or more) and an f32 C is
+  split along k: up to 16 parts in one batched launch into scratch, then their sum (`ksum_f32`); each tile's steps
+  wait on memory one after another, so few tiles leave the GPU idle (simulated, 16 x 16 x 1024: 55 us in one
+  launch, 12 us split). `ZLUDA_BLAS_SPLIT_K=0` turns it off.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.

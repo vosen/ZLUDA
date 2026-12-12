@@ -1669,6 +1669,37 @@ def lt_epi(t):
 """.format(t=t, w=w, g2d=g2d(), ext_src=ext("src", "x0"), ext_b=ext("bv", "bw"), trunc_out=trunc("x4", "out"))
 
 
+def ksum():
+    """ksum_f32(mn, m, s, w, alpha, beta, bnz, c, co, ldc): the reduction of a GEMM split along k (s <= 16 parts):
+    C(i, j) = alpha sum_b w[b mn + i + j m] + beta C(i, j) (C(i, j) = c[co + i + j ldc]; C not read when bnz is 0), a thread per
+    element"""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
+    from mlirgen import Kernel, buf
+    k = Kernel("ksum_f32", [("mn", "i32"), ("m", "i32"), ("s", "i32"), ("w", buf("f32")), ("alpha", "f32"),
+                            ("beta", "f32"), ("bnz", "i32"), ("c", buf("f32")), ("co", "i32"), ("ldc", "i32")])
+    with k.grid_loop("mn") as e:
+        # all (up to 16) parts loaded at once (indices clamped, the ones beyond s zeroed): one memory wait
+        last = k.sub("s", 1)
+        parts = []
+        for b in range(16):
+            cb = k.const(b, "i32")
+            x = k.load("w", k.add(k.mul(k.mins(cb, last), "mn"), e))
+            parts.append(k.select(k.cmpi("slt", cb, "s"), x, k.const(0.0, "f32")))
+        acc = parts[0]
+        for x in parts[1:]:
+            acc = k.add(acc, x)
+        v = k.mul("alpha", acc)
+        ci = k.add("co", k.add(k.remu(e, "m"), k.mul(k.divu(e, "m"), "ldc")))
+        with k.if_(k.cmpi("ne", "bnz", 0), ["f32"]) as f:
+            k.yield_(k.fma("beta", k.load("c", ci), v))
+            f.else_()
+            k.yield_(v)
+        k.store(f.results[0], "c", ci)
+    return k.text()
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -1689,6 +1720,7 @@ def main():
         for c in sorted({a, "f32"}):
             out.append(gemm_mma("gemm_mmae_%s_%s" % (a, c), a, tc=c))
             out.append(gemm_mma("gemm_mmae32_%s_%s" % (a, c), a, 4, 4, tc=c))
+    out.append(ksum())
     for t in ("f32", "f16", "bf16", "f64"):
         out.append(lt_epi(t))
     out.append(ftr())

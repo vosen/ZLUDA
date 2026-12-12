@@ -483,9 +483,10 @@ unsafe fn wy<T: Elem>(bh: cublasHandle_t, a: *const T, lda: c_int, j0: c_int, jb
 }
 
 /// ormqr: C = op(Q) C (left) or C op(Q) (right), Q = H_0 ... H_{k-1} from geqrf; 32 reflectors at a time as
-/// I - V T V^T (LAPACK's dormqr / dlarfb): three GEMMs each
+/// I - V T V^T (LAPACK's dormqr / dlarfb): three GEMMs each. `ident` (orgqr: left, N, C the first columns of I):
+/// block j0 changes only C(j0:, j0:), the columns before j0 are still unit vectors above row j0 (LAPACK's dorgqr)
 unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: *const T, lda: c_int,
-                         tau: *const T, c: *mut T, ldc: c_int) -> R {
+                         tau: *const T, c: *mut T, ldc: c_int, ident: bool) -> R {
     let nq = if side == LEFT { m } else { n };
     if !matches!(side, LEFT | RIGHT) || !matches!(trans, OP_N | OP_T | OP_C) || m < 0 || n < 0 || k < 0 || k > nq
         || lda < nq.max(1) || ldc < m.max(1)
@@ -514,16 +515,18 @@ unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n:
         let rows = nq - j0;
         let (v, t) = wy(bh, a, lda, j0, jb, rows, &taus[j0 as usize..])?;
         let (vp, tp) = (v.0 as *const T, t.0 as *const T);
-        let other = if left { n } else { m };
+        // the first column of C the block changes (left)
+        let c0 = if ident { j0 } else { 0 };
+        let other = if left { n - c0 } else { m };
         let w1 = tmp((jb * other) as u64 * sz)?;
         let w2 = tmp((jb * other) as u64 * sz)?;
         let (w1p, w2p) = (w1.0 as *mut T, w2.0 as *mut T);
         if left {
             // W1 = V^T C, W2 = op(T) W1, C -= V W2 (rows j0..)
-            let cs = at(c, ldc, j0, 0);
-            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, n, rows, &one, vp, rows, 0, cs, ldc, 0, &zero, w1p, jb, 0, 1))?;
-            bl(blas::gemm::<T>(bh, opt, OP_N, jb, n, jb, &one, tp, jb, 0, w1p, jb, 0, &zero, w2p, jb, 0, 1))?;
-            bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, n, jb, &mone, vp, rows, 0, w2p, jb, 0, &one, cs, ldc, 0, 1))?;
+            let cs = at(c, ldc, j0, c0);
+            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, other, rows, &one, vp, rows, 0, cs, ldc, 0, &zero, w1p, jb, 0, 1))?;
+            bl(blas::gemm::<T>(bh, opt, OP_N, jb, other, jb, &one, tp, jb, 0, w1p, jb, 0, &zero, w2p, jb, 0, 1))?;
+            bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, other, jb, &mone, vp, rows, 0, w2p, jb, 0, &one, cs, ldc, 0, 1))?;
         } else {
             // W1 = C V, W2 = W1 op(T), C -= W2 V^T (columns j0..)
             let cs = at(c, ldc, 0, j0);
@@ -549,7 +552,7 @@ unsafe fn orgqr<T: Elem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: *mut T
         id[j + j * m as usize] = T::from_f64(1.0);
     }
     let q = Tmp::with(&id).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
-    ormqr::<T>(h, LEFT, OP_N, m, n, k, a, lda, tau, q.0 as *mut T, m)?;
+    ormqr::<T>(h, LEFT, OP_N, m, n, k, a, lda, tau, q.0 as *mut T, m, true)?;
     let bh = h.bh();
     let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
     let qp = q.0 as *const T;
@@ -951,7 +954,7 @@ sd! {
 unsafe fn ormqr_entry<T: Elem>(h: cusolverDnHandle_t, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int,
                                a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int,
                                inf: *mut c_int) -> R {
-    ormqr::<T>(hd(h)?, side, trans, m, n, k, a as *const T, lda, tau as *const T, c as *mut T, ldc)?;
+    ormqr::<T>(hd(h)?, side, trans, m, n, k, a as *const T, lda, tau as *const T, c as *mut T, ldc, false)?;
     info(inf, 0)
 }
 
