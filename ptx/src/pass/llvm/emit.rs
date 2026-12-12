@@ -692,6 +692,7 @@ impl<'a> MethodEmitContext<'a> {
             ast::Instruction::Rsqrt { data, arguments } => self.emit_rsqrt(data, arguments),
             ast::Instruction::Selp { data, arguments } => self.emit_selp(data, arguments),
             ast::Instruction::Atom { data, arguments } => self.emit_atom(data, arguments),
+            ast::Instruction::Red { data, arguments } => self.emit_red(data, arguments),
             ast::Instruction::AtomCas { data, arguments } => self.emit_atom_cas(data, arguments),
             ast::Instruction::Div { data, arguments } => self.emit_div(data, arguments),
             ast::Instruction::Neg { data, arguments } => self.emit_neg(data, arguments),
@@ -1323,14 +1324,15 @@ impl<'a> MethodEmitContext<'a> {
         Ok(())
     }
 
-    fn emit_atom(
+    fn emit_atomic_rmw(
         &mut self,
         data: ast::AtomDetails,
-        arguments: ast::AtomArgs<SpirvWord>,
-    ) -> Result<(), TranslateError> {
+        src1: SpirvWord,
+        src2: SpirvWord,
+    ) -> Result<LLVMValueRef, TranslateError> {
         let builder = self.builder;
-        let src1 = self.resolver.value(arguments.src1)?;
-        let src2 = self.resolver.value(arguments.src2)?;
+        let src1 = self.resolver.value(src1)?;
+        let src2 = self.resolver.value(src2)?;
         let op = match data.op {
             ast::AtomicOp::And => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpAnd,
             ast::AtomicOp::Or => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpOr,
@@ -1351,7 +1353,7 @@ impl<'a> MethodEmitContext<'a> {
             ast::AtomicOp::FloatMin => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpFMin,
             ast::AtomicOp::FloatMax => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpFMax,
         };
-        self.resolver.register(arguments.dst, unsafe {
+        Ok(unsafe {
             LLVMZludaBuildAtomicRMW(
                 builder,
                 op,
@@ -1360,7 +1362,25 @@ impl<'a> MethodEmitContext<'a> {
                 get_scope(data.scope)?,
                 get_ordering(data.semantics),
             )
-        });
+        })
+    }
+
+    fn emit_atom(
+        &mut self,
+        data: ast::AtomDetails,
+        arguments: ast::AtomArgs<SpirvWord>,
+    ) -> Result<(), TranslateError> {
+        let result = self.emit_atomic_rmw(data, arguments.src1, arguments.src2)?;
+        self.resolver.register(arguments.dst, result);
+        Ok(())
+    }
+
+    fn emit_red(
+        &mut self,
+        data: ast::AtomDetails,
+        arguments: ast::RedArgs<SpirvWord>,
+    ) -> Result<(), TranslateError> {
+        let _ = self.emit_atomic_rmw(data, arguments.src1, arguments.src2)?;
         Ok(())
     }
 
