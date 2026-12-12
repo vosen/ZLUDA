@@ -255,7 +255,9 @@ algorithms (no NVIDIA header or binary is used), and run on the AGX backend (`ZL
 code is MLIR GPU dialect written by each library's `gen_kernels.py` (on `mlir/mlirgen.py`, a small SSA emitter)
 and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse,solver}/zluda_*.agx.o` when there
 is no `mlir-opt`; `build.rs` compiles a library again only when its generated MLIR or `mlir-opt` changed). Calls
-are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call failed.
+are synchronous: each first waits for the work already submitted to the context's streams (a busy stream queues
+copies and kernels), so it sees them in stream order (`tests/libs/test_stream_order.py`); streams are recorded.
+`ZLUDA_LIB_TRACE=1` prints why a call failed.
 
 * **cuBLASLt** (`src/blaslt.rs`): `cublasLtMatmul` with its descriptors, layouts, preferences and
   `MatmulAlgoGetHeuristic` (one algorithm), on cuBLAS's GemmEx kernels: f32, f64, f16 and bf16 (f16 / bf16 or f32

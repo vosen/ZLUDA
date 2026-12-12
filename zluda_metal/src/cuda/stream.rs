@@ -340,6 +340,24 @@ pub(crate) fn synchronize_context(c: &Context) -> CUresult {
     c.sticky.load(Ordering::Acquire)
 }
 
+/// At the start of a library call (cuBLAS, cuFFT, cuRAND, cuSPARSE, cuSOLVER: they run on the calling thread,
+/// launching and reading memory directly): the work already submitted to the current context's streams, which an
+/// idle stream runs at once but a busy one queues, so that the call sees it in stream order
+pub(crate) fn library_sync() {
+    // a host function on a stream may not call CUDA; it must not wait for its own stream either
+    if std::thread::current().name() == Some("zluda-stream") {
+        return;
+    }
+    if let Some(c) = context::top() {
+        for s in context_streams(c) {
+            let n = s.submitted();
+            if s.done() < n {
+                s.wait(n);
+            }
+        }
+    }
+}
+
 /// Wait until all streams of all contexts are idle (before freeing memory or unloading modules)
 pub(crate) fn wait_all_idle() {
     // a host function waiting here for its own stream would never return

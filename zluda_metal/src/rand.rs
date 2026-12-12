@@ -297,6 +297,7 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> curandStatus_t {
+            crate::cuda::library_sync();
             status((|| -> R { $body })())
         }
     )*};
