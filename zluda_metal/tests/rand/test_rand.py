@@ -309,6 +309,48 @@ def sobol_offset_and_dims(r):
     assert np.allclose(z, scipy.stats.norm.ppf(u), atol=1e-9), "normals are not the quantiles of the points"
 
 
+@case
+def sobol32_against_directions(r):
+    """Sobol 32 points against the definition x(i) = XOR of v[b] over the set bits b of gray(i), with v[b] =
+    x(2^(b+1) - 1) read from the generator. The device takes 32 consecutive points of one dimension by Gray-code
+    steps and others (groups across dimensions, partial groups) bit by bit: counts per dimension that are not
+    multiples of 32, unaligned offsets and calls of odd sizes cover both"""
+    dims, nb = 3, 22
+
+    def raw(offset, per):
+        g = r.gen(SOBOL32)
+        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
+        if offset:
+            r.ok(r.l.curandSetGeneratorOffset(g, offset), "offset")
+        x = r.run(g, "curandGenerate", np.uint32, per * dims).reshape(dims, per)
+        r.l.curandDestroyGenerator(g)
+        return x
+
+    v = np.array([raw((1 << (b + 1)) - 1, 1)[:, 0] for b in range(nb)], np.uint32).T  # v[d, b]
+
+    def want(offset, per):
+        i = np.arange(offset, offset + per, dtype=np.uint64)
+        gray = i ^ (i >> np.uint64(1))
+        out = np.zeros((dims, per), np.uint32)
+        for b in range(nb):
+            on = ((gray >> np.uint64(b)) & np.uint64(1)).astype(bool)
+            out[:, on] ^= v[:, b:b + 1]
+        return out
+
+    for offset, per in ((0, 200), (0, 64), (1, 64), (31, 97), (33, 32), (1000, 45), ((1 << 20) + 5, 300),
+                        ((1 << 21) - 40, 37)):
+        got = raw(offset, per)
+        assert np.array_equal(got, want(offset, per)), "offset %d, %d per dimension: %s" % (
+            offset, per, np.argwhere(got != want(offset, per))[:4].tolist())
+    # one call against two
+    g = r.gen(SOBOL32)
+    r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
+    a1 = r.run(g, "curandGenerate", np.uint32, 70 * dims).reshape(dims, 70)
+    a2 = r.run(g, "curandGenerate", np.uint32, 90 * dims).reshape(dims, 90)
+    r.l.curandDestroyGenerator(g)
+    assert np.array_equal(np.concatenate([a1, a2], 1), want(0, 160)), "a call continues the sequence"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

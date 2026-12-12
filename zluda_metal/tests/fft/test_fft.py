@@ -359,11 +359,15 @@ def errors(f):
 
 @case
 def smem_limits(f):
-    """lengths around the one-launch (threadgroup memory) limits: 2048 (single), 1024 (double)"""
-    for n in (512, 2048, 2187, 2400, 4096):
+    """lengths around the one-launch (threadgroup memory) limits: 2048 (single), 1024 (double; in place up to 2048);
+    radix orders and a radix-2 pass (the most butterflies)"""
+    for n in (512, 2048, 2187, 2400, 3000, 3072, 4096, 4097, 4374, 8192):
         c2c(f, [n], 2, False, FWD)
-    for n in (1024, 2048):
+    for n in (2 * 3 * 5 * 7 * 11, 13 * 16 * 4, 2 * 1024):
+        c2c(f, [n], 3, False, INV)
+    for n in (1024, 1025, 1100, 2000, 2048, 2049, 4096):
         c2c(f, [n], 1, True, INV)
+    c2c(f, [2310], 2, True, FWD, in_place=True)
     # Bluestein whose power-of-two convolution fits (m = 2048 for n = 1009) and one whose does not
     c2c(f, [1009], 1, False, FWD)
     c2c(f, [1031], 1, True, FWD)

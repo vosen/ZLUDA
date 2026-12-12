@@ -76,6 +76,8 @@ struct Chain {
     radices: Vec<u32>,
     /// w_n^m, m < n (complex, the plan's precision)
     tw: Tmp,
+    /// for the in-place one-launch kernel (lengths only it takes): where its passes leave frequency k (i32)
+    rev: Option<Tmp>,
 }
 
 struct Bluestein {
@@ -187,7 +189,30 @@ fn factor(mut n: u32) -> Option<Vec<u32>> {
 fn chain(n: u32, double: bool) -> Result<Chain, String> {
     let radices = factor(n).ok_or("length with a large prime factor")?;
     let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
-    Ok(Chain { n, radices, tw: to_device(&tw, double)? })
+    let ip = n > SMEM_MAX[double as usize] && n <= SMEM_IP_MAX[double as usize];
+    let rev = if ip { Some(Tmp::with(&digit_reversal(n, &radices))?) } else { None };
+    Ok(Chain { n, radices, tw: to_device(&tw, double)?, rev })
+}
+
+/// The longest transform in threadgroup memory (32 KB): f32, f64; {p}fft_smem (two buffers)
+const SMEM_MAX: [u32; 2] = [2048, 1024];
+/// {p}fft_smem_ip (one buffer, in place): f64 only (for f32 the passes over the whole GPU are faster)
+const SMEM_IP_MAX: [u32; 2] = [0, 2048];
+
+/// {p}fft_smem_ip's in-place decimation in frequency leaves frequency k = o_1 + R_1 (o_2 + R_2 (...)) at
+/// o_1 n / R_1 + o_2 n / (R_1 R_2) + ...
+fn digit_reversal(n: u32, radices: &[u32]) -> Vec<i32> {
+    (0..n)
+        .map(|k| {
+            let (mut pos, mut rem, mut l) = (0, k, n);
+            for &r in radices {
+                l /= r;
+                pos += (rem % r) * l;
+                rem /= r;
+            }
+            pos as i32
+        })
+        .collect()
 }
 
 /// An in-place radix-2 FFT on the host (Bluestein's kernel at plan time), forward
@@ -409,11 +434,12 @@ impl Plan {
         out
     }
 
-    /// whether a chain runs in one launch in threadgroup memory: lengths up to 2048 (f32) / 1024 (f64), at least
-    /// two passes (one pass is as fast as a plain pass, which uses more threads)
+    /// whether a chain runs in one launch in threadgroup memory (32 KB): lengths up to 2048 (f32) / 1024 (f64), f64
+    /// up to 2048 in place, at least two passes (one pass is as fast as a plain pass, which uses more threads)
     fn smem_ok(&self, c: &Chain) -> bool {
-        let max = if self.double { 1024 } else { 2048 };
-        c.n <= max && (2..=12).contains(&c.radices.len()) && std::env::var_os("ZLUDA_FFT_NO_SMEM").is_none()
+        (c.n <= SMEM_MAX[self.double as usize] || c.rev.is_some())
+            && (2..=12).contains(&c.radices.len())
+            && std::env::var_os("ZLUDA_FFT_NO_SMEM").is_none()
     }
 
     /// every pass of `c` over `ntr` transforms of x into y, one workgroup per transform
@@ -426,10 +452,18 @@ impl Plan {
         let minr = *c.radices.iter().min().unwrap_or(&2);
         let threads = (c.n / minr).clamp(32, 256).div_ceil(32) * 32;
         let grid = ntr.clamp(1, 65535);
-        match LIB.launch(&format!("{}fft_smem", self.p()), [grid, 1, 1], [threads, 1, 1], &[
+        let mut args = vec![
             i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), i32a(c.radices.len() as i32),
             i32a(rad[0]), i32a(rad[1]), ptr(x), ptr(y), ptr(c.tw.0),
-        ]) {
+        ];
+        let name = match &c.rev {
+            Some(rev) => {
+                args.push(ptr(rev.0));
+                format!("{}fft_smem_ip", self.p())
+            }
+            None => format!("{}fft_smem", self.p()),
+        };
+        match LIB.launch(&name, [grid, 1, 1], [threads, 1, 1], &args) {
             Ok(()) => Ok(()),
             Err(Fault::Sticky) => Err(CUFFT_EXEC_FAILED),
             Err(Fault::Launch(e)) => Err(fail(e, CUFFT_EXEC_FAILED)),
@@ -932,6 +966,17 @@ fn get_slot(h: cufftHandle) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_reversal_is_a_permutation() {
+        for n in [1u32, 2, 16, 360, 4096, 2310] {
+            let r = factor(n).unwrap();
+            let mut p = digit_reversal(n, &r);
+            assert_eq!(p[1.min(n as usize - 1)], if n > 1 { (n / r[0]) as i32 } else { 0 });
+            p.sort();
+            assert!(p.iter().enumerate().all(|(i, &v)| v == i as i32), "n = {n}");
+        }
+    }
 
     #[test]
     fn factors() {

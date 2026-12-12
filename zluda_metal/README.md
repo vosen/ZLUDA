@@ -269,7 +269,9 @@ are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call fai
   8, 4, 2, 3, 5, 7, 11 or 13 (a thread per butterfly, twiddles from a table computed in f64 on the host, exact at
   quarter turns); other prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
   A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
-  transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass). Contiguous C2C data is read and written
+  transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass); f64 up to 2048 points in place there
+  (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
+  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
   transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the

@@ -86,6 +86,9 @@ def cases():
 
     for n in (256, 1024, 4096, 16384):
         fft(n)
+    fft(4096, batch=16)
+    fft(4096, batch=128)
+    fft(2048, batch=16, kind="z2z")
     fft(1000)
     fft(1009)
     fft(4096, kind="z2z")

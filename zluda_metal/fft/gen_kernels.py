@@ -296,6 +296,8 @@ def blu_post(p, t):
 
 
 SMEM_MAX = {"c": 2048, "z": 1024}
+# the in-place kernel (twice the length in the same 32 KB): f64 only (for f32 the multi-pass path is faster)
+SMEM_IP_MAX = {"z": 2048}
 
 
 def smem(p, t):
@@ -360,6 +362,65 @@ def smem(p, t):
     return k.text()
 
 
+def smem_ip(p, t):
+    """{p}fft_smem_ip: whole transforms of length n <= SMEM_IP_MAX in threadgroup memory (one buffer of n), one
+    workgroup per transform (block t of the grid, then t + grid ...). In-place mixed-radix decimation in frequency
+    (Gentleman-Sande): pass q of radix R on sub-transforms of length L (L = n / the radices before it, s = L / R)
+    takes x[b L + j + s r], r < R, to x[b L + j + s o] = w_L^(j o) sum_r x[...] w_R^(r o): each butterfly writes
+    where it read, so a pass needs no second buffer and only one barrier. The result is in digit-reversed order:
+    frequency k = o_1 + R_1 (o_2 + R_2 (...)) is at o_1 n / R_1 + o_2 n / (R_1 R_2) + ..., which the final store
+    undoes. The radices are packed 5 bits each, pass q in rad[q / 6] >> 5 (q % 6). x is read once (conjugated by
+    sgn) and y written once. rev[k]: where frequency k ends."""
+    nmax = SMEM_IP_MAX[p]
+    k = Kernel("%sfft_smem_ip" % p, [
+        ("n", "i32"), ("inner", "i32"), ("ntr", "i32"), ("sgn", t), ("npass", "i32"), ("rad0", "i32"),
+        ("rad1", "i32"), ("x", buf(t)), ("y", buf(t)), ("tw", buf(t)), ("rev", buf("i32"))],
+        workgroup=[("sm", "memref<%dx%s, 3>" % (2 * nmax, t))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    bdim = k.from_index(k.bdim)
+    bid = k.from_index(k.bid)
+    gdim = k.from_index(k.gdim)
+
+    def radix(q):
+        word = k.select(k.cmpi("ult", q, 6), "rad0", "rad1")
+        return k.band(k.shru(word, k.mul(k.remu(q, 6), 5)), 31)
+
+    with k.for_(bid, "ntr", gdim) as tr:
+        base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
+        with k.for_(tid, "n", bdim) as i:
+            c = load_cx(k, "x", k.add(base, k.mul(i, "inner")))
+            store_cx(k, Cx(c.re, sg(k, c.im)), "sm", i)
+        k.barrier()
+        with k.for_(0, "npass", 1, [k.const(1, "i32"), "n"]) as (q, (tws, L)):
+            # tws = n / L: w_L^e = tw[e tws]
+            R = radix(q)
+            sub = k.divu(L, R)
+            with k.for_(tid, k.divu("n", R), bdim) as bt:
+                j = k.remu(bt, sub)
+                b0 = k.add(k.mul(k.divu(bt, sub), L), j)
+                for Rc in RADICES:
+                    with k.if_(k.cmpi("eq", R, Rc)):
+                        idx = [k.add(b0, k.mul(sub, r)) if r else b0 for r in range(Rc)]
+                        # the twiddles first (device loads: their latency under the butterfly)
+                        jt = k.mul(j, tws)
+                        w = [None] + [load_cx(k, "tw", k.mul(jt, o)) for o in range(1, Rc)]
+                        v = [load_cx(k, "sm", ix) for ix in idx]
+                        out = dft(k, v, Rc, t)
+                        for o in range(Rc):
+                            store_cx(k, out[o] if o == 0 else cmul(k, out[o], w[o]), "sm", idx[o])
+                        k.yield_()
+            k.barrier()
+            k.yield_(k.mul(tws, R), sub)
+        # frequency kq is at rev[kq], its digit reversal (a table from the host)
+        with k.for_(tid, "n", bdim) as kq:
+            c = load_cx(k, "sm", k.load("rev", kq))
+            store_cx(k, Cx(c.re, sg(k, c.im)), "y", k.add(base, k.mul(kq, "inner")))
+        # the buffer is reused by the next transform of this workgroup
+        k.barrier()
+    return k.text()
+
+
 def rpost(p, t):
     """R2C by a half-length transform: Z (rows x h) is the FFT of z_j = x_2j + i x_2j+1; y (rows x (h + 1)) gets
     X_k = E_k + w^k O_k, E_k = (Z_k + conj Z_(h-k)) / 2, O_k = -i (Z_k - conj Z_(h-k)) / 2 (indices mod h),
@@ -413,6 +474,8 @@ def main():
             funcs.append(radix_pass(p, t, R))
         for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, rpost, rpre):
             funcs.append(f(p, t))
+        if p in SMEM_IP_MAX:
+            funcs.append(smem_ip(p, t))
     print(module("zluda_fft", funcs))
 
 
