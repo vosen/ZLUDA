@@ -1503,6 +1503,9 @@ def build():
     gen_tccp.build(sys.modules[__name__], random.Random(20261229))
     import gen_tcmma
     gen_tcmma.build(sys.modules[__name__], random.Random(20261230))
+    gen_tcmma.build_ext(sys.modules[__name__], random.Random(20261231))
+    import gen_tcmmabs
+    gen_tcmmabs.build(sys.modules[__name__], random.Random(20261232))
     return CASES
 
 

@@ -781,6 +781,8 @@ extern "C++"
         const int sv = (ctl >> 12) & 3;
         const uint32_t dcol = (xx[0] + xx[1]) & 65535u;
         const uint32_t ta = xx[2] + xx[3];
+        // the lane alignment (0 or 16) of the half-datapath layouts, from the lane fields of d-tmem / a-tmem
+        const int dal = (int)(((xx[0] + xx[1]) >> 16) & 16), aal = (int)((ta >> 16) & 16);
         const uint32_t id = ev >= 0 ? tn_halfM(xx[4]) : xx[4];
         const uint32_t mcol = (xx[5] + xx[6]) & 65535u, lcol = (xx[7] + xx[8]) & 65535u;
         const uint32_t sacol = (xx[9] + xx[10]) & 65535u, sbcol = (xx[11] + xx[12]) & 65535u;
@@ -800,6 +802,10 @@ extern "C++"
         const bool kmA = !((id >> 15) & 1), kmB = !((id >> 16) & 1);
         const uint32_t sel = id & 3;
         if (md > 512 || n > 512 || ks > 256 || md == 0 || n == 0) return;
+        // Layout F (M = 64 without .ws, Figure 222) and Layout C (M = 128 .cta_group::2 sparse: 64 rows per CTA,
+        // Figure 216): rows 16 w .. 16 w + 15 in lanes 32 w + alignment ..; the other layouts: row r in lane r
+        const bool half = md == 64 && !ws && (ev < 0 || sp);
+#define TN_RL(r, al) (half ? 32 * ((r) / 16) + (al) + (r) % 16 : (r))
         TnDesc dA = tn_tcdesc(da), dB = tn_tcdesc(db);
         dA.cta = cta;
         dB.cta = cta;
@@ -849,12 +855,12 @@ extern "C++"
                 else if (tn_sub(at) && at != MX_E2M1 && K == 64)
                 {
                     int bp = 6 * kk;
-                    uint64_t lo = tn_word(r0, (ta & 65535u) + bp / 32, cta);
-                    uint64_t hi = (bp % 32) + 6 > 32 ? (uint64_t)tn_word(r0, (ta & 65535u) + bp / 32 + 1, cta) << 32 : 0;
+                    uint64_t lo = tn_word(TN_RL(r0, aal), (ta & 65535u) + bp / 32, cta);
+                    uint64_t hi = (bp % 32) + 6 > 32 ? (uint64_t)tn_word(TN_RL(r0, aal), (ta & 65535u) + bp / 32 + 1, cta) << 32 : 0;
                     v = (uint32_t)(((lo | hi) >> (bp % 32)) & 63);
                 }
                 else
-                    v = (tn_word(r0, (ta & 65535u) + (kk * ewa) / 32, cta) >> ((kk * ewa) % 32)) & mx_mask(ewa);
+                    v = (tn_word(TN_RL(r0, aal), (ta & 65535u) + (kk * ewa) / 32, cta) >> ((kk * ewa) % 32)) & mx_mask(ewa);
                 v = tn_tcneg(at, negA, v);
                 int pos = kk;
                 if (sp)
@@ -894,11 +900,13 @@ extern "C++"
         // the products, row by row
         for (int r = 0; r < md; r++)
         {
-            const bool off = hm && r < 256 && ((xx[16 + r / 32] >> (r % 32)) & 1);
+            // disable-output-lane: a bit per lane of the Tensor Memory
+            const int dl = TN_RL(r, dal);
+            const bool off = hm && dl < 256 && ((xx[16 + dl / 32] >> (dl % 32)) & 1);
             const uint32_t TN_GLOBAL *row = WA + r * 256;
             for (int c = 0; c < n; c++)
             {
-                uint32_t cv = en ? tn_word(r, dcol + c, cta) & mx_mask(ewd) : 0u;
+                uint32_t cv = en ? tn_word(dl, dcol + c, cta) & mx_mask(ewd) : 0u;
                 uint32_t res;
                 if (isint)
                 {
@@ -939,9 +947,10 @@ extern "C++"
                     res = ewd == 16 ? (uint32_t)mxa_round(acc, 11, 5, 16, 0, sat)
                                     : (uint32_t)mxa_round(acc, 24, 8, 32, 0, sat);
                 }
-                if (!off) *tn_cell(r, dcol + c, cta) = res;
+                if (!off) *tn_cell(dl, dcol + c, cta) = res;
             }
         }
+#undef TN_RL
     }
     // ctl bit 16: .cta_group::2, the products of both CTAs of the pair (tc_mma; no peer CTA: nothing)
     MX_INL void tn_mma_cg(tn_u32x32 x, uint64_t da, uint64_t db, uint64_t zm, bool en, uint64_t ctl)

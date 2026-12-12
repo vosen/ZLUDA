@@ -129,8 +129,14 @@ any other result fails the run. `--update-expected` records the current results.
     D and Dense K = 32 / 64, `::i8` with every `.u8` / `.s8` pair, with and without saturate, `::ti16` with non-negative `.s1z4m11`); A from a descriptor or
     tensor memory; K-major and MN-major A and B in every swizzle mode Table 65 allows them; negate A / B,
     enable-input-d, scale-input-d, disable-output-lane, the collector usages (a `::fill` and then a `::use` /
-    `::lastuse` instruction accumulating onto it); a guard column on each side of D. FP6 / FP4 inputs, M = 64,
-    `.cta_group::2`, `.ws`, `.sp` and block scaling are not generated: their layouts are figures only (`tcgen05`).
+    `::lastuse` instruction accumulating onto it); a guard column on each side of D. Also `.ws` with M = 32 / 64 /
+    128 (Layouts G / E / D), `.collector::b0`-`b3` and the zero-column mask descriptor (checked against the text's
+    examples), M = 64 without `.ws` (Layout F, lane alignment 0 and 16) and `.ashift` (`tcgen05`). The data path
+    layouts are read from the ISA's figures (the published images).
+  - `gen_tcmmabs.py`: block-scaled `tcgen05.mma` (`.kind::mxf8f6f4` with every FP8 / FP6 / FP4 type pair, Dense K = 32
+    and 64; `.kind::mxf4` and `::mxf4nvf4` with K = 64 / 96 / 128, every `.scale_vectorsize`, scale types UE8M0, UE4M3,
+    UE5M3, every Scale Factor A / B ID, the 32- and 128-lane scale A layouts), FP4 / FP6 packing in shared and tensor
+    memory as Figures 202-210 give it, values whose sums are exact in f32 (`tcgen05`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).

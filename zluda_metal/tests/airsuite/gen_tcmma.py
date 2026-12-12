@@ -25,9 +25,12 @@ pattern 9.7.10.28 gives for 32B atomicity) the tile's rows of 128 bytes are cons
 atom as 8 rows of 1024 bytes and as two 4-row atoms 512 bytes apart agree. Bytes of shared memory no element occupies
 hold random values.
 
-Tensor memory (9.7.18.10.4, 9.7.18.10.5): Layout D (M = 128, .cta_group::1, datapath 4x1, lane alignment 0) is
-Figure 217, not in the text; row r of A and of D is lane r, D's column j is column d-tmem + j, as the formal model
-(PTX-formalization sail/ptx/ptx_tc.sail) and the 4x1 datapath organisation read it. A's elements are packed
+Tensor memory (9.7.18.10.4, 9.7.18.10.5): the data path layouts are figures (the ISA's Figures 217-224, read from the
+published images): the address figures give row r of A and D in lane r for Layout D (M = 128, Figure 218), Layout E
+(M = 64 .ws, Figure 220: rows 0-31 at lane 0x0000, rows 32-63 at 0x0020, both halves of N) and Layout G (M = 32,
+Figure 224: every quarter of N at lane 0x0000), and rows 16 w .. 16 w + 15 in lanes 32 w + 0 or + 16 (the lane
+alignment, the lane field of d-tmem / a-tmem) for Layout F (M = 64 without .ws, Figure 222); D's column j is column
+d-tmem + j. A's elements are packed
 contiguously in 32-bit words, element k at bits (k * w) % 32 of column a-tmem + (k * w) / 32 (9.7.18.10.4.3: "the 8-bit
 ... containers must be contiguously packed in a 32-bit Tensor Memory word"). D's 16-bit elements are not packed: the
 lower 16 bits of a word (9.7.18.10.4.1); the upper 16 bits of D's initial words are random, and those of its results,
@@ -40,9 +43,16 @@ integers wrap or, with the saturate bit, clamp (rows that overflow have products
 .s1z4m11 is "a 16-bit signed integer with the range [-2^11 + 1, 2^11 - 1]" whose encoding the text does not give: its
 elements are 0 .. 2^11 - 1, the same bits in two's complement and in sign / magnitude (negated by the negate bits).
 
-Not generated: the FP6 / FP4 types of .kind::f8f6f4 (their container formats are Figures 202-209), M = 64 (Layout F:
-half the datapath, Figure 221), M = 256 / .cta_group::2, .ws, .sp, block scaling, .ashift
-(which rows it shifts is not clear from the text) and .decompress::lut::b."""
+build_ext adds .ws (M = 32 / 64 / 128, N = 64 / 128 / 256, .collector::b0-b3, the zero-column mask descriptor of
+9.7.18.4.3, whose fields the text's examples 2-4 fix: sub-mask i covers N * M / 128 columns, starts with First Span i
+(1: a run of Skip Span + 1 one-bits, 0: a run of Use Span + 1 zero-bits), the first Start Count i bits skipped; a
+1-bit zeroes B's column; Column Shift 0, as the text does not say which matrix the shift moves), M = 64 without .ws
+(Layout F, both lane alignments; disable-output-lane names lanes, "each bit corresponds to a lane of the Tensor
+Memory") and .ashift ("shifts the rows of the A matrix down by one row, except for the last row": A' row r is A row
+r - 1; row 0's lane is disabled with disable-output-lane, as the text does not say what row 0 becomes).
+
+Not generated here: M = 256 / .cta_group::2, .sp, .decompress::lut::b; block scaling and the FP6 / FP4 types are in
+gen_tcmmabs.py."""
 import gen_mma as MM
 
 VER = "9.5"
@@ -113,10 +123,46 @@ def valid_swz(km, w):
     return [4] if w == 32 else [0, 1, 2, 3]
 
 
-def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, sat, en, scale, mask, coll):
+def zcol_mask(zm, M, n):
+    """the zero-column mask (9.7.18.4.3, Table 54 and its examples): sub-mask i of 128 / M covers N * M / 128 columns;
+    starting with fs_i (a run of 1-bits of Skip Span + 1 columns, or of 0-bits of Use Span + 1 columns, alternating),
+    the first sc_i bits skipped. Example 2 (fs 0, Skip Span 2, Use Span 3: 0b...111 0000 111 0000) fixes which field
+    is which run"""
+    sc, fs, skip, use = zm
+    w = n // (128 // M)
+    on, zr = skip + 1, use + 1
+    out = []
+    for c in range(n):
+        i = c // w
+        p = (c % w + sc[i]) % (on + zr)
+        out.append(p < on if fs[i] else p >= zr)
+    return out
+
+
+def zcol_desc(zm):
+    sc, fs, skip, use = zm
+    v = sum(sc[i] << (8 * i) for i in range(4)) | sum(fs[i] << (32 + i) for i in range(4))
+    return v | 1 << 39 | skip << 40 | use << 48
+
+
+def lane_of(M, ws, align):
+    """Layout D / E / G (M = 128, .ws M = 64 / 32; Figures 218, 220, 224): row r at lane r. Layout F (M = 64 without
+    .ws, Figure 222): rows 16 w .. 16 w + 15 at lanes 32 w + align .. (align: the lane alignment 0 or 16)"""
+    if M == 64 and not ws:
+        return lambda r: 32 * (r // 16) + align + r % 16
+    return lambda r: r
+
+
+def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, sat, en, scale, mask, coll,
+         M=128, ws=False, zm=None, ash=False, align=0):
     """coll: (qualifiers of the first instruction, of the second or None); a second instruction (the same operands,
-    enable-input-d true, no scale-input-d / disable-output-lane) accumulates onto the first's result"""
+    enable-input-d true, no scale-input-d / disable-output-lane) accumulates onto the first's result. M: 128, 64 or
+    32; ws: .ws (zm its zero-column mask (sc, fs, skip, use) or None); ash: .ashift (A' row r = A row r - 1; row 0's
+    lane is masked, as the text does not say what row 0 becomes); align: Layout F's lane alignment"""
     flt = kind not in ("i8", "ti16")
+    lane = lane_of(M, ws, align)
+    zc = zcol_mask(zm, M, n) if zm else [False] * n
+    sh = lambda r: (r - 1 if r > 0 else 0) if ash else r
     wa, wb = W[at], W[bt]
     reps = 1 if coll[1] is None else 2
     if reps == 2:
@@ -127,7 +173,7 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(K)]
         sa, sb = (-1 if neg_a else 1), (-1 if neg_b else 1)
         C = [[rng.choice(MM.CVALS) for _ in range(n)] for _ in range(M)]
-        dot = lambda r, j: sum(sa * A[r][x] * sb * B[x][j] for x in range(K))
+        dot = lambda r, j: 0 if zc[j] else sum(sa * A[sh(r)][x] * sb * B[x][j] for x in range(K))
         # results (and the first instruction's, with two) that are never zero, whose sign the unspecified rounding
         # would decide
         res = lambda r, j: [k * dot(r, j) + (C[r][j] if en else 0) for k in range(1, reps + 1)]
@@ -137,11 +183,11 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
                 for r in range(M):
                     while reps * max(sum(abs(A[r][x] * B[x][j]) for x in range(K)) for j in range(n)) + 16 >= 512:
                         A[r][rng.randrange(K)] = rng.choice([0, 1, -1] if at in ("f16", "bf16") else [0, 1, -1, 0.5])
-            zs = [(r, j) for r in range(M) for j in range(n) if 0 in res(r, j)]
+            zs = [(r, j) for r in range(M) for j in range(n) if 0 in res(r, j) and not (ash and r == 0)]
             if not zs:
                 break
             for r, j in zs:
-                if en and rng.random() < 0.8:
+                if en and (zc[j] or rng.random() < 0.8):
                     C[r][j] = rng.choice(MM.CVALS)
                 else:
                     B[rng.randrange(K)][j] = rng.choice([x for x in MM.VALS[bt] if x != 0])
@@ -177,7 +223,7 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
             for j in range(n):
                 v = C[r][j] if en else 0
                 for _ in range(reps):
-                    v += (-1) ** (neg_a + neg_b) * sum(A[r][x] * B[x][j] for x in range(K))
+                    v += 0 if zc[j] else (-1) ** (neg_a + neg_b) * sum(A[sh(r)][x] * B[x][j] for x in range(K))
                     v = max(-(1 << 31), min((1 << 31) - 1, v)) if sat else (v + (1 << 31)) % (1 << 32) - (1 << 31)
                 row.append(v & MM.M32)
             D.append(row)
@@ -185,6 +231,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         dw = D
     if not en:
         cw = [[rng.getrandbits(32) for _ in range(n)] for _ in range(M)]  # D's input does not matter
+    if ash:
+        dw[0] = cw[0]  # row 0's lane is masked
 
     def enc(t):
         if t == "s16":
@@ -204,7 +252,7 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
             if km and zz != 0 and K * w > 128 * G_OF[zz]:
                 continue
             try:
-                lbo, sbo, start, size = strides(rng, zz, km, w, len(Mx), K, 16 * 1024 if mat == "a" else SMEM_MAX - top)
+                lbo, sbo, start, size = strides(rng, zz, km, w, len(Mx), K, 16 * 1024 if mat == "a" else 30 * 1024 - top)
             except ValueError:
                 continue
             z = zz
@@ -237,42 +285,53 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
     assert ncols <= 512
     tm_c = []  # per lane: guard, C row, guard
     out = []
-    lanes_off = set(r for r in range(M) if mask and (mask[r // 32] >> (r % 32)) & 1)
-    for r in range(M):
+    # disable-output-lane: one bit per lane of the Tensor Memory
+    lanes_off = set(l for l in range(128) if mask and (mask[l // 32] >> (l % 32)) & 1)
+    row_at = {lane(r): r for r in range(M)}
+    ena = enc(at)
+    tm_a = []
+    for l in range(128):
+        r = row_at.get(l)
         g0, g1 = rng.getrandbits(32), rng.getrandbits(32)
-        tm_c += [g0] + cw[r] + [g1]
-        res = cw[r] if r in lanes_off else dw[r]
+        if r is None:  # a lane the layout does not use: unchanged
+            cin = [rng.getrandbits(32) for _ in range(n)]
+            res = cin
+        else:
+            cin = cw[r]
+            res = cw[r] if l in lanes_off else dw[r]
         if dt == "f16":
             res = [v & 0xFFFF for v in res]
+        tm_c += [g0] + cin + [g1]
         out += [g0] + res + [g1]
-    tm_a = []
-    if areg:
-        ena = enc(at)
-        for r in range(M):
+        if areg:
             words = [0] * aw
-            for k in range(K):
-                b = k * wa
-                words[b // 32] |= (ena(A[r][k]) & ((1 << wa) - 1)) << (b % 32)
+            if r is not None:
+                for k in range(K):
+                    b = k * wa
+                    words[b // 32] |= (ena(A[r][k]) & ((1 << wa) - 1)) << (b % 32)
             tm_a += words
     # ---------------------------------------------------------------- the instruction descriptor
     dcode = {"f16": 0, "f32": 1, "s32": 2}[dt]
     idesc = (int(sat) << 3 | dcode << 4 | ACODE[at] << 7 | ACODE[bt] << 10 | int(neg_a) << 13 | int(neg_b) << 14
              | int(not km_a and not areg) << 15 | int(not km_b) << 16 | (n >> 3) << 17 | (M >> 4) << 24
              | int(K == 64) << 29)
-    q = "tcgen05.mma.cta_group::1.kind::%s" % kind + coll[0]
+    mn = ".ws" if ws else ""
+    q = "tcgen05.mma%s.cta_group::1.kind::%s" % (mn, kind) + (".ashift" if ash else "") + coll[0]
     ops = ["[%xd]", "[%xa]" if areg else "%da", "%db", "%id"]
     if mask is not None:
         ops.append("{%m0, %m1, %m2, %m3}")
     ops.append("%en")
     if scale is not None:
         ops.append(str(scale))
+    if zm is not None:
+        ops.append("%zm")
     tgt = "sm_107f" if K == 64 or "::b::" in coll[0] or kind == "ti16" else "sm_100a"
     lines = [".version " + VER, ".target " + tgt, ".address_size 64", "",
              ".visible .entry t(.param .u64 p_s, .param .u64 p_c, .param .u64 p_a, .param .u64 p_o)", "{",
              "    .shared .align 1024 .b8 sm[%d];" % max(smem, 16), "    .shared .align 8 .b64 mbar;",
              "    .shared .align 16 .b32 tslot;",
              "    .reg .b32 %u, %w, %t, %i, %v, %s, %c, %x, %ta, %tb, %xd, %xa, %id, %lo, %hi, %m<4>;",
-             "    .reg .u64 %ps, %pc, %pa, %po, %o, %g, %da, %db;", "    .reg .pred %q, %en, %p0;",
+             "    .reg .u64 %ps, %pc, %pa, %po, %o, %g, %da, %db, %zm;", "    .reg .pred %q, %en, %p0;",
              "    mov.u32 %u, %tid.x;", "    shr.u32 %w, %u, 5;",
              "    ld.param.u64 %ps, [p_s];", "    cvta.to.global.u64 %ps, %ps;",
              "    ld.param.u64 %pc, [p_c];", "    cvta.to.global.u64 %pc, %pc;",
@@ -308,17 +367,20 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         lines += ["    mov.u32 %s, sm;", "    add.u32 %%s, %%s, %d;" % st, "    and.b32 %s, %s, 0x3FFFF;",
                   "    shr.u32 %s, %s, 4;", "    or.b32 %%lo, %%s, 0x%X;" % ((lbo >> 4) << 16),
                   "    mov.b64 %%d%s, {%%lo, 0x%08X};" % (mat, hi)]
-    lines += ["    add.u32 %%xd, %%ta, %d;" % dcol]
+    lines += ["    add.u32 %%xd, %%ta, %d;" % (dcol + (align << 16))]
     if areg:
-        lines += ["    add.u32 %%xa, %%ta, %d;" % acol]
+        lines += ["    add.u32 %%xa, %%ta, %d;" % (acol + (align << 16))]
+    if zm is not None:
+        lines += ["    mov.b64 %%zm, 0x%016X;" % zcol_desc(zm)]
     lines += ["    mov.b32 %%id, 0x%08X;" % idesc]
     if mask is not None:
         lines += ["    mov.b32 %%m%d, 0x%08X;" % (i, mask[i]) for i in range(4)]
     lines += ["    setp.%s.u32 %%en, %%u, 1000;" % ("ne" if en else "eq"),
               "    %s %s;" % (q, ", ".join(ops))]
     if reps == 2:
-        q2 = "tcgen05.mma.cta_group::1.kind::%s" % kind + coll[1]
-        lines += ["    setp.ne.u32 %en, %u, 1000;", "    %s %s;" % (q2, ", ".join(ops[:4] + ["%en"]))]
+        q2 = "tcgen05.mma%s.cta_group::1.kind::%s" % (mn, kind) + coll[1]
+        lines += ["    setp.ne.u32 %en, %u, 1000;",
+                  "    %s %s;" % (q2, ", ".join(ops[:4] + ["%en"] + (["%zm"] if zm is not None else [])))]
     lines += [
               "    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [mbar];", "ISSUED:",
               "WAIT:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbar], 0;", "    @!%q bra WAIT;",
@@ -344,9 +406,12 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         st, lbo, sbo, z = desc[mat]
         return "%s, swizzle %s, LBO %d, SBO %d, start +%d" % ("K-major" if km else "MN-major", SWZ_NAME[z], lbo, sbo,
                                                               st)
-    head = ["// %s, M %d N %d K %d, D %s A %s B %s (idesc 0x%08X); A: %s; B: %s; D at column %d; negate A %d B %d%s; "
-            "enable-input-d %d%s%s" % (q, M, n, K, dt, at, bt, idesc, dsc("a", km_a), dsc("b", km_b), dcol, neg_a,
+    head = ["// %s, M %d N %d K %d, D %s A %s B %s (idesc 0x%08X); A: %s; B: %s; D at column %d lane %d; negate A %d B "
+            "%d%s; enable-input-d %d%s%s%s" % (q, M, n, K, dt, at, bt, idesc, dsc("a", km_a), dsc("b", km_b), dcol, align,
+                                       neg_a,
                                        neg_b, ", saturate" if sat else "", en,
+                                       "" if zm is None else ", zero-column mask 0x%016X (%s)" % (
+                                           zcol_desc(zm), "".join("1" if x else "0" for x in zcol_mask(zm, M, n))),
                                        "" if scale is None else ", scale-input-d %d" % scale,
                                        ("" if mask is None else ", disable-output-lane 0x%08X 0x%08X 0x%08X 0x%08X"
                                         % tuple(mask)) + ("" if coll[1] is None else
@@ -358,8 +423,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
     txt = head + lines + [".buffer SMEM .u32 = %s;" % hx(words), ".buffer C .u32 = %s;" % hx(tm_c),
                           ".buffer A .u32 = %s;" % hx(tm_a or [0]), ".buffer OUT .u32 [%d];" % len(out),
                           ".launch t <<< 1, 128 >>> (SMEM, C, A, OUT);", ".expect OUT .u32 = %s;" % hx(out)]
-    name = "mma_%s_%s%s%s_n%dk%d_%s_%s%s_v%d" % (
-        kind, dt, at, bt, n, K, "atmem" if areg else ("a" + ("K" if km_a else "MN") + SWZ_NAME[z_a]),
+    name = "mma%s%s_%s_%s%s%s_m%dn%dk%d_%s_%s%s_v%d" % (
+        "_ws" if ws else "", "_ashift" if ash else "", kind, dt, at, bt, M, n, K, "atmem" if areg else ("a" + ("K" if km_a else "MN") + SWZ_NAME[z_a]),
         "b" + ("K" if km_b else "MN") + SWZ_NAME[z_b], "_sat" if sat else "", idx)
     if coll[1] is not None:
         name = name.replace("_v%d" % idx, "_twice_v%d" % idx)
@@ -434,3 +499,84 @@ def build(G, rng):
                 case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], sat, en,
                      scale, mask, coll)
                 idx += 1
+
+
+# .collector::bN usages of .ws (9.7.18.10.10.3; the default is ::b0::discard)
+COLL_WS = [("", None), (".collector::b0::fill", ".collector::b0::use"), (".collector::b1::discard", None),
+           (".collector::b2::fill", ".collector::b2::lastuse"), (".collector::b3::fill", None),
+           (".collector::b1::fill", ".collector::b1::lastuse"), (".collector::b3::fill", ".collector::b3::use"),
+           (".collector::b2::discard", None), (".collector::b0::fill", None)]
+
+
+def build_ext(G, rng):
+    """.ws (M = 32 / 64 / 128, Layouts G / E / D, N = 64 / 128 / 256, the zero-column mask with Column Shift 0),
+    M = 64 without .ws (Layout F, lane alignment 0 and 16) and .ashift (M = 128, A in tensor memory)"""
+    st = {}
+
+    def nxt(key, vals):
+        c = st.get((key, tuple(vals)), 0)
+        st[(key, tuple(vals))] = c + 1
+        return vals[c % len(vals)]
+    idx = 1000
+    combos = [c for c in COMBOS if c[4] != 64]
+    for kind, dt, at, bt, K in combos:
+        flt = kind not in ("i8", "ti16")
+        wa, wbt = W[at], W[bt]
+        forms = [(False, True, True), (False, False, False), (True, True, False), (True, True, True),
+                 (False, True, False), (False, False, True)]
+        # ---------------------------------------------------------------- .ws
+        for i, (areg, km_a, km_b) in enumerate(forms):
+            for M in (32, 64, 128):
+                za_all = valid_swz(km_a, wa) if not areg else [0]
+                zb_all = valid_swz(km_b, wbt)
+                z_a, z_b = za_all[(i + M // 32) % len(za_all)], zb_all[(i + M // 64) % len(zb_all)]
+                n = nxt(("wsn", M), [64, 128, 64, 256] if M != 128 else [64, 128, 256, 64])
+                neg = nxt("wsneg", [(0, 0), (1, 0), (0, 1), (1, 1)]) if kind != "i8" else (0, 0)
+                sat = bool(nxt(("wssat", at, bt), [0, 1])) if kind == "i8" else False
+                coll = nxt(("wscoll", kind), COLL_WS)
+                zm = None
+                if nxt("wszm", [1, 0, 1]):
+                    skip, use = rng.randrange(8), rng.randrange(8)
+                    zm = ([rng.randrange(skip + use + 2) for _ in range(4)], [rng.getrandbits(1) for _ in range(4)],
+                          skip, use)
+                en = True if zm is not None and flt else bool(nxt("wsen", [1, 1, 0]))
+                case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], sat, en, None,
+                     None, coll, M=M, ws=True, zm=zm)
+                idx += 1
+        # ---------------------------------------------------------------- M = 64 (Layout F)
+        colls = COLL if flt else COLL_TI16 if kind == "ti16" else [c for c in COLL if "::b::" not in c[0]]
+        for i, (areg, km_a, km_b) in enumerate(forms):
+            for align in (0, 16):
+                za_all = valid_swz(km_a, wa) if not areg else [0]
+                zb_all = valid_swz(km_b, wbt)
+                z_a, z_b = za_all[(i + align) % len(za_all)], zb_all[(i + 1) % len(zb_all)]
+                n = pick_n(rng, kind, K, wbt, not km_b)
+                neg = nxt("fneg", [(0, 0), (1, 0), (0, 1), (1, 1)]) if kind != "i8" else (0, 0)
+                sat = bool(nxt(("fsat", at, bt), [0, 1])) if kind == "i8" else False
+                en = bool(nxt("fen", [1, 1, 0]))
+                coll = nxt(("fcoll", kind), colls)
+                scale = None
+                if kind in ("f16", "tf32") and coll[1] is None and nxt("fscale", [0, 1]):
+                    scale = rng.randrange(0, 12 if dt == "f16" else 16)
+                mask = None
+                if coll[1] is None and nxt("fmask", [1, 0]):
+                    mask = [rng.getrandbits(32) & rng.getrandbits(32) for _ in range(4)]
+                case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], sat, en, scale,
+                     mask, coll, M=64, align=align)
+                idx += 1
+        # ---------------------------------------------------------------- .ashift
+        acolls = [("", None), (".collector::a::discard", None)]
+        if kind == "ti16":
+            acolls = [(".collector::b::discard", None), (".collector::a::discard.collector::b::fill", None)]
+        for i, km_b in enumerate((True, False, True, False)):
+            zb_all = valid_swz(km_b, wbt)
+            n = pick_n(rng, kind, K, wbt, not km_b)
+            neg = nxt("aneg", [(0, 0), (1, 0), (0, 1), (1, 1)]) if kind != "i8" else (0, 0)
+            sat = bool(nxt(("asat", at, bt), [0, 1])) if kind == "i8" else False
+            en = bool(nxt("aen", [1, 1, 0]))
+            scale = rng.randrange(0, 12 if dt == "f16" else 16) if kind in ("f16", "tf32") and i % 2 else None
+            mask = [rng.getrandbits(32) & rng.getrandbits(32) & rng.getrandbits(32) for _ in range(4)]
+            mask[0] |= 1  # row 0 (lane 0)
+            case(G, rng, idx, kind, dt, at, bt, K, n, True, True, km_b, 0, zb_all[i % len(zb_all)], neg[0], neg[1],
+                 sat, en, scale, mask, acolls[i % len(acolls)], ash=True)
+            idx += 1
