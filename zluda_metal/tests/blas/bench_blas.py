@@ -99,6 +99,17 @@ def cases():
             return b.l.cublasIsamax_v2(b.h, n, c_void_p(px), 1, ctypes.byref(r))
         return ("isamax %d" % n, run)
 
+    def trsm(m, n, side=0, uplo=0, trans=0):
+        def run(b):
+            k = m if side == 0 else n
+            a = rng.standard_normal((k, k)).astype(np.float32) * 0.1 + np.eye(k, dtype=np.float32) * 4
+            pa = b.dev(a)
+            pb = b.dev(rng.standard_normal(m * n).astype(np.float32))
+            al = ctypes.c_float(1.0)
+            return b.l.cublasStrsm_v2(b.h, side, uplo, trans, 0, m, n, ctypes.byref(al), c_void_p(pa), k,
+                                      c_void_p(pb), m)
+        return ("strsm %s%s%s %dx%d" % ("LR"[side], "LU"[uplo], "NT"[trans], m, n), run)
+
     out = []
     for s in (256, 512, 1024):
         out.append(gemm(np.float32, s, s, s))
@@ -108,7 +119,7 @@ def cases():
             gemm(np.float32, 512, 512, 512, 0, 1), gemm(np.float32, 512, 512, 512, 1, 1), batched(64, 64, 64, 32),
             batched(128, 128, 64, 16), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
             hgemm(512, 512, 512), gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
-            gemv(np.float64, 1000, 1000, 0), dot(1000000), nrm2(1000000), amax(1000000)]
+            gemv(np.float64, 1000, 1000, 0), trsm(256, 256), trsm(512, 512), trsm(500, 300, 1, 1, 1), dot(1000000), nrm2(1000000), amax(1000000)]
     return out
 
 

@@ -226,7 +226,8 @@ onto the kernels:
 * trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
   owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory). Systems of at
   most 32 unknowns (the blocked factorizations' trsm) are solved in registers: lane l loads its unknown and its
-  row of the triangle at once, then 32 unrolled steps.
+  row of the triangle at once, then 32 unrolled steps. trsm is blocked: the diagonal blocks of 32 are solved that
+  way, and after each a GEMM updates the rest of B (simulated: 512 x 512 251 us, was 906 us one system per column).
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation.
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):

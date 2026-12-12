@@ -982,7 +982,8 @@ pub(crate) unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, tr
     trsv_launch(n, t.0, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1)
 }
 
-/// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
+/// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B; blocked: triangular solves of the
+/// diagonal blocks, GEMM updates of the rest
 pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
                         alpha: *const T, a: *const T, lda: c_int, b: *mut T, ldb: c_int) -> R {
     check(h)?;
@@ -997,15 +998,50 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
     elems(lda, k)?;
     elems(ldb, n)?;
     let unit = diag == DIAG_UNIT;
-    if side == SIDE_LEFT {
-        // each column of B: op(A) x = alpha b
-        let (rs, cs) = strides(trans, lda);
-        trsv_launch(m, a as u64, rs, cs, (uplo == FILL_LOWER) != (trans != OP_N), unit, al, b as u64, 0, 1, ldb, n)
-    } else {
-        // each row of B: op(A)^T x = alpha b
-        let (rs, cs) = strides(if trans == OP_N { OP_T } else { OP_N }, lda);
-        trsv_launch(n, a as u64, rs, cs, (uplo == FILL_LOWER) != (trans == OP_N), unit, al, b as u64, 0, ldb, 1, m)
+    let (rs, cs) = strides(trans, lda);
+    let lower = (uplo == FILL_LOWER) != (trans != OP_N);
+    let esz = std::mem::size_of::<T>() as u64;
+    let (a, b) = (a as u64, b as u64);
+    // diagonal blocks of NB (one triangular solve kernel each, a SIMD group per vector), the rest of B updated by
+    // a GEMM after each; the first block solved also scales by alpha, and its update scales the rest of B (beta)
+    const NB: i32 = 32;
+    let nblk = (k + NB - 1) / NB;
+    // left, lower op(A) / right, upper op(A): blocks forward
+    let forward = (side == SIDE_LEFT) == lower;
+    let gemm_name = format!("{}gemm", T::P);
+    for step in 0..nblk {
+        let blk = if forward { step } else { nblk - 1 - step };
+        let p = blk * NB;
+        let s = NB.min(k - p);
+        let al = if step == 0 { al } else { T::from_f64(1.0) };
+        let ad = a + (p as i64 * (rs + cs) as i64) as u64 * esz;
+        if side == SIDE_LEFT {
+            // op(A) X = B: each column of rows p .. p + s
+            trsv_launch(s, ad, rs, cs, lower, unit, al, b + p as u64 * esz, 0, 1, ldb, n)?;
+        } else {
+            // X op(A) = B: each row of columns p .. p + s, op(A)^T x = b
+            trsv_launch(s, ad, cs, rs, !lower, unit, al, b + (p as i64 * ldb as i64) as u64 * esz, 0, ldb, 1, m)?;
+        }
+        // the blocks still to solve: after (forward) or before this one
+        let (r0, rn) = if forward { (p + s, k - p - s) } else { (0, p) };
+        if rn == 0 {
+            continue;
+        }
+        let beta = if step == 0 { al } else { T::from_f64(1.0) };
+        let neg = T::from_f64(-1.0).bytes();
+        if side == SIDE_LEFT {
+            // B[r0.., :] = beta B[r0.., :] - op(A)[r0.., p..p+s] X[p..p+s, :]
+            let asub = a + (r0 as i64 * rs as i64 + p as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, trans, OP_N, rn, n, s, neg, asub, lda, 0, b + p as u64 * esz, ldb, 0, beta.bytes(),
+                        b + r0 as u64 * esz, ldb, 0, 1)?;
+        } else {
+            // B[:, r0..] = beta B[:, r0..] - X[:, p..p+s] op(A)[p..p+s, r0..]
+            let asub = a + (p as i64 * rs as i64 + r0 as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, OP_N, trans, m, rn, s, neg, b + (p as i64 * ldb as i64) as u64 * esz, ldb, 0, asub, lda,
+                        0, beta.bytes(), b + (r0 as i64 * ldb as i64) as u64 * esz, ldb, 0, 1)?;
+        }
     }
+    Ok(())
 }
 
 /// symm: C = alpha A B + beta C (left) or alpha B A + beta C (right), A symmetric: a dense copy and a GEMM

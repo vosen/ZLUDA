@@ -938,6 +938,38 @@ for ta, tb in ((N, N), (T, T)):
         return e, tol(np.float32, k)
 
 
+for dt in (np.float32, np.float64):
+    for side in (LEFT, RIGHT):
+        for uplo in (LOWER, UPPER):
+            @case
+            def trsm_blocked(b, dt=dt, side=side, uplo=uplo):
+                """trsm over several diagonal blocks (each solved by the triangular kernel, the rest of B updated by a
+                GEMM), both transposes and diagonals, alpha != 1, leading dimensions beyond the matrices"""
+                e = 0.0
+                for trans in (N, T):
+                    for diag in (0, 1):
+                        m, n = (75, 40) if side == LEFT else (40, 75)
+                        k = m if side == LEFT else n
+                        A, Am = colmajor(k, k, k + 2, dt)
+                        A *= dt(0.5 / np.sqrt(k))
+                        for i in range(k):
+                            A[i, i] += 1
+                        Am = A.astype(np.float64)[:k, :k].T
+                        op = tri_of(Am, uplo, diag)
+                        op = op if trans == N else op.T
+                        B, Bm = colmajor(m, n, m + 3, dt)
+                        pa, _ = b.dev(A)
+                        pb, b0 = b.dev(B)
+                        b.call("cublas%strsm_v2" % P(dt), b.h, side, uplo, trans, diag, m, n, ptr(0.75, ctype(dt))[0],
+                               c_void_p(pa), k + 2, c_void_p(pb), m + 3)
+                        want = np.linalg.solve(op, 0.75 * Bm) if side == LEFT else np.linalg.solve(op.T, 0.75 * Bm.T).T
+                        got = b.get(pb, b0).astype(np.float64)
+                        e = max(e, rel(got[:n, :m].T, want))
+                        # the rows beyond m (leading dimension) are untouched
+                        assert np.array_equal(got[:n, m:], b0.astype(np.float64)[:n, m:])
+                return e, tol(dt, k) * 4
+
+
 for seed in range(12):
     @case
     def gemm_mma_edges(b, seed=seed):
