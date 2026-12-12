@@ -12,7 +12,11 @@ static GLOBAL_STATE: LazyLock<Option<(Library, Mutex<GlobalState>)>> =
     LazyLock::new(get_global_state);
 
 fn get_global_state() -> Option<(Library, Mutex<GlobalState>)> {
-    let cuda_lib = std::env::var("ZLUDA_NVAPI_LIB").ok().unwrap_or_else(|| {
+    #[cfg(target_pointer_width = "64")]
+    const ZLUDA_NVAPI_LIB: &'static str = "ZLUDA_NVAPI_LIB";
+    #[cfg(target_pointer_width = "32")]
+    const ZLUDA_NVAPI_LIB: &'static str = "ZLUDA_NVAPI32_LIB";
+    let cuda_lib = std::env::var(ZLUDA_NVAPI_LIB).ok().unwrap_or_else(|| {
         if cfg!(target_pointer_width = "64") {
             r"C:\Windows\System32\nvapi64.dll".to_string()
         } else {

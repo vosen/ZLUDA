@@ -1,27 +1,25 @@
-# PhysX (32 bit)
+# PhysX and GameWorks
 
 ## Prerequisites
 
-Install the latest [NVIDIA PhysX System Software](https://www.nvidia.com/en-us/drivers/physx/physx-9-19-0218-driver/). Most PhysX-enabled games ship with their own outdated versions of PhysX, which are not recommended for use with ZLUDA.
+Install the latest [NVIDIA PhysX System Software](https://www.nvidia.com/en-us/drivers/physx/physx-9-26-0703-driver/). Most PhysX-enabled games ship with their own outdated versions of PhysX, which are not recommended for use with ZLUDA.
 
 ## Setup
 
-ZLUDA provides a limited implementation of 32-bit CUDA tailored for PhysX.
-There are three ways to use it:
 
 * <i class="fa-brands fa-steam"></i> Steam game
 
   Open the game's "Properties" and enter the following in "Launch Options":
 
-  `"<PATH_TO_ZLUDA>\32\zluda.exe" -- %command%`
+  `"<PATH_TO_ZLUDA>\zluda-gui.exe" -- %command%`
 
   ![](steam.jpg)
 
 * Using the launcher directly
 
-  Open a command prompt and launch the game with the 32-bit `zluda.exe`:
+  Open a command prompt and launch the game with the 32-bit `zluda-gui.exe`:
 
-  `<PATH_TO_ZLUDA>\32\zluda.exe -- <PATH_TO_GAME_EXE>`
+  `<PATH_TO_ZLUDA>\zluda-gui.exe -- <PATH_TO_GAME_EXE>`
 
 * System-wide install
 
@@ -31,10 +29,6 @@ There are three ways to use it:
 
   * Copy `nvapi.dll` and `nvcuda.dll` from the `32` directory to `C:\Windows\SysWOW64` (requires Administrator permissions)
   * Set the `ZLUDA64_PATH` environment variable to the ZLUDA directory (it must contain `zluda64_server.exe`)
-
-## Known Issues
-
-* Reinitializing PhysX might fail. Changing in-game PhysX settings can crash or hang the game.
 
 ## Troubleshooting
 
@@ -47,7 +41,7 @@ If your game does not work, try collecting a trace.
 
 * When using the launcher (through Steam or directly)
 
-  Add the `--zluda-trace` option to `zluda.exe`.
+  Add the `--zluda-trace` option to `zluda-gui.exe`.
   If you have access to an NVIDIA GPU, you can also collect a trace on NVIDIA with `--nvidia-trace`.
 
   ![](steam_trace.jpg)
