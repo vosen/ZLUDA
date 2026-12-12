@@ -134,14 +134,22 @@ any other result fails the run. `--update-expected` records the current results.
     examples), M = 64 without `.ws` (Layout F, lane alignment 0 and 16), `.ashift`, `.sp` (2:4 / 1:2 sparse A with
     the metadata layouts of Figures 287-292, both selectors) and every collector buffer usage of each syntax form
     (`::fill` / `::use` / `::lastuse` chains of up to three instructions on buffers a, b and b0-b3) (`tcgen05`). The data path layouts are read from the
-    ISA's figures (the published images). Not generated because the text leaves them open: `.cta_group::2` operand
-    split, `.decompress::lut::b` index bit order, sparse sub-byte kinds, Column Shift != 0.
+    ISA's figures (the published images). Where the text leaves part of a form open, the operands are chosen so
+    that the open part cannot change the result, and only what the text fixes is checked: `.cta_group::2` (Layouts
+    A, B and C; every row of A and every column of B the same in both CTAs, as the text does not say how A and B are
+    split between the pair) with collectors, `.ashift`, disable-output-lane (both halves of the 8-word vector the
+    same), `.sp`, `::ti16`, `.decompress::lut::b` and `.block_scale`; `.decompress::lut::b` (every entry of a slice's
+    lookup table one value, so the index bit order does not matter), also with `.block_scale`; `.ashift` with
+    `::lastuse` of a buffer an instruction without `.ashift` filled (every row of A the same); the zero-column mask's
+    Column Shift with Non-Zero Mask 0 (Example 4: B's columns shift .. shift + N - 1).
   - `gen_tcmmabs.py`: block-scaled `tcgen05.mma` (`.kind::mxf8f6f4` with every FP8 / FP6 / FP4 type pair, Dense K = 32
     and 64; `.kind::mxf4` and `::mxf4nvf4` with K = 64 / 96 / 128, every `.scale_vectorsize`, scale types UE8M0, UE4M3,
     UE5M3, every Scale Factor A / B ID, the 32- and 128-lane scale A layouts), FP4 / FP6 packing in shared and tensor
     memory as Figures 202-210 give it, values whose sums are exact in f32; `.kind::f8f6f4` with the FP6 / FP4 types
     (assuming `.kind::mxf8f6f4`'s containers, which the text gives only under that kind); `.sp` with
-    `.kind::mxf8f6f4` FP8 and `.kind::mxf4*` SparsityVersion v0 (`tcgen05`).
+    `.kind::mxf8f6f4` FP8 and `.kind::mxf4*` SparsityVersion v0; SparsityVersion v1 (2:4, Sparse K = 128 and 192, one
+    metadata index per row) and FP4 / FP6 A under `.kind::mxf8f6f4` / `::f8f6f4` `.sp` (2:4, a constant A whose bytes
+    read the same under any packing) (`tcgen05`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
@@ -159,8 +167,8 @@ any other result fails the run. `--update-expected` records the current results.
   per opcode; a set standing for a chain of qualifiers, `.cp_qualifiers`, is written in place). Values that a
   Description forbids in their template are
   listed in its `EXCLUDED` table, with the reason, and are not counted. Forms whose effect the text does not give
-  (`UNSPECIFIED`: the fabric operations, whose handles the host binds through the driver API; `.cta_group::2`
-  `tcgen05.mma`; `.decompress::lut::b`) stay counted as not covered and are listed with the reason. A set of
+  (`UNSPECIFIED`: the fabric operations, whose handles the host binds through the driver API) stay counted as not
+  covered and are listed with the reason. A set of
   sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
   each of its values. `python3 synqual.py --list` prints what no case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python

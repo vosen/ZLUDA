@@ -42,9 +42,16 @@ K = 128), the metadata in Figure 292's sixteen-chunk layout (row r's lane, chunk
 4 (c % 8)); the scale factors cover the K = 2 x Dense K elements of a row (Table 68 by that K).
 
 Scale types: UE8M0 2^(x - 127); UE4M3 an E4M3 value with the sign bit 0; UE5M3 5 exponent bits (bias 15), 3 mantissa
-bits. Not generated: M = 256 / .cta_group::2, .sp with FP6 / FP4 under .kind::mxf8f6f4 and SparsityVersion v1,
-Sparse K = 192, .decompress::lut::b and the 48-byte absolute leading-dimension mode
-(descriptor bit 52, sm_103a; the text does not say how a row is split between the two chunks)."""
+bits.
+
+build_sp_sub adds SparsityVersion v1 (.kind::mxf4 / ::mxf4nvf4, 2:4 of single elements, Sparse K = 128 and 192,
+sm_107a), whose metadata the text gives as .kind::mxf8f6f4's without saying how 32 or 48 chunks map onto Figure 292's
+sixteen (one index per row, in every field), and FP4 / FP6 A with .sp under .kind::mxf8f6f4 / ::f8f6f4 (2:4 of single
+elements, as Table "Sparse Granularity" gives for those kinds whatever the element type), whose packing of the stored
+sparse A the text does not give (a constant A, every byte of its rows the same). M = 256 / .cta_group::2 and
+.decompress::lut::b with block scaling are in gen_tcmma.case_cg2. Not generated: the 48-byte absolute
+leading-dimension mode (descriptor bit 52, sm_103a; the text does not say how a row is split between the two
+chunks)."""
 from fractions import Fraction as Fr
 import gen_mma as MM
 import gen_tcmma as TC
@@ -147,18 +154,25 @@ def exact_f32(v):
 
 
 def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, en, sfa, sfb, l128, coll,
-         sp=False):
-    """K: the Dense K (A's stored K); sp: .sp, A is M x 2K with 2:4 structure (.kind::mxf8f6f4) or 4:8 in pairs
-    (.kind::mxf4*, SparsityVersion v0), B 2K x N"""
+         sp=False, v1=False, const_a=None):
+    """K: the Dense K (A's stored K); sp: .sp, A is M x 2K with 2:4 structure (.kind::f8f6f4 / ::mxf8f6f4, whatever
+    the element type, and .kind::mxf4* with v1: SparsityVersion v1) or 4:8 in pairs (.kind::mxf4*, SparsityVersion
+    v0), B 2K x N. With v1 a row's metadata is one index in every chunk, in every 4-bit field of four columns, as the
+    text does not say how the 32 chunks of Sparse K = 128 map onto Figure 292's sixteen. const_a: every stored element
+    of A this FP4 / FP6 value, in shared memory, every byte of A's rows (padding included) the same so that no
+    reading of the sub-byte packing of a sparse A (which the text does not give) changes an element (FP4: the code
+    in both nibbles; FP6: the code 0b111111), and a row's metadata again one index"""
     seq = [coll[0]] + [c for c in coll[1:] if c is not None]  # the chain of instructions (collector usages)
     Kl = 2 * K if sp else K
     nf = factors(kind, sv, Kl)
     blk = Kl // nf
     if sp:
-        pairs = NB[at] == 4
+        pairs = NB[at] == 4 and kind not in F8 and not v1
         pats = [0b0100, 0b1000, 0b1100, 0b1001, 0b1101, 0b0110, 0b1110]
         cwd = 8 if pairs else 4
         meta = [[rng.choice(pats) for _ in range(Kl // cwd)] for _ in range(M)]
+        if v1 or const_a is not None:
+            meta = [[row[0]] * len(row) for row in meta]
         apos = []
         for r in range(M):
             ps = []
@@ -178,7 +192,12 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     # ---------------------------------------------------------------- values
     for _ in range(400):
         A = [[rng.choice(MM.VALS[at]) if x in allowed[r] else 0 for x in range(Kl)] for r in range(M)]
+        if const_a is not None:
+            assert not areg and km_a
+            A = [[const_a if x in allowed[r] else 0 for x in range(Kl)] for r in range(M)]
         B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(Kl)]
+        if const_a is not None:  # sums of one sign, never zero
+            B = [[rng.choice([v for v in MM.VALS[bt] if v > 0]) for _ in range(n)] for _ in range(Kl)]
         SA = [[rng.choice(svals) for _ in range(nf)] for _ in range(M)]
         SB = [[rng.choice(svals) for _ in range(n)] for _ in range(nf)]
         C = [[rng.choice(MM.CVALS) for _ in range(n)] for _ in range(M)]
@@ -204,10 +223,14 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
                 if en and tries < 30:
                     for j in bad:
                         C[r][j] = rng.choice(MM.CVALS)
+                elif const_a is not None:
+                    ok = False  # A is fixed: new B, scales and C
+                    break
                 else:
                     A[r][rng.choice(apos[r])] = rng.choice([v for v in MM.VALS[at] if v != 0])
             else:
                 ok = False
+            if not ok:
                 break
         if ok:
             break
@@ -226,6 +249,11 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         if km:
             rows = [row_bytes(kind, t, len(Mx[0]), [enc(v, t) for v in row], rng) for row in Mx]
             w, kx = 8, len(rows[0])
+            if mat == "a" and const_a is not None:
+                c = enc(const_a, t)
+                fillb = c | c << 4 if NB[t] == 4 else 0xFF
+                assert NB[t] == 4 or c == 63
+                rows = [[fillb] * kx for _ in rows]
         else:
             assert NB[t] == 8
             rows = [[enc(v, t) for v in row] for row in Mx]
@@ -266,9 +294,11 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     acol = sbcol + wsb + 4 * rng.randrange(0, 2)
     dcol = (acol + aw + 3) // 4 * 4 + 4 * rng.randrange(0, 2) + 1  # the guard column is dcol - 1
     wtot = dcol + n + 1
-    mcol = wtot + 1 if sp else 0  # the metadata (2 columns)
+    # one index per row: every 4-bit field of the columns Kl / 4 chunks would take (four, or eight for Sparse K = 192)
+    mw = (8 if Kl > 128 else 4) if v1 or const_a is not None else 2
+    mcol = wtot + 1 if sp else 0  # the metadata (2 columns; mw with one index per row)
     if sp:
-        wtot = mcol + 2
+        wtot = mcol + mw
     ncols = 32
     while ncols < wtot:
         ncols *= 2
@@ -291,7 +321,9 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
             b = sfb + j
             for p in range(4):
                 put_byte(c % 32 + 32 * p, sbcol + gb * (b // 4) + c // 32, b % 4, scale_enc(st, SB[j][c]))
-    for r in range(M if sp else 0):
+    for r in range(M if sp and mw > 2 else 0):
+        tm[r][mcol:mcol + mw] = [meta[r][0] * 0x11111111] * mw
+    for r in range(M if sp and mw == 2 else 0):
         # Figure 292 (sixteen chunks per row): row r's lane, chunk c at column mcol + c / 8, bits 4 (c % 8)
         for c, nib in enumerate(meta[r]):
             w_ = tm[r][mcol + c // 8]
@@ -318,7 +350,7 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         idesc = ((kf >> 1) << 3 | sfb << 4 | 1 << 7 | 1 << 10 | int(neg_a) << 13 | int(neg_b) << 14 | (n >> 3) << 17
                  | stcode << 23 | int(l128) << 26 | (M >> 7) << 27 | sfa << 29 | (kf & 1) << 31)
     if sp:
-        idesc |= 1 << 2  # Sparsity; selector 0, SparsityVersion v0
+        idesc |= 1 << 2 | int(v1) << 12  # Sparsity; selector 0, SparsityVersion
     svq = "" if sv is None else "." + sv
     bsq = ".block_scale" if scaled else ""
     spq = ".sp" if sp else ""
@@ -326,7 +358,7 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     ops = ["[%xd]", "[%xa]" if areg else "%da", "%db"] + (["[%xm]"] if sp else []) + ["%id"] + (["[%xsa]", "[%xsb]"] if scaled else []) + ["%en"]
     v107 = (K != 32 and kind in F8) or K != 64 and kind not in F8 or l128 or stcode == 2 or \
         (stcode == 0 and sv == "block32") or any("::b::" in c for c in seq)
-    tgt = "sm_107f" if v107 else "sm_100a"
+    tgt = "sm_107a" if v1 else "sm_107f" if v107 else "sm_100a"
     lines = [".version " + VER, ".target " + tgt, ".address_size 64", "",
              ".visible .entry t(.param .u64 p_s, .param .u64 p_c, .param .u64 p_o)", "{",
              "    .shared .align 1024 .b8 sm[%d];" % max(smem, 16), "    .shared .align 8 .b64 mbar;",
@@ -415,8 +447,13 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     if sp:
         head[0] += "; .sp: A is %d x %d with %s structure, stored as %d x %d; metadata at column %d" % (
             M, Kl, "4:8 (pairs)" if pairs else "2:4", M, K, mcol)
+        if v1:
+            head[0] += ", SparsityVersion v1, one metadata index per row"
+        if const_a is not None:
+            head[0] += "; every stored element of A %s (every byte of its rows 0x%02X), one metadata index per row" % (
+                const_a, fillb)
         txt[0] = head[0]
-        name = name.replace("mmabs_", "mmabs_sp_")
+        name = name.replace("mmabs_", "mmabs_sp_" + ("v1_" if v1 else "") + ("consta_" if const_a is not None else ""))
     if not scaled:
         name = name.replace("_none_", "_").replace("_sf00_", "_").replace("mmabs_", "mmafp_")
         head[0] = ("// %s, M %d N %d K %d, A %s B %s (idesc 0x%08X), no block scaling; A: %s; B: %s; D at column %d; "
@@ -495,9 +532,8 @@ def build(G, rng):
 def build_sp(G, rng):
     """.sp with block scaling (9.7.18.10.10.2 form 2, 9.7.18.10.9.2 / .3): .kind::mxf8f6f4 with the FP8 types (2:4,
     Sparse K = 64) and .kind::mxf4 / ::mxf4nvf4 with SparsityVersion v0 (4:8 in pairs, Sparse K = 128), the metadata
-    in Figure 292's layout (selector 0). Not generated: FP6 / FP4 under .kind::mxf8f6f4 and SparsityVersion v1 (the
-    text does not say how sub-byte elements or 2:4 chunks of 4-bit elements map onto Figure 292's sixteen chunks), and
-    Sparse K = 192"""
+    in Figure 292's layout (selector 0). FP6 / FP4 under .kind::mxf8f6f4, SparsityVersion v1 and Sparse K = 192:
+    build_sp_sub"""
     st = {}
 
     def nxt(key, vals):
@@ -564,3 +600,43 @@ def build_coll(G, rng):
                 case(G, rng, idx, kind, sv, stc, at, bt, K, n, areg, True, True, z_a, z_b, i % 2, (i // 2) % 2,
                      bool(i % 3), sfa, sfb, bool(areg and i % 2), seq, sp=sp)
                 idx += 1
+
+
+def build_sp_sub(G, rng):
+    """.sp forms the text leaves partly open, made independent of what it does not give: .kind::mxf4 / ::mxf4nvf4
+    with SparsityVersion v1 (2:4 of single elements, Sparse K = 128, sm_107a; the metadata format "the same as for
+    .kind::mxf8f6f4", one index per row), and FP4 / FP6 A under .kind::mxf8f6f4 and .kind::f8f6f4 (2:4, as Table
+    "Sparse Granularity" gives for the kind whatever the element type) with a constant A; with v1 also Sparse K = 192"""
+    idx = 1500
+    configs = []
+    for sv in (None, "block32", "scale_vec::2X"):
+        configs.append(("mxf4", sv, 1, "e2m1", "e2m1", True, None))
+    for sv, stc in (("scale_vec::2X", 1), ("scale_vec::4X", 0), ("block16", 0), ("block16", 2), ("block32", 1)):
+        configs.append(("mxf4nvf4", sv, stc, "e2m1", "e2m1", True, None))
+    # Sparse K = 192 (Dense K = 96 of A's stored elements, idesc bit 3, sm_107f): the scale vector sizes whose factor
+    # count does not depend on K
+    for kind, sv, stc in (("mxf4", "scale_vec::2X", 1), ("mxf4nvf4", "scale_vec::4X", 0), ("mxf4nvf4", "scale_vec::2X", 1)):
+        configs.append((kind, sv, stc, "e2m1", "e2m1", True, 96))
+    for kind in ("mxf8f6f4", "f8f6f4"):
+        for at, ca in (("e2m1", 1.5), ("e2m1", -3), ("e3m2", -28), ("e2m3", -7.5)):
+            for bt in ("e4m3", "e5m2"):
+                configs.append((kind, None if kind == "f8f6f4" else "block32", 1, at, bt, False, ca))
+    for i, (kind, sv, stc, at, bt, v1, ca) in enumerate(configs):
+        K = 32 if kind in F8 else 64
+        if ca == 96:
+            K, ca = 96, None
+        nf = factors(kind, sv, 2 * K)
+        areg = v1 and i % 2 == 1
+        km_b = True if NB[bt] != 8 else bool(i % 3)
+        z_a = TC.valid_swz(True, 8)[i % 4] if not areg else 0
+        z_b = TC.valid_swz(km_b, 8)[(i + 1) % 4]
+        n = [16, 32, 48, 64, 96, 128, 24, 80][i % 8]
+        neg = [(0, 0), (1, 0), (0, 1), (1, 1)][i % 4]
+        en = i % 3 != 2
+        sfa, sfb = ids(nf)[i % len(ids(nf))], ids(nf)[-1 - i % len(ids(nf))]
+        if kind == "f8f6f4":
+            sfa = sfb = 0
+        coll = COLL[i % len(COLL)] if "::b::" not in COLL[i % len(COLL)][0] else COLL[0]
+        case(G, rng, idx, kind, sv, stc, at, bt, K, n, areg, True, km_b, z_a, z_b, neg[0], neg[1], en, sfa, sfb,
+             False, coll, sp=True, v1=v1, const_a=ca)
+        idx += 1

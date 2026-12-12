@@ -419,11 +419,8 @@ fn lower_tc_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instruction<Pars
     let sp = has(m, "sp");
     let lut = has(m, "decompress::lut::b");
     let bs = has(m, "block_scale");
-    // .cta_group::2: the products of both CTAs of the pair (the model's tc_mma; its block-scaled mma is per CTA)
-    let pair = has(m, "cta_group::2") && !bs;
-    if pair && lut {
-        return Err("tcgen05.mma.cta_group::2 with .decompress::lut::b is not modelled".into());
-    }
+    // .cta_group::2: the products of both CTAs of the pair (the model's tc_mma)
+    let pair = has(m, "cta_group::2");
     let ws = has(m, "ws");
     // x: d taddr, d off, A taddr, A off, idesc, meta taddr, meta off, lut taddr, lut off, scale-A taddr, off,
     //    scale-B taddr, off, enable-input-d, scale-input-d, 0, disable-output-lane mask 16..23
@@ -528,9 +525,6 @@ fn lower_tc_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instruction<Pars
         | (en_reg.is_some() as u64) << 11
         | (en_neg as u64) << 14
         | (pair as u64) << 16;
-    if pair && has_mask {
-        return Err("tcgen05.mma.cta_group::2 with disable-output-lane is not modelled".into());
-    }
     // block scale vector size: 0 default, 1 block16, 2 scale_vec::2X, 3 scale_vec::4X
     ctl |= (if has(m, "block16") {
         1

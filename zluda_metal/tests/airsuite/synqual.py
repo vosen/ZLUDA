@@ -97,15 +97,10 @@ UNSPECIFIED = [
     ("9.7.11.", None, None, "fabric operations act on CUDA Fabric Transport handles (logical endpoints) that the host "
                             "creates and binds through the CUDA Driver API; the PTX text does not define a handle's "
                             "resources, so no result follows from PTX alone"),
-    ("9.7.18.10.10.", None, "cta_group::2", ".cta_group::2 tcgen05.mma: the text does not say how A and B are split "
-                                            "between the CTA pair, and Figure 219 gives no column for the right half "
-                                            "of N"),
-] + [("9.7.18.10.10.1", _ti, None, ".decompress::lut::b (form 7): the bit order of the 3-bit indices in shared "
-                                     "memory is not given, and Figure 279 labels a row's LUT both '1 TMEM col' and "
-                                     "8 bytes") for _ti in (19, 20, 21, 22)] + [
-    (_sec, _ti, "collector::a::lastuse", "::lastuse with .ashift reads a buffer only a ::fill / ::use without .ashift "
-                                         "fills; whether the shift applies to it is not given")
-    for _sec, _tis in ASHIFT_REQUIRED.items() for _ti in _tis]
+]
+# Covered with operands that make the open part moot (gen_tcmma.case_cg2, build_lut, build_ashlast): .cta_group::2
+# tcgen05.mma (how A and B are split between the CTA pair is not given), .decompress::lut::b (the bit order of the
+# 3-bit indices), ::lastuse with .ashift (whether the shift applies to the buffered A)
 
 
 def unspecified(sec, ti, v):
@@ -129,6 +124,8 @@ def parse_block(text):
     the like per group of templates), else the nearest one before it"""
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    # prose about defaults under a set (`    defaults to .b3210` in vadd4 / vset4), not a template
+    text = re.sub(r"\n[ \t]+(\.\w+[ \t]+)?defaults to[^\n]*", "", text)
     # a template continued on an indented line that starts with a qualifier (applypriority.async.bulk.tensor)
     text = re.sub(r"\n[ \t]+(?=\.[\w:]+[{.\s])", "", text)
     # a set written in place, `sust.b.{1d,2d,3d}{.cop}...`: a set of its own, defined after every template

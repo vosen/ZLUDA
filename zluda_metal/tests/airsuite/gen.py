@@ -1508,9 +1508,14 @@ def build():
     gen_tcmma.build_sp(sys.modules[__name__], random.Random(20261233))
     gen_tcmma.build_coll(sys.modules[__name__], random.Random(20261234))
     gen_tcmma.build_rcommit(sys.modules[__name__], random.Random(20261236))
+    gen_tcmma.build_cg2(sys.modules[__name__], random.Random(20261239))
+    gen_tcmma.build_lut(sys.modules[__name__], random.Random(20261240))
+    gen_tcmma.build_ashlast(sys.modules[__name__], random.Random(20261241))
+    gen_tcmma.build_zshift(sys.modules[__name__], random.Random(20261242))
     import gen_tcmmabs
     gen_tcmmabs.build(sys.modules[__name__], random.Random(20261232))
     gen_tcmmabs.build_sp(sys.modules[__name__], random.Random(20261235))
+    gen_tcmmabs.build_sp_sub(sys.modules[__name__], random.Random(20261243))
     gen_tcmmabs.build_coll(sys.modules[__name__], random.Random(20261237))
     return CASES
 

@@ -735,8 +735,6 @@ extern "C++"
             return (tn_word(base + 8 * (c / 4) + r % 8, mc + sel, cta) >> (16 * ((r % 16) / 8) + 4 * (c % 4))) & 15;
         return (tn_word(base + r % 16, mc + c / 8, cta) >> (4 * (c % 8))) & 15;
     }
-    // tcHalfM: the M field halved (each CTA of a cta_group::2 pair computes half the rows)
-    MX_INL uint32_t tn_halfM(uint32_t id) { return (id & ~(31u << 24)) | ((((id >> 24) & 31u) / 2u) << 24); }
     // block scale factor (tcScaleF): st 1 UE8M0, 2 UE5M3, 0 UE4M3
     MX_INL MxF tn_scaleF(int st, uint32_t x)
     {
@@ -788,11 +786,12 @@ extern "C++"
         // the lane alignment (0 or 16) of the half-datapath layouts, from the lane fields of d-tmem / a-tmem
         const int dal = (int)(((xx[0] + xx[1]) >> 16) & 16), aal = (int)((ta >> 16) & 16);
         const int mal = (int)(((xx[5] + xx[6]) >> 16) & 16);
-        const uint32_t id = ev >= 0 ? tn_halfM(xx[4]) : xx[4];
+        const uint32_t id = xx[4];
         const uint32_t mcol = (xx[5] + xx[6]) & 65535u, lcol = (xx[7] + xx[8]) & 65535u;
         const uint32_t sacol = (xx[9] + xx[10]) & 65535u, sbcol = (xx[11] + xx[12]) & 65535u;
         const uint32_t sc = ws ? 0u : xx[14];
-        const int md = tn_isMx(kind) ? (int)((id >> 27) & 3) * 128 : (int)((id >> 24) & 31) * 16;
+        // a CTA of a .cta_group::2 pair holds half of M's rows
+        const int md = (tn_isMx(kind) ? (int)((id >> 27) & 3) * 128 : (int)((id >> 24) & 31) * 16) / (ev >= 0 ? 2 : 1);
         const int n = (int)((id >> 17) & 63) * 8;
         const int K = tn_tcK(kind, id);
         const int ks = sp ? 2 * K : K;
@@ -828,7 +827,18 @@ extern "C++"
                 {
                     TnDesc dP = dB;
                     dP.cta = nn < n2 ? ev : od;
-                    v = tn_tcneg(bt, negB, tn_se(dP, kmB, bt, nn % n2, kk, K));
+                    if (lut)
+                    {
+                        // the CTA's own index rows and lookup tables (its half of N)
+                        const int nh = nn % n2;
+                        int bp = 192 * (int)((db >> 53) & 1) + 3 * kk;
+                        uint32_t lo = tn_elem(dP, true, 8, nh, bp >> 3);
+                        uint32_t hi = (bp & 7) + 3 > 8 ? tn_elem(dP, true, 8, nh, (bp >> 3) + 1) << 8 : 0u;
+                        uint32_t j = ((lo | hi) >> (bp & 7)) & 7;
+                        v = tn_tcneg(bt, negB, (tn_word(nh / 8, lcol + j / 4, dP.cta) >> (8 * (j % 4))) & 255);
+                    }
+                    else
+                        v = tn_tcneg(bt, negB, tn_se(dP, kmB, bt, nn % n2, kk, K));
                 }
                 else if (!tn_zero(hz, zm, md, n, nn))
                 {
@@ -847,7 +857,9 @@ extern "C++"
                 WB[kk * 512 + nn] = v;
             }
         // A (md x ks): the tile (tcTileA), the sparse expansion (tcSpExp), .ashift
-        const int spt = ((kind == 6 || kind == 7) && ((id >> 12) & 1)) ? MX_S8 : at;
+        // the sparse granularity (9.7.18.10.9): 2:4 of single elements for .kind::f8f6f4 / ::mxf8f6f4 whatever the
+        // element type, and for .kind::mxf4 / ::mxf4nvf4 with SparsityVersion v1; 4:8 in pairs for those with v0
+        const int spt = ((kind == 6 || kind == 7) ? ((id >> 12) & 1) : (kind == 2 || kind == 5)) ? MX_S8 : at;
         for (int r = 0; r < md; r++)
         {
             const int r0 = ash ? (r > 0 ? r - 1 : 0) : r;
@@ -907,11 +919,21 @@ extern "C++"
         {
             // disable-output-lane: a bit per lane of the Tensor Memory
             const int dl = TN_RL(r, dal);
-            const bool off = hm && dl < 256 && ((xx[16 + dl / 32] >> (dl % 32)) & 1);
+            // .cta_group::2: 256 bits, the pair's lanes numbered as Figures 211-216 number them (the even CTA's
+            // 0-127, the odd CTA's 128-255)
+            const int pl = ev >= 0 && cta == od ? 128 : 0;
             const uint32_t TN_GLOBAL *row = WA + r * 256;
             for (int c = 0; c < n; c++)
             {
-                uint32_t cv = en ? tn_word(dl, dcol + c, cta) & mx_mask(ewd) : 0u;
+                // Layout B (M = 128 .cta_group::2 dense, Figure 213): the CTA's 64 rows in lanes 0-63 for columns
+                // 0 .. N/2 - 1 and in lanes 64-127 for N/2 .. N - 1; the figure leaves the latter's column open (Figure
+                // 214 gives 0x0040.0XXX for both halves): here d-tmem's column + c - N/2, N/2 columns in all
+                const bool rh = ev >= 0 && md == 64 && !sp && !ws && c >= n2;
+                const int dlc = rh ? dl + 64 : dl;
+                const uint32_t dcc = dcol + (rh ? c - n2 : c);
+                const int ml = pl + dlc;
+                const bool off = hm && ml < 256 && ((xx[16 + ml / 32] >> (ml % 32)) & 1);
+                uint32_t cv = en ? tn_word(dlc, dcc, cta) & mx_mask(ewd) : 0u;
                 uint32_t res;
                 if (isint)
                 {
@@ -952,7 +974,7 @@ extern "C++"
                     res = ewd == 16 ? (uint32_t)mxa_round(acc, 11, 5, 16, 0, sat)
                                     : (uint32_t)mxa_round(acc, 24, 8, 32, 0, sat);
                 }
-                if (!off) *tn_cell(dl, dcol + c, cta) = res;
+                if (!off) *tn_cell(dlc, dcc, cta) = res;
             }
         }
 #undef TN_RL
