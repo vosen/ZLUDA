@@ -1438,6 +1438,10 @@ def build():
     gen_tmrep.build(sys.modules[__name__], random.Random(20261212))
     import gen_sp
     gen_sp.build(sys.modules[__name__], random.Random(20261213))
+    import gen_misc
+    gen_misc.build(sys.modules[__name__], random.Random(20261214))
+    import gen_surf
+    gen_surf.build(sys.modules[__name__], random.Random(20261215))
     return CASES
 
 

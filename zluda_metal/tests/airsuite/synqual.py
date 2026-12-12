@@ -53,6 +53,10 @@ def import_html(path):
 # count (and listed apart with --list). (section, template index) -> [(element, values, the Description's rule)]
 PARAMS = ["param", "param::entry", "param::func"]
 SHARED = ["shared", "shared::cta", "shared::cluster"]
+# sets a template takes from a definition the nearest-definition rule of parse_block does not pick: sured defines
+# .ctype twice, "// for sured.b" and "// for sured.p" (the comments name the template)
+SET_FOR = {("9.7.13.3", 1, ".ctype"): ["b32", "b64"]}
+
 EXCLUDED = {
     ("9.7.10.8", 2): [(".ss", ["const"] + PARAMS, ".volatile: .global, .shared and .local only")],
     ("9.7.10.8", 3): [(".ss", ["const", "local"] + PARAMS, ".relaxed / .acquire: .global and .shared only")],
@@ -91,6 +95,15 @@ def parse_block(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     # a template continued on an indented line that starts with a qualifier (applypriority.async.bulk.tensor)
     text = re.sub(r"\n[ \t]+(?=\.[\w:]+[{.\s])", "", text)
+    # a set written in place, `sust.b.{1d,2d,3d}{.cop}...`: a set of its own, defined after every template
+    inline = []
+
+    def name_set(m):
+        inline.append("%s = { %s };" % (".geom%d" % (len(inline) + 1),
+                                        ", ".join("." + v.strip() for v in m.group(1).split(","))))
+        return ".geom%d" % len(inline)
+    text = re.sub(r"\.\{(\s*\w+\s*(?:,\s*\w+\s*)+)\}", name_set, text)
+    text += "\n" + "\n".join(inline) + "\n"
     defs = []  # (position, name, values)
     nested = {}  # set name -> optional sets nested in its values (`.a{.b}`: .b may follow .a)
     for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.S):
@@ -189,7 +202,8 @@ def assign(parts, elems):
         if best is not None:
             return
         if i == len(parts):
-            if all(used[k] or elems[k][1] for k in range(n)):
+            # a set with the value `none` (`.vec = { none, .v2, .v4 }`) may be left out: that is its value none
+            if all(used[k] or elems[k][1] or "none" in elems[k][2] for k in range(n)):
                 best = list(acc)
             return
         p = parts[i]
@@ -223,7 +237,12 @@ def main():
     secs = []
     for sec in data["sections"]:
         tpl, defs = parse_block(sec["syntax"])
-        secs.append((sec["sec"], sec["title"], resolve(tpl, defs)))
+        tpls = resolve(tpl, defs)
+        for ti, t in enumerate(tpls):
+            for ei, el in enumerate(t):
+                if (sec["sec"], ti, el[0]) in SET_FOR:
+                    t[ei] = (el[0], el[1], SET_FOR[(sec["sec"], ti, el[0])])
+        secs.append((sec["sec"], sec["title"], tpls))
     by_op = collections.defaultdict(list)
     for top in [CASES] + a.also:
       for root, _, files in os.walk(top):
@@ -245,6 +264,9 @@ def main():
                 tused.add((sec, ti))
                 for k, v in asg:
                     covered[(sec, ti, k + 1)].add(v)
+                for k in set(range(len(t) - 1)) - {k for k, _ in asg}:
+                    if "none" in t[k + 1][2]:
+                        covered[(sec, ti, k + 1)].add("none")
     groups = collections.OrderedDict()
     missing, skipped = [], []
     for sec, title, tpls in secs:

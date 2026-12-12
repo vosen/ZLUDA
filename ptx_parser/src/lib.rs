@@ -677,6 +677,7 @@ fn directive<'a, 'input>(
                 function.map(|(linking, func)| Some(ast::Directive::Method(linking, func))),
                 file.map(|_| None),
                 section.map(|_| None),
+                metadata_section.map(|_| None),
                 (module_variable, Token::Semicolon)
                     .map(|((linking, var), _)| Some(ast::Directive::Variable(linking, var))),
             )),
@@ -750,6 +751,29 @@ fn section<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
             .void(),
     )
     .parse_next(stream)
+}
+
+/// `.metadata_section { ... }` (11.2.1): metadata for performance tools (trace.mark event labels); nothing in it
+/// affects the program, so its contents are skipped (balanced braces)
+fn metadata_section<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
+    dot_ident.verify(|t: &&str| *t == ".metadata_section").void().parse_next(stream)?;
+    Token::LBrace.void().parse_next(stream)?;
+    let mut depth = 1usize;
+    let toks = stream.input;
+    for (i, (t, _)) in toks.iter().enumerate() {
+        match t {
+            Token::LBrace => depth += 1,
+            Token::RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    stream.input = &toks[i + 1..];
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ErrMode::from_error_kind(stream, ErrorKind::Verify))
 }
 
 fn section_dwarf_line<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {

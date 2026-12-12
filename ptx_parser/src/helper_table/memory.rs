@@ -756,26 +756,32 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             // mov.b128 d, a: register to register
             Call::new("mov_b128_copy").dst(d.op.clone(), ScalarType::B128).src(a.op.clone(), ScalarType::B128).build()
         }
-        // alloca.u64 ptr, size{, align}; stacksave.u64 ptr; stackrestore.u64 ptr
-        "alloca" if m == ["u64"] => {
-            let (d, n, al) = match ops {
-                [d, n] => (d, n.op.clone(), imm(8)),
-                [d, n, a] => (d, n.op.clone(), a.op.clone()),
-                _ => return err("alloca operands"),
-            };
-            Call::new("alloca_u64")
-                .dst(d.op.clone(), ScalarType::U64)
-                .src(n, ScalarType::U64)
-                .src(al, ScalarType::U32)
-                .build()
-        }
-        "stacksave" if m == ["u64"] => {
-            let [d] = ops else { return err("stacksave operands") };
-            Call::new("stacksave_u64").dst(d.op.clone(), ScalarType::U64).build()
-        }
-        "stackrestore" if m == ["u64"] => {
-            let [a] = ops else { return err("stackrestore operands") };
-            Call::new("stackrestore_u64").src(a.op.clone(), ScalarType::U64).build()
+        // alloca.type ptr, size{, immAlign}; stacksave.type ptr; stackrestore.type ptr; .type = .u32 / .u64
+        "alloca" | "stacksave" | "stackrestore" if m == ["u64"] || m == ["u32"] => {
+            let t = if m == ["u64"] { ScalarType::U64 } else { ScalarType::U32 };
+            let name = format!("{base}_{}", m[0]);
+            match (base, ops) {
+                ("alloca", [d, n]) | ("alloca", [d, n, _]) => {
+                    let al = match ops {
+                        [_, _, a] => {
+                            // a 32-bit integer constant, a power of 2 not above 2^23
+                            match a.op {
+                                ast::ParsedOperand::Imm(ast::ImmediateValue::U64(v))
+                                    if v.is_power_of_two() && v <= 1 << 23 => {}
+                                ast::ParsedOperand::Imm(ast::ImmediateValue::S64(v))
+                                    if v > 0 && (v as u64).is_power_of_two() && v <= 1 << 23 => {}
+                                _ => return err("alloca alignment"),
+                            }
+                            a.op.clone()
+                        }
+                        _ => imm(8),
+                    };
+                    Call::new(&name).dst(d.op.clone(), t).src(n.op.clone(), t).src(al, ScalarType::U32).build()
+                }
+                ("stacksave", [d]) => Call::new(&name).dst(d.op.clone(), t).build(),
+                ("stackrestore", [a]) => Call::new(&name).src(a.op.clone(), t).build(),
+                _ => err("stack instruction operands"),
+            }
         }
         // mapa{.shared::cluster}.type d, a, rank;  getctarank{.shared::cluster}.type d, a
         "mapa" => {

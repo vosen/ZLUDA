@@ -59,6 +59,20 @@ pub(super) fn mov_sreg_members<'i>(m: &[&str], ops: &[HOp<'i>]) -> Option<Vec<as
 
 pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     match base {
+        // trace.mark{.payload_size} event-id {, payload} {, event-label};
+        // trace.mark.cond{.payload_size} event-id, {!}predicate {, payload} {, event-label};
+        // an event for performance monitoring: no effect on the program (the label was dropped by the operand split)
+        "trace" if m.first() == Some(&"mark") => {
+            let id_ok = |o: &HOp<'i>| {
+                matches!(o.op, ast::ParsedOperand::Imm(ast::ImmediateValue::U64(v)) if v <= 4095)
+                    || matches!(o.op, ast::ParsedOperand::Imm(ast::ImmediateValue::S64(v)) if (0..=4095).contains(&v))
+            };
+            let n = 1 + m.contains(&"cond") as usize + (m.contains(&"b32") || m.contains(&"b64")) as usize;
+            if ops.is_empty() || !id_ok(&ops[0]) || !(ops.len() == n || ops.len() == n + 1) {
+                return err("trace.mark operands");
+            }
+            Call::new("mem_nop").build()
+        }
         "bfind" => {
             // bfind{.shiftamt}.type d, a;
             let t = *m.last()?;

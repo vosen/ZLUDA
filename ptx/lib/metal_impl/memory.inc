@@ -1205,6 +1205,13 @@
     {
         *__zluda_metal_local_sp() = (uint32_t)(a - (uint64_t)(uintptr_t)__zluda_metal_local_stack());
     }
+    // the .u32 forms (.address_size 32): a .local address is 32 bits (the truncation is the identity on it)
+    uint32_t FUNC(alloca_u32)(uint32_t size, uint32_t align) { return (uint32_t)__zluda_ptx_impl_alloca_u64(size, align); }
+    uint32_t FUNC(stacksave_u32)() { return (uint32_t)__zluda_ptx_impl_stacksave_u64(); }
+    void FUNC(stackrestore_u32)(uint32_t a)
+    {
+        *__zluda_metal_local_sp() = a - (uint32_t)(uintptr_t)__zluda_metal_local_stack();
+    }
 
     // ---------------------------------------------------------------- thread-block clusters
     // the per-CTA copies of the .shared variables (air_lower.cpp resolveCluster): rank r's copy at base + r * stride;

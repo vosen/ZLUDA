@@ -65,9 +65,16 @@ any other result fails the run. `--update-expected` records the current results.
     replace must restore it before a tile load through the map.
   - `gen_sp.py`: `spcompress` and `spdecompress` with every operand size (`.x1` to `.x64`), element type, selection
     operation and `.spfactor` (`sparse`).
+  - `gen_surf.py`: `suld` / `sust.b` in every geometry, element size and vector length, with `.trap` in bounds and
+    `.clamp` / `.zero` in and out of bounds; `sust.p` into every surface format (UNORM, SNORM, UINT, SINT, FLOAT of
+    8 to 32 bits); `sured.b` / `sured.p` with every operation and type; `suq` of every query (`surface`).
+  - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
+    `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
+    every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
 
   A new generator is checked by corrupting its expected values: a copy of a case with one expected bit flipped must
-  fail.
+  fail. Where it can, it is also checked against a broken implementation (for example `alloca` ignoring its
+  alignment, `tensormap.replace` doing nothing): the cases must then fail.
 * `synqual.py` measures coverage against the ISA's syntax blocks (`isa_syntax.json`): every value of every
   qualifier set of every instruction template counts once. Values that a Description forbids in their template are
   listed in its `EXCLUDED` table, with the reason, and are not counted. `python3 synqual.py --list` prints what no
