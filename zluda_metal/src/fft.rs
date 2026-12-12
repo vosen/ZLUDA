@@ -940,7 +940,9 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         // (512, one transform above 512 points: 360 x 256 31.8 -> 20.3 us, 120 x 512 27.3 -> 14.9, 100 x 1024
         // 28.7 -> 19.6; 1000 and 768 points slower at two per workgroup, 16.4 -> 19.4 and 16.0 -> 18.7)
         let ct = env_i64("ZLUDA_FFT_MIX_CT", if n > 512 { 1 } else { 512 });
-        let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) } else { 1 };
+        // strided: C adjacent columns ({pre}fft_smix_s; ZLUDA_FFT_MIX_S_CT points, default as contiguous)
+        let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) }
+            else { ((small_max(double) / 2) / n).min(env_i64("ZLUDA_FFT_MIX_S_CT", ct) * rmin0 / n).min(pow2_floor(s)).max(1) };
         // above 512 points, two per workgroup once there are at least ZLUDA_FFT_MIX_PAIR (128) transforms: 1000 x 128
         // 26.5 -> 23.6 us, 1000 x 256 45.0 -> 40.7, 768 x 256 42.0 -> 34.8, 600 x 256 36.4 -> 30.5 (64 or fewer slower,
         // 1000 x 64 16.5 -> 19.3)
@@ -956,7 +958,7 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
         // radices all <= 5: {pre}fft_smix5 (fewer registers)
         let v5 = (0..(ns >> 32)).all(|i| (ns >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
-        launch_block(&format!("{pre}fft_smix{}", if v5 { "5" } else { "" }), grid, block, &[
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if s > 1 && c > 1 { "_s" } else { "" }), grid, block, &[
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
             Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
         ])?;

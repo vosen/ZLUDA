@@ -922,7 +922,7 @@ MIX = (2, 3, 4, 5, 7, 8)
 
 
 def smix(p, t, mix=MIX, suf="", mode=""):
-    """{p}fft_smix: C transforms (contiguous: S = 1; strided C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
+    """{p}fft_smix: C transforms (contiguous: S = 1; strided: C = 1, or mode _s C adjacent columns) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
     5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
     threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
     butterflies; one barrier per pass), stored from the last."""
@@ -965,7 +965,7 @@ def smix(p, t, mix=MIX, suf="", mode=""):
           %sl = arith.addi %ccn, %l : i32
 """ + body + """        }
 """).replace("SH2", str(sh2)).replace("TT", t)
-    if mode == "_c":
+    if mode in ("_c", "_s"):
         tbase = ""
         load = tl("""          %ie = arith.index_cast %sl : i32 to index
           %xr = memref.load %x[%i0] : memref<?xTT, 1>
@@ -1312,6 +1312,9 @@ def main():
         out.append(smix(p, t))
         # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
         out.append(smix(p, t, (2, 3, 4, 5), "5"))
+        # C adjacent columns of a strided axis a workgroup (tile load and store of mode _c / _t, no twiddle)
+        out.append(smix(p, t, mode="_s"))
+        out.append(smix(p, t, (2, 3, 4, 5), "5", "_s"))
         # the halves of a long mixed-radix axis (single precision only: src/fft.rs make_axis)
         for mode in ("_c", "_t") if p == "s" else ():
             out.append(smix(p, t, mode=mode))
