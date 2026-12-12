@@ -429,6 +429,16 @@ fn mix_split_n2(n: i64, double: bool) -> Option<i64> {
 }
 
 
+/// A power-of-two axis of half the threadgroup memory (f32: 2048 points) through {pre}fft_smix (radix-8 passes)
+/// instead of {pre}fft_small, which holds the whole buffer a workgroup (simulated: c2c 2048 x 512 162.5 -> 123.9 us,
+/// 2048 x 2048 1226.9 -> 966.1, 64 x 2048 x 8 235.8 -> 195.9, 2048 x 64 x 8 223.7 -> 195.5; 1024 points slower,
+/// 1024 x 1024 94.6 -> 125.5). A real transform of that length takes the packed path (n / 2 = 1024 points): r2c
+/// 2048 x 512 147.0 -> 75.6 us, c2r 149.1 -> 75.2, r2c 64 x 2048 x 8 184.6 -> 114.7.
+/// ZLUDA_FFT_SMIX_2048=0 disables
+fn smix_pow2(n: i64, double: bool) -> bool {
+    !double && n == small_max(double) / 2 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")
+}
+
 /// n2 of a long axis n = n1 n2 split over {s,d}fft_small
 fn split_n2(n: i64) -> i64 {
     1i64 << n.trailing_zeros().div_ceil(2)
@@ -660,7 +670,7 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         } else {
             None
         };
-        if let (true, Some(((rd, rs), (hd, hs)))) = (a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8), lay) {
+        if let (true, Some(((rd, rs), (hd, hs)))) = (a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8) && !smix_pow2(n, e == 8), lay) {
             let sg: f64 = if in_mode == 2 { -1.0 } else { 1.0 };
             let sgn: Vec<u8> = if e == 8 { sg.to_le_bytes().to_vec() } else { (sg as f32).to_le_bytes().to_vec() };
             let rows = total / n;
@@ -1022,7 +1032,7 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         passes.push((a.n, -4, idx as i64, 1, a.tw.0, 0));
         return passes;
     }
-    if small_ok && a.s == 1 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double) {
+    if small_ok && a.s == 1 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double) && !smix_pow2(a.n, double) {
         passes.push((a.n, 0, 1, 1, a.tw.0, 0));
         return passes;
     }
@@ -1030,6 +1040,7 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
     // ({pre}fft_small_c; {pre}fft_small_cg for a stride not a power of two, e.g. the n / 2 + 1 columns of a
     // multi-dimensional R2C: 256 x 256 31.0 -> 22.7 us; radix -5 here, Ns = the stride)
     if small_ok && a.s > 1 && (a.s & (a.s - 1) == 0 || std::env::var_os("ZLUDA_FFT_NO_CG").is_none()) && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double)
+        && !smix_pow2(a.n, double)
         && std::env::var_os("ZLUDA_FFT_NO_COLS").is_none()
     {
         passes.push((a.n, -5, a.s, a.s, a.tw.0, 0));
