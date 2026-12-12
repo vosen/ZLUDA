@@ -697,6 +697,21 @@ unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_
                         ldc: c_int, sc: i64, batch: c_int) -> R {
     check(h)?;
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
+    // m or n of 1 is a matrix-vector product (on the register-tiled kernel almost every thread idles): one GEMV,
+    // n = 1 C(:, 0) = alpha op(A) op(B)(:, 0) + beta C(:, 0), m = 1 C(0, :)^T = alpha op(B)^T op(A)(0, :)^T + beta
+    // C(0, :)^T (sgemm 1 x 4096 x 4096 2040.7 -> 177.6 us, 4096 x 1 x 4096 2166.8 -> 232.0; ZLUDA_BLAS_GEMM_GEMV=0 disables)
+    if (m == 1 || n == 1) && k > 0 && batch > 0 && op_ok(ta) && op_ok(tb) && ldc >= m.max(1)
+        && lda >= (if ta == OP_N { m } else { k }).max(1) && ldb >= (if tb == OP_N { k } else { n }).max(1)
+        && std::env::var("ZLUDA_BLAS_GEMM_GEMV").as_deref() != Ok("0")
+    {
+        let (ars, acs) = strides(ta, lda);
+        let (brs, bcs) = strides(tb, ldb);
+        return if n == 1 {
+            gemv_launch(m, k, al, a as u64, ars, acs, sa, b as u64, brs, sb, be, c as u64, 1, sc, batch)
+        } else {
+            gemv_launch(n, k, al, b as u64, bcs, brs, sb, a as u64, acs, sa, be, c as u64, ldc, sc, batch)
+        };
+    }
     gemm_launch(&format!("{}gemm", T::P), ta, tb, m, n, k, al.bytes(), a as u64, lda, sa, b as u64, ldb, sb,
                 be.bytes(), c as u64, ldc, sc, batch)
 }

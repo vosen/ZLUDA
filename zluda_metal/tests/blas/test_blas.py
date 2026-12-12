@@ -199,7 +199,11 @@ for dt in (np.float32, np.float64):
                                   # (matrix kernel, tiles overlapping in one dimension only with beta: the bands of C
                                   # copied for the last two block rows / columns; 32 x 32 tiles from 256 of them)
                                   (N, N, 40, 48, 24, 1.0), (T, N, 48, 70, 32, 0.5), (N, N, 520, 512, 16, 0.5),
-                                  (N, T, 512, 530, 8, -1.0)):
+                                  (N, T, 512, 530, 8, -1.0),
+                                  # (m or n of 1: a GEMV; a long k its column-split path)
+                                  (N, N, 1, 70, 33, 0.5), (T, N, 1, 40, 100, 0.0), (N, T, 1, 20, 9000, 1.0),
+                                  (T, T, 1, 300, 50, -0.5), (N, N, 90, 1, 20, 1.0), (T, N, 64, 1, 128, 0.0),
+                                  (N, T, 33, 1, 8200, 0.5), (T, T, 45, 1, 17, 2.0), (N, T, 1, 1, 10000, 0.5)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3
@@ -235,6 +239,14 @@ for dt in (np.float32, np.float64):
     @case
     def gemm_strided_batched_tiny(b, dt=dt):
         return batched(b, dt, 4, 6, 5, 300)
+
+    @case
+    def gemm_strided_batched_m1(b, dt=dt):
+        return batched(b, dt, 1, 30, 20, 5)
+
+    @case
+    def gemm_strided_batched_n1(b, dt=dt):
+        return batched(b, dt, 25, 1, 40, 6)
 
     def batched(b, dt, m, n, k, batch):
         A = rng.standard_normal((batch, k, m)).astype(dt)
