@@ -1423,6 +1423,8 @@ def gen_video(rng):
         for sec in ("add", "min", "max"):
             for dt, at, mode, sat in (("s32", "s32", "wrap", True), ("u32", "u32", "clamp", False),
                                       ("u32", "s32", "wrap", False), ("s32", "u32", "clamp", True)):
+                if (sec, dt, at, mode, sat) == ("add", "u32", "u32", "clamp", False):
+                    continue  # the .u32.u32.u32.clamp.add case above
                 m = ".sat" if sat else ""
                 add(tag(op, dt, at, "u32", mode, "sat" if sat else "", sec),
                     "%s.%s.%s.u32%s.%s.%s d, a, b, c" % (op, dt, at, m, mode, sec),
@@ -1491,6 +1493,10 @@ def build():
     gen_wmma.build(sys.modules[__name__], random.Random(20261224))
     import gen_ldmatrix
     gen_ldmatrix.build(sys.modules[__name__], random.Random(20261225))
+    import gen_mmasp
+    gen_mmasp.build(sys.modules[__name__], random.Random(20261226))
+    import gen_wgmma
+    gen_wgmma.build(sys.modules[__name__], random.Random(20261227))
     return CASES
 
 

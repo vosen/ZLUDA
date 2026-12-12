@@ -96,6 +96,16 @@ any other result fails the run. `--update-expected` records the current results.
     values exact in every accumulation order; block scaling (`.kind::mxf8f6f4`, `.kind::mxf4`, `.kind::mxf4nvf4`
     with each scale vector size, scale type and byte / thread selector) with one scale per matrix, as the ISA does not
     give the scale-to-row mapping in text (`mma`).
+  - `gen_mmasp.py`: `mma.sp` and `mma.sp::ordered_metadata` in every shape and type of their templates
+    (`.f16`, `.bf16`, `.tf32`, `.e4m3` / `.e5m2`, `.kind::f8f6f4` with every pair of types, `.u8` / `.s8` / `.u4` /
+    `.s4` with and without `.satfinite`, block scaling), with every sparsity selector a shape allows; per-chunk random
+    metadata, random words in the lanes the selector does not name (`mma_sp`).
+  - `gen_wgmma.py`: `wgmma.mma_async` in every shape of every template (`.f16` with both accumulators, `.bf16`,
+    `.tf32` with random low 13 bits, `.e4m3` / `.e5m2` pairs, `.u8` / `.s8` pairs with and without `.satfinite`,
+    `.b1 .and.popc`), A from a descriptor and from registers; shared-memory tiles in every canonical layout
+    (K- / MN-major, no swizzle and 32B / 64B / 128B swizzle) with drawn LBO / SBO, `imm-trans`, `imm-scale` and
+    `scale-d` in turn, random bytes around the tiles; `wgmma.mma_async.sp` likewise in every shape of every template,
+    the packed A in shared memory or registers, per-chunk metadata and both selectors where there are two (`wgmma`).
   - `gen_wmma.py`: `wmma.load.{a,b,c}` / `wmma.mma` / `wmma.store.d` in every shape and type of their templates
     (`.f16` with each pair of accumulator types, `.bf16`, `.tf32`, `.f64` with each rounding, `.u8` / `.s8` / `.u4` /
     `.s4` with and without `.satfinite`, `.b1` `.xor` / `.and`), each layout of A and B, from every state space,

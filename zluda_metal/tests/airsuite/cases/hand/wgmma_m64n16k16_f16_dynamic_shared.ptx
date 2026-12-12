@@ -5,7 +5,7 @@
 // matrix descriptors (A 128-byte swizzle, B no swizzle), the accumulator in each thread's registers
 // (scale-d true: D = A B + C); scale-a 1. The tiles are copied to shared memory by all threads and made
 // visible to the async proxy with fence.proxy.async before wgmma.fence / mma_async / commit_group / wait_group.
-// spec: PTX ISA 9.7.16.5 (matrix descriptors, canonical layouts), 9.7.16.6 register fragments, 9.7.16.7 wgmma.*
+// spec: PTX ISA 9.7.17.5.1 (matrix descriptors, canonical layouts, register fragments), 9.7.17.7 wgmma.*
 .extern .shared .align 1024 .b8 dsm[];
 .visible .entry wg(.param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_ar, .param .u64 p_d)
 {

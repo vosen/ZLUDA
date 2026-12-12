@@ -163,8 +163,83 @@ def pack(vals, t, eb, rw):
     return out
 
 
-def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col", sat=False, bitop=None, scale=None):
+# ------------------------------------------------------------------------------------------------ sparse A (mma.sp)
+def sp_geom(t):
+    """(chunk width, non-zero elements per chunk, element width for the fragment layouts) of a sparse A of type t"""
+    w = 4 if t in ("s4", "u4") or (t == "e2m1" and not KIND[0]) else (32 if t == "tf32" else
+                                                                    (16 if t in ("f16", "bf16") else 8))
+    return (2, 1, w) if t == "tf32" else ((8, 4, w) if w == 4 else (4, 2, w))
+
+
+SP_NIBS = (0b0100, 0b1000, 0b1001, 0b1100, 0b1101, 0b1110)  # ordered pairs of indices, the lower first
+SP_NIBS_TF32 = (0b0100, 0b1110)
+
+
+def sp_positions(t, nib):
+    """the columns within its chunk of the non-zero elements a nibble names, in the order they are stored"""
+    cw, nz, w = sp_geom(t)
+    if t == "tf32":
+        return [(nib & 3) // 2]
+    if w == 4:  # two 2-wide sub-chunks
+        return [2 * ((nib >> (2 * (j // 2))) & 3) + j % 2 for j in range(4)]
+    return [(nib >> (2 * j)) & 3 for j in range(2)]
+
+
+def sp_elem(t, l, i):
+    """(row, chunk, index among the chunk's non-zero elements) of element i of lane l's sparse A fragment (9.7.16.6.2:
+    rows groupID / groupID + 8 and the chunk starting at firstcol)"""
+    cw, nz, w = sp_geom(t)
+    u, tg = i // nz, l % 4
+    rh = u % 2 if w >= 16 else (u // 2) % 2
+    ch = tg + 4 * (u // 2) if w >= 16 else 2 * tg + u % 2 + 8 * (u // 4)
+    return l // 4 + 8 * rh, ch, i % nz
+
+
+def sp_nib_at(t, rh, c, nc, sel):
+    """(lane in the group of four, bit) of the metadata nibble of chunk c of row groupID + 8 rh: the selector names one
+    thread (nc = 4 chunks per row), a thread pair (8) or all four threads (16); the bits within the threads follow
+    Figures 122 to 144 as the formal model (PTX-formalization sail/ptx/ptx_mma.sail, spNibAt) reads them"""
+    cw, nz, w = sp_geom(t)
+    if nc == 4:
+        return sel, 16 * rh + 4 * c
+    if nc == 8 and w >= 16:
+        return 2 * sel + c // 4, 16 * rh + 4 * (c % 4)
+    if nc == 8:
+        return 2 * sel + rh, 4 * c
+    return 2 * (c // 8) + rh, 4 * (c % 8)
+
+
+def sp_layout_b(shape, t, l, i):
+    """B of the sparse shapes (the dense layout of the same K and element width)"""
+    g, q = l >> 2, l % 4
+    w = sp_geom(t)[2]
+    if w == 16:
+        return 0, 2 * q + (i & 1) + 8 * (i // 2), g
+    if w == 32:
+        return 0, q + 4 * i, g
+    if w == 8:
+        return (0, 4 * q + i, g) if shape == "m16n8k16" else (0, 4 * q + (i & 3) + 16 * (i // 4), g)
+    return (0, 8 * q + i, g) if shape == "m16n8k32" else (0, 8 * q + (i & 7) + 32 * (i // 8), g)
+
+
+def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col", sat=False, bitop=None, scale=None,
+             sparse=None, fam="mma", spec=None):
+    """sparse: the sparsity selector of an mma.sp (A is then 2:4 / 1:2 / pair-wise 4:8 sparse, per chunk at random)"""
     m, n, k = dims(shape)
+    if sparse is not None:
+        cw, nz, _ = sp_geom(at)
+        nibs = [[rng.choice(SP_NIBS_TF32 if at == "tf32" else SP_NIBS) for _ in range(k // cw)] for _ in range(m)]
+
+        def sparsify(a):
+            for r in range(m):
+                for ch in range(k // cw):
+                    keep = sp_positions(at, nibs[r][ch])
+                    for x in range(cw):
+                        if x not in keep:
+                            a[r][cw * ch + x] = 0
+            return a
+    else:
+        sparsify = lambda a: a
     comps = 4 if shape == "m8n8k4" and at != "f64" else 1
     A, B, C, D = [], [], [], []
     for _ in range(comps):
@@ -177,7 +252,7 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
             bhi = (1 << (wb - 1)) - 1 if bt[0] == "s" else (1 << wb) - 1
             if at == "b1":
                 lo, hi, blo, bhi = 0, 1, 0, 1
-            a = [[rng.randint(lo, hi) for _ in range(k)] for _ in range(m)]
+            a = sparsify([[rng.randint(lo, hi) for _ in range(k)] for _ in range(m)])
             b = [[rng.randint(blo, bhi) for _ in range(n)] for _ in range(k)]
             c = [[rng.randint(-(1 << 20), 1 << 20) for _ in range(n)] for _ in range(m)]
             if sat or rng.random() < 0.5:
@@ -205,7 +280,7 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
             c = [[x & M32 for x in r] for r in c]
         else:
             va, vb = VALS[at], VALS[bt]
-            a = [[rng.choice(va) for _ in range(k)] for _ in range(m)]
+            a = sparsify([[rng.choice(va) for _ in range(k)] for _ in range(m)])
             b = [[rng.choice(vb) for _ in range(n)] for _ in range(k)]
             c = [[rng.choice(CVALS) for _ in range(n)] for _ in range(m)]
             if ct == "f16" or dt == "f16":
@@ -213,6 +288,7 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
                 for r in range(m):
                     while sum(abs(a[r][x] * b[x][j]) for x in range(k) for j in range(n)) / n + 16 > 400:
                         a[r][rng.randrange(k)] = rng.choice([0, 1, -1])
+                a = sparsify(a)
                 for r in range(m):
                     for j in range(n):
                         assert sum(abs(a[r][x] * b[x][j]) for x in range(k)) + abs(c[r][j]) < 512
@@ -226,6 +302,8 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
     for mat, t, M in (("a", at, A), ("b", bt, B), ("c", ct, C), ("d", dt, D)):
         if mat in "ab":
             per, eb, rw = regs_of(shape, t, mat)
+            if mat == "a" and sparse is not None:
+                per //= 2
         else:
             per = m * n * comps // 32
             eb, rw = BITS[t], (64 if t == "f64" else 32)
@@ -233,16 +311,40 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
         for l in range(32):
             vals = []
             for i in range(per):
-                cp, r, cl = layout(shape, t, "c" if mat == "d" else mat, l, i, al, bl)
+                if sparse is not None and mat == "a":
+                    r, ch, j = sp_elem(t, l, i)
+                    cp, cl = 0, cw * ch + sp_positions(t, nibs[r][ch])[j]
+                elif sparse is not None and mat == "b":
+                    cp, r, cl = sp_layout_b(shape, t, l, i)
+                else:
+                    cp, r, cl = layout(shape, t, "c" if mat == "d" else mat, l, i, al, bl)
                 vals.append(M[cp][r][cl])
             img += pack(vals, t, eb, rw)
         frags[mat] = (img, rw, len(img) // 32)
+    meta = []
+    if sparse is not None:
+        # the lanes the selector names hold the metadata; the others hold random words, which must not matter
+        meta = [rng.getrandbits(32) for _ in range(32)]
+        held = set()
+        nc = k // cw
+        for g in range(8):
+            for rh in range(2):
+                for ch in range(nc):
+                    ln, b = sp_nib_at(at, rh, ch, nc, sparse)
+                    lane = 4 * g + ln
+                    if lane not in held:
+                        held.add(lane)
+                        meta[lane] = 0
+                    meta[lane] |= nibs[g + 8 * rh][ch] << b
     rt = lambda mat: "b64" if frags[mat][1] == 64 else "b32"
+    gen = "gen_mmasp.py" if sparse is not None else "gen_mma.py"
     out = ["// %s: D = A * B + C on one warp, fragments as the ISA's layouts place them" % instr,
-           "// spec: PTX ISA, %s" % SPEC,
-           "// generated by tests/airsuite/gen_mma.py: A, B, C, D hold each lane's registers in order", "",
+           "// spec: PTX ISA, %s" % (spec or SPEC),
+           "// generated by tests/airsuite/%s: A, B, C, D hold each lane's registers in order%s" %
+           (gen, ", E its sparsity metadata" if sparse is not None else ""), "",
            ".version %s" % VER, ".target %s" % tgt, ".address_size 64", "",
-           ".visible .entry t(.param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_d)", "{"]
+           ".visible .entry t(.param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_d%s)" %
+           (", .param .u64 p_e" if sparse is not None else ""), "{"]
     for mat in "abcd":
         out.append("    .reg .%s %%%s<%d>;" % (rt(mat), mat, frags[mat][2]))
     out += ["    .reg .b32 %sa, %sb;", "    .reg .u32 %l;", "    .reg .u64 %pa, %pb, %pc, %pd, %o;", "    mov.u32 %l, %laneid;"]
@@ -253,6 +355,11 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
     for mat in "abc":
         sz = frags[mat][1] // 8
         out += ["    ld.global.%s %%%s%d, [%%p%s+%d];" % (rt(mat), mat, j, mat, j * sz) for j in range(frags[mat][2])]
+    ef = ""
+    if sparse is not None:
+        out += ["    .reg .b32 %e;", "    .reg .u64 %pe;", "    ld.param.u64 %pe, [p_e];", "    cvta.to.global.u64 %pe, %pe;",
+                "    mul.wide.u32 %o, %l, 4;", "    add.u64 %pe, %pe, %o;", "    ld.global.b32 %e, [%pe];"]
+        ef = ", %%e, %d" % sparse
     for mat, t in (("a", at), ("b", bt)):
         if t == "tf32":
             # the tf32 layout is implementation-defined: the f32 values (exact in tf32) converted
@@ -261,10 +368,10 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
     if scale:
         _, _, sab, sbb, sel = scale
         out += ["    mov.b32 %%sa, 0x%08X;" % (sab * 0x01010101), "    mov.b32 %%sb, 0x%08X;" % (sbb * 0x01010101)]
-        out.append("    %s %s, %s, %s, %s, %%sa, {%d, %d}, %%sb, {%d, %d};" % (instr, vec("d"), vec("a"), vec("b"),
-                                                                            vec("c"), *sel))
+        out.append("    %s %s, %s, %s, %s%s, %%sa, {%d, %d}, %%sb, {%d, %d};" % (instr, vec("d"), vec("a"), vec("b"),
+                                                                              vec("c"), ef, *sel))
     else:
-        out.append("    %s %s, %s, %s, %s;" % (instr, vec("d"), vec("a"), vec("b"), vec("c")))
+        out.append("    %s %s, %s, %s, %s%s;" % (instr, vec("d"), vec("a"), vec("b"), vec("c"), ef))
     sz = frags["d"][1] // 8
     out += ["    st.global.%s [%%pd+%d], %%d%d;" % (rt("d"), j * sz, j) for j in range(frags["d"][2])]
     out += ["    ret;", "}", ""]
@@ -273,9 +380,11 @@ def mma_case(G, rng, name, instr, shape, at, bt, ct, dt, tgt, al="row", bl="col"
     for mat in "abc":
         out.append(".buffer %s .%s = %s;" % (mat.upper(), ut(mat), hx(frags[mat][0])))
     out.append(".buffer D .%s [%d];" % (ut("d"), len(frags["d"][0])))
-    out.append(".launch t <<< 1, 32 >>> (A, B, C, D);")
+    if sparse is not None:
+        out.append(".buffer E .u32 = %s;" % hx(meta))
+    out.append(".launch t <<< 1, 32 >>> (A, B, C, D%s);" % (", E" if sparse is not None else ""))
     out.append(".expect D .%s = %s;" % (ut("d"), hx(frags["d"][0])))
-    G.CASES.append(("mma", name, "\n".join(out) + "\n"))
+    G.CASES.append((fam, name, "\n".join(out) + "\n"))
 
 
 def build(G, rng):
