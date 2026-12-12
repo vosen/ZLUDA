@@ -147,19 +147,20 @@
         }
         if (sat)
             v = clamp32(v, ds);
-        else if (big)
-            v = (int64_t)low;
+        // a left shift past int64 (big): v keeps its sign and a magnitude beyond any c for .min / .max, low its
+        // low 32 bits, which are the result's (the secondary operation is on the full-precision value)
+        int64_t vr = (big && !sat) ? (int64_t)low : v;
         int64_t cv = ds ? (int64_t)(int32_t)c : (int64_t)c;
         if (op == 7)
             cv = (int64_t)c;
         switch (sec)
         {
-        case 1: v = v + cv; break;
-        case 2: v = v < cv ? v : cv; break;
-        case 3: v = v > cv ? v : cv; break;
+        case 1: vr = vr + cv; break;
+        case 2: vr = v < cv ? vr : cv; break;
+        case 3: vr = v > cv ? vr : cv; break;
         default: break;
         }
-        return (uint32_t)v;
+        return (uint32_t)vr;
     }
     // vmad: ctrl as video_scalar, plus po 18, neg a/b/c 19-21, shift 22-23 (1 = shr7, 2 = shr15). The ISA's
     // pseudo-code (9.7.18.2) on a 128-bit tmp (hi, lo): tmp = ta * tb, complemented with lsb = 1 for a negated

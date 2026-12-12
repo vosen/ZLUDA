@@ -639,7 +639,9 @@ fn atom_type(t: &str) -> Option<(u64, u64)> {
 /// red ... [a], b{, pol}. Lane-serialised read-modify-write (memory.inc atom_*): a SIMD group runs until a barrier.
 fn atom_red<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let red = base == "red";
-    if red && has(m, "async") {
+    // red.async{.mmio}.release.scope{.global}.add.type [a], b (9.7.15.7): "a strong memory operation with .release
+    // semantics" whose completion "synchronizes with the end of the CTA": the red below (.mmio: a single access)
+    if red && has(m, "async") && ops.len() == 3 {
         // red.async{.sem}{.scope}{.ss}.completion.op.type [a], b, [mbar]
         let ops_ = ["add", "min", "max", "inc", "dec", "and", "or", "xor"];
         let op = ops_.iter().position(|o| m.contains(o))? as u64 + 1;
@@ -687,14 +689,16 @@ fn atom_red<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         _ => ScalarType::B32,
     };
     if let Some(n) = vec {
-        let c = Call::new(format!("atom_v{n}_{sfx}"));
+        // 32-bit elements (.f32, .f16x2, .bf16x2) or 16-bit ones (.f16, .bf16)
+        let (h, et) = if size == 2 { ("h", ScalarType::B16) } else { ("", ScalarType::B32) };
+        let c = Call::new(format!("atom_v{n}{h}_{sfx}"));
         let c = match d {
-            Some(d) if !d.sink => c.dst_vec(d.op.clone(), n, ScalarType::B32),
+            Some(d) if !d.sink => c.dst_vec(d.op.clone(), n, et),
             _ => c,
         };
         return c
-            .src_space(a, ScalarType::B32, space)
-            .src_vec(b.op.clone(), n, ScalarType::B32)
+            .src_space(a, et, space)
+            .src_vec(b.op.clone(), n, et)
             .imm(ctrl)
             .build();
     }

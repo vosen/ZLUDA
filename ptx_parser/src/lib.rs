@@ -3842,9 +3842,8 @@ derive_parser!(
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-atom
     atom{.sem}{.scope}{.space}.op{.level::cache_hint}.type                                      d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom instruction with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3868,9 +3867,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.space}.exch{.level::cache_hint}.b128                                    d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom.exch.b128 instruction with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3883,9 +3881,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op{.level::cache_hint}.vec_32_bit.f32                     d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on f32 with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3898,9 +3895,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_16_bit}.half_word_type  d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on f16/bf16 with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3913,9 +3909,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_32_bit}.packed_type     d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on packed types with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),

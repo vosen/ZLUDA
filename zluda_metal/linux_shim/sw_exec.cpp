@@ -250,6 +250,63 @@ extern "C"
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
+    // conversions to bfloat (LLVM's libcalls on a host without AVX512-BF16 in the JIT, see jit()): round to nearest
+    // even, subnormals kept, in integer arithmetic (the threads may run with flush-to-zero / denormals-are-zero)
+    static uint16_t zsw_round_bf16(uint32_t sign, uint64_t mant, int lsb) // |x| = mant * 2^lsb
+    {
+        if (mant == 0)
+            return (uint16_t)(sign << 15);
+        int lead = lsb + 63 - __builtin_clzll(mant); // exponent of the leading bit
+        int t = lead < -126 ? -126 : lead;           // exponent of the result's leading bit position
+        int k = (t - 7) - lsb;                       // bits below the result's last place
+        uint64_t q;
+        if (k <= 0)
+            q = mant << -k;
+        else if (k >= 64)
+            q = 0;
+        else
+        {
+            q = mant >> k;
+            uint64_t rem = mant & ((1ull << k) - 1), half = 1ull << (k - 1);
+            if (rem > half || (rem == half && (q & 1)))
+                q++;
+        }
+        if (q == 256)
+        {
+            q = 128;
+            t++;
+        }
+        if (t > 127)
+            return (uint16_t)((sign << 15) | 0x7F80);
+        if (q < 128)
+            return (uint16_t)((sign << 15) | q);
+        return (uint16_t)((sign << 15) | ((uint32_t)(t + 127) << 7) | (q - 128));
+    }
+    __bf16 zsw_truncsfbf2(float x)
+    {
+        uint32_t u;
+        memcpy(&u, &x, 4);
+        uint32_t sign = u >> 31, e = (u >> 23) & 255, m = u & 0x7FFFFF;
+        uint16_t r;
+        if (e == 255)
+            r = (uint16_t)((sign << 15) | 0x7F80 | (m ? 0x40 | (m >> 16) : 0));
+        else
+            r = zsw_round_bf16(sign, e ? (m | 0x800000) : m, (e ? (int)e : 1) - 150);
+        return __builtin_bit_cast(__bf16, r);
+    }
+    __bf16 zsw_truncdfbf2(double x)
+    {
+        uint64_t u;
+        memcpy(&u, &x, 8);
+        uint32_t sign = (uint32_t)(u >> 63), e = (uint32_t)(u >> 52) & 2047;
+        uint64_t m = u & ((1ull << 52) - 1);
+        uint16_t r;
+        if (e == 2047)
+            r = (uint16_t)((sign << 15) | 0x7F80 | (m ? 0x40 | (uint32_t)(m >> 45) : 0));
+        else
+            r = zsw_round_bf16(sign, e ? (m | (1ull << 52)) : m, (e ? (int)e : 1) - 1075);
+        return __builtin_bit_cast(__bf16, r);
+    }
 }
 
 namespace zsw
@@ -551,6 +608,34 @@ void defineAirFunction(Function &f)
         }
         AtomicRMWInst::BinOp bop;
         bool fp = rt->isFloatingPointTy();
+        if (fp && rt->isFloatTy() && (op == "add" || op == "sub"))
+        {
+            // the hardware's binary32 atomic add flushes subnormal operands and results (air_lower relies on it for
+            // PTX's atom / red .global.add.f32, PTX ISA 9.7.15.5): a compare-exchange loop flushing explicitly,
+            // whatever the threads' floating-point mode
+            Type *i32 = b.getInt32Ty();
+            auto flush = [&](Value *bits) {
+                Value *sub = b.CreateICmpEQ(b.CreateAnd(bits, b.getInt32(0x7F800000)), b.getInt32(0));
+                return b.CreateSelect(sub, b.CreateAnd(bits, b.getInt32(0x80000000u)), bits);
+            };
+            Value *y = b.CreateBitCast(flush(b.CreateBitCast(arg(1), i32)), rt);
+            LoadInst *init = b.CreateLoad(i32, ptr);
+            init->setAtomic(AtomicOrdering::Monotonic);
+            init->setAlignment(Align(4));
+            BasicBlock *loop = BasicBlock::Create(c, "loop", &f), *done = BasicBlock::Create(c, "done", &f);
+            b.CreateBr(loop);
+            b.SetInsertPoint(loop);
+            PHINode *old = b.CreatePHI(i32, 2);
+            old->addIncoming(init, bb);
+            Value *x = b.CreateBitCast(flush(old), rt);
+            Value *r = flush(b.CreateBitCast(op == "add" ? b.CreateFAdd(x, y) : b.CreateFSub(x, y), i32));
+            auto *cx = b.CreateAtomicCmpXchg(ptr, old, r, MaybeAlign(4), AtomicOrdering::Monotonic,
+                                             AtomicOrdering::Monotonic);
+            old->addIncoming(b.CreateExtractValue(cx, 0), loop);
+            b.CreateCondBr(b.CreateExtractValue(cx, 1), done, loop);
+            b.SetInsertPoint(done);
+            return ret(b.CreateBitCast(old, rt));
+        }
         if (op == "add")
             bop = fp ? AtomicRMWInst::FAdd : AtomicRMWInst::Add;
         else if (op == "sub")
@@ -719,7 +804,15 @@ orc::LLJIT &jit()
             if (it != opts.end())
                 static_cast<cl::opt<bool> *>(it->second)->setValue(true);
         }
-        auto j = orc::LLJITBuilder().create();
+        // binary32 -> bfloat conversions keep subnormals (the device's bfloat arithmetic is binary32 arithmetic and
+        // a conversion; PTX's .bf16 instructions keep subnormals): not the AVX512-BF16 / AVX-NE-CONVERT
+        // instructions, which treat subnormal sources as zero and flush subnormal results whatever MXCSR says
+        auto host = orc::JITTargetMachineBuilder::detectHost();
+        if (!host)
+            fail(toString(host.takeError()));
+        host->getFeatures().AddFeature("avx512bf16", false);
+        host->getFeatures().AddFeature("avxneconvert", false);
+        auto j = orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(*host)).create();
         if (!j)
             fail("cannot create LLJIT: " + toString(j.takeError()));
         g_jit = std::move(*j);
@@ -915,6 +1008,8 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_simd_ballot", (void *)&zsw_simd_ballot);
         def("zsw_tanhf", (void *)&zsw_tanhf);
         def("zsw_tanh", (void *)&zsw_tanh);
+        def("__truncsfbf2", (void *)&zsw_truncsfbf2);
+        def("__truncdfbf2", (void *)&zsw_truncdfbf2);
         if (auto e = jd.define(orc::absoluteSymbols(std::move(host))))
             fail(toString(std::move(e)));
         auto gen = orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(J.getDataLayout().getGlobalPrefix());

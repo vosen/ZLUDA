@@ -1471,6 +1471,8 @@ Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *
     return b.CreateBitCast(old, valTy);
 }
 
+static Value *flushF32(IRBuilder<> &b, Value *x);
+
 void lowerAtomicRMW(AtomicRMWInst *rmw)
 {
     IRBuilder<> b(rmw);
@@ -1562,12 +1564,59 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                     lb.CreateOr(lb.CreateICmpEQ(old, ConstantInt::get(t, 0)), lb.CreateICmpUGT(old, val)), val,
                     lb.CreateSub(old, ConstantInt::get(t, 1)));
             case AtomicRMWInst::FMax:
-                return lb.CreateMaxNum(old, val);
             case AtomicRMWInst::FMin:
-                return lb.CreateMinNum(old, val);
+            {
+                // atom / red .min / .max are the min / max instructions' (PTX ISA 9.7.15.5): a NaN operand is
+                // ignored and "+0.0 > -0.0"; subnormals are kept (.noftz). bfloat through binary32 (exact: the
+                // result is one of the operands); equal operands (only +0 / -0 differ in their bits) combined
+                // explicitly: min ORs the bits, max ANDs them
+                bool isMax = opcode == AtomicRMWInst::FMax;
+                Type *st = t->getScalarType();
+                Value *m;
+                if (st->isBFloatTy())
+                {
+                    Type *ft = t->getWithNewType(lb.getFloatTy());
+                    Value *x = lb.CreateFPExt(old, ft), *y = lb.CreateFPExt(val, ft);
+                    Value *r = isMax ? lb.CreateMaxNum(x, y) : lb.CreateMinNum(x, y);
+                    if (auto *ri = dyn_cast<Instruction>(r))
+                        ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
+                    m = lb.CreateFPTrunc(r, t);
+                }
+                else
+                {
+                    m = isMax ? lb.CreateMaxNum(old, val) : lb.CreateMinNum(old, val);
+                    if (st->isFloatTy())
+                        if (auto *mi = dyn_cast<Instruction>(m))
+                            mi->setMetadata("agx.keep-denormals", MDNode::get(mi->getContext(), {}));
+                }
+                Type *it = t->getWithNewType(IntegerType::get(t->getContext(), st->getScalarSizeInBits()));
+                Value *ai = lb.CreateBitCast(old, it), *bi = lb.CreateBitCast(val, it);
+                Value *bits = isMax ? lb.CreateAnd(ai, bi) : lb.CreateOr(ai, bi);
+                return lb.CreateSelect(lb.CreateFCmpOEQ(old, val), lb.CreateBitCast(bits, t), m);
+            }
             case AtomicRMWInst::FAdd:
             case AtomicRMWInst::FSub:
             {
+                // bfloat: in binary32, which holds every bfloat sum exactly enough (24 >= 2 * 8 + 2 bits: rounding
+                // twice rounds once), keeping subnormals: atom.add.noftz.bf16 "preserves subnormal inputs and
+                // results"
+                if (t->getScalarType()->isBFloatTy())
+                {
+                    Type *ft = t->getWithNewType(lb.getFloatTy());
+                    Value *x = lb.CreateFPExt(old, ft), *y = lb.CreateFPExt(val, ft);
+                    Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(x, y) : lb.CreateFSub(x, y);
+                    if (auto *ri = dyn_cast<Instruction>(r))
+                        ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
+                    return lb.CreateFPTrunc(r, t);
+                }
+                if (t->getScalarType()->isFloatTy() && as == air::Device)
+                {
+                    // binary32 (vector) add on global memory without .noftz "flushes subnormal inputs and results
+                    // to sign-preserving zero" (PTX ISA 9.7.15.5), whatever the module's mode
+                    Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(flushF32(lb, old), flushF32(lb, val))
+                                                             : lb.CreateFSub(flushF32(lb, old), flushF32(lb, val));
+                    return flushF32(lb, r);
+                }
                 Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(old, val) : lb.CreateFSub(old, val);
                 if (keepDenormals)
                     if (auto *ri = dyn_cast<Instruction>(r))
@@ -3770,6 +3819,33 @@ static bool isMetalF32ModeOp(Instruction &i)
     return false;
 }
 
+// bfloat arithmetic runs as binary32 (AIR has no bfloat ALU; the software device converts), where bfloat's subnormals
+// are binary32 subnormals. PTX's .bf16 / .bf16x2 instructions have no .ftz: they keep subnormals (and atom / red
+// .add.noftz.bf16 "preserves subnormal inputs and results"), so such an operation needs the module's IEEE mode.
+static bool isBF16Arith(Instruction &i)
+{
+    auto bf = [](Type *t) { return t->getScalarType()->isBFloatTy(); };
+    if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
+    {
+        // (lowered after the modes are decided) bfloat atomics; and binary32 atomic add outside global memory,
+        // which keeps subnormals ("doesn't flush them to zero on shared memory", PTX ISA 9.7.15.5)
+        if (!rmw->isFloatingPointOperation())
+            return false;
+        Type *t = rmw->getValOperand()->getType();
+        return bf(t) || (t->getScalarType()->isFloatTy() && rmw->getPointerAddressSpace() != amd::Global);
+    }
+    if (isa<FCmpInst>(i))
+        return bf(i.getOperand(0)->getType());
+    if (!bf(i.getType()))
+        return false;
+    if (i.isBinaryOp())
+        return true;
+    if (auto *ci = dyn_cast<CallInst>(&i))
+        if (Function *f = ci->getCalledFunction())
+            return f->isIntrinsic() || f->getName().starts_with("air.");
+    return false;
+}
+
 static Value *flushF32(IRBuilder<> &b, Value *x)
 {
     Type *t = x->getType();
@@ -3817,6 +3893,11 @@ static void metalDenormalModes(Module &m)
                             ieee = (v->getZExtValue() & 3) != 0;
                         continue;
                     }
+                if (isBF16Arith(i))
+                {
+                    all.ieee = true;
+                    continue;
+                }
                 if (!isMetalF32ModeOp(i))
                     continue;
                 if (i.getMetadata("zluda.ieee") || ieee)

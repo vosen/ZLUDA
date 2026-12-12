@@ -14,6 +14,9 @@ pub(super) fn preempts(_opcode: &str, base: &str, m: &[&str]) -> bool {
         || base == "dp4a" && m.len() == 2 && m[0] != m[1]
         || (base == "bar" || base == "barrier") && (m.contains(&"red") || m.contains(&"arrive"))
         || base == "mov" && (m.contains(&"v4") || m.contains(&"v2") || m == ["u32"] || m == ["b32"] || m == ["s32"])
+        // vector atom / red (memory.rs atom_red, element by element): the grammar's lowering is an atomicrmw on a
+        // vector type, which the AIR lowering's LLVM cannot read
+        || matches!(base, "atom" | "red") && m.iter().any(|x| matches!(*x, "v2" | "v4" | "v8"))
 }
 
 const VEC_SREGS: [&str; 8] =

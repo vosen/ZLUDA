@@ -2025,8 +2025,12 @@ impl LdMatrixDetails {
             shape,
             number,
             transpose,
-            // without .shared the address is generic (it must fall in the .shared window)
-            state_space: ss.unwrap_or(StateSpace::Generic),
+            // without .shared the address is generic (it must fall in the .shared window); .shared::cta is .shared
+            state_space: match ss {
+                None => StateSpace::Generic,
+                Some(StateSpace::SharedCta) => StateSpace::Shared,
+                Some(s) => s,
+            },
             type_,
         }
     }

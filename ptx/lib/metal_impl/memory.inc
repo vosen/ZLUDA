@@ -1134,10 +1134,15 @@
         return red_elem(op, code, o, b, eb);
     }
     // (atomic: a compare-exchange loop on the element, whichever threads, SIMD groups or CTAs use it; PTX ISA
-    // 9.7.13.5 atom, 9.7.13.6 red)
+    // 9.7.13.5 atom, 9.7.13.6 red). add.f32 without .noftz flushes "on global memory but ... doesn't flush them to
+    // zero on shared memory": through a generic address the memory decides
+#define ATOM_CTRL_g(a, c) (c)
+#define ATOM_CTRL_s(a, c) (c)
+#define ATOM_CTRL_f(a, c) ((((c) >> 8) & 1) && __zluda_metal_isspacep((void *)(a), 5) ? ((c) & ~0x100u) : (c))
 #define ATOM_IMPL(BITS, T, SFX, SPACE)                                                                     \
     T FUNC(atom##BITS##_##SFX)(SPACE T * a, T b, T c, uint32_t ctrl)                                    \
     {                                                                                                     \
+        ctrl = ATOM_CTRL_##SFX(a, ctrl);                                                                  \
         T r = __atomic_load_n(a, __ATOMIC_RELAXED);                                                       \
         while (!__atomic_compare_exchange_n(a, &r, (T)rmw_elem(ctrl, r, b, c, BITS / 8), true,             \
                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))                          \
@@ -1159,6 +1164,7 @@
     typedef uint32_t U32x##N##_##SFX __attribute__((ext_vector_type(N)));                                 \
     U32x##N##_##SFX FUNC(atom_v##N##_##SFX)(SPACE uint32_t * a, U32x##N##_##SFX b, uint32_t ctrl)         \
     {                                                                                                       \
+        ctrl = ATOM_CTRL_##SFX(a, ctrl);                                                                    \
         U32x##N##_##SFX r;                                                                                  \
         _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                      \
         {                                                                                                   \
@@ -1180,6 +1186,29 @@
     ATOMV_IMPL(2, f, )
     ATOMV_IMPL(4, f, )
     ATOMV_IMPL(8, f, )
+    // .v2 / .v4 / .v8 of .f16 / .bf16: 16-bit elements, each updated atomically on its own
+#define ATOMVH_IMPL(N, SFX, SPACE)                                                                          \
+    typedef uint16_t U16x##N##_##SFX __attribute__((ext_vector_type(N)));                                 \
+    U16x##N##_##SFX FUNC(atom_v##N##h_##SFX)(SPACE uint16_t * a, U16x##N##_##SFX b, uint32_t ctrl)        \
+    {                                                                                                       \
+        U16x##N##_##SFX r;                                                                                  \
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                      \
+        {                                                                                                   \
+            uint16_t o = __atomic_load_n(a + i, __ATOMIC_RELAXED);                                          \
+            while (!__atomic_compare_exchange_n(a + i, &o, (uint16_t)rmw_elem(ctrl, o, b[i], 0, 2), true,  \
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))                        \
+            {                                                                                               \
+            }                                                                                               \
+            r[i] = o;                                                                                       \
+        }                                                                                                   \
+        return r;                                                                                           \
+    }
+    ATOMVH_IMPL(2, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(4, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(8, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(2, f, )
+    ATOMVH_IMPL(4, f, )
+    ATOMVH_IMPL(8, f, )
     uint64_t FUNC(mem_zero64)() { return 0; }
     unsigned __int128 FUNC(mov_b128_copy)(unsigned __int128 q) { return q; }
     unsigned __int128 FUNC(mov_b128_pack)(uint64_t lo, uint64_t hi) { return ((unsigned __int128)hi << 64) | lo; }
