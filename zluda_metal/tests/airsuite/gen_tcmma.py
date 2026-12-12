@@ -51,8 +51,28 @@ build_ext adds .ws (M = 32 / 64 / 128, N = 64 / 128 / 256, .collector::b0-b3, th
 Memory") and .ashift ("shifts the rows of the A matrix down by one row, except for the last row": A' row r is A row
 r - 1; row 0's lane is disabled with disable-output-lane, as the text does not say what row 0 becomes).
 
-Not generated here: M = 256 / .cta_group::2, .sp, .decompress::lut::b; block scaling and the FP6 / FP4 types are in
-gen_tcmmabs.py."""
+build_sp adds .sp (9.7.18.10.10.1, 9.7.18.10.8) for .kind::f16 / ::tf32 / ::f8f6f4 (8-bit types) / ::i8 / ::ti16 with
+M = 128 and M = 64 (Layout F, both alignments; and .ws M = 128 / 64): A holds K / 2 of each row's logical 2K elements
+(2:4, and 1:2 for .tf32), the metadata in tensor memory as Figures 287-292 give it: 16-bit kinds and .tf32 per group of
+16 rows, lane 8 (c / 4) + r % 8 of the block at column sp-meta + selector, bits 16 ((r % 16) / 8) + 4 (c % 4); 8-bit
+kinds in row r's lane at column sp-meta + c / 8, bits 4 (c % 8); for M = 64 without .ws the 16-row block's base lane is
+Layout F's (32 (r / 16) + the lane alignment of sp-meta). Each nibble is one of the valid indices (0b0100, 1000, 1100,
+1001, 1101, 0110, 1110; .tf32 0b0100 / 0b1110), packed element j taking position (nib >> 2j) & 3; the selector (0 / 1)
+for the kinds Table 66 allows it.
+
+build_coll adds the collector buffer usages of every syntax form (::fill, ::use, ::lastuse, ::discard of buffer a,
+b and, with .ws, b0-b3, alone and together) as chains of up to three instructions on the same operands, each after the
+first with enable-input-d 1 (a ::use or ::lastuse reads what an earlier ::fill put in the buffer: the same operands,
+so the chain gives D = k A B + C), with A in shared and in tensor memory, dense and .sp, and with .ashift (each
+instruction of the chain .ashift and with the same disable-output-lane; not ::fill / ::use of buffer a, which the
+text forbids with .ashift). .sp with .ashift reads the metadata of a row with the row it shifts.
+
+Not generated here, each because the ISA text does not specify it: M = 256 / .cta_group::2 (the text does not say how
+A and B are split between the CTA pair, and Figure 219's right half of N has no column given); .sp with mxf8f6f4 /
+mxf4 / FP6 / FP4 (the metadata of 4:8 pairs over sub-byte containers); .decompress::lut::b (Figures 279-281 give an
+8-entry, 8-byte LUT per 8 N columns and 64 K, but not the bit order of the 3-bit indices in shared memory, and label a
+row's two LUTs both "1 TMEM col" and "8B"); Column Shift != 0 of the zero-column mask. Block scaling and the FP6 / FP4
+types are in gen_tcmmabs.py."""
 import gen_mma as MM
 
 VER = "9.5"
@@ -154,26 +174,43 @@ def lane_of(M, ws, align):
 
 
 def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, sat, en, scale, mask, coll,
-         M=128, ws=False, zm=None, ash=False, align=0):
+         M=128, ws=False, zm=None, ash=False, align=0, sp=None, rcommit=None):
     """coll: (qualifiers of the first instruction, of the second or None); a second instruction (the same operands,
     enable-input-d true, no scale-input-d / disable-output-lane) accumulates onto the first's result. M: 128, 64 or
     32; ws: .ws (zm its zero-column mask (sc, fs, skip, use) or None); ash: .ashift (A' row r = A row r - 1; row 0's
-    lane is masked, as the text does not say what row 0 becomes); align: Layout F's lane alignment"""
+    lane is masked, as the text does not say what row 0 becomes); align: Layout F's lane alignment; sp: .sp with this
+    sparsity selector (K is then the dense K of the packed A, B has 2 K rows); rcommit: the instruction is followed
+    by tcgen05.commit.sync_restrict::shared::read::mma::a with these qualifiers on a second mbarrier, which thread 0
+    waits on and then overwrites A's shared memory before the ordinary commit (A must have been read by then)"""
     flt = kind not in ("i8", "ti16")
     lane = lane_of(M, ws, align)
     zc = zcol_mask(zm, M, n) if zm else [False] * n
     sh = lambda r: (r - 1 if r > 0 else 0) if ash else r
+    # .sp (9.7.18.10.9): A is M x 2K with 1:2 (.tf32) or 2:4 structure, stored packed as M x K; each chunk's 4-bit
+    # metadata index holds the positions of its non-zero elements (2-bit each, the first element's in bits 0-1;
+    # .tf32's position in units of 16 bits), one of the "meaningful values" of the text
+    Kl = 2 * K if sp is not None else K
+    if sp is not None:
+        cwd = 2 if at == "tf32" else 4
+        pats = [0b0100, 0b1110] if at == "tf32" else [0b0100, 0b1000, 0b1100, 0b1001, 0b1101, 0b0110, 0b1110]
+        meta = [[rng.choice(pats) for _ in range(Kl // cwd)] for _ in range(M)]
+        spos = (lambda nib: [(nib & 3) >> 1]) if at == "tf32" else (lambda nib: [nib & 3, nib >> 2])
+        apos = [[cwd * c + p for c in range(Kl // cwd) for p in spos(meta[r][c])] for r in range(M)]
+    else:
+        apos = [list(range(K)) for _ in range(M)]
+    allowed = [set(p) for p in apos]
     wa, wb = W[at], W[bt]
-    reps = 1 if coll[1] is None else 2
-    if reps == 2:
-        assert scale is None and mask is None
+    seq = [coll[0]] + [c for c in coll[1:] if c is not None]
+    reps = len(seq)
+    if reps >= 2:
+        assert scale is None  # each later instruction takes the same disable-output-lane
     # ---------------------------------------------------------------- values
     if flt:
-        A = [[rng.choice(MM.VALS[at]) for _ in range(K)] for _ in range(M)]
-        B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(K)]
+        A = [[rng.choice(MM.VALS[at]) if x in allowed[r] else 0 for x in range(Kl)] for r in range(M)]
+        B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(Kl)]
         sa, sb = (-1 if neg_a else 1), (-1 if neg_b else 1)
         C = [[rng.choice(MM.CVALS) for _ in range(n)] for _ in range(M)]
-        dot = lambda r, j: 0 if zc[j] else sum(sa * A[sh(r)][x] * sb * B[x][j] for x in range(K))
+        dot = lambda r, j: 0 if zc[j] else sum(sa * A[sh(r)][x] * sb * B[x][j] for x in range(Kl))
         # results (and the first instruction's, with two) that are never zero, whose sign the unspecified rounding
         # would decide
         res = lambda r, j: [k * dot(r, j) + (C[r][j] if en else 0) for k in range(1, reps + 1)]
@@ -181,8 +218,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
             if dt == "f16":
                 # reps |sum| + |C| < 512 keeps every result exact in f16 (granularity 1/4)
                 for r in range(M):
-                    while reps * max(sum(abs(A[r][x] * B[x][j]) for x in range(K)) for j in range(n)) + 16 >= 512:
-                        A[r][rng.randrange(K)] = rng.choice([0, 1, -1] if at in ("f16", "bf16") else [0, 1, -1, 0.5])
+                    while reps * max(sum(abs(A[r][x] * B[x][j]) for x in range(Kl)) for j in range(n)) + 16 >= 512:
+                        A[r][rng.choice(apos[r])] = rng.choice([0, 1, -1] if at in ("f16", "bf16") else [0, 1, -1, 0.5])
             zs = [(r, j) for r in range(M) for j in range(n) if 0 in res(r, j) and not (ash and r == 0)]
             if not zs:
                 break
@@ -190,7 +227,7 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
                 if en and (zc[j] or rng.random() < 0.8):
                     C[r][j] = rng.choice(MM.CVALS)
                 else:
-                    B[rng.randrange(K)][j] = rng.choice([x for x in MM.VALS[bt] if x != 0])
+                    B[rng.randrange(Kl)][j] = rng.choice([x for x in MM.VALS[bt] if x != 0])
         else:
             raise ValueError("zero results")
         D = [[res(r, j)[-1] for j in range(n)] for r in range(M)]
@@ -206,8 +243,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
             # is not given, so only the values whose bits every reading agrees on (0 .. 2^11 - 1)
             return (-128, 127) if t == "s8" else (0, 2047) if t == "s16" else (0, 255)
         (alo, ahi), (blo, bhi) = rng_of(at), rng_of(bt)
-        A = [[rng.randint(alo, ahi) for _ in range(K)] for _ in range(M)]
-        B = [[rng.randint(blo, bhi) for _ in range(n)] for _ in range(K)]
+        A = [[rng.randint(alo, ahi) if x in allowed[r] else 0 for x in range(Kl)] for r in range(M)]
+        B = [[rng.randint(blo, bhi) for _ in range(n)] for _ in range(Kl)]
         C = [[rng.randint(-(1 << 20), 1 << 20) for _ in range(n)] for _ in range(M)]
         if en and (sat or rng.random() < 0.5):
             B = [[min(abs(x), bhi) for x in r] for r in B]
@@ -223,7 +260,7 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
             for j in range(n):
                 v = C[r][j] if en else 0
                 for _ in range(reps):
-                    v += 0 if zc[j] else (-1) ** (neg_a + neg_b) * sum(A[sh(r)][x] * B[x][j] for x in range(K))
+                    v += 0 if zc[j] else (-1) ** (neg_a + neg_b) * sum(A[sh(r)][x] * B[x][j] for x in range(Kl))
                     v = max(-(1 << 31), min((1 << 31) - 1, v)) if sat else (v + (1 << 31)) % (1 << 32) - (1 << 31)
                 row.append(v & MM.M32)
             D.append(row)
@@ -233,6 +270,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         cw = [[rng.getrandbits(32) for _ in range(n)] for _ in range(M)]  # D's input does not matter
     if ash:
         dw[0] = cw[0]  # row 0's lane is masked
+
+    A = [[A[r][x] for x in apos[r]] for r in range(M)]  # the stored (packed) A
 
     def enc(t):
         if t == "s16":
@@ -249,10 +288,10 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         # does not fit the device's 32 KB falls back to a narrower swizzle
         order = [z] + [x for x in (3, 2, 1, 0) if x != z] if z != 4 else [4]
         for zz in order:
-            if km and zz != 0 and K * w > 128 * G_OF[zz]:
+            if km and zz != 0 and len(Mx[0]) * w > 128 * G_OF[zz]:
                 continue
             try:
-                lbo, sbo, start, size = strides(rng, zz, km, w, len(Mx), K, 16 * 1024 if mat == "a" else 30 * 1024 - top)
+                lbo, sbo, start, size = strides(rng, zz, km, w, len(Mx), len(Mx[0]), 16 * 1024 if mat == "a" else 30 * 1024 - top)
             except ValueError:
                 continue
             z = zz
@@ -266,6 +305,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         place(img, top, z, km, w, Mx, lbo, sbo, start, enc(t))
         desc[mat] = (top + start, lbo, sbo, z)
         top = (top + size + 1023) // 1024 * 1024
+        if mat == "a":
+            a_end = top
     smem = top
     img = img[:smem]
     # ---------------------------------------------------------------- tensor memory
@@ -279,6 +320,9 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         acol = 4 * rng.randrange(0, 4)
         dcol = (acol + aw + 1 + 3) // 4 * 4 + 4 * rng.randrange(0, 2)
         end = dcol + wd
+    if sp is not None:
+        mcol = (end + 3) // 4 * 4 + 4 * rng.randrange(0, 2)
+        end = mcol + 2
     ncols = 32
     while ncols < end:
         ncols *= 2
@@ -310,14 +354,30 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
                     b = k * wa
                     words[b // 32] |= (ena(A[r][k]) & ((1 << wa) - 1)) << (b % 32)
             tm_a += words
+    # the sparsity metadata (9.7.18.10.9.4, Figures 287-292): eight chunks per row (.f16 / .bf16 / .tf32 / ti16):
+    # column + selector, the 16-row block's lane 8 (c / 4) + r % 8, bits 16 ((r % 16) / 8) + 4 (c % 4); sixteen chunks
+    # (8-bit types): row r's lane, column c / 8, bits 4 (c % 8). Lanes as A's and D's (Layout F's 16-row blocks)
+    tm_m = []
+    if sp is not None:
+        mw = [[rng.getrandbits(32), rng.getrandbits(32)] for _ in range(128)]
+        nch = Kl // cwd
+        for r in range(M):
+            for c, nib in enumerate(meta[r]):
+                if nch <= 8:
+                    L, col, bit = lane(16 * (r // 16)) + 8 * (c // 4) + r % 8, sp, 16 * ((r % 16) // 8) + 4 * (c % 4)
+                else:
+                    L, col, bit = lane(r), c // 8, 4 * (c % 8)
+                mw[L][col] = (mw[L][col] & ~(15 << bit)) | nib << bit
+        tm_m = sum(mw, [])
     # ---------------------------------------------------------------- the instruction descriptor
     dcode = {"f16": 0, "f32": 1, "s32": 2}[dt]
     idesc = (int(sat) << 3 | dcode << 4 | ACODE[at] << 7 | ACODE[bt] << 10 | int(neg_a) << 13 | int(neg_b) << 14
              | int(not km_a and not areg) << 15 | int(not km_b) << 16 | (n >> 3) << 17 | (M >> 4) << 24
-             | int(K == 64) << 29)
-    mn = ".ws" if ws else ""
+             | int(K == 64) << 29 | (sp | 1 << 2 if sp is not None else 0))
+    mn = (".ws" if ws else "") + (".sp" if sp is not None else "")
     q = "tcgen05.mma%s.cta_group::1.kind::%s" % (mn, kind) + (".ashift" if ash else "") + coll[0]
-    ops = ["[%xd]", "[%xa]" if areg else "%da", "%db", "%id"]
+    ops = ["[%xd]", "[%xa]" if areg else "%da", "%db"] + (["[%xm]"] if sp is not None else []) + ["%id"]
+    nfix = len(ops)
     if mask is not None:
         ops.append("{%m0, %m1, %m2, %m3}")
     ops.append("%en")
@@ -325,25 +385,31 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         ops.append(str(scale))
     if zm is not None:
         ops.append("%zm")
-    tgt = "sm_107f" if K == 64 or "::b::" in coll[0] or kind == "ti16" else "sm_100a"
+    tgt = "sm_107f" if K == 64 or any("::b::" in c for c in seq) or kind == "ti16" or rcommit is not None \
+        else "sm_100a"
     lines = [".version " + VER, ".target " + tgt, ".address_size 64", "",
-             ".visible .entry t(.param .u64 p_s, .param .u64 p_c, .param .u64 p_a, .param .u64 p_o)", "{",
-             "    .shared .align 1024 .b8 sm[%d];" % max(smem, 16), "    .shared .align 8 .b64 mbar;",
-             "    .shared .align 16 .b32 tslot;",
-             "    .reg .b32 %u, %w, %t, %i, %v, %s, %c, %x, %ta, %tb, %xd, %xa, %id, %lo, %hi, %m<4>;",
-             "    .reg .u64 %ps, %pc, %pa, %po, %o, %g, %da, %db, %zm;", "    .reg .pred %q, %en, %p0;",
+             ".visible .entry t(.param .u64 p_s, .param .u64 p_c, .param .u64 p_a, .param .u64 p_m, .param .u64 p_o)", "{",
+             "    .shared .align 1024 .b8 sm[%d];" % max(smem, 16), "    .shared .align 8 .b64 mbar;"]
+    if rcommit is not None:
+        lines += ["    .shared .align 8 .b64 mbara;", "    .reg .b16 %mk;"]
+    lines += ["    .shared .align 16 .b32 tslot;",
+             "    .reg .b32 %u, %w, %t, %i, %v, %s, %c, %x, %ta, %tb, %xd, %xa, %xm, %id, %lo, %hi, %m<4>;",
+             "    .reg .u64 %ps, %pc, %pa, %pm, %po, %o, %g, %da, %db, %zm;", "    .reg .pred %q, %en, %p0;",
              "    mov.u32 %u, %tid.x;", "    shr.u32 %w, %u, 5;",
              "    ld.param.u64 %ps, [p_s];", "    cvta.to.global.u64 %ps, %ps;",
              "    ld.param.u64 %pc, [p_c];", "    cvta.to.global.u64 %pc, %pc;",
              "    ld.param.u64 %pa, [p_a];", "    cvta.to.global.u64 %pa, %pa;",
+             "    ld.param.u64 %pm, [p_m];", "    cvta.to.global.u64 %pm, %pm;",
              "    ld.param.u64 %po, [p_o];", "    cvta.to.global.u64 %po, %po;",
              # shared memory <- SMEM
              "    mov.u32 %i, %u;", "CP:", "    setp.ge.u32 %%q, %%i, %d;" % (smem // 4), "    @%q bra CPD;",
              "    mul.wide.u32 %o, %i, 4;", "    add.u64 %g, %ps, %o;", "    ld.global.b32 %v, [%g];",
              "    mov.u32 %s, sm;", "    mad.lo.u32 %s, %i, 4, %s;", "    st.shared.b32 [%s], %v;",
              "    add.u32 %i, %i, 128;", "    bra CP;", "CPD:",
-             "    setp.eq.u32 %p0, %u, 0;", "    @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;",
-             "    setp.ne.u32 %q, %w, 0;", "    @%q bra ALLOCATED;",
+             "    setp.eq.u32 %p0, %u, 0;", "    @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;"]
+    if rcommit is not None:
+        lines += ["    @%p0 mbarrier.init.shared::cta.b64 [mbara], 1;"]
+    lines += ["    setp.ne.u32 %q, %w, 0;", "    @%q bra ALLOCATED;",
              "    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tslot], %d;" % ncols,
              "    tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;", "ALLOCATED:",
              "    tcgen05.fence::before_thread_sync;", "    bar.sync 0;", "    tcgen05.fence::after_thread_sync;",
@@ -358,6 +424,8 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
     lines += fill("FILLD", "%pc", wd, dcol - 1)
     if areg:
         lines += fill("FILLA", "%pa", aw, acol)
+    if sp is not None:
+        lines += fill("FILLM", "%pm", 2, mcol)
     lines += ["    tcgen05.wait::st.sync.aligned;", "    fence.proxy.async.shared::cta;",
               "    tcgen05.fence::before_thread_sync;", "    bar.sync 0;", "    tcgen05.fence::after_thread_sync;",
               "    @!%p0 bra ISSUED;"]
@@ -372,15 +440,38 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
         lines += ["    add.u32 %%xa, %%ta, %d;" % (acol + (align << 16))]
     if zm is not None:
         lines += ["    mov.b64 %%zm, 0x%016X;" % zcol_desc(zm)]
+    if sp is not None:
+        lines += ["    add.u32 %%xm, %%ta, %d;" % (mcol + (align << 16))]
     lines += ["    mov.b32 %%id, 0x%08X;" % idesc]
     if mask is not None:
         lines += ["    mov.b32 %%m%d, 0x%08X;" % (i, mask[i]) for i in range(4)]
     lines += ["    setp.%s.u32 %%en, %%u, 1000;" % ("ne" if en else "eq"),
               "    %s %s;" % (q, ", ".join(ops))]
-    if reps == 2:
-        q2 = "tcgen05.mma%s.cta_group::1.kind::%s" % (mn, kind) + coll[1]
-        lines += ["    setp.ne.u32 %en, %u, 1000;",
-                  "    %s %s;" % (q2, ", ".join(ops[:4] + ["%en"] + (["%zm"] if zm is not None else [])))]
+    if reps >= 2:
+        lines += ["    setp.ne.u32 %en, %u, 1000;"]
+    for cq in seq[1:]:
+        q2 = "tcgen05.mma%s.cta_group::1.kind::%s" % (mn, kind) + (".ashift" if ash else "") + cq
+        lines += ["    %s %s;" % (q2, ", ".join(ops[:nfix] + (["{%m0, %m1, %m2, %m3}"] if mask is not None else [])
+                                             + ["%en"] + (["%zm"] if zm is not None else [])))]
+    if rcommit is not None:
+        # the read of A from shared memory is complete when mbara's phase completes: A's bytes may then be reused
+        rq = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.sync_restrict::shared::read::mma::a" + rcommit
+        if ".shared::cluster" in rcommit:
+            lines += ["    mov.u32 %s, mbara;"]
+            mb = "[%s]"
+        else:
+            lines += ["    mov.u64 %g, mbara;", "    cvta.shared.u64 %g, %g;"]
+            mb = "[%g]"
+        if "multicast" in rcommit:
+            lines += ["    mov.b16 %mk, 1;" if not rcommit.endswith("::32b") else "    mov.b32 %x, 1;"]
+            lines += ["    %s.b64 %s, %s;" % (rq, mb, "%x" if rcommit.endswith("::32b") else "%mk")]
+        else:
+            lines += ["    %s.b64 %s;" % (rq, mb)]
+        lines += ["WAITA:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbara], 0;", "    @!%q bra WAITA;",
+                  "    mov.u32 %i, 0;", "CLOBBER:", "    mov.u32 %s, sm;", "    mad.lo.u32 %s, %i, 4, %s;",
+                  "    st.shared.b32 [%s], 0x7F807F80;", "    add.u32 %i, %i, 1;",
+                  "    setp.lt.u32 %%q, %%i, %d;" % (a_end // 4), "    @%q bra CLOBBER;",
+                  "    fence.proxy.async.shared::cta;"]
     lines += [
               "    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [mbar];", "ISSUED:",
               "WAIT:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbar], 0;", "    @!%q bra WAIT;",
@@ -414,20 +505,29 @@ def case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a,
                                            zcol_desc(zm), "".join("1" if x else "0" for x in zcol_mask(zm, M, n))),
                                        "" if scale is None else ", scale-input-d %d" % scale,
                                        ("" if mask is None else ", disable-output-lane 0x%08X 0x%08X 0x%08X 0x%08X"
-                                        % tuple(mask)) + ("" if coll[1] is None else
-                                                           "; then %s with enable-input-d 1" % coll[1])),
-            "// spec: PTX ISA, " + SPEC,
+                                        % tuple(mask)) + ("" if reps == 1 else
+                                                           "; then %s with enable-input-d 1" % ", ".join(seq[1:]))),
+            "// spec: PTX ISA, " + SPEC + ("" if sp is None else "; 9.7.18.10.9 (sparse A, metadata Figures 287-292)"),
             "// generated by tests/airsuite/gen_tcmma.py: SMEM is the shared-memory image, C each lane's D columns "
             "(and a guard column on each side), A each lane's A columns; OUT the same columns after the instruction",
             ""]
+    if sp is not None:
+        head[0] += "; .sp: A is %d x %d with %s structure, stored as %d x %d; metadata at column %d, selector %d" % (
+            M, Kl, "1:2" if at == "tf32" else "2:4", M, K, mcol, sp)
     txt = head + lines + [".buffer SMEM .u32 = %s;" % hx(words), ".buffer C .u32 = %s;" % hx(tm_c),
-                          ".buffer A .u32 = %s;" % hx(tm_a or [0]), ".buffer OUT .u32 [%d];" % len(out),
-                          ".launch t <<< 1, 128 >>> (SMEM, C, A, OUT);", ".expect OUT .u32 = %s;" % hx(out)]
-    name = "mma%s%s_%s_%s%s%s_m%dn%dk%d_%s_%s%s_v%d" % (
-        "_ws" if ws else "", "_ashift" if ash else "", kind, dt, at, bt, M, n, K, "atmem" if areg else ("a" + ("K" if km_a else "MN") + SWZ_NAME[z_a]),
+                          ".buffer A .u32 = %s;" % hx(tm_a or [0]), ".buffer MT .u32 = %s;" % hx(tm_m or [0]),
+                          ".buffer OUT .u32 [%d];" % len(out),
+                          ".launch t <<< 1, 128 >>> (SMEM, C, A, MT, OUT);", ".expect OUT .u32 = %s;" % hx(out)]
+    name = "mma%s%s%s_%s_%s%s%s_m%dn%dk%d_%s_%s%s_v%d" % (
+        "_ws" if ws else "", "_sp%d" % sp if sp is not None else "", "_ashift" if ash else "", kind, dt, at, bt, M, n, K, "atmem" if areg else ("a" + ("K" if km_a else "MN") + SWZ_NAME[z_a]),
         "b" + ("K" if km_b else "MN") + SWZ_NAME[z_b], "_sat" if sat else "", idx)
-    if coll[1] is not None:
-        name = name.replace("_v%d" % idx, "_twice_v%d" % idx)
+    if reps > 1:
+        name = name.replace("_v%d" % idx, "_%s_v%d" % ({2: "twice", 3: "thrice"}[reps], idx))
+    if rcommit is not None:
+        name = name.replace("_v%d" % idx, "_rcommit%s_v%d" % (rcommit.replace(".", "_").replace(":", ""), idx))
+        head[0] += "; then tcgen05.commit.sync_restrict::shared::read::mma::a%s, a wait on it and A's shared memory " \
+                   "overwritten before the commit of the whole operation" % rcommit
+        txt[0] = head[0]
     G.CASES.append(("tcgen05", name.replace("-", "_"), "\n".join(txt) + "\n"))
 
 
@@ -579,4 +679,148 @@ def build_ext(G, rng):
             mask[0] |= 1  # row 0 (lane 0)
             case(G, rng, idx, kind, dt, at, bt, K, n, True, True, km_b, 0, zb_all[i % len(zb_all)], neg[0], neg[1],
                  sat, en, scale, mask, acolls[i % len(acolls)], ash=True)
+            idx += 1
+
+
+def build_sp(G, rng):
+    """.sp and .ws.sp (9.7.18.10.10.2, .4): M = 128 (Layout D) and 64 (Layout F, both lane alignments; .ws: Layout E),
+    sparsity selector 0 / 1 where the metadata layout has two (.kind::f16 / ::tf32 / ::ti16), A from shared or tensor
+    memory. M = 32 (.ws) is not generated: the text gives no metadata layout for it"""
+    st = {}
+
+    def nxt(key, vals):
+        c = st.get((key, tuple(vals)), 0)
+        st[(key, tuple(vals))] = c + 1
+        return vals[c % len(vals)]
+    idx = 3000
+    for kind, dt, at, bt, K in [c for c in COMBOS if c[4] != 64]:
+        flt = kind not in ("i8", "ti16")
+        wa, wbt = W[at], W[bt]
+        two = kind in ("f16", "tf32", "ti16")
+        forms = [(False, True, True), (True, True, False), (False, False, False), (True, True, True),
+                 (False, True, False), (False, False, True)]
+        for i, (areg, km_a, km_b) in enumerate(forms):
+            # .tf32's MN-major B is the 128B / 32B-atomicity layout, which gen_tcmma lays out for K <= 8 only
+            km_b = km_b or at == "tf32"
+            for M, ws, align in ((128, False, 0), (64, False, 0), (64, False, 16), (128, True, 0), (64, True, 0)):
+                za_all = valid_swz(km_a, wa) if not areg else [0]
+                zb_all = valid_swz(km_b, wbt)
+                z_a, z_b = za_all[(i + M // 64) % len(za_all)], zb_all[(i + align // 16) % len(zb_all)]
+                sel = nxt(("sel", kind), [0, 1]) if two else 0
+                neg = nxt("neg", [(0, 0), (1, 0), (0, 1), (1, 1)]) if kind != "i8" else (0, 0)
+                sat = bool(nxt(("sat", at, bt), [0, 1])) if kind == "i8" else False
+                scale = mask = zm = None
+                if ws:
+                    n = nxt("wsn", [64, 128])
+                    coll = nxt(("wscoll", kind), COLL_WS)
+                    if nxt("wszm", [1, 0]):
+                        skip, use = rng.randrange(8), rng.randrange(8)
+                        zm = ([rng.randrange(skip + use + 2) for _ in range(4)],
+                              [rng.getrandbits(1) for _ in range(4)], skip, use)
+                else:
+                    n = pick_n(rng, kind, K, wbt, not km_b)
+                    colls = COLL if flt else COLL_TI16 if kind == "ti16" else [c for c in COLL if "::b::" not in c[0]]
+                    coll = nxt(("coll", kind), colls)
+                    if kind in ("f16", "tf32") and coll[1] is None and nxt("scale", [0, 1]):
+                        scale = rng.randrange(0, 12 if dt == "f16" else 16)
+                    if coll[1] is None and nxt("mask", [0, 1]):
+                        mask = [rng.getrandbits(32) & rng.getrandbits(32) for _ in range(4)]
+                en = True if zm is not None and flt else bool(nxt("en", [1, 1, 0]))
+                case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], sat, en, scale,
+                     mask, coll, M=M, ws=ws, zm=zm, align=align, sp=sel)
+                idx += 1
+
+
+# collector sequences (9.7.18.10.10.1 forms 3 and 6; "::use" / "::lastuse" read what an earlier "::fill" or "::use"
+# of the same operands put in the buffer, so each starts with ::fill)
+SEQ_AB = [(".collector::a::fill.collector::b::fill", ".collector::a::use.collector::b::use",
+           ".collector::a::lastuse.collector::b::lastuse"),
+          (".collector::a::fill.collector::b::discard", ".collector::a::use.collector::b::fill",
+           ".collector::a::lastuse.collector::b::use"),
+          (".collector::a::discard.collector::b::fill", ".collector::a::fill.collector::b::lastuse")]
+SEQ_A = [(".collector::a::fill", ".collector::a::use", ".collector::a::lastuse"), (".collector::a::discard",)]
+SEQ_B = [(".collector::b::fill", ".collector::b::use", ".collector::b::lastuse"), (".collector::b::discard",)]
+# .ashift: "It is illegal to specify either of .collector::a::use or .collector::a::fill along with .ashift"
+SEQ_ASH = [(".collector::b::fill", ".collector::b::use", ".collector::b::lastuse"),
+           (".collector::a::discard.collector::b::discard",), (".collector::a::discard",)]
+SEQ_ASH_TI16 = [(".collector::b::fill", ".collector::b::use", ".collector::b::lastuse"),
+                (".collector::a::discard.collector::b::fill", ".collector::a::discard.collector::b::lastuse"),
+                (".collector::b::discard",), (".collector::a::discard",), ("",)]
+SEQ_WS = [(".collector::b0::fill", ".collector::b0::use", ".collector::b0::lastuse"), (".collector::b0::discard",),
+          (".collector::b1::fill", ".collector::b1::use", ".collector::b1::lastuse"),
+          (".collector::b2::fill", ".collector::b2::use", ".collector::b2::lastuse"),
+          (".collector::b3::fill", ".collector::b3::lastuse"), (".collector::b3::discard",)]
+
+
+def build_coll(G, rng):
+    """the collector buffer usages of every syntax form: ::fill, ::use, ::lastuse and ::discard of buffers a and b
+    (b0-b3 with .ws) alone and together, as chains of up to three instructions on the same operands (each after the
+    first accumulating, enable-input-d 1), with A from shared and from tensor memory, with .ashift, dense and .sp
+    (selector 0), for a float kind of each group and both integer kinds. .sp with .ashift: the metadata is read as
+    part of A's row, so it moves with the row"""
+    st = {}
+
+    def nxt(key, vals):
+        c = st.get((key, tuple(vals)), 0)
+        st[(key, tuple(vals))] = c + 1
+        return vals[c % len(vals)]
+    idx = 5000
+    combos = [("f16", "f32", "f16", "f16", 16), ("tf32", "f32", "tf32", "tf32", 8),
+              ("f8f6f4", "f32", "e4m3", "e5m2", 32), ("i8", "s32", "s8", "u8", 32), ("ti16", "s32", "s16", "s16", 16)]
+    for kind, dt, at, bt, K in combos:
+        flt = kind not in ("i8", "ti16")
+        wa, wbt = W[at], W[bt]
+        for sp in (None, 0):
+            jobs = []  # (areg, ash, seq, ws)
+            for areg in (False, True):
+                if flt:
+                    seqs = SEQ_AB + SEQ_A
+                elif kind == "i8":
+                    seqs = SEQ_A
+                else:
+                    seqs = SEQ_AB + SEQ_A + SEQ_B
+                jobs += [(areg, False, q, False) for q in seqs]
+            jobs += [(True, True, q, False) for q in (SEQ_ASH_TI16 if kind == "ti16" else
+                                                      SEQ_ASH if flt else [(".collector::a::discard",), ("",)])]
+            jobs += [(areg, False, q, True) for areg in (False, True) for q in SEQ_WS]
+            for i, (areg, ash, seq, ws) in enumerate(jobs):
+                km_a = True if areg else bool(nxt("kma", [1, 0]))
+                km_b = bool(nxt("kmb", [1, 0, 1])) or (sp is not None and at == "tf32")
+                za_all = valid_swz(km_a, wa) if not areg else [0]
+                zb_all = valid_swz(km_b, wbt)
+                z_a, z_b = za_all[i % len(za_all)], zb_all[(i + 1) % len(zb_all)]
+                n = nxt("wsn", [64, 128]) if ws else pick_n(rng, kind, K, wbt, not km_b)
+                if sp is not None:
+                    n = min(n, 128)  # B has 2 K rows
+                neg = nxt("neg", [(0, 0), (1, 0), (0, 1), (1, 1)]) if kind != "i8" else (0, 0)
+                sat = bool(nxt("sat", [0, 1])) if kind == "i8" else False
+                en = bool(nxt("en", [1, 1, 0]))
+                mask = None
+                if ash:
+                    mask = [rng.getrandbits(32) & rng.getrandbits(32) for _ in range(4)]
+                    mask[0] |= 1  # row 0 (lane 0)
+                case(G, rng, idx, kind, dt, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], sat, en, None,
+                     mask, seq, M=128, ws=ws, ash=ash, sp=sp)
+                idx += 1
+
+
+# tcgen05.commit.sync_restrict::shared::read::mma::a (9.7.18.12.1, sm_107f) in each address / multicast form
+RCOMMIT = [".shared::cluster", "", ".shared::cluster.multicast::cluster", ".shared::cluster.multicast::cluster::16b",
+           ".shared::cluster.multicast::cluster::32b", ".multicast::cluster::16b"]
+
+
+def build_rcommit(G, rng):
+    """tcgen05.commit with .sync_restrict::shared::read::mma::a after a tcgen05.mma reading A from shared memory:
+    "an arrive-on operation on the barrier upon completion of read of A matrix from shared memory"; the case waits on
+    it, overwrites A's shared memory, and then the result must be the original A's"""
+    idx = 6000
+    for kind, dt, at, bt, K in (("f16", "f32", "f16", "f16", 16), ("i8", "s32", "s8", "s8", 32),
+                                ("f8f6f4", "f32", "e5m2", "e4m3", 32)):
+        for i, rc in enumerate(RCOMMIT):
+            km_a = i % 2 == 0
+            z_a = valid_swz(km_a, W[at])[i % len(valid_swz(km_a, W[at]))]
+            z_b = valid_swz(True, W[bt])[(i + 1) % len(valid_swz(True, W[bt]))]
+            n = pick_n(rng, kind, K, W[bt], False)
+            case(G, rng, idx, kind, dt, at, bt, K, n, False, km_a, True, z_a, z_b, 0, kind != "i8" and i % 3 == 1, False, True, None,
+                 None, ("",), rcommit=rc)
             idx += 1

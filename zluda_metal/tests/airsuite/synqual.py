@@ -78,9 +78,41 @@ EXCLUDED = {
     ("9.7.10.29", 4): [(".alloc_class", ["alloc_same"], "without a field only .alloc_small / .alloc_large")],
     ("9.7.16.5.15", 2): [(".num", ["x4"], "with .shape .m16n16 only .x1 and .x2 are valid")],
 }
+# tcgen05.mma{.sp}: "It is illegal to specify either of .collector::a::use or .collector::a::fill along with .ashift"
+# (the templates where .ashift is required)
+ASHIFT_REQUIRED = {"9.7.18.10.10.1": (6, 14, 17), "9.7.18.10.10.2": (5, 14, 17)}
+for _sec, _tis in ASHIFT_REQUIRED.items():
+    for _ti in _tis:
+        EXCLUDED[(_sec, _ti)] = [(".collector_a_usage", ["collector::a::fill", "collector::a::use"],
+                                  ".collector::a::fill / ::use are illegal with .ashift")]
 # tex .level / .grad (templates 5, 6, 8, 9): "Geometries .2dms and .a2dms are not supported in this mode"
 for _ti in (5, 6, 8, 9):
     EXCLUDED[("9.7.12.3", _ti)] = [(".geom", ["2dms", "a2dms"], ".level / .grad: no .2dms / .a2dms")]
+
+
+# Values a template admits whose effect the ISA text does not give, so that no case can state an expected result:
+# still counted (as not covered), and listed apart with their reason. (section prefix, template index or None,
+# value or None) -> reason
+UNSPECIFIED = [
+    ("9.7.11.", None, None, "fabric operations act on CUDA Fabric Transport handles (logical endpoints) that the host "
+                            "creates and binds through the CUDA Driver API; the PTX text does not define a handle's "
+                            "resources, so no result follows from PTX alone"),
+    ("9.7.18.10.10.", None, "cta_group::2", ".cta_group::2 tcgen05.mma: the text does not say how A and B are split "
+                                            "between the CTA pair, and Figure 219 gives no column for the right half "
+                                            "of N"),
+] + [("9.7.18.10.10.1", _ti, None, ".decompress::lut::b (form 7): the bit order of the 3-bit indices in shared "
+                                     "memory is not given, and Figure 279 labels a row's LUT both '1 TMEM col' and "
+                                     "8 bytes") for _ti in (19, 20, 21, 22)] + [
+    (_sec, _ti, "collector::a::lastuse", "::lastuse with .ashift reads a buffer only a ::fill / ::use without .ashift "
+                                         "fills; whether the shift applies to it is not given")
+    for _sec, _tis in ASHIFT_REQUIRED.items() for _ti in _tis]
+
+
+def unspecified(sec, ti, v):
+    for pre, t, val, why in UNSPECIFIED:
+        if sec.startswith(pre) and (t is None or t == ti) and (val is None or val == v):
+            return why
+    return None
 
 
 def excluded(sec, ti, name, v):
@@ -128,6 +160,10 @@ def parse_block(text):
             defs.append((m.start(), name, [v for v in vals if re.match(r"^[\w:]+$", v)]))
             if inner:
                 nested[(m.start(), name)] = inner
+    # a sub-qualifier set, `::op = { ::fill, ::use, ::lastuse, ::discard* }`: the part ::op of a value
+    # (.collector::buffer_a::op) stands for each of its values (a `*` marks a footnote)
+    for m in re.finditer(r"^\s*(::\w+)\s*=\s*\{([^}]*)\}", text, re.M):
+        defs.append((m.start(), m.group(1), re.findall(r"::\w+", m.group(2))))
     # an opcode set, `vop = { vadd, vsub, ... };`: the templates written with vop stand for each of its opcodes
     opsets = {m.group(1): re.findall(r"[a-z]\w*", m.group(2))
               for m in re.finditer(r"^\s*([a-z]\w*)\s*=\s*\{([^}]*)\}", text, re.M)}
@@ -193,7 +229,15 @@ def expand(name, at, defs, seen=()):
     out = []
     for v in vals:
         out += expand("." + v, at, defs, seen + (name,)) if lookup("." + v, at, defs) is not None else [v]
-    return out
+    # sub-qualifier sets in the values
+    res = []
+    for v in out:
+        alts = [""]
+        for tok in re.split(r"(::\w+)", v):
+            sub = lookup(tok, at, defs) if tok.startswith("::") else None
+            alts = [a + x for a in alts for x in (sub if sub else [tok])]
+        res += alts
+    return res
 
 
 def resolve(templates, defs):
@@ -314,13 +358,21 @@ def main():
         print("%-8s %5d / %5d  %4d / %4d" % (g, v[0], v[1], v[2], v[3]))
     print("qualifier values covered: %d / %d; templates used: %d / %d" % tuple(tot))
     print("(%d values the Descriptions forbid in their template are not counted)" % len(skipped))
+    unsp = [m for m in missing if unspecified(m[0], m[2], m[4])]
+    print("of the %d values not covered, %d are forms whose effect the text does not give (--list: the reasons)"
+          % (len(missing), len(unsp)))
     if a.list:
         cur = None
         for sec, title, ti, name, v in missing:
             if sec != cur:
                 print("%s %s" % (sec, title))
                 cur = sec
-            print("    #%d %-24s %s" % (ti, name, v))
+            why = unspecified(sec, ti, v)
+            print("    #%d %-24s %s%s" % (ti, name, v, "" if not why else "   [not specified: %s]" % why[:60]))
+        print("the forms the text does not specify:")
+        for why in dict.fromkeys(u[3] for u in UNSPECIFIED):
+            print("    %s: %s" % (", ".join("%s%s %s" % (pre, "" if t is None else " #%d" % t, val or "(all)")
+                                         for pre, t, val, w in UNSPECIFIED if w == why), why))
         print("not counted (forbidden by the Description):")
         for sec, ti, name, v, why in skipped:
             print("    %s #%d %-24s %-18s %s" % (sec, ti, name, v, why))

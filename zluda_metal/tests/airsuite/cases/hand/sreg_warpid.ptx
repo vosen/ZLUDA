@@ -1,0 +1,110 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %warpid: "a unique warp number within a CTA ... the same for all threads within a single warp"; %nwarpid: "the
+// maximum number of warp identifiers". Each thread checks warpid < nwarpid and that its warp's lane 0 has its
+// warpid; lane 0 of each warp lists its warpid, and one thread checks the four are distinct.
+// spec: PTX ISA 10.4, 10.5
+.visible .entry k(.param .u64 p_out, .param .u64 p_scr)
+{
+    .reg .u32 %t, %x, %w, %nw, %w0, %v, %f, %b, %i;
+    .reg .u64 %o, %s, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.param.u64 %s, [p_scr];
+    cvta.to.global.u64 %s, %s;
+    // linear thread index in the 3-D block (16, 4, 2)
+    mov.u32 %t, %tid.z;
+    mov.u32 %x, %tid.y;
+    mad.lo.u32 %t, %t, 4, %x;
+    mov.u32 %x, %tid.x;
+    mad.lo.u32 %t, %t, 16, %x;
+    mov.u32 %w, %warpid;
+    mov.u32 %nw, %nwarpid;
+    mov.u32 %f, 0;
+    setp.lt.u32 %p, %w, %nw;
+    selp.u32 %b, 1, 0, %p;
+    or.b32 %f, %f, %b;
+
+    shfl.sync.idx.b32 %w0, %w, 0, 0x1f, 0xffffffff;
+    setp.eq.u32 %p, %w, %w0;
+    selp.u32 %b, 2, 0, %p;
+    or.b32 %f, %f, %b;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %f;
+
+    mov.u32 %v, %laneid;
+    setp.ne.u32 %p, %v, 0;
+    @%p bra END;
+    atom.global.add.u32 %i, [%s], 1;
+    add.u32 %i, %i, 1;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %s, %a;
+    st.global.u32 [%a], %w;
+END:
+    ret;
+}
+
+// SCR[0] the number of warps, SCR[1..] their warpids: OUT[128] = 1 when there are 4, all distinct
+.visible .entry check(.param .u64 p_out, .param .u64 p_scr)
+{
+    .reg .u32 %n, %i, %j, %u, %v, %ok;
+    .reg .u64 %o, %s, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.param.u64 %s, [p_scr];
+    cvta.to.global.u64 %s, %s;
+    ld.global.u32 %n, [%s];
+    setp.eq.u32 %p, %n, 4;
+    selp.u32 %ok, 1, 0, %p;
+    mov.u32 %i, 1;
+LI:
+    add.u32 %j, %i, 1;
+LJ:
+    setp.gt.u32 %p, %j, 4;
+    @%p bra NI;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %s, %a;
+    ld.global.u32 %u, [%a];
+    mul.wide.u32 %a, %j, 4;
+    add.u64 %a, %s, %a;
+    ld.global.u32 %v, [%a];
+    setp.eq.u32 %p, %u, %v;
+    @%p mov.u32 %ok, 0;
+    add.u32 %j, %j, 1;
+    bra LJ;
+NI:
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 4;
+    @%p bra LI;
+    st.global.u32 [%o+512], %ok;
+    ret;
+}
+
+.buffer OUT .u32 [129];
+.buffer SCR .u32 [8];
+.launch k <<< 1, (16, 4, 2) >>> (OUT, SCR);
+.launch check <<< 1, 1 >>> (OUT, SCR);
+.expect OUT .u32 = {
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    1
+};

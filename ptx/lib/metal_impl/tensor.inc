@@ -724,12 +724,16 @@ extern "C++"
         if (tn_ewT(t) == 4) return 2 * (int)((nib >> (2 * (j >> 1))) & 3) + (j & 1);
         return (int)((nib >> (2 * j)) & 3);
     }
-    // tcNib
-    MX_INL uint32_t tn_tcnib(int t, int r, uint32_t mc, uint32_t sel, int c, int kp, int cta)
+    // tcNib (Figures 287-292): eight chunks per row (.kind::f16 / ::ti16 / ::tf32): column mc + sel; in each block of
+    // 16 rows, lane 8 (c / 4) + r % 8 of the block holds chunks 4 (c / 4) .. + 3 of rows r % 8 (nibbles 0-3) and
+    // r % 8 + 8 (nibbles 4-7); sixteen chunks: row r's lane, columns mc, mc + 1. A block of 16 rows is at lanes
+    // 16 (r / 16), or, in the half-datapath layouts (half: Layouts F and C), at lanes 32 (r / 16) + al, as A and D
+    MX_INL uint32_t tn_tcnib(int t, int r, uint32_t mc, uint32_t sel, int c, int kp, int cta, bool half, int al)
     {
+        const int base = half ? 32 * (r / 16) + al : 16 * (r / 16);
         if ((2 * kp) / tn_spCwT(t) <= 8)
-            return (tn_word(16 * (r / 16) + 8 * (c / 4) + r % 8, mc + sel, cta) >> (16 * ((r % 16) / 8) + 4 * (c % 4))) & 15;
-        return (tn_word(r, mc + c / 8, cta) >> (4 * (c % 8))) & 15;
+            return (tn_word(base + 8 * (c / 4) + r % 8, mc + sel, cta) >> (16 * ((r % 16) / 8) + 4 * (c % 4))) & 15;
+        return (tn_word(base + r % 16, mc + c / 8, cta) >> (4 * (c % 8))) & 15;
     }
     // tcHalfM: the M field halved (each CTA of a cta_group::2 pair computes half the rows)
     MX_INL uint32_t tn_halfM(uint32_t id) { return (id & ~(31u << 24)) | ((((id >> 24) & 31u) / 2u) << 24); }
@@ -783,6 +787,7 @@ extern "C++"
         const uint32_t ta = xx[2] + xx[3];
         // the lane alignment (0 or 16) of the half-datapath layouts, from the lane fields of d-tmem / a-tmem
         const int dal = (int)(((xx[0] + xx[1]) >> 16) & 16), aal = (int)((ta >> 16) & 16);
+        const int mal = (int)(((xx[5] + xx[6]) >> 16) & 16);
         const uint32_t id = ev >= 0 ? tn_halfM(xx[4]) : xx[4];
         const uint32_t mcol = (xx[5] + xx[6]) & 65535u, lcol = (xx[7] + xx[8]) & 65535u;
         const uint32_t sacol = (xx[9] + xx[10]) & 65535u, sbcol = (xx[11] + xx[12]) & 65535u;
@@ -866,7 +871,7 @@ extern "C++"
                 if (sp)
                 {
                     const int nz = tn_spNzT(spt), cw = tn_spCwT(spt);
-                    uint32_t nib = tn_tcnib(spt, r0, mcol, sel, kk / nz, K, cta);
+                    uint32_t nib = tn_tcnib(spt, r0, mcol, sel, kk / nz, K, cta, half, mal);
                     pos = cw * (kk / nz) + tn_spPosT(spt, nib, kk % nz);
                 }
                 if (pos < ks) row[pos] = v;

@@ -1,0 +1,154 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// %cluster_ctaid / %cluster_nctaid: "the CTA identifier in a cluster in each dimension", 0 <= %cluster_ctaid.d <
+// %cluster_nctaid.d, the cluster's shape; %cluster_ctarank the CTA's linear rank in it; %is_explicit_cluster
+// "whether the cluster launch is explicitly specified by user": set for the kernels with .reqnctapercluster, clear
+// for the kernel without (a cluster of one CTA)
+// spec: PTX ISA 10.11, 10.14, 10.15, 10.16
+.visible .entry c1(.param .u64 p_out) .reqnctapercluster 2, 1, 1
+{
+    .reg .u32 %c, %t, %v, %i;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra END;
+    // the CTA's linear index in the grid (nctaid.x CTAs per row)
+    mov.u32 %c, %ctaid.y;
+    mov.u32 %v, %nctaid.x;
+    mov.u32 %i, %ctaid.x;
+    mad.lo.u32 %c, %c, %v, %i;
+    mul.lo.u32 %c, %c, 8;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    mov.u32 %v, %cluster_ctaid.x;
+    st.global.u32 [%a], %v;
+    mov.u32 %v, %cluster_ctaid.y;
+    st.global.u32 [%a+4], %v;
+    mov.u32 %v, %cluster_ctaid.z;
+    st.global.u32 [%a+8], %v;
+    mov.u32 %v, %cluster_nctaid.x;
+    st.global.u32 [%a+12], %v;
+    mov.u32 %v, %cluster_nctaid.y;
+    st.global.u32 [%a+16], %v;
+    mov.u32 %v, %cluster_nctaid.z;
+    st.global.u32 [%a+20], %v;
+    mov.pred %p, %is_explicit_cluster;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%a+24], %v;
+    mov.u32 %v, %cluster_ctarank;
+    st.global.u32 [%a+28], %v;
+END:
+    ret;
+}
+
+.visible .entry c2(.param .u64 p_out) .reqnctapercluster 2, 2, 1
+{
+    .reg .u32 %c, %t, %v, %i;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra END;
+    // the CTA's linear index in the grid (nctaid.x CTAs per row)
+    mov.u32 %c, %ctaid.y;
+    mov.u32 %v, %nctaid.x;
+    mov.u32 %i, %ctaid.x;
+    mad.lo.u32 %c, %c, %v, %i;
+    mul.lo.u32 %c, %c, 8;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    mov.u32 %v, %cluster_ctaid.x;
+    st.global.u32 [%a], %v;
+    mov.u32 %v, %cluster_ctaid.y;
+    st.global.u32 [%a+4], %v;
+    mov.u32 %v, %cluster_ctaid.z;
+    st.global.u32 [%a+8], %v;
+    mov.u32 %v, %cluster_nctaid.x;
+    st.global.u32 [%a+12], %v;
+    mov.u32 %v, %cluster_nctaid.y;
+    st.global.u32 [%a+16], %v;
+    mov.u32 %v, %cluster_nctaid.z;
+    st.global.u32 [%a+20], %v;
+    mov.pred %p, %is_explicit_cluster;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%a+24], %v;
+    mov.u32 %v, %cluster_ctarank;
+    st.global.u32 [%a+28], %v;
+END:
+    ret;
+}
+
+.visible .entry c0(.param .u64 p_out)
+{
+    .reg .u32 %c, %t, %v, %i;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra END;
+    // the CTA's linear index in the grid (nctaid.x CTAs per row)
+    mov.u32 %c, %ctaid.y;
+    mov.u32 %v, %nctaid.x;
+    mov.u32 %i, %ctaid.x;
+    mad.lo.u32 %c, %c, %v, %i;
+    mul.lo.u32 %c, %c, 8;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    mov.u32 %v, %cluster_ctaid.x;
+    st.global.u32 [%a], %v;
+    mov.u32 %v, %cluster_ctaid.y;
+    st.global.u32 [%a+4], %v;
+    mov.u32 %v, %cluster_ctaid.z;
+    st.global.u32 [%a+8], %v;
+    mov.u32 %v, %cluster_nctaid.x;
+    st.global.u32 [%a+12], %v;
+    mov.u32 %v, %cluster_nctaid.y;
+    st.global.u32 [%a+16], %v;
+    mov.u32 %v, %cluster_nctaid.z;
+    st.global.u32 [%a+20], %v;
+    mov.pred %p, %is_explicit_cluster;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%a+24], %v;
+    mov.u32 %v, %cluster_ctarank;
+    st.global.u32 [%a+28], %v;
+END:
+    ret;
+}
+
+.buffer O1 .u32 [32];
+.buffer O2 .u32 [64];
+.buffer O0 .u32 [32];
+.launch c1 <<< 4, 32 >>> (O1);
+.launch c2 <<< (4, 2, 1), 32 >>> (O2);
+.launch c0 <<< 4, 32 >>> (O0);
+.expect O1 .u32 = {
+    0, 0, 0, 2, 1, 1, 1, 0,
+    1, 0, 0, 2, 1, 1, 1, 1,
+    0, 0, 0, 2, 1, 1, 1, 0,
+    1, 0, 0, 2, 1, 1, 1, 1
+};
+.expect O2 .u32 = {
+    0, 0, 0, 2, 2, 1, 1, 0,
+    1, 0, 0, 2, 2, 1, 1, 1,
+    0, 0, 0, 2, 2, 1, 1, 0,
+    1, 0, 0, 2, 2, 1, 1, 1,
+    0, 1, 0, 2, 2, 1, 1, 2,
+    1, 1, 0, 2, 2, 1, 1, 3,
+    0, 1, 0, 2, 2, 1, 1, 2,
+    1, 1, 0, 2, 2, 1, 1, 3
+};
+.expect O0 .u32 = {
+    0, 0, 0, 1, 1, 1, 0, 0,
+    0, 0, 0, 1, 1, 1, 0, 0,
+    0, 0, 0, 1, 1, 1, 0, 0,
+    0, 0, 0, 1, 1, 1, 0, 0
+};

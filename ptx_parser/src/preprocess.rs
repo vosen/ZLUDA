@@ -23,7 +23,8 @@ pub fn preprocess(text: &str) -> Cow<'_, str> {
 }
 
 fn rewrite_all(text: &str) -> String {
-    let s = drop_directives(text);
+    let s = resolve_aliases(text);
+    let s = drop_directives(&s);
     let s = fold_expressions(&s);
     let s = expand_param_names(&s);
     let s = array_operands(&s);
@@ -115,6 +116,60 @@ fn find_directive(t: &str, opaque: &[(usize, usize)], pat: &str, from: usize) ->
         start = end;
     }
     None
+}
+
+/// `.alias fAlias, fAliasee;` (11.3.3): fAlias, declared without a body, is another name of the defined function
+/// fAliasee. Its declaration is removed and its uses (calls, `mov` of its address, .calltargets) name fAliasee;
+/// the `.alias` statement itself is dropped with the other directives.
+fn resolve_aliases(text: &str) -> String {
+    let mut t = text.to_string();
+    let mut from = 0;
+    let mut pairs = Vec::new();
+    loop {
+        let op = opaque_ranges(&t);
+        let Some(p) = find_directive(&t, &op, ".alias", from) else { break };
+        let e = statement_end(&t, p);
+        let body = t[p + ".alias".len()..e].trim_end_matches(';');
+        let mut it = body.split(',').map(str::trim);
+        if let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) {
+            if !a.is_empty() && !b.is_empty() && a.bytes().all(is_word) && b.bytes().all(is_word) {
+                pairs.push((a.to_string(), b.to_string(), p, e));
+            }
+        }
+        from = e;
+    }
+    for (a, b, _, _) in pairs.iter().rev() {
+        let op = opaque_ranges(&t);
+        // the alias's declaration: a `.func` statement naming it and ending at ';' (no body)
+        let mut bytes = t.clone().into_bytes();
+        let mut from = 0;
+        let mut uses = Vec::new();
+        while let Some(p) = find_directive(&t, &op, a, from) {
+            let st = t[..p].rfind(|c| c == ';' || c == '{' || c == '}').map_or(0, |x| x + 1);
+            let head = &t[st..p];
+            let e = statement_end(&t, p);
+            if head.split_whitespace().any(|w| w == ".func") && !t[p..e].contains('{') {
+                blank(&mut bytes, st, e);
+                from = e;
+                continue;
+            }
+            if !head.trim_start().starts_with(".alias") {
+                uses.push(p);
+            }
+            from = p + a.len();
+        }
+        let blanked = String::from_utf8(bytes).unwrap();
+        let mut out = String::with_capacity(blanked.len());
+        let mut last = 0;
+        for p in uses {
+            out.push_str(&blanked[last..p]);
+            out.push_str(b);
+            last = p + a.len();
+        }
+        out.push_str(&blanked[last..]);
+        t = out;
+    }
+    t
 }
 
 /// the end of the statement starting at `p` (after its ';'), outside strings
@@ -1378,7 +1433,9 @@ const PCM_CTAS: u64 = 256;
 /// up to a multiple of 1024) at %perctamemoryoffset, the slices in CTA order: a module variable of PCM_CTAS slices per
 /// kernel, %perctamemorysize its constant, `mov.u64 d, %perctamemoryoffset` the address of the CTA's slice
 fn per_cta_memory(t: &str) -> String {
-    let Some(mut p) = t.find(".minperctamemory") else { return t.to_string() };
+    // the directive outside comments and strings
+    let next = |s: &str| find_directive(s, &opaque_ranges(s), ".minperctamemory", 0);
+    let Some(mut p) = next(t) else { return t.to_string() };
     let mut out = t.to_string();
     let mut n = 0;
     loop {
@@ -1429,7 +1486,7 @@ fn per_cta_memory(t: &str) -> String {
             // the `;` after a rewritten statement was consumed with it
             out.replace_range(bs..be, &nb);
         }
-        match out.find(".minperctamemory") {
+        match next(&out) {
             Some(q) => p = q,
             None => break,
         }

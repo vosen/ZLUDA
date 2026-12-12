@@ -1,0 +1,70 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// .weak function and variable (the module's own definitions: no other symbol of the name), .common variables (one
+// initialized, one not: "Only one object file can initialize a common symbol")
+// spec: PTX ISA 11.7.3 .weak, 11.7.4 .common, 5.4 (variable initializers)
+.weak .global .u32 wvar = 77;
+.common .global .u32 cinit = 1000;
+.common .global .u32 ccount;
+
+.weak .func (.param .u32 r) wf(.param .u32 p)
+{
+    .reg .u32 %v, %w;
+    ld.param.u32 %v, [p];
+    ld.global.u32 %w, [wvar];
+    add.u32 %v, %v, %w;
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %x, %y, %c;
+    .reg .u64 %o, %a;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    {
+        .param .u32 pa;
+        .param .u32 ra;
+        st.param.u32 [pa], %t;
+        call (ra), wf, (pa);
+        ld.param.u32 %x, [ra];
+    }
+    ld.global.u32 %c, [cinit];
+    add.u32 %y, %x, %c;
+    atom.global.add.u32 %c, [ccount], 1;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+// ccount counts the threads: read back by a second launch
+.visible .entry rd(.param .u64 p_out)
+{
+    .reg .u32 %c;
+    .reg .u64 %o;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.global.u32 %c, [ccount];
+    st.global.u32 [%o+256], %c;
+    ret;
+}
+
+.buffer OUT .u32 [65];
+.launch k <<< 1, 64 >>> (OUT);
+.launch rd <<< 1, 1 >>> (OUT);
+.expect OUT .u32 = {
+    1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084,
+    1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092,
+    1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100,
+    1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108,
+    1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116,
+    1117, 1118, 1119, 1120, 1121, 1122, 1123, 1124,
+    1125, 1126, 1127, 1128, 1129, 1130, 1131, 1132,
+    1133, 1134, 1135, 1136, 1137, 1138, 1139, 1140,
+    64
+};

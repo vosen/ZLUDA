@@ -31,8 +31,19 @@ operand. Each row of K elements is then a K-major row of 8-bit units in one of t
 (gen_tcmma); padding bytes hold random values. MN-major (transposed) operands are generated for the 8-bit types only:
 the text does not give an MN-major packing of 4- and 6-bit elements.
 
+.kind::f8f6f4 (no block scaling, Table 51 instruction descriptor, f32 D) with the FP6 / FP4 types: the text gives the
+containers only under .kind::mxf8f6f4's headings (9.7.18.10.4.3, .4), and says the packing "requirements" differ "for
+different MMA kinds" without listing .kind::f8f6f4's; these cases assume .kind::f8f6f4 uses .kind::mxf8f6f4's (both
+take the same element types and Dense K).
+
+build_sp adds .sp with block scaling: .kind::mxf8f6f4 with the FP8 types (2:4, Sparse K = 64) and .kind::mxf4 /
+::mxf4nvf4 with SparsityVersion v0 (4:8 in pairs: each 2-bit index names a pair of the eight-wide chunk, Sparse
+K = 128), the metadata in Figure 292's sixteen-chunk layout (row r's lane, chunk c at column sp-meta + c / 8, bits
+4 (c % 8)); the scale factors cover the K = 2 x Dense K elements of a row (Table 68 by that K).
+
 Scale types: UE8M0 2^(x - 127); UE4M3 an E4M3 value with the sign bit 0; UE5M3 5 exponent bits (bias 15), 3 mantissa
-bits. Not generated: M = 256 / .cta_group::2, .sp, .decompress::lut::b and the 48-byte absolute leading-dimension mode
+bits. Not generated: M = 256 / .cta_group::2, .sp with FP6 / FP4 under .kind::mxf8f6f4 and SparsityVersion v1,
+Sparse K = 192, .decompress::lut::b and the 48-byte absolute leading-dimension mode
 (descriptor bit 52, sm_103a; the text does not say how a row is split between the two chunks)."""
 from fractions import Fraction as Fr
 import gen_mma as MM
@@ -44,6 +55,7 @@ SPEC = ("9.7.18.10.10.1 tcgen05.mma (block scaling); 9.7.18.10.7 (Tables 68, 69,
 M = 128
 TYPECODE = {"e4m3": 0, "e5m2": 1, "e2m3": 3, "e3m2": 4, "e2m1": 5}
 NB = {"e4m3": 8, "e5m2": 8, "e2m3": 6, "e3m2": 6, "e2m1": 4}
+F8 = ("mxf8f6f4", "f8f6f4")  # the kinds with Table 66's containers (.kind::f8f6f4: no scale factors)
 SVALS = [0.5, 1, 1.5, 2, 3, 4, 0.75, 0.25]
 
 
@@ -68,7 +80,7 @@ def scale_enc(st, x):
 
 def factors(kind, sv, K):
     """the number of scale factors per row / column (Table 68)"""
-    if kind == "mxf8f6f4":
+    if kind in F8:
         return 1
     if sv == "scale_vec::2X":
         return 2
@@ -89,7 +101,7 @@ def row_bytes(kind, t, K, vals, rng):
     nb = NB[t]
     if nb == 8:
         return list(vals)
-    if kind == "mxf8f6f4" and K == 32:
+    if kind in F8 and K == 32:
         out = []
         for c in range(0, K, 16):  # 16 elements, then padding up to 16 bytes
             bits = sum(v << (nb * i) for i, v in enumerate(vals[c:c + 16]))
@@ -103,7 +115,7 @@ def row_bytes(kind, t, K, vals, rng):
 def tmem_words(kind, t, K, vals):
     """the tensor-memory words of one row of A (9.7.18.10.4.3, .5)"""
     nb = NB[t]
-    if kind != "mxf8f6f4":
+    if kind not in F8:
         bits = sum(v << (4 * i) for i, v in enumerate(vals))
         n = K * 4 // 32
     elif nb == 6 and K == 64:
@@ -134,27 +146,50 @@ def exact_f32(v):
     return a < 1 << 24 and abs(v) < 1 << 100
 
 
-def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, en, sfa, sfb, l128, coll):
-    nf = factors(kind, sv, K)
-    blk = K // nf
+def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg_a, neg_b, en, sfa, sfb, l128, coll,
+         sp=False):
+    """K: the Dense K (A's stored K); sp: .sp, A is M x 2K with 2:4 structure (.kind::mxf8f6f4) or 4:8 in pairs
+    (.kind::mxf4*, SparsityVersion v0), B 2K x N"""
+    seq = [coll[0]] + [c for c in coll[1:] if c is not None]  # the chain of instructions (collector usages)
+    Kl = 2 * K if sp else K
+    nf = factors(kind, sv, Kl)
+    blk = Kl // nf
+    if sp:
+        pairs = NB[at] == 4
+        pats = [0b0100, 0b1000, 0b1100, 0b1001, 0b1101, 0b0110, 0b1110]
+        cwd = 8 if pairs else 4
+        meta = [[rng.choice(pats) for _ in range(Kl // cwd)] for _ in range(M)]
+        apos = []
+        for r in range(M):
+            ps = []
+            for c in range(Kl // cwd):
+                for p in (meta[r][c] & 3, meta[r][c] >> 2):
+                    ps += [cwd * c + 2 * p, cwd * c + 2 * p + 1] if pairs else [cwd * c + p]
+            apos.append(ps)
+    else:
+        apos = [list(range(K)) for _ in range(M)]
+    allowed = [set(x) for x in apos]
     sa, sb = (-1 if neg_a else 1), (-1 if neg_b else 1)
     pow2 = lambda v: (v & (v - 1)) == 0
     svals = [x for x in SVALS if st != 1 or (pow2(Fr(x).denominator) and pow2(Fr(x).numerator))]
+    scaled = kind != "f8f6f4"
+    if not scaled:
+        svals = [1]
     # ---------------------------------------------------------------- values
     for _ in range(400):
-        A = [[rng.choice(MM.VALS[at]) for _ in range(K)] for _ in range(M)]
-        B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(K)]
+        A = [[rng.choice(MM.VALS[at]) if x in allowed[r] else 0 for x in range(Kl)] for r in range(M)]
+        B = [[rng.choice(MM.VALS[bt]) for _ in range(n)] for _ in range(Kl)]
         SA = [[rng.choice(svals) for _ in range(nf)] for _ in range(M)]
         SB = [[rng.choice(svals) for _ in range(n)] for _ in range(nf)]
         C = [[rng.choice(MM.CVALS) for _ in range(n)] for _ in range(M)]
         ok = True
         D = [[0] * n for _ in range(M)]
-        reps = 1 if coll[1] is None else 2
-        BS = [[unit(sb * B[x][j] * SB[x // blk][j], U) for x in range(K)] for j in range(n)]
+        reps = len(seq)
+        BS = [[unit(sb * B[x][j] * SB[x // blk][j], U) for x in range(Kl)] for j in range(n)]
         for r in range(M):
             # a row's values change until every column of it is exact and non-zero
             for tries in range(60):
-                AS = [unit(sa * A[r][x] * SA[r][x // blk], U) for x in range(K)]
+                AS = [unit(sa * A[r][x] * SA[r][x // blk], U) for x in range(Kl)]
                 bad = []
                 for j in range(n):
                     bj = BS[j]
@@ -170,7 +205,7 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
                     for j in bad:
                         C[r][j] = rng.choice(MM.CVALS)
                 else:
-                    A[r][rng.randrange(K)] = rng.choice([v for v in MM.VALS[at] if v != 0])
+                    A[r][rng.choice(apos[r])] = rng.choice([v for v in MM.VALS[at] if v != 0])
             else:
                 ok = False
                 break
@@ -179,6 +214,8 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     else:
         raise ValueError("no exact values")
     enc = lambda v, t: MM.mini(v, t)
+    Al = A
+    A = [[A[r][x] for x in apos[r]] for r in range(M)]  # the stored (packed) A
     # ---------------------------------------------------------------- shared memory
     img = bytearray(rng.getrandbits(8) for _ in range(TC.SMEM_MAX))
     top, desc = 0, {}
@@ -187,12 +224,12 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         if not used:
             continue
         if km:
-            rows = [row_bytes(kind, t, K, [enc(v, t) for v in row], rng) for row in Mx]
+            rows = [row_bytes(kind, t, len(Mx[0]), [enc(v, t) for v in row], rng) for row in Mx]
             w, kx = 8, len(rows[0])
         else:
             assert NB[t] == 8
             rows = [[enc(v, t) for v in row] for row in Mx]
-            w, kx = 8, K
+            w, kx = 8, len(Mx[0])
         order = [z] + [x for x in (3, 2, 1, 0) if x != z]
         for zz in order:
             if km and zz != 0 and kx * w > 128 * TC.G_OF[zz]:
@@ -219,6 +256,8 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     wsa = (4 * ((sfa + nf + 3) // 4)) if not l128 else (sfa + nf + 3) // 4
     gb = 8 if n > 128 else 4
     wsb = gb * ((sfb + nf + 3) // 4)
+    if not scaled:
+        wsa = wsb = 0
     arows = [tmem_words(kind, at, K, [enc(v, at) for v in row]) for row in A] if areg else None
     aw = len(arows[0]) if areg else 0
     wd = n + 2
@@ -227,6 +266,9 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
     acol = sbcol + wsb + 4 * rng.randrange(0, 2)
     dcol = (acol + aw + 3) // 4 * 4 + 4 * rng.randrange(0, 2) + 1  # the guard column is dcol - 1
     wtot = dcol + n + 1
+    mcol = wtot + 1 if sp else 0  # the metadata (2 columns)
+    if sp:
+        wtot = mcol + 2
     ncols = 32
     while ncols < wtot:
         ncols *= 2
@@ -235,7 +277,7 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
 
     def put_byte(l, c, b, v):
         tm[l][c] = (tm[l][c] & ~(0xFF << (8 * b))) | v << (8 * b)
-    for m in range(M):
+    for m in range(M if scaled else 0):
         for j in range(nf):
             b = sfa + j
             v = scale_enc(st, SA[m][j])
@@ -244,11 +286,16 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
             else:
                 for p in range(4):
                     put_byte(m % 32 + 32 * p, sacol + 4 * (b // 4) + m // 32, b % 4, v)
-    for c in range(n):
+    for c in range(n if scaled else 0):
         for j in range(nf):
             b = sfb + j
             for p in range(4):
                 put_byte(c % 32 + 32 * p, sbcol + gb * (b // 4) + c // 32, b % 4, scale_enc(st, SB[j][c]))
+    for r in range(M if sp else 0):
+        # Figure 292 (sixteen chunks per row): row r's lane, chunk c at column mcol + c / 8, bits 4 (c % 8)
+        for c, nib in enumerate(meta[r]):
+            w_ = tm[r][mcol + c // 8]
+            tm[r][mcol + c // 8] = (w_ & ~(15 << (4 * (c % 8)))) | nib << (4 * (c % 8))
     out = []
     for l in range(128):
         if areg:
@@ -258,7 +305,11 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         out += [tm[l][dcol - 1]] + [MM.enc(float(D[l][j]), "f32") for j in range(n)] + [tm[l][dcol + n]]
     # ---------------------------------------------------------------- the instruction descriptor
     stcode = {"ue4m3": 0, "ue8m0": 1, "ue5m3": 2}[st] if isinstance(st, str) else st
-    if kind == "mxf8f6f4":
+    if not scaled:  # Table 51: dtype F32, M >> 4 at bit 24, Dense K = 64 at bit 29
+        idesc = (1 << 4 | TYPECODE[at] << 7 | TYPECODE[bt] << 10 | int(neg_a) << 13 | int(neg_b) << 14
+                 | int(not km_a and not areg) << 15 | int(not km_b) << 16 | (n >> 3) << 17 | (M >> 4) << 24
+                 | int(K == 64) << 29)
+    elif kind == "mxf8f6f4":
         idesc = (sfb << 4 | TYPECODE[at] << 7 | TYPECODE[bt] << 10 | int(neg_a) << 13 | int(neg_b) << 14
                  | int(not km_a and not areg) << 15 | int(not km_b) << 16 | (n >> 3) << 17 | 1 << 23 | int(l128) << 26
                  | (M >> 7) << 27 | sfa << 29 | int(K == 64) << 31)
@@ -266,17 +317,21 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         kf = {64: 0, 96: 1, 128: 2}[K]
         idesc = ((kf >> 1) << 3 | sfb << 4 | 1 << 7 | 1 << 10 | int(neg_a) << 13 | int(neg_b) << 14 | (n >> 3) << 17
                  | stcode << 23 | int(l128) << 26 | (M >> 7) << 27 | sfa << 29 | (kf & 1) << 31)
+    if sp:
+        idesc |= 1 << 2  # Sparsity; selector 0, SparsityVersion v0
     svq = "" if sv is None else "." + sv
-    q = "tcgen05.mma.cta_group::1.kind::%s.block_scale%s" % (kind, svq) + coll[0]
-    ops = ["[%xd]", "[%xa]" if areg else "%da", "%db", "%id", "[%xsa]", "[%xsb]", "%en"]
-    v107 = (K != 32 and kind == "mxf8f6f4") or K != 64 and kind != "mxf8f6f4" or l128 or stcode == 2 or \
-        (stcode == 0 and sv == "block32") or "::b::" in coll[0]
+    bsq = ".block_scale" if scaled else ""
+    spq = ".sp" if sp else ""
+    q = "tcgen05.mma%s.cta_group::1.kind::%s%s%s" % (spq, kind, bsq, svq) + coll[0]
+    ops = ["[%xd]", "[%xa]" if areg else "%da", "%db"] + (["[%xm]"] if sp else []) + ["%id"] + (["[%xsa]", "[%xsb]"] if scaled else []) + ["%en"]
+    v107 = (K != 32 and kind in F8) or K != 64 and kind not in F8 or l128 or stcode == 2 or \
+        (stcode == 0 and sv == "block32") or any("::b::" in c for c in seq)
     tgt = "sm_107f" if v107 else "sm_100a"
     lines = [".version " + VER, ".target " + tgt, ".address_size 64", "",
              ".visible .entry t(.param .u64 p_s, .param .u64 p_c, .param .u64 p_o)", "{",
              "    .shared .align 1024 .b8 sm[%d];" % max(smem, 16), "    .shared .align 8 .b64 mbar;",
              "    .shared .align 16 .b32 tslot;",
-             "    .reg .b32 %u, %w, %i, %v, %s, %c, %x, %ta, %tb, %xd, %xa, %xsa, %xsb, %id, %lo;",
+             "    .reg .b32 %u, %w, %i, %v, %s, %c, %x, %ta, %tb, %xd, %xa, %xsa, %xsb," + (" %xm," if sp else "") + " %id, %lo;",
              "    .reg .u64 %ps, %pc, %po, %o, %g, %da, %db;", "    .reg .pred %q, %en, %p0;",
              "    mov.u32 %u, %tid.x;", "    shr.u32 %w, %u, 5;",
              "    ld.param.u64 %ps, [p_s];", "    cvta.to.global.u64 %ps, %ps;",
@@ -306,15 +361,19 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         lines += ["    mov.u32 %s, sm;", "    add.u32 %%s, %%s, %d;" % stt, "    and.b32 %s, %s, 0x3FFFF;",
                   "    shr.u32 %s, %s, 4;", "    or.b32 %%lo, %%s, 0x%X;" % ((lbo >> 4) << 16),
                   "    mov.b64 %%d%s, {%%lo, 0x%08X};" % (mat, hi)]
+    if sp:
+        lines += ["    add.u32 %%xm, %%ta, %d;" % mcol]
     lines += ["    add.u32 %%xd, %%ta, %d;" % dcol, "    add.u32 %%xsa, %%ta, %d;" % sacol,
               "    add.u32 %%xsb, %%ta, %d;" % sbcol]
     if areg:
         lines += ["    add.u32 %%xa, %%ta, %d;" % acol]
     lines += ["    mov.b32 %%id, 0x%08X;" % idesc, "    setp.%s.u32 %%en, %%u, 1000;" % ("ne" if en else "eq"),
               "    %s %s;" % (q, ", ".join(ops))]
-    if coll[1] is not None:
-        q2 = "tcgen05.mma.cta_group::1.kind::%s.block_scale%s" % (kind, svq) + coll[1]
-        lines += ["    setp.ne.u32 %en, %u, 1000;", "    %s %s;" % (q2, ", ".join(ops))]
+    if len(seq) > 1:
+        lines += ["    setp.ne.u32 %en, %u, 1000;"]
+    for cq in seq[1:]:
+        q2 = "tcgen05.mma%s.cta_group::1.kind::%s%s%s" % (spq, kind, bsq, svq) + cq
+        lines += ["    %s %s;" % (q2, ", ".join(ops))]
     lines += ["    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [mbar];", "ISSUED:",
               "WAIT:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbar], 0;", "    @!%q bra WAIT;",
               "    tcgen05.fence::after_thread_sync;",
@@ -335,14 +394,14 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         stt, lbo, sbo, z = desc[mat]
         return "%s, swizzle %s, LBO %d, SBO %d, start +%d" % ("K-major" if km else "MN-major", TC.SWZ_NAME[z], lbo,
                                                               sbo, stt)
-    stname = {0: "UE4M3", 1: "UE8M0", 2: "UE5M3"}[stcode]
+    stname = {0: "UE4M3", 1: "UE8M0", 2: "UE5M3"}[stcode] if scaled else "none"
     head = ["// %s, M %d N %d K %d, A %s B %s (idesc 0x%08X), %d scale factor(s) of %s per row / column (block %d), "
             "SFA_ID %d SFB_ID %d, scale A layout %d lanes; A: %s; B: %s; scale A at column %d, scale B at column %d, D "
             "at column %d; negate A %d B %d; enable-input-d %d%s"
-            % (q, M, n, K, at, bt, idesc, nf, stname, blk, sfa, sfb, 128 if l128 else 32, dsc("a", km_a),
+            % (q, M, n, Kl, at, bt, idesc, nf, stname, blk, sfa, sfb, 128 if l128 else 32, dsc("a", km_a),
                dsc("b", km_b), sacol, sbcol, dcol, neg_a, neg_b, en,
-               "" if coll[1] is None else "; then %s with enable-input-d 1" % coll[1]),
-            "// spec: PTX ISA, " + SPEC,
+               "" if len(seq) == 1 else "; then %s with enable-input-d 1" % ", ".join(seq[1:])),
+            "// spec: PTX ISA, " + SPEC + ("; 9.7.18.10.9 (sparse A, metadata Figure 292)" if sp else ""),
             "// generated by tests/airsuite/gen_tcmmabs.py: SMEM is the shared-memory image, TM each lane's tensor "
             "memory columns 0 .. %d; OUT D's columns (and a guard column on each side) after the instruction" % (wtot - 1),
             ""]
@@ -350,11 +409,23 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
                           ".buffer OUT .u32 [%d];" % len(out),
                           ".launch t <<< 1, 128 >>> (SMEM, TM, OUT);", ".expect OUT .u32 = %s;" % hx(out)]
     name = "mmabs_%s%s_%s_%s%s_n%dk%d_%s_%s_sf%d%d%s_v%d" % (
-        kind, svq.replace(".", "_").replace("::", ""), stname.lower(), at, bt, n, K,
+        kind, svq.replace(".", "_").replace("::", ""), stname.lower(), at, bt, n, Kl,
         "atmem" if areg else ("a" + ("K" if km_a else "MN") + TC.SWZ_NAME[z_a]),
         "b" + ("K" if km_b else "MN") + TC.SWZ_NAME[z_b], sfa, sfb, "_l128" if l128 else "", idx)
-    if coll[1] is not None:
-        name = name.replace("_v%d" % idx, "_twice_v%d" % idx)
+    if sp:
+        head[0] += "; .sp: A is %d x %d with %s structure, stored as %d x %d; metadata at column %d" % (
+            M, Kl, "4:8 (pairs)" if pairs else "2:4", M, K, mcol)
+        txt[0] = head[0]
+        name = name.replace("mmabs_", "mmabs_sp_")
+    if not scaled:
+        name = name.replace("_none_", "_").replace("_sf00_", "_").replace("mmabs_", "mmafp_")
+        head[0] = ("// %s, M %d N %d K %d, A %s B %s (idesc 0x%08X), no block scaling; A: %s; B: %s; D at column %d; "
+                   "negate A %d B %d; enable-input-d %d%s"
+                   % (q, M, n, K, at, bt, idesc, dsc("a", km_a), dsc("b", km_b), dcol, neg_a, neg_b, en,
+                      "" if len(seq) == 1 else "; then %s with enable-input-d 1" % ", ".join(seq[1:])))
+        txt[0] = head[0]
+    if len(seq) > 1:
+        name = name.replace("_v%d" % idx, "_%s_v%d" % ({2: "twice", 3: "thrice"}[len(seq)], idx))
     G.CASES.append(("tcgen05", name.replace("-", "_"), "\n".join(txt) + "\n"))
 
 
@@ -386,6 +457,13 @@ def build(G, rng):
         for sv in ("block32", "scale_vec::2X", "scale_vec::4X", "block16"):
             for stc in (1, 0, 2):
                 configs.append(("mxf4nvf4", sv, stc, "e2m1", "e2m1", K))
+    # .kind::f8f6f4 (no block scaling) with the FP6 / FP4 types (Table 51), the containers of .kind::mxf8f6f4
+    for a in f8:
+        for b in f8:
+            if NB[a] != 8 or NB[b] != 8:
+                configs.append(("f8f6f4", None, 1, a, b, 32))
+    for a, b in (("e2m3", "e3m2"), ("e2m1", "e2m1"), ("e3m2", "e4m3"), ("e2m1", "e5m2"), ("e4m3", "e2m3")):
+        configs.append(("f8f6f4", None, 1, a, b, 64))
     for kind, sv, stc, at, bt, K in configs:
         if kind == "mxf8f6f4" and sv is None:
             sv = nxt("sv1", [None, "scale_vec::1X", "block32"])
@@ -394,7 +472,7 @@ def build(G, rng):
         forms = [(False, True, True), (True, True, True)]
         if not sub and kind == "mxf8f6f4":
             forms += [(False, False, False), (True, True, False)]
-        if kind == "mxf8f6f4" and NB[at] == 4 and K == 64:
+        if kind in F8 and NB[at] == 4 and K == 64:
             forms = [f for f in forms if not f[0]]  # Table 66: FP4 in tensor memory has Dense K = 32 only
         for areg, km_a, km_b in forms:
             z_a = nxt(("za", km_a), TC.valid_swz(km_a, 8)) if not areg else 0
@@ -405,7 +483,84 @@ def build(G, rng):
             sfa = nxt(("sfa", nf), ids(nf))
             sfb = nxt(("sfb", nf), ids(nf)[::-1])
             l128 = bool(nxt("l128", [0, 0, 1]))
+            if kind == "f8f6f4":
+                sfa = sfb = 0
+                l128 = False
             coll = nxt(("coll", kind), COLL)
             case(G, rng, idx, kind, sv, stc, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], en, sfa,
                  sfb, l128, coll)
             idx += 1
+
+
+def build_sp(G, rng):
+    """.sp with block scaling (9.7.18.10.10.2 form 2, 9.7.18.10.9.2 / .3): .kind::mxf8f6f4 with the FP8 types (2:4,
+    Sparse K = 64) and .kind::mxf4 / ::mxf4nvf4 with SparsityVersion v0 (4:8 in pairs, Sparse K = 128), the metadata
+    in Figure 292's layout (selector 0). Not generated: FP6 / FP4 under .kind::mxf8f6f4 and SparsityVersion v1 (the
+    text does not say how sub-byte elements or 2:4 chunks of 4-bit elements map onto Figure 292's sixteen chunks), and
+    Sparse K = 192"""
+    st = {}
+
+    def nxt(key, vals):
+        c = st.get((key, tuple(vals)), 0)
+        st[(key, tuple(vals))] = c + 1
+        return vals[c % len(vals)]
+    idx = 1000
+    configs = []
+    for a, b in (("e4m3", "e5m2"), ("e5m2", "e4m3"), ("e4m3", "e4m3"), ("e5m2", "e5m2")):
+        for sv in (None, "scale_vec::1X", "block32"):
+            configs.append(("mxf8f6f4", sv, 1, a, b))
+    for sv in (None, "block32", "scale_vec::2X"):
+        configs.append(("mxf4", sv, 1, "e2m1", "e2m1"))
+    for sv in ("block32", "scale_vec::2X", "scale_vec::4X", "block16"):
+        for stc in (1, 0):
+            if not (stc == 0 and sv == "block32"):  # UE4M3 with .block32 is sm_107f, where v0 is not valid
+                configs.append(("mxf4nvf4", sv, stc, "e2m1", "e2m1"))
+    for kind, sv, stc, at, bt in configs:
+        K = 32 if kind == "mxf8f6f4" else 64
+        nf = factors(kind, sv, 2 * K)
+        forms = [(False, True, True), (True, True, True)]
+        if kind == "mxf8f6f4":
+            forms += [(False, False, False), (True, True, False)]
+        for areg, km_a, km_b in forms:
+            z_a = nxt(("za", km_a), TC.valid_swz(km_a, 8)) if not areg else 0
+            z_b = nxt(("zb", km_b), TC.valid_swz(km_b, 8))
+            n = nxt("n", [16, 32, 48, 64, 96, 128, 24, 80])
+            neg = nxt("neg", [(0, 0), (1, 0), (0, 1), (1, 1)])
+            en = bool(nxt("en", [1, 1, 0]))
+            sfa = nxt(("sfa", nf), ids(nf))
+            sfb = nxt(("sfb", nf), ids(nf)[::-1])
+            coll = nxt("coll", [c for c in COLL if "::b::" not in c[0]])
+            case(G, rng, idx, kind, sv, stc, at, bt, K, n, areg, km_a, km_b, z_a, z_b, neg[0], neg[1], en, sfa,
+                 sfb, False, coll, sp=True)
+            idx += 1
+
+
+# collector chains (9.7.18.10.10.1 form 4, 9.7.18.10.10.2 form 2 with collectors): ::use / ::lastuse after a ::fill of
+# the same operands
+SEQ = [(".collector::a::fill.collector::b::fill", ".collector::a::use.collector::b::use",
+        ".collector::a::lastuse.collector::b::lastuse"),
+       (".collector::a::fill.collector::b::discard", ".collector::a::use.collector::b::fill",
+        ".collector::a::lastuse.collector::b::use"),
+       (".collector::a::discard.collector::b::discard",), (".collector::a::fill", ".collector::a::use"),
+       (".collector::a::discard.collector::b::fill", ".collector::a::fill.collector::b::lastuse")]
+
+
+def build_coll(G, rng):
+    """the collector buffer usages with block scaling, dense (.kind::mxf8f6f4, ::mxf4, ::mxf4nvf4) and .sp
+    (.kind::mxf8f6f4; .kind::mxf4* sparse SparsityVersion v0 is not valid on sm_107f, which .collector::b needs)"""
+    idx = 2000
+    configs = [("mxf8f6f4", "block32", 1, "e4m3", "e5m2", 32, False), ("mxf8f6f4", None, 1, "e2m1", "e3m2", 32, False),
+               ("mxf4", "block32", 1, "e2m1", "e2m1", 64, False), ("mxf4nvf4", "scale_vec::4X", 0, "e2m1", "e2m1", 64,
+                                                                    False),
+               ("mxf8f6f4", "scale_vec::1X", 1, "e5m2", "e4m3", 32, True)]
+    for kind, sv, stc, at, bt, K, sp in configs:
+        nf = factors(kind, sv, 2 * K if sp else K)
+        for i, seq in enumerate(SEQ):
+            for areg in (False, True):
+                n = [32, 64, 128, 48, 96][(i + areg) % 5]
+                z_a = TC.valid_swz(True, 8)[i % 4] if not areg else 0
+                z_b = TC.valid_swz(True, 8)[(i + 1) % 4]
+                sfa, sfb = ids(nf)[i % len(ids(nf))], ids(nf)[-1 - i % len(ids(nf))]
+                case(G, rng, idx, kind, sv, stc, at, bt, K, n, areg, True, True, z_a, z_b, i % 2, (i // 2) % 2,
+                     bool(i % 3), sfa, sfb, bool(areg and i % 2), seq, sp=sp)
+                idx += 1

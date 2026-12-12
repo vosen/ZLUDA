@@ -1,0 +1,78 @@
+.version 9.0
+.target sm_80
+.address_size 64
+
+// .abi_preserve / .abi_preserve_control on a function (called directly) and on a .callprototype (an indirect call)
+// spec: PTX ISA 11.5.8 .abi_preserve, 11.5.9 .abi_preserve_control, 11.4.3 .callprototype
+.func (.param .b32 out[2]) pair(.param .b32 in[2]) .abi_preserve 8 .abi_preserve_control 4
+{
+    .reg .b32 %a, %b, %c;
+    ld.param.b32 %a, [in];
+    ld.param.b32 %b, [in+4];
+    add.u32 %c, %a, %b;
+    st.param.b32 [out], %c;
+    sub.u32 %c, %a, %b;
+    st.param.b32 [out+4], %c;
+    ret;
+}
+.func (.param .b32 r) sq(.param .b32 p) .abi_preserve_control 2
+{
+    .reg .b32 %v;
+    ld.param.b32 %v, [p];
+    mul.lo.u32 %v, %v, %v;
+    st.param.b32 [r], %v;
+    ret;
+}
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %y, %u, %w;
+    .reg .u64 %o, %a, %fp;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    {
+        .param .b32 i[2];
+        .param .b32 r[2];
+        add.u32 %u, %t, 50;
+        st.param.b32 [i], %u;
+        st.param.b32 [i+4], %t;
+        call (r), pair, (i);
+        ld.param.b32 %u, [r];
+        ld.param.b32 %w, [r+4];
+    }
+    mov.u64 %fp, pair;
+    {
+        .param .b32 i2[2];
+        .param .b32 r2[2];
+        st.param.b32 [i2], %u;
+        st.param.b32 [i2+4], %w;
+proto: .callprototype (.param .b32 po[2]) _ (.param .b32 pi[2]) .abi_preserve 8 .abi_preserve_control 4;
+        call (r2), %fp, (i2), proto;
+        ld.param.b32 %u, [r2];
+    }
+    {
+        .param .b32 p;
+        .param .b32 q;
+        st.param.b32 [p], %u;
+        call (q), sq, (p);
+        ld.param.b32 %y, [q];
+    }
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch k <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    10000, 10404, 10816, 11236, 11664, 12100, 12544, 12996,
+    13456, 13924, 14400, 14884, 15376, 15876, 16384, 16900,
+    17424, 17956, 18496, 19044, 19600, 20164, 20736, 21316,
+    21904, 22500, 23104, 23716, 24336, 24964, 25600, 26244,
+    26896, 27556, 28224, 28900, 29584, 30276, 30976, 31684,
+    32400, 33124, 33856, 34596, 35344, 36100, 36864, 37636,
+    38416, 39204, 40000, 40804, 41616, 42436, 43264, 44100,
+    44944, 45796, 46656, 47524, 48400, 49284, 50176, 51076
+};

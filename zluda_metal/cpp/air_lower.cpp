@@ -231,6 +231,28 @@ void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 // times (__zluda_cta_shared), and CTA `rank` uses the copy at rank * stride (rank = tid.z / (ntid.z / C), the
 // threadgroup's z). mapa / getctarank use __zluda_metal_cluster_base() / __zluda_metal_cluster_stride(). Variables of
 // the helper library named __zluda_cluster_* stay shared by the cluster.
+// Whether an instruction of a function `pred` accepts uses `gv`, directly or through constant expressions (a PTX
+// address `[var+off]` is a constant GEP of the variable)
+static bool usedInFunction(GlobalValue &gv, function_ref<bool(Function *)> pred)
+{
+    SmallVector<User *, 8> work(gv.users().begin(), gv.users().end());
+    SmallPtrSet<User *, 16> seen;
+    while (!work.empty())
+    {
+        User *u = work.pop_back_val();
+        if (!seen.insert(u).second)
+            continue;
+        if (auto *i = dyn_cast<Instruction>(u))
+        {
+            if (pred(i->getFunction()))
+                return true;
+        }
+        else if (isa<ConstantExpr>(u))
+            work.append(u->users().begin(), u->users().end());
+    }
+    return false;
+}
+
 static void clusterDimsOf(Function &f, unsigned d[3], bool *expl)
 {
     d[0] = d[1] = d[2] = 1;
@@ -2489,10 +2511,8 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     {
         if (!isDynamicSharedGlobal(gv))
             continue;
-        for (User *u : gv.users())
-            if (auto *i = dyn_cast<Instruction>(u))
-                if (i->getFunction() == body)
-                    dynShared = &gv;
+        if (usedInFunction(gv, [&](Function *f) { return f == body; }))
+            dynShared = &gv;
     }
     info.dynamicShared = dynShared != nullptr;
 
@@ -2672,11 +2692,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             {
                 if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
                     continue;
-                bool used = false;
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == w)
-                        used = true;
-                if (!used)
+                if (!usedInFunction(gv, [&](Function *f) { return f == w; }))
                     continue;
                 uint64_t size = dl.getTypeAllocSize(gv.getValueType());
                 if (gv.getName() == "__zluda_cta_shared")
@@ -2759,11 +2775,11 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv) ||
                     !(g_ptxShared.count(gv.getName().str()) || gv.getName() == "__zluda_cta_shared"))
                     continue;
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == w)
-                        anchor = &gv;
-                if (anchor)
+                if (usedInFunction(gv, [&](Function *f) { return f == w; }))
+                {
+                    anchor = &gv;
                     break;
+                }
             }
         SmallVector<CallInst *, 4> calls;
         for (User *u : ph->users())
@@ -5369,13 +5385,9 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     const DataLayout &dl = m.getDataLayout();
     for (KernelInfo &k : kernels)
         for (GlobalVariable &gv : m.globals())
-            if (gv.getAddressSpace() == air::Threadgroup && !isDynamicSharedGlobal(gv))
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction()->getName() == k.name)
-                    {
-                        k.staticShared += dl.getTypeAllocSize(gv.getValueType());
-                        break;
-                    }
+            if (gv.getAddressSpace() == air::Threadgroup && !isDynamicSharedGlobal(gv) &&
+                usedInFunction(gv, [&](Function *f) { return f->getName() == k.name; }))
+                k.staticShared += dl.getTypeAllocSize(gv.getValueType());
     addModuleMetadata(m);
     lap("intrinsics");
 }

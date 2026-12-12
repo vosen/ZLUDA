@@ -48,11 +48,13 @@ struct State {
     /// %clock64's running count and the last %globaltimer value handed out
     cycles: u64,
     timer_ns: u64,
+    /// launches so far (%gridid: "the temporal grid launch number for this context", PTX ISA 10.10)
+    grids: u64,
 }
 
 impl State {
     fn new() -> State {
-        State { limits: DEFAULT_LIMITS, fifo: 0, heap: 0, cycles: 0, timer_ns: 0 }
+        State { limits: DEFAULT_LIMITS, fifo: 0, heap: 0, cycles: 0, timer_ns: 0, grids: 0 }
     }
 }
 
@@ -113,6 +115,7 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
     flush();
     let token = crate::agx::last_stats().lock().unwrap().len();
     with_state(|s| unsafe {
+        s.grids += 1;
         if let Some(v) = b.printf {
             if s.fifo == 0 {
                 let cap = s.limits[CU_LIMIT_PRINTF_FIFO_SIZE as usize].clamp(64, u32::MAX as u64 - 64) & !7;
@@ -137,6 +140,7 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
             write_u64(c, s.cycles);
             write_u64(c + 8, s.cycles);
             write_u64(c + 16, s.timer_ns);
+            write_u64(c + 24, s.grids);
         }
         Ok(token)
     })

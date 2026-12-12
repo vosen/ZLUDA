@@ -466,6 +466,11 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
                     self.emit_fn_attribute_string(fn_, "zluda-explicit-cluster", "1");
                 }
                 ptx_parser::TuningDirective::MaxClusterRank(_) => {}
+                // launch-time: zluda_metal's compile.rs reads the launch directives from the AST
+                ptx_parser::TuningDirective::BlocksAreClusters
+                | ptx_parser::TuningDirective::AbiPreserve(_)
+                | ptx_parser::TuningDirective::AbiPreserveControl(_)
+                | ptx_parser::TuningDirective::Language => {}
             }
         }
     }

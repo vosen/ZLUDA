@@ -121,7 +121,9 @@ def dst_lanes(mc, i):
     return [i]
 
 
-def case(G, rng, cg, op, z, fmt, alloc, commit, idx):
+def case(G, rng, cg, op, z, fmt, alloc, commit, idx, rs=False):
+    """rs: before the commit, tcgen05.commit.sync_restrict::shared::read::mma::a on a second mbarrier, which the
+    issuing thread waits on (no tcgen05.mma precedes it, so it has no read of A to wait for)"""
     excl, aspace, ncols = alloc
     ncta = cg
     seeds = [rng.getrandbits(32) for _ in range(ncta)]
@@ -176,7 +178,7 @@ def case(G, rng, cg, op, z, fmt, alloc, commit, idx):
     waiters = list(range(ncta)) if mcast else [0]
     mask = (1 << ncta) - 1
     words = size // 4
-    tgt = "sm_100f" if excl else "sm_100a"
+    tgt = "sm_107f" if rs else "sm_100f" if excl else "sm_100a"
     out = [".version " + VER, ".target " + tgt, ".address_size 64", ""]
     out += [".visible .entry t(.param .u64 p_img, .param .u64 p_out)"]
     if cg == 2:
@@ -194,8 +196,11 @@ def case(G, rng, cg, op, z, fmt, alloc, commit, idx):
             "    add.u64 %a, %pi, %o;", "    ld.global.u32 %v, [%a];", "    mov.u32 %s, sm;",
             "    mad.lo.u32 %s, %k, 4, %s;", "    st.shared.u32 [%s], %v;", "    add.u32 %k, %k, 128;",
             "    setp.lt.u32 %%q, %%k, %d;" % words, "    @%q bra CP;",
-            "    setp.eq.u32 %p0, %u, 0;", "    @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;",
-            "    setp.eq.u32 %q, %w, 0;", "    @!%q bra ALLOCATED;"]
+            "    setp.eq.u32 %p0, %u, 0;", "    @%p0 mbarrier.init.shared::cta.b64 [mbar], 1;"]
+    if rs:
+        out.insert(out.index("    .shared .align 16 .b32 tslot;"), "    .shared .align 8 .b64 mbr;")
+        out += ["    @%p0 mbarrier.init.shared::cta.b64 [mbr], 1;"]
+    out += ["    setp.eq.u32 %q, %w, 0;", "    @!%q bra ALLOCATED;"]
     if aspace:
         out += ["    tcgen05.alloc%s%s.sync.aligned.shared::cta.b32 [tslot], %d;" % (".exclusive" if excl else "", cgq,
                                                                                ncols)]
@@ -242,6 +247,10 @@ def case(G, rng, cg, op, z, fmt, alloc, commit, idx):
         else:
             out += ["    mov.b16 %%hs, %d;" % mask]
             cq += ", %hs"
+    if rs:
+        out += ["    tcgen05.commit%s.mbarrier::arrive::one.sync_restrict::shared::read::mma::a.shared::cluster.b64 "
+                "[mbr];" % cgq, "WAITR:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbr], 0;",
+                "    @!%q bra WAITR;"]
     out += ["    " + cq + ";", "ISSUED:"]
     if len(waiters) == 2:
         out += ["WAIT:", "    mbarrier.try_wait.parity.shared::cta.b64 %q, [mbar], 0;", "    @!%q bra WAIT;"]
@@ -274,6 +283,9 @@ def case(G, rng, cg, op, z, fmt, alloc, commit, idx):
     txt += [".buffer IMG .u32 = %s;" % G.chunked(["0x%X" % v for v in img]),
             ".buffer OUT .u32 [%d];" % len(exp), ".launch t <<< %d, 128 >>> (IMG, OUT);" % ncta,
             ".expect OUT .u32 = %s;" % G.chunked(["0x%X" % v for v in exp])]
+    if rs:
+        txt[0] += "; first tcgen05.commit.sync_restrict::shared::read::mma::a on a second mbarrier, waited on"
+        name += "_rs"
     G.CASES.append(("tcgen05", "%s_v%d" % (name, idx), "\n".join(txt) + "\n"))
 
 
@@ -296,4 +308,14 @@ def build(G, rng):
                     k += 1
         for _ in range(6):
             case(G, rng, cg, "shift", 0, "", ALLOCS[k % len(ALLOCS)], COMMITS[k % len(COMMITS)], k)
+            k += 1
+
+
+def build_rs(G, rng):
+    """tcgen05.commit.sync_restrict::shared::read::mma::a with .cta_group::1 and ::2 after tcgen05.cp: it arrives
+    (no tcgen05.mma reads of A are outstanding), and the ordinary commit then tracks the copy"""
+    k = 9000
+    for cg in (1, 2):
+        for i, form in enumerate(FORMS[:3]):
+            case(G, rng, cg, form, SWZ[i], "", ALLOCS[i % len(ALLOCS)], COMMITS[i % len(COMMITS)], k, rs=True)
             k += 1

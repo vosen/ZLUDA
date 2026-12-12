@@ -1,0 +1,75 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// an indirect call with a .calltargets list naming its possible targets (t % 3 selects one)
+// spec: PTX ISA 11.4.2 .calltargets, 9.7.12.4 call
+.func (.param .u32 r) f_add(.param .u32 p)
+{
+    .reg .u32 %v;
+    ld.param.u32 %v, [p];
+    add.u32 %v, %v, 100;
+    st.param.u32 [r], %v;
+    ret;
+}
+.func (.param .u32 r) f_mul(.param .u32 p)
+{
+    .reg .u32 %v;
+    ld.param.u32 %v, [p];
+    mul.lo.u32 %v, %v, 3;
+    st.param.u32 [r], %v;
+    ret;
+}
+.func (.param .u32 r) f_xor(.param .u32 p)
+{
+    .reg .u32 %v;
+    ld.param.u32 %v, [p];
+    xor.b32 %v, %v, 0x55;
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %s, %y;
+    .reg .u64 %o, %a, %fp;
+    .reg .pred %p1, %p2;
+tgts: .calltargets f_add, f_mul, f_xor;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    rem.u32 %s, %t, 3;
+    setp.eq.u32 %p1, %s, 1;
+    setp.eq.u32 %p2, %s, 2;
+    mov.u64 %fp, f_add;
+    @%p1 mov.u64 %fp, f_mul;
+    @%p2 mov.u64 %fp, f_xor;
+    {
+        .param .u32 pa;
+        .param .u32 ra;
+        st.param.u32 [pa], %t;
+        call (ra), %fp, (pa), tgts;
+        ld.param.u32 %y, [ra];
+    }
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [96];
+.launch k <<< 1, 96 >>> (OUT);
+.expect OUT .u32 = {
+    100, 3, 87, 103, 12, 80, 106, 21,
+    93, 109, 30, 94, 112, 39, 91, 115,
+    48, 68, 118, 57, 65, 121, 66, 66,
+    124, 75, 79, 127, 84, 72, 130, 93,
+    117, 133, 102, 118, 136, 111, 115, 139,
+    120, 124, 142, 129, 121, 145, 138, 122,
+    148, 147, 103, 151, 156, 96, 154, 165,
+    109, 157, 174, 110, 160, 183, 107, 163,
+    192, 20, 166, 201, 17, 169, 210, 18,
+    172, 219, 31, 175, 228, 24, 178, 237,
+    5, 181, 246, 6, 184, 255, 3, 187,
+    264, 12, 190, 273, 9, 193, 282, 10
+};

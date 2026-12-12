@@ -1,0 +1,43 @@
+.version 9.3
+.target sm_80
+.address_size 64
+
+// .language on an entry (names and an integer code) and on a function: no effect on the results
+// spec: PTX ISA 11.9.2 .language
+.func (.param .u32 r) inc(.param .u32 p) .language "nvvm", "PTX"
+{
+    .reg .u32 %v;
+    ld.param.u32 %v, [p];
+    add.u32 %v, %v, 9;
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry k(.param .u64 p_out) .language "ptx", "cuda c++", 0x7
+{
+    .reg .u32 %t, %y;
+    .reg .u64 %o, %a;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    {
+        .param .u32 pa;
+        .param .u32 ra;
+        st.param.u32 [pa], %t;
+        call (ra), inc, (pa);
+        ld.param.u32 %y, [ra];
+    }
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [32];
+.launch k <<< 1, 32 >>> (OUT);
+.expect OUT .u32 = {
+    9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24,
+    25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40
+};

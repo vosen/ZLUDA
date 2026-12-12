@@ -914,7 +914,9 @@ fn join_modes(
                 kernel_attributes: None,
                 ..
             }) => {
-                let ret_bb = cfg.functions_rets.get(name).unwrap();
+                // a function without `ret` (`.noreturn`, ended by `exit` or `trap`): its entry block, as the
+                // call graph connects it (fixup_function_calls)
+                let ret_bb = cfg.functions_rets.get(name).or_else(|| cfg.basic_blocks.get(name))?;
                 let weights = cfg.graph.node_weight(*ret_bb).unwrap();
                 let modes = ResolvedInstructionModes {
                     denormal_f32: weights.denormal_f32.exit.map(DenormalMode::to_ftz),

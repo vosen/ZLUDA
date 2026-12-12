@@ -131,12 +131,17 @@ any other result fails the run. `--update-expected` records the current results.
     enable-input-d, scale-input-d, disable-output-lane, the collector usages (a `::fill` and then a `::use` /
     `::lastuse` instruction accumulating onto it); a guard column on each side of D. Also `.ws` with M = 32 / 64 /
     128 (Layouts G / E / D), `.collector::b0`-`b3` and the zero-column mask descriptor (checked against the text's
-    examples), M = 64 without `.ws` (Layout F, lane alignment 0 and 16) and `.ashift` (`tcgen05`). The data path
-    layouts are read from the ISA's figures (the published images).
+    examples), M = 64 without `.ws` (Layout F, lane alignment 0 and 16), `.ashift`, `.sp` (2:4 / 1:2 sparse A with
+    the metadata layouts of Figures 287-292, both selectors) and every collector buffer usage of each syntax form
+    (`::fill` / `::use` / `::lastuse` chains of up to three instructions on buffers a, b and b0-b3) (`tcgen05`). The data path layouts are read from the
+    ISA's figures (the published images). Not generated because the text leaves them open: `.cta_group::2` operand
+    split, `.decompress::lut::b` index bit order, sparse sub-byte kinds, Column Shift != 0.
   - `gen_tcmmabs.py`: block-scaled `tcgen05.mma` (`.kind::mxf8f6f4` with every FP8 / FP6 / FP4 type pair, Dense K = 32
     and 64; `.kind::mxf4` and `::mxf4nvf4` with K = 64 / 96 / 128, every `.scale_vectorsize`, scale types UE8M0, UE4M3,
     UE5M3, every Scale Factor A / B ID, the 32- and 128-lane scale A layouts), FP4 / FP6 packing in shared and tensor
-    memory as Figures 202-210 give it, values whose sums are exact in f32 (`tcgen05`).
+    memory as Figures 202-210 give it, values whose sums are exact in f32; `.kind::f8f6f4` with the FP6 / FP4 types
+    (assuming `.kind::mxf8f6f4`'s containers, which the text gives only under that kind); `.sp` with
+    `.kind::mxf8f6f4` FP8 and `.kind::mxf4*` SparsityVersion v0 (`tcgen05`).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
@@ -153,8 +158,11 @@ any other result fails the run. `--update-expected` records the current results.
   qualifier set of every instruction template counts once (a template written with an opcode set, `vop`, counts once
   per opcode; a set standing for a chain of qualifiers, `.cp_qualifiers`, is written in place). Values that a
   Description forbids in their template are
-  listed in its `EXCLUDED` table, with the reason, and are not counted. `python3 synqual.py --list` prints what no
-  case uses.
+  listed in its `EXCLUDED` table, with the reason, and are not counted. Forms whose effect the text does not give
+  (`UNSPECIFIED`: the fabric operations, whose handles the host binds through the driver API; `.cta_group::2`
+  `tcgen05.mma`; `.decompress::lut::b`) stay counted as not covered and are listed with the reason. A set of
+  sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
+  each of its values. `python3 synqual.py --list` prints what no case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
   only computes the longer `.expect` lists. They cover:
   - special registers in 3-D grids and vector memory access
@@ -180,9 +188,22 @@ any other result fails the run. `--update-expected` records the current results.
     `sust`, `sured`, `suq`, out-of-bounds modes), tensor copies through tensor maps (`cp.async.bulk.tensor` loads,
     stores and reductions, `tensormap.replace`, `tensormap.cp_fenceproxy`), `multimem.ld_reduce` / `st` / `red`
     (every type class, `.v8`, `.acc::f32` and `.acc::f16`) and `clusterlaunchcontrol` work stealing (batch 11)
+  - the directives of chapter 11 (batch 12): `.func` without a parameter list, `.noreturn`, `.abi_preserve` /
+    `.abi_preserve_control` (on functions and `.callprototype`), `.language`, `.alias`, `.weak` and `.common`
+    variables, `.calltargets`, `.pragma "nounroll"`, debug sections and `.loc` with `inlined_at`,
+    `.maxntid` / `.reqntid` / `.minnctapersm` / `.maxnctapersm` / `.minperctamemory`, and the cluster directives
+    (`.reqnctapercluster`, `.explicitcluster`, `.maxclusterrank`, `.blocksareclusters`). Launches the directives
+    forbid must fail (`// expect-launch-error:`): a block other than `.reqntid`'s, more threads than `.maxntid`, and
+    an `.explicitcluster` kernel launched without cluster dimensions.
+  - the special registers of chapter 10 (batch 13), each checked against what the ISA guarantees where it leaves the
+    value to the implementation: `%lanemask_*`, `%warpid` / `%nwarpid`, `%smid` / `%nsmid`, `%gridid` (one value per
+    launch, a 32-bit read its low half), `%is_explicit_cluster` and `%cluster_ctaid` / `%cluster_nctaid` in 1-D and
+    2-D clusters, `%clock_hi`, `%pm*` and `%pm*_64`, `%envreg*`, `%globaltimer_lo` / `_hi`, the shared memory sizes
+    and reserved offsets, `%current_graph_exec` and `%locality_domain_*`.
 
-`coverage.py` lists the instructions of the PTX ISA chapter by chapter (9.7.1 to 9.7.19) and reports which ones no
-case uses; at present every one is used.
+`coverage.py` lists the instructions of the PTX ISA chapter by chapter (9.7.1 to 9.7.19), the special registers of
+chapter 10 and the directives of chapter 11, and reports which ones no case uses. At present every one is used,
+except `@@DWARF`: PTX ISA 2.0 deprecated it, and it is kept only for legacy 1.x code.
 
 The Linux device runs a threadgroup's threads as OS threads, and SIMD-group operations follow the SIMT model. An
 operation runs with the lanes that reach it together, and the waiting operation earliest in the code goes first

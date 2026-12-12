@@ -198,43 +198,6 @@ fn ident<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<&'input str>
         "ident",
         token::any.verify_map(|(t, _)| {
             if let Token::Ident(text) = t {
-                if matches!(
-                    text,
-                    "%envreg1"
-                        | "%envreg2"
-                        | "%envreg3"
-                        | "%envreg4"
-                        | "%envreg5"
-                        | "%envreg6"
-                        | "%envreg7"
-                        | "%envreg8"
-                        | "%envreg9"
-                        | "%envreg10"
-                        | "%envreg11"
-                        | "%envreg12"
-                        | "%envreg13"
-                        | "%envreg14"
-                        | "%envreg15"
-                        | "%envreg16"
-                        | "%envreg17"
-                        | "%envreg18"
-                        | "%envreg19"
-                        | "%envreg20"
-                        | "%envreg21"
-                        | "%envreg22"
-                        | "%envreg23"
-                        | "%envreg24"
-                        | "%envreg25"
-                        | "%envreg26"
-                        | "%envreg27"
-                        | "%envreg28"
-                        | "%envreg29"
-                        | "%envreg30"
-                        | "%envreg31"
-                        | "%envreg32"
-                ) {
-                    stream.state.errors.push(PtxError::UnsupportedSreg(text));
-                }
                 Some(text)
             } else if let Some(text) = t.opcode_text() {
                 Some(text)
@@ -826,6 +789,9 @@ fn linking_directives<'a, 'input>(
                 (Token::DotExtern, _) => empty.value(ast::LinkingDirective::EXTERN),
                 (Token::DotVisible, _) => empty.value(ast::LinkingDirective::VISIBLE),
                 (Token::DotWeak, _) => empty.value(ast::LinkingDirective::WEAK),
+                // 11.7.4 .common: a definition the linker merges with the others of its name (the largest wins);
+                // in one module it is the variable itself, linked as .weak
+                (Token::DotIdent(".common"), _) => empty.value(ast::LinkingDirective::WEAK),
                 _ => fail
             },
         )
@@ -846,6 +812,16 @@ fn tuning_directive<'a, 'input>(
         (Token::DotExplicitcluster, _) => empty.map(|_| ast::TuningDirective::ExplicitCluster),
         (Token::DotMaxclusterrank, _) => u32.map(ast::TuningDirective::MaxClusterRank),
         (Token::DotNoreturn, _) => empty.map(|_| ast::TuningDirective::NoReturn),
+        // 11.5.5: the old name of .minnctapersm
+        (Token::DotIdent(".maxnctapersm"), _) => u32.map(ast::TuningDirective::MinNCtaPerSm),
+        // 11.5.8 / 11.5.9: registers a callee preserves for its caller (no calling convention here)
+        (Token::DotIdent(".abi_preserve"), _) => u32.map(ast::TuningDirective::AbiPreserve),
+        (Token::DotIdent(".abi_preserve_control"), _) => u32.map(ast::TuningDirective::AbiPreserveControl),
+        // 11.9.1: the launch's grid counts clusters (zluda_metal multiplies it by .reqnctapercluster)
+        (Token::DotIdent(".blocksareclusters"), _) => empty.map(|_| ast::TuningDirective::BlocksAreClusters),
+        // 11.9.2: the source languages, strings or integer codes (no effect on the program)
+        (Token::DotIdent(".language"), _) => separated::<_, _, (), _, _, _, _>(1.., alt((Token::String.void(), u32.void())), Token::Comma)
+            .map(|_| ast::TuningDirective::Language),
         _ => fail
     }
     .parse_next(stream)
@@ -855,10 +831,12 @@ fn method_declaration<'a, 'input>(
     stream: &mut PtxParser<'a, 'input>,
 ) -> PResult<ast::MethodDeclaration<'input, &'input str>> {
     dispatch! {token::any;
-        (Token::DotEntry, _) => (ident, kernel_arguments).map(|(name, input_arguments)| ast::MethodDeclaration{
+        // 11.3.1: `.entry kernel-name kernel-body`, without a parameter list, is a kernel without parameters
+        (Token::DotEntry, _) => (ident, opt(kernel_arguments).map(Option::unwrap_or_default)).map(|(name, input_arguments)| ast::MethodDeclaration{
             return_arguments: Vec::new(), name: ast::MethodName::Kernel(name), input_arguments, shared_mem: None
         }),
-        (Token::DotFunc, _) => (opt(fn_arguments), ident, fn_arguments).map(|(return_arguments, name,input_arguments)| {
+        // 11.3.2: `.func fname function-body` (no parameter list) as well as `.func fname (param-list)`
+        (Token::DotFunc, _) => (opt(fn_arguments), ident, opt(fn_arguments).map(Option::unwrap_or_default)).map(|(return_arguments, name,input_arguments)| {
             let return_arguments = return_arguments.unwrap_or_else(|| Vec::new());
             let name = ast::MethodName::Func(name);
             ast::MethodDeclaration{ return_arguments, name, input_arguments, shared_mem: None }

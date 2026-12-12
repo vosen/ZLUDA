@@ -1,0 +1,111 @@
+.version 9.4
+.target sm_80
+.address_size 64
+
+// .minperctamemory 2048 with %perctamemoryoffset / %perctamemorysize: the size is 0 (no per-CTA global memory) or a
+// multiple of 1024 that is at least 2048; then each CTA writes 2048 bytes of its slice (its CTA index and the word
+// index) and reads them back after a barrier, and the slices of consecutive CTAs are the size apart (the "pitch").
+// OUT[cta] is 1 when every check of that CTA holds; OUT[8 + cta] is 1 when the pitch holds (OFF holds the offsets).
+// spec: PTX ISA 11.5.10 .minperctamemory, 10.34 %perctamemoryoffset, 10.35 %perctamemorysize
+.visible .entry k(.param .u64 p_out, .param .u64 p_off) .minperctamemory 2048
+{
+    .reg .u32 %t, %c, %s, %v, %w, %i, %ok;
+    .reg .u64 %o, %a, %b;
+    .reg .pred %p, %q;
+    .shared .u32 bad;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %c, %ctaid.x;
+    setp.eq.u32 %q, %t, 0;
+    @%q st.shared.u32 [bad], 0;
+    bar.sync 0;
+    mov.u32 %s, %perctamemorysize;
+    setp.eq.u32 %p, %s, 0;
+    @%p bra DONE;
+    // a multiple of 1024, at least 2048
+    and.b32 %v, %s, 1023;
+    setp.ne.u32 %q, %v, 0;
+    @%q st.shared.u32 [bad], 1;
+    setp.lt.u32 %q, %s, 2048;
+    @%q st.shared.u32 [bad], 2;
+    mov.u64 %b, %perctamemoryoffset;
+    // 512 words: thread t writes words t, t + 128, ...
+    mov.u32 %i, %t;
+W:
+    mad.lo.u32 %v, %c, 65536, %i;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %b, %a;
+    st.global.u32 [%a], %v;
+    add.u32 %i, %i, 128;
+    setp.lt.u32 %q, %i, 512;
+    @%q bra W;
+    bar.sync 0;
+    membar.gl;
+    mov.u32 %i, %t;
+R:
+    mad.lo.u32 %v, %c, 65536, %i;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %b, %a;
+    ld.global.u32 %w, [%a];
+    setp.ne.u32 %q, %w, %v;
+    @%q st.shared.u32 [bad], 3;
+    add.u32 %i, %i, 128;
+    setp.lt.u32 %q, %i, 512;
+    @%q bra R;
+    // the pitch: offset(cta) - offset(0) = cta * size, published through OFF[cta]
+    setp.eq.u32 %q, %t, 0;
+    @!%q bra DONE;
+    ld.param.u64 %a, [p_off];
+    cvta.to.global.u64 %a, %a;
+    mul.wide.u32 %b, %c, 8;
+    add.u64 %a, %a, %b;
+    mov.u64 %b, %perctamemoryoffset;
+    st.global.u64 [%a], %b;
+DONE:
+    bar.sync 0;
+    setp.eq.u32 %q, %t, 0;
+    @!%q bra END;
+    ld.shared.u32 %v, [bad];
+    setp.eq.u32 %q, %v, 0;
+    selp.u32 %ok, 1, 0, %q;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %ok;
+END:
+    ret;
+}
+
+// a second kernel checks the pitch: OFF[c] - OFF[0] = c * size for every CTA c (or every OFF 0 with size 0)
+.visible .entry pitch(.param .u64 p_out, .param .u64 p_off) .minperctamemory 2048
+{
+    .reg .u32 %c, %s;
+    .reg .u64 %o, %f, %a, %x, %y, %d, %e;
+    .reg .pred %q;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.param.u64 %f, [p_off];
+    cvta.to.global.u64 %f, %f;
+    mov.u32 %c, %tid.x;
+    mov.u32 %s, %perctamemorysize;
+    ld.global.u64 %x, [%f];
+    mul.wide.u32 %a, %c, 8;
+    add.u64 %a, %f, %a;
+    ld.global.u64 %y, [%a];
+    sub.u64 %d, %y, %x;
+    mul.wide.u32 %e, %c, %s;
+    setp.eq.u64 %q, %d, %e;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    @%q st.global.u32 [%a+32], 1;
+    ret;
+}
+
+.buffer OUT .u32 [16];
+.buffer OFF .u64 [8];
+.launch k <<< 8, 128 >>> (OUT, OFF);
+.launch pitch <<< 1, 8 >>> (OUT, OFF);
+.expect OUT .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1
+};

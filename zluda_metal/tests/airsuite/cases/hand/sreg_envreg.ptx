@@ -1,0 +1,307 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %envreg0 ... %envreg31: read-only registers "initialized by the driver prior to kernel launch" that "can contain
+// cta-wide or grid-wide values": every thread of a CTA reads what thread 0 read (bit i of each word for %envreg<i>)
+// spec: PTX ISA 10.27
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %c, %v, %w, %f, %b;
+    .reg .u64 %o, %a;
+    .reg .pred %p, %q;
+    .shared .align 4 .u32 env[32];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.ne.u32 %q, %t, 0;
+    @%q bra READ;
+    mov.u32 %v, %envreg0;
+    st.shared.u32 [env+0], %v;
+    mov.u32 %v, %envreg1;
+    st.shared.u32 [env+4], %v;
+    mov.u32 %v, %envreg2;
+    st.shared.u32 [env+8], %v;
+    mov.u32 %v, %envreg3;
+    st.shared.u32 [env+12], %v;
+    mov.u32 %v, %envreg4;
+    st.shared.u32 [env+16], %v;
+    mov.u32 %v, %envreg5;
+    st.shared.u32 [env+20], %v;
+    mov.u32 %v, %envreg6;
+    st.shared.u32 [env+24], %v;
+    mov.u32 %v, %envreg7;
+    st.shared.u32 [env+28], %v;
+    mov.u32 %v, %envreg8;
+    st.shared.u32 [env+32], %v;
+    mov.u32 %v, %envreg9;
+    st.shared.u32 [env+36], %v;
+    mov.u32 %v, %envreg10;
+    st.shared.u32 [env+40], %v;
+    mov.u32 %v, %envreg11;
+    st.shared.u32 [env+44], %v;
+    mov.u32 %v, %envreg12;
+    st.shared.u32 [env+48], %v;
+    mov.u32 %v, %envreg13;
+    st.shared.u32 [env+52], %v;
+    mov.u32 %v, %envreg14;
+    st.shared.u32 [env+56], %v;
+    mov.u32 %v, %envreg15;
+    st.shared.u32 [env+60], %v;
+    mov.u32 %v, %envreg16;
+    st.shared.u32 [env+64], %v;
+    mov.u32 %v, %envreg17;
+    st.shared.u32 [env+68], %v;
+    mov.u32 %v, %envreg18;
+    st.shared.u32 [env+72], %v;
+    mov.u32 %v, %envreg19;
+    st.shared.u32 [env+76], %v;
+    mov.u32 %v, %envreg20;
+    st.shared.u32 [env+80], %v;
+    mov.u32 %v, %envreg21;
+    st.shared.u32 [env+84], %v;
+    mov.u32 %v, %envreg22;
+    st.shared.u32 [env+88], %v;
+    mov.u32 %v, %envreg23;
+    st.shared.u32 [env+92], %v;
+    mov.u32 %v, %envreg24;
+    st.shared.u32 [env+96], %v;
+    mov.u32 %v, %envreg25;
+    st.shared.u32 [env+100], %v;
+    mov.u32 %v, %envreg26;
+    st.shared.u32 [env+104], %v;
+    mov.u32 %v, %envreg27;
+    st.shared.u32 [env+108], %v;
+    mov.u32 %v, %envreg28;
+    st.shared.u32 [env+112], %v;
+    mov.u32 %v, %envreg29;
+    st.shared.u32 [env+116], %v;
+    mov.u32 %v, %envreg30;
+    st.shared.u32 [env+120], %v;
+    mov.u32 %v, %envreg31;
+    st.shared.u32 [env+124], %v;
+
+READ:
+    bar.sync 0;
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %t, %c, 64, %t;
+    mov.u32 %f, 0;
+
+    mov.u32 %v, %envreg0;
+    ld.shared.u32 %w, [env+0];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 1, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg1;
+    ld.shared.u32 %w, [env+4];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 2, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg2;
+    ld.shared.u32 %w, [env+8];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 4, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg3;
+    ld.shared.u32 %w, [env+12];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 8, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg4;
+    ld.shared.u32 %w, [env+16];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 16, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg5;
+    ld.shared.u32 %w, [env+20];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 32, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg6;
+    ld.shared.u32 %w, [env+24];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 64, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg7;
+    ld.shared.u32 %w, [env+28];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 128, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg8;
+    ld.shared.u32 %w, [env+32];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 256, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg9;
+    ld.shared.u32 %w, [env+36];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 512, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg10;
+    ld.shared.u32 %w, [env+40];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 1024, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg11;
+    ld.shared.u32 %w, [env+44];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 2048, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg12;
+    ld.shared.u32 %w, [env+48];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 4096, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg13;
+    ld.shared.u32 %w, [env+52];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 8192, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg14;
+    ld.shared.u32 %w, [env+56];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 16384, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg15;
+    ld.shared.u32 %w, [env+60];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 32768, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg16;
+    ld.shared.u32 %w, [env+64];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 65536, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg17;
+    ld.shared.u32 %w, [env+68];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 131072, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg18;
+    ld.shared.u32 %w, [env+72];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 262144, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg19;
+    ld.shared.u32 %w, [env+76];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 524288, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg20;
+    ld.shared.u32 %w, [env+80];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 1048576, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg21;
+    ld.shared.u32 %w, [env+84];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 2097152, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg22;
+    ld.shared.u32 %w, [env+88];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 4194304, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg23;
+    ld.shared.u32 %w, [env+92];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 8388608, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg24;
+    ld.shared.u32 %w, [env+96];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 16777216, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg25;
+    ld.shared.u32 %w, [env+100];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 33554432, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg26;
+    ld.shared.u32 %w, [env+104];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 67108864, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg27;
+    ld.shared.u32 %w, [env+108];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 134217728, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg28;
+    ld.shared.u32 %w, [env+112];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 268435456, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg29;
+    ld.shared.u32 %w, [env+116];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 536870912, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg30;
+    ld.shared.u32 %w, [env+120];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 1073741824, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %envreg31;
+    ld.shared.u32 %w, [env+124];
+    setp.eq.u32 %p, %v, %w;
+    selp.u32 %b, 2147483648, 0, %p;
+    or.b32 %f, %f, %b;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %f;
+
+    ret;
+}
+
+.buffer OUT .u32 [128];
+.launch k <<< 2, 64 >>> (OUT);
+.expect OUT .u32 = {
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+};

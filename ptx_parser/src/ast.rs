@@ -2064,6 +2064,13 @@ pub enum TuningDirective {
     ReqNCtaPerCluster(u32, u32, u32),
     ExplicitCluster,
     MaxClusterRank(u32),
+    /// `.blocksareclusters` (11.9.1): the launch's grid is in clusters of `.reqnctapercluster` CTAs
+    BlocksAreClusters,
+    /// `.abi_preserve N` / `.abi_preserve_control N` (11.5.8, 11.5.9): no effect without an ABI
+    AbiPreserve(u32),
+    AbiPreserveControl(u32),
+    /// `.language` (11.9.2): no effect
+    Language,
 }
 
 pub struct MethodDeclaration<'input, ID> {

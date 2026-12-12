@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Instruction coverage of the AIR pipeline suite against the PTX ISA's instruction set.
+"""Instruction coverage of the AIR pipeline suite against the PTX ISA's instruction set, special registers
+(chapter 10) and directives (chapter 11).
 
 The list below is the ISA's instruction set by chapter (PTX ISA 9.7, "Instructions"), written from the ISA's table
-of contents. For each instruction (and the variants that are separate instructions in the ISA, e.g. add.cc) it
+of contents; SREGS and DIRECTIVES are the sections of chapters 10 and 11. For each instruction (and the variants that are separate instructions in the ISA, e.g. add.cc) it
 counts the cases in cases/ whose module uses it, and lists those no case uses. An instruction marked with a
 reason is outside what the Metal route can do; the report shows the reason.
 
@@ -70,6 +71,49 @@ ISA = [
 # instructions the Metal route cannot have (reason shown in the report)
 OUTSIDE = {}
 
+# chapter 10: (section, [register names]); a name ending in a digit range stands for each of them
+SREGS = [
+    ("10.1", ["%tid"]), ("10.2", ["%ntid"]), ("10.3", ["%laneid"]), ("10.4", ["%warpid"]), ("10.5", ["%nwarpid"]),
+    ("10.6", ["%ctaid"]), ("10.7", ["%nctaid"]), ("10.8", ["%smid"]), ("10.9", ["%nsmid"]), ("10.10", ["%gridid"]),
+    ("10.11", ["%is_explicit_cluster"]), ("10.12", ["%clusterid"]), ("10.13", ["%nclusterid"]),
+    ("10.14", ["%cluster_ctaid"]), ("10.15", ["%cluster_nctaid"]), ("10.16", ["%cluster_ctarank"]),
+    ("10.17", ["%cluster_nctarank"]), ("10.18", ["%lanemask_eq"]), ("10.19", ["%lanemask_le"]),
+    ("10.20", ["%lanemask_lt"]), ("10.21", ["%lanemask_ge"]), ("10.22", ["%lanemask_gt"]),
+    ("10.23", ["%clock", "%clock_hi"]), ("10.24", ["%clock64"]),
+    ("10.25", ["%%pm%d" % i for i in range(8)]), ("10.26", ["%%pm%d_64" % i for i in range(8)]),
+    ("10.27", ["%%envreg%d" % i for i in range(32)]),
+    ("10.28", ["%globaltimer", "%globaltimer_lo", "%globaltimer_hi"]),
+    ("10.29", ["%reserved_smem_offset_begin", "%reserved_smem_offset_end", "%reserved_smem_offset_cap",
+               "%reserved_smem_offset_0", "%reserved_smem_offset_1"]),
+    ("10.30", ["%total_smem_size"]), ("10.31", ["%aggr_smem_size"]), ("10.32", ["%dynamic_smem_size"]),
+    ("10.33", ["%current_graph_exec"]), ("10.34", ["%perctamemoryoffset"]), ("10.35", ["%perctamemorysize"]),
+    ("10.36", ["%locality_domain_id"]), ("10.37", ["%locality_domain_supplemental_sm"]),
+]
+
+# chapter 11: (section, directive)
+DIRECTIVES = [
+    ("11.1.1", ".version"), ("11.1.2", ".target"), ("11.1.3", ".address_size"), ("11.2.1", ".metadata_section"),
+    ("11.3.1", ".entry"), ("11.3.2", ".func"), ("11.3.3", ".alias"), ("11.4.1", ".branchtargets"),
+    ("11.4.2", ".calltargets"), ("11.4.3", ".callprototype"), ("11.5.1", ".maxnreg"), ("11.5.2", ".maxntid"),
+    ("11.5.3", ".reqntid"), ("11.5.4", ".minnctapersm"), ("11.5.5", ".maxnctapersm"), ("11.5.6", ".noreturn"),
+    ("11.5.7", ".pragma"), ("11.5.8", ".abi_preserve"), ("11.5.9", ".abi_preserve_control"),
+    ("11.5.10", ".minperctamemory"), ("11.6.1", "@@DWARF"), ("11.6.2", ".section"), ("11.6.3", ".file"),
+    ("11.6.4", ".loc"), ("11.6.5", ".loc_intermediate"), ("11.6.6", ".nv_intermediate_source_section"),
+    ("11.7.1", ".extern"), ("11.7.2", ".visible"), ("11.7.3", ".weak"), ("11.7.4", ".common"),
+    ("11.8.1", ".reqnctapercluster"), ("11.8.2", ".explicitcluster"), ("11.8.3", ".maxclusterrank"),
+    ("11.9.1", ".blocksareclusters"), ("11.9.2", ".language"),
+]
+
+# directives no case can use, with the reason
+DIRECTIVES_OUTSIDE = {
+    "@@DWARF": "deprecated in PTX ISA 2.0 and kept for legacy PTX ISA version 1.x code (11.6): .section replaces it",
+}
+
+
+def word_used(word, text):
+    """the register or directive as a whole word of the module text"""
+    return re.search(r"(?<![\w.%@])" + re.escape(word) + r"(?![\w])", text) is not None
+
 INSTR = re.compile(r"^\s*(?:\{\s*)?(?:@!?%?\w+\s+)?([a-z][a-z0-9_]*(?:\.[\w:]+)*)", re.M)
 
 
@@ -131,6 +175,31 @@ def main():
         print("not covered:")
         for chapter, ins in missing:
             print("    %-52s %s" % (chapter, ins))
+    # chapters 10 and 11, in the modules' text
+    texts = []
+    for root, _, files in os.walk(os.path.join(HERE, "cases")):
+        for f in files:
+            if f.endswith(".ptx"):
+                module, _ = ptxconf.split_program(open(os.path.join(root, f), errors="replace").read())
+                texts.append(ptxconf.strip_comments(module))
+    for title, groups in (("special registers", [(sec, names) for sec, names in SREGS]),
+                          ("directives", [(sec, [d]) for sec, d in DIRECTIVES])):
+        n_all = n_cov = 0
+        gaps = []
+        for sec, names in groups:
+            for nm in names:
+                n = sum(1 for t in texts if word_used(nm, t))
+                n_all += 1
+                why = DIRECTIVES_OUTSIDE.get(nm)
+                n_cov += n > 0 or why is not None
+                if not n and why is None:
+                    gaps.append((sec, nm))
+                if a.v or (why and not n):
+                    print("    %-8s %-36s %5d%s" % (sec, nm, n, "  (" + why + ")" if why else ""))
+        print("%s covered: %d / %d" % (title, n_cov, n_all))
+        for sec, nm in gaps:
+            print("    not covered: %-8s %s" % (sec, nm))
+        missing += gaps
     return 1 if a.strict and missing else 0
 
 

@@ -1,0 +1,56 @@
+.version 9.4
+.target sm_80
+.address_size 64
+
+// .loc_intermediate after .loc, and .nv_intermediate_source_section with two code blocks: debug information only
+// spec: PTX ISA 11.6.5 .loc_intermediate, 11.6.6 .nv_intermediate_source_section
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %y;
+    .reg .u64 %o, %a;
+    .loc 1 11 15
+    .loc_intermediate 2 137 23
+    ld.param.u64 %o, [p_out];
+    .loc 1 12 15
+    cvta.to.global.u64 %o, %o;
+    .loc 1 13 3
+    .loc_intermediate 3 24 0
+    mov.u32 %t, %tid.x;
+    .loc 1 14 3
+    .loc_intermediate 2 140 9
+    mad.lo.u32 %y, %t, 7, 3;
+    .loc 1 15 3
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+.file 1 "./kernel.cu"
+.file 2 "./tile_a.ir"
+.file 3 "./tile_b.ir"
+.nv_intermediate_source_section {
+    .code_block {
+        .ir_name:        "TileIR"
+        .sourceFileName: 2
+        .source_begin
+            func a(x) { return 7 * x + 3; }
+            multi-line { text } with ; and . characters
+        .source_end
+    }
+    .code_block {
+        .ir_name:        "TileIR"
+        .sourceFileName: 3
+        .source_begin
+            func b() {}
+        .source_end
+    }
+}
+
+.buffer OUT .u32 [32];
+.launch k <<< 1, 32 >>> (OUT);
+.expect OUT .u32 = {
+    3, 10, 17, 24, 31, 38, 45, 52,
+    59, 66, 73, 80, 87, 94, 101, 108,
+    115, 122, 129, 136, 143, 150, 157, 164,
+    171, 178, 185, 192, 199, 206, 213, 220
+};

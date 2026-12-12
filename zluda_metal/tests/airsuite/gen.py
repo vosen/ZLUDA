@@ -1501,11 +1501,17 @@ def build():
     gen_tcldst.build(sys.modules[__name__], random.Random(20261228))
     import gen_tccp
     gen_tccp.build(sys.modules[__name__], random.Random(20261229))
+    gen_tccp.build_rs(sys.modules[__name__], random.Random(20261238))
     import gen_tcmma
     gen_tcmma.build(sys.modules[__name__], random.Random(20261230))
     gen_tcmma.build_ext(sys.modules[__name__], random.Random(20261231))
+    gen_tcmma.build_sp(sys.modules[__name__], random.Random(20261233))
+    gen_tcmma.build_coll(sys.modules[__name__], random.Random(20261234))
+    gen_tcmma.build_rcommit(sys.modules[__name__], random.Random(20261236))
     import gen_tcmmabs
     gen_tcmmabs.build(sys.modules[__name__], random.Random(20261232))
+    gen_tcmmabs.build_sp(sys.modules[__name__], random.Random(20261235))
+    gen_tcmmabs.build_coll(sys.modules[__name__], random.Random(20261237))
     return CASES
 
 

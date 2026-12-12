@@ -1,0 +1,86 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %dynamic_smem_size: the launch's dynamic shared memory; %total_smem_size: the static and dynamic shared memory "in
+// multiples of shared memory allocation unit size" (128 bytes for sm_8x, sm_9x, sm_10x); %aggr_smem_size: that and
+// "the size of shared memory region which is reserved"; %reserved_smem_offset_begin / _end the region,
+// %reserved_smem_offset_cap "Total size of the reserved shared memory region", %reserved_smem_offset_<2> "Offsets in
+// the reserved shared memory region". OUT[0] = %dynamic_smem_size, OUT[1] the checks.
+// spec: PTX ISA 10.29 - 10.32
+.extern .shared .align 16 .b8 dyn[];
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %d, %tot, %ag, %rb, %re, %rc, %r0, %r1, %v, %f, %b;
+    .reg .u64 %o;
+    .reg .pred %p, %s;
+    .shared .align 4 .b8 stat[300];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    // the static array is used (a variable nothing reads may be left out of the allocation)
+    st.shared.u32 [stat+296], %t;
+    bar.sync 0;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra END;
+    ld.shared.u32 %v, [stat+296];
+    setp.lt.u32 %s, %v, 64;
+    mov.u32 %d, %dynamic_smem_size;
+    mov.u32 %tot, %total_smem_size;
+    mov.u32 %ag, %aggr_smem_size;
+    mov.u32 %rb, %reserved_smem_offset_begin;
+    mov.u32 %re, %reserved_smem_offset_end;
+    mov.u32 %rc, %reserved_smem_offset_cap;
+    mov.u32 %r0, %reserved_smem_offset_0;
+    mov.u32 %r1, %reserved_smem_offset_1;
+    st.global.u32 [%o], %d;
+    mov.u32 %f, 0;
+    // the total: a multiple of 128, at least the static 300 bytes and the dynamic ones
+    and.b32 %v, %tot, 127;
+    setp.eq.u32 %p, %v, 0;
+    selp.u32 %b, 1, 0, %p;
+    or.b32 %f, %f, %b;
+
+    add.u32 %v, %d, 300;
+    setp.ge.u32 %p, %tot, %v;
+    selp.u32 %b, 2, 0, %p;
+    or.b32 %f, %f, %b;
+
+    // the reserved region: end - begin = cap, the aggregate the total and the region
+    sub.u32 %v, %re, %rb;
+    setp.eq.u32 %p, %v, %rc;
+    selp.u32 %b, 4, 0, %p;
+    or.b32 %f, %f, %b;
+
+    add.u32 %v, %tot, %rc;
+    setp.eq.u32 %p, %ag, %v;
+    selp.u32 %b, 8, 0, %p;
+    or.b32 %f, %f, %b;
+
+    setp.ge.u32 %p, %r0, %rb;
+    setp.lt.and.u32 %p, %r0, %re, %p;
+    selp.u32 %b, 16, 0, %p;
+    or.b32 %f, %f, %b;
+
+    setp.ge.u32 %p, %r1, %rb;
+    setp.lt.and.u32 %p, %r1, %re, %p;
+    selp.u32 %b, 32, 0, %p;
+    or.b32 %f, %f, %b;
+
+    // the value read back from the static array is a thread index below 64
+    selp.u32 %b, 64, 0, %s;
+    or.b32 %f, %f, %b;
+
+    st.shared.u32 [dyn], %f;
+    ld.shared.u32 %f, [dyn];
+    st.global.u32 [%o+4], %f;
+END:
+    ret;
+}
+
+.buffer A .u32 [2];
+.buffer B .u32 [2];
+.launch k <<< 1, 64, 200 >>> (A);
+.launch k <<< 1, 64, 4096 >>> (B);
+.expect A .u32 = { 200, 127 };
+.expect B .u32 = { 4096, 127 };
