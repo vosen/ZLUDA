@@ -601,7 +601,9 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     // row of B, so one dense transpose beats the strided gathers (4000 x 4000 ~16/row x 64: 100.1 -> 59.0 us).
     // C is written in place whatever its layout (a work copy of column-major C measured 70.2, the strided stores
     // cost nothing extra)
-    let tr = std::env::var("ZLUDA_SPMM_TRANSPOSE").map(|v| v != "0").unwrap_or(true) && cn > 1;
+    // Only for enough strided reads (nnz x columns from 2^19): the copy's launch costs more than it saves below
+    // (1000 x 16 x 1000, 10 / row: 14.4 -> 9.8 us untransposed; 2000 x 32, 16 / row: 21.8 against 26.0)
+    let tr = std::env::var("ZLUDA_SPMM_TRANSPOSE").map(|v| v != "0").unwrap_or(a.nnz * cn >= 1 << 19) && cn > 1;
     let copy = |rows: i64, cols: i64, x: u64, xrs: i64, xcs: i64, y: u64, yrs: i64, ycs: i64| {
         launch(&format!("{p}dcopy"), (rows * cols) as u64, &[i32v(rows), i32v(cols), Arg::Addr(x), i32v(xrs),
                i32v(xcs), Arg::Addr(y), i32v(yrs), i32v(ycs)])
