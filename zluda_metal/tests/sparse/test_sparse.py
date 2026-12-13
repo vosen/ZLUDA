@@ -292,6 +292,25 @@ def spmm(s):
     spmm_case(s, "coo", C64F, OPT, OPN, COL, COL, 9, 7, 2)
 
 
+@case
+def random_products(s):
+    """SpMV and SpMM on random draws of format, value and index type, base, ops, dense orders and shape (1 to 90
+    rows or columns, densities from empty to dense)"""
+    g = np.random.default_rng(11)
+    for t in range(40):
+        fmt = ("csr", "csc", "coo")[g.integers(3)]
+        vt = (R32F, R64F, C32F, C64F)[g.integers(4)]
+        it, base = (I32, I64)[g.integers(2)], int(g.integers(2))
+        m, n = (int(v) for v in g.integers(1, 91, 2))
+        density = (0.0, 0.02, 0.1, 0.5, 1.0)[g.integers(5)]
+        if t % 2 == 0:
+            spmv_case(s, fmt, vt, it, base, (OPN, OPT, OPC)[g.integers(3)], m, n, density=density)
+        else:
+            spmm_case(s, fmt, vt, (OPN, OPT, OPC)[g.integers(3)], (OPN, OPT, OPC)[g.integers(3)],
+                      (COL, ROW)[g.integers(2)], (COL, ROW)[g.integers(2)], m, n, int(g.integers(1, 9)), it=it,
+                      base=base, density=density)
+
+
 def spvec(s, vt, it, base, size, nnz):
     dt = DT[vt]
     ind = np.sort(rng.choice(size, nnz, replace=False))
