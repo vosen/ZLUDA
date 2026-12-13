@@ -341,7 +341,7 @@ capture; handle, plan and descriptor calls still work.
   n2, both within threadgroup memory) of plans of at most 16384 elements run as four steps: the n1-point transforms
   with stride n2, a twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in
   natural order (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; c2c 4096 32.5 -> 25.3 us,
-  16384 42.9 -> 28.1 us). With more transforms the passes fill the GPU and win (c2c 4096 x 16: 31.5 against 42.6
+  16384 42.9 -> 28.1 us; z2z 4096 x 4, at the limit, 136.2 -> 115.6 us). With more transforms the passes fill the GPU and win (c2c 4096 x 16: 31.5 against 42.6
   us). `ZLUDA_FFT_FOUR=0` / `1` turns it off / on for every length that splits. Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
