@@ -1483,7 +1483,9 @@ unsafe fn trsv_kernel<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     if n <= 0 || nvec <= 0 || batch <= 0 {
         return Ok(());
     }
-    launch(&format!("{}trsv", T::P), [nvec as u32, batch as u32, 1], [32, 1, 1], &[
+    // n <= 32: the system in registers, a broadcast and an fma a step (trsv32; ZLUDA_BLAS_NO_TRSV32=1 disables)
+    let small = n <= 32 && std::env::var("ZLUDA_BLAS_NO_TRSV32").as_deref() != Ok("1");
+    launch(&format!("{}trsv{}", T::P, if small { "32" } else { "" }), [nvec as u32, batch as u32, 1], [32, 1, 1], &[
         i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
         Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb), i32v(sa as i32), i32v(sx as i32),
     ])

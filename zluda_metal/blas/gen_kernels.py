@@ -1951,6 +1951,55 @@ def _mlirgen():
     return mlirgen
 
 
+def trsv32(p, t):
+    """trsv for n <= 32 in registers (same arguments and grid as trsv, batch over grid y): lane l holds unknown e(l)
+    (e(l) = l lower, n - 1 - l upper, so the system is lower triangular in lane order) and row e(l) of the matrix,
+    loaded at once (clamped addresses, no branches) and scaled by 1 / A(e(l), e(l)) (zero from the diagonal on), so
+    each of the 32 unrolled steps is a broadcast (a shuffle) and an fma. The simulator charges a launch each 64-byte
+    line of code it runs, which the looped kernel's per-step branches and loads were bound by."""
+    g = _mlirgen()
+    k = g.Kernel("%strsv32" % p, [("n", "i32"), ("a", g.buf(t)), ("ao", "i32"), ("ars", "i32"), ("acs", "i32"),
+                                  ("lower", "i32"), ("unit", "i32"), ("alpha", t), ("x", g.buf(t)), ("xo", "i32"),
+                                  ("xi", "i32"), ("xb", "i32"), ("sa", "i32"), ("sx", "i32")])
+    k.ids()
+    l = k.from_index(k.tid)
+    bi = k.from_index(k.bid)
+    by = k.from_index(k.op("gpu.block_id y", "index"))
+    base = k.add(k.add("xo", k.mul(bi, "xb")), k.mul(by, "sx"))
+    ao = k.add("ao", k.mul(by, "sa"))
+    lw = k.cmpi("ne", "lower", 0)
+    nm1 = k.sub("n", 1)
+    act = k.cmpi("slt", l, "n")
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    lc = k.mins(l, nm1)  # inactive lanes read row n - 1 (in range) and store nothing
+    el = k.select(lw, lc, k.sub(nm1, lc))
+    xa = k.add(base, k.mul(el, "xi"))
+    row = k.add(ao, k.mul(el, "ars"))
+    d = k.load("a", k.add(row, k.mul(el, "acs")))
+    dinv = k.select(k.cmpi("ne", "unit", 0), one, k.divf(one, d))
+    x = k.select(act, k.mul(k.mul("alpha", k.load("x", xa)), dinv), zero)  # inactive lanes: 0 throughout
+    # column e(s) of row e(l): row + e(s) acs = c0 + s step (s clamped to l: the diagonal, in range)
+    step = k.select(lw, "acs", k.sub(k.const(0, "i32"), "acs"))
+    c0 = k.add(row, k.select(lw, k.const(0, "i32"), k.mul(nm1, "acs")))
+    ndinv = k.neg(dinv)
+    arow = []
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        v = k.load("a", k.add(c0, k.mul(k.mins(cs, lc), step)))
+        arow.append(k.select(k.band(act, k.cmpi("slt", cs, l)), k.mul(v, ndinv), zero))
+    c32 = k.const(32, "i32")
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        r = k.fresh("xs")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, cs, c32, t))
+        k.types[r] = t
+        x = k.fma(arow[s_], r, x)
+    with k.if_(act):
+        k.store(x, "x", xa)
+        k.yield_()
+    return k.text()
+
+
 def cgeam(p, t):
     """complex geam: C = alpha A~ + beta op(B) (mode bit 6 clear) or C = alpha A~ * op(B) (bit 6, dgmm: B a vector
     with a zero stride), m x n, C(i, j) = c[co + i crs + j ccs]; A~ as in the real geam (bits 0-1 the storage:
@@ -2318,7 +2367,7 @@ FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, bmv, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, bmv, geam, expfull, trsv, trsv32, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

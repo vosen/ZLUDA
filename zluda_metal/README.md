@@ -334,6 +334,9 @@ onto the kernels:
   back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
 * trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
   owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory).
+  Systems of at most 32 unknowns (the factorizations' trsm) run `trsv32`: each lane's row loaded once, branch-free,
+  and scaled by its diagonal's inverse, so a step is one shuffle and one fma; the simulator charges a launch each
+  line of code it runs (getrf 64 80.5 -> 68.4 us, potrf 64 64.8 -> 45.2; `ZLUDA_BLAS_NO_TRSV32=1` turns it off).
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation. The
   complex level 2 / 3 routines are built as the real ones on a complex form of the elementwise kernel (`cgeam`:
   also Hermitian expansion, the mirrored triangle conjugated and the diagonal taken as real, and herk's real
