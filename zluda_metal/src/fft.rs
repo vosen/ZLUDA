@@ -439,8 +439,10 @@ impl Plan {
             }
             let inner: u32 = dims[a + 1..].iter().product();
             match ax {
-                // contiguous axes only: a workgroup reading one strided transform would not coalesce
-                Axis::Chain(c) if inner == 1 && self.smem_ok(c) => {
+                // contiguous axes, and strided ones of up to 128 transforms (neighbouring workgroups read
+                // neighbouring transforms; simulated 2D 128 x 128: 38.4 us with passes on the strided axis, 33.6 us
+                // in threadgroup memory; with 256 transforms the passes are as fast)
+                Axis::Chain(c) if (inner == 1 || total / c.n as u64 <= 128) && self.smem_ok(c) => {
                     out.push(Stage::Smem { axis: ai, inner, ntr: (total / c.n as u64) as u32 })
                 }
                 Axis::Chain(c) => {

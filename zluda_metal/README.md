@@ -282,8 +282,8 @@ capture; handle, plan and descriptor calls still work.
   quarter turns; power-of-two radices up to 16 for f32 passes over the whole GPU, 8 in threadgroup memory, 2 for
   f64, whose emulated butterflies cost more than the passes they save; `ZLUDA_FFT_MAX_RADIX` overrides); other
   prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
-  A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
-  transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass); f64 up to 2048 points in place there
+  A contiguous axis of at most 2048 points (f64: 1024), or a strided one of up to 128 transforms, runs all its
+  passes in one launch, a workgroup per transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass); f64 up to 2048 points in place there
   (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
   For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.

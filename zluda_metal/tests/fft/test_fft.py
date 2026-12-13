@@ -490,8 +490,10 @@ def round_trip(f):
 
 @case
 def multi_axis_smem(f):
-    """non-last axes in threadgroup memory (inner > 1)"""
+    """non-last axes in threadgroup memory (inner > 1, up to 128 transforms; 129 take the passes)"""
     c2c(f, [64, 48], 1, False, FWD)
+    c2c(f, [96, 128], 1, False, FWD)
+    c2c(f, [40, 129], 1, False, INV)
     c2c(f, [16, 32, 8], 2, False, INV)
     c2c(f, [32, 32], 1, True, FWD)
     r2c(f, [48, 64], 1, False)
