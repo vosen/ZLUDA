@@ -1132,8 +1132,10 @@ unsafe fn run_blue(pre: &str, double: bool, b: &Blue, n: i64, total: i64, cur: u
         (true, lo, Some(rad)) if m >= lo => Some((m, -3, rad, 1, b.ax.tw.0, 0)),
         _ => None,
     };
+    // (not double by default: one software-f64 workgroup a row, z2z 509 x1 598.6 us against 190.7 for the fused
+    // dfft_small launches; dfft_smix itself is slower than dfft_small, 1024 x1 284.1 against 86.8)
     let one = match &passes[..] {
-        [q @ (_, -3, ..)] => Some(*q),
+        [q @ (_, -3, ..)] if !double => Some(*q),
         _ => forced,
     };
     if let (Some(q), None) = (one, std::env::var_os("ZLUDA_FFT_NO_BLUE_SMIX")) {
