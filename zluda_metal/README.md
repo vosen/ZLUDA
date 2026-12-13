@@ -297,7 +297,8 @@ capture; handle, plan and descriptor calls still work.
   not NVIDIA's, so values differ from cuRAND's); normals by Box-Muller, Poisson by inversion (lambda < 12: a
   binary search of the CDF, tabulated on the host) or PTRS, in f32 (lambda as two f32 words; the acceptance test
   in a form without cancellation), each element's loop ending when it has its value. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
-  from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF.
+  from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF
+  (f32: Wichura's AS 241 PPND7 rational approximations; f64: Newton's method on erfc).
   Sobol 32 points come a SIMD group at a time: the group's first point from its Gray code's bits (one direction
   number per lane, an XOR reduction), the others by the Gray code's one-bit steps (an XOR scan over the lanes).
 * **cuSPARSE** generic API (`src/sparse.rs`, `sparse/gen_kernels.py`): `SpMV`, `SpMM`, `Axpby`, `Gather`,

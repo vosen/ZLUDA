@@ -344,6 +344,13 @@ def sobol_offset_and_dims(r):
     g2 = r.gen(SOBOL32)
     z = r.run(g2, "curandGenerateNormalDouble", np.float64, 256, c_double(0.0), c_double(1.0))
     assert np.allclose(z, scipy.stats.norm.ppf(u), atol=1e-9), "normals are not the quantiles of the points"
+    # f32: every region of the quantile's approximation (4096 points reach u = 2^-12 from either side)
+    for ty in (SOBOL32, SCRAMBLED_SOBOL32):
+        u = r.run(r.gen(ty), "curandGenerateUniform", np.float32, 4096)
+        z = r.run(r.gen(ty), "curandGenerateNormal", np.float32, 4096, c_float(0.0), c_float(1.0))
+        want = scipy.stats.norm.ppf(u.astype(np.float64))
+        err = np.max(np.abs(z - want) / np.maximum(np.abs(want), 1.0))
+        assert err < 2e-6, "f32 normals: quantile error %g" % err
 
 
 @case

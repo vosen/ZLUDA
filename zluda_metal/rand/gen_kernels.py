@@ -15,7 +15,8 @@ transformed rejection method for generating Poisson random variables", 1993).
 
 Quasi-random: Sobol sequences, point i of dimension d is the xor of direction numbers v[d][k] over the set bits k of
 i's Gray code (scrambled: xor a per-dimension constant); results ordered by dimension. Uniform: the point's top
-bits plus half a unit (in (0, 1)); normal: the inverse normal CDF (Newton's method on erfc).
+bits plus half a unit (in (0, 1)); normal: the inverse normal CDF (f32: Wichura's PPND7; f64: Newton's method on
+erfc).
 """
 import math
 import os
@@ -234,9 +235,48 @@ def log_pmf(k, x, lam, lam_lo, loglam):
     return k.select(k.cmpf("olt", x, k.const(9.5, t)), low, high)
 
 
+# Wichura's PPND7 (Applied Statistics algorithm AS 241, 1988): rational approximations of the normal quantile to
+# about 1e-7 relative, for |p - 1/2| <= 0.425 in r = 0.180625 - q^2, else in r = sqrt(-log min(p, 1 - p)) - 1.6
+# (r <= 5) or - 5: numerator and denominator coefficients from the constant term up
+PPND7 = [
+    ([3.3871327179, 50.434271938, 159.29113202, 59.109374720], [1.0, 17.895169469, 78.757757664, 67.187563600]),
+    ([1.4234372777, 2.7568153900, 1.3067284816, 0.17023821103], [1.0, 0.73700164250, 0.12021132975]),
+    ([6.6579051150, 3.0812263860, 0.42868294337, 0.017337203997], [1.0, 0.24197894225, 0.012258202635]),
+]
+
+
+def inv_normal_f32(k, u):
+    """the standard normal quantile of u in (0, 1), f32: PPND7, the three regions' polynomials all evaluated (no
+    branches) and the right one selected"""
+    t = "f32"
+
+    def poly(cs, x):
+        acc = k.const(cs[-1], t)
+        for c in reversed(cs[:-1]):
+            acc = k.fma(acc, x, k.const(c, t))
+        return acc
+
+    q = k.sub(u, k.const(0.5, t))
+    central = k.band(k.cmpf("oge", q, k.const(-0.425, t)), k.cmpf("ole", q, k.const(0.425, t)))
+    rc = k.sub(k.const(0.180625, t), k.mul(q, q))
+    neg = k.cmpf("olt", q, k.const(0.0, t))
+    pm = k.select(neg, u, k.sub(k.const(1.0, t), u))
+    rt = k.math("sqrt", k.neg(k.math("log", pm)))
+    near = k.cmpf("ole", rt, k.const(5.0, t))
+    rr = k.sub(rt, k.select(near, k.const(1.6, t), k.const(5.0, t)))
+    num_t = k.select(near, poly(PPND7[1][0], rr), poly(PPND7[2][0], rr))
+    den_t = k.select(near, poly(PPND7[1][1], rr), poly(PPND7[2][1], rr))
+    num = k.select(central, k.mul(q, poly(PPND7[0][0], rc)), num_t)
+    den = k.select(central, poly(PPND7[0][1], rc), den_t)
+    v = k.divf(num, den)
+    return k.select(k.band(neg, k.bxor(central, k.const(1, "i1"))), k.neg(v), v)
+
+
 def inv_normal(k, u, t):
-    """the standard normal quantile of u in (0, 1): an initial rational approximation (Abramowitz and Stegun
-    26.2.23) refined by Newton's method on the CDF 0.5 erfc(-x / sqrt 2)"""
+    """the standard normal quantile of u in (0, 1): f32 by PPND7; f64 from an initial rational approximation
+    (Abramowitz and Stegun 26.2.23) refined by Newton's method on the CDF 0.5 erfc(-x / sqrt 2)"""
+    if t == "f32":
+        return inv_normal_f32(k, u)
     half = k.const(0.5, t)
     lower = k.cmpf("olt", u, half)
     p = k.select(lower, u, k.sub(k.const(1.0, t), u))
@@ -246,7 +286,7 @@ def inv_normal(k, u, t):
                 k.const(1.0, t))
     # x0 >= 0 is the quantile of 1 - p; z = -x0 that of p
     z = k.neg(k.sub(tt, k.divf(num, den)))
-    for _ in range(3 if t == "f32" else 4):
+    for _ in range(4):
         cdf = k.mul(half, k.math("erfc", k.mul(z, k.const(-1.0 / math.sqrt(2.0), t))))
         pdf = k.mul(k.math("exp", k.mul(k.mul(z, z), k.const(-0.5, t))), k.const(1.0 / math.sqrt(2 * math.pi), t))
         z = k.sub(z, k.divf(k.sub(cdf, p), pdf))
