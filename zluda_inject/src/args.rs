@@ -18,15 +18,52 @@ pub struct Arguments {
 }
 
 impl Arguments {
+    // Copied from Rust std library:
+    // https://github.com/rust-lang/rust/blob/e8852e0ace4e6b5605b942195e6369f1a1c52963/library/std/src/sys/process/windows.rs#L894
+    // https://github.com/rust-lang/rust/blob/e8852e0ace4e6b5605b942195e6369f1a1c52963/library/std/src/sys/args/windows.rs#L173
     pub fn command_line_zero_terminated(&self) -> Vec<u16> {
-        let mut cmdline = Vec::with_capacity(1 + self.exe.len());
-        cmdline.extend(self.exe.encode_wide());
-        for arg in self.args.iter() {
-            cmdline.push(' ' as u16);
-            cmdline.extend(arg.encode_wide());
+        fn append_arg(cmd: &mut Vec<u16>, arg: &OsString) {
+            let arg_bytes = arg.as_encoded_bytes();
+            let (quote, escape) = (
+                arg_bytes.iter().any(|c| *c == b' ' || *c == b'\t') || arg_bytes.is_empty(),
+                true,
+            );
+            if quote {
+                cmd.push('"' as u16);
+            }
+
+            let mut backslashes: usize = 0;
+            for x in arg.encode_wide() {
+                if escape {
+                    if x == '\\' as u16 {
+                        backslashes += 1;
+                    } else {
+                        if x == '"' as u16 {
+                            // Add n+1 backslashes to total 2n+1 before internal '"'.
+                            cmd.extend((0..=backslashes).map(|_| '\\' as u16));
+                        }
+                        backslashes = 0;
+                    }
+                }
+                cmd.push(x);
+            }
+
+            if quote {
+                // Add n backslashes to total 2n before ending '"'.
+                cmd.extend((0..backslashes).map(|_| '\\' as u16));
+                cmd.push('"' as u16);
+            }
         }
-        cmdline.push(0);
-        cmdline
+        let mut cmd: Vec<u16> = Vec::new();
+        cmd.push(b'"' as u16);
+        cmd.extend(self.exe.encode_wide());
+        cmd.push(b'"' as u16);
+        for arg in self.args.iter() {
+            cmd.push(b' ' as u16);
+            append_arg(&mut cmd, arg);
+        }
+        cmd.push(0);
+        cmd
     }
 }
 
@@ -35,13 +72,17 @@ pub enum ConfigSet {
     Zluda,
     ZludaTrace,
     NvidiaTrace,
-    Custom(Vec<LibraryWithPath>),
+    Custom {
+        dll_paths32: Vec<Option<LibraryWithPath>>,
+        dll_paths64: Vec<Option<LibraryWithPath>>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct LibraryWithPath {
     pub library: &'static zluda_windows::LibraryInfo,
-    pub path: PathBuf,
+    pub redirect_path: PathBuf,
+    pub injections_paths: Vec<PathBuf>,
 }
 
 pub fn config_set() -> impl Parser<ConfigSet> {
@@ -71,37 +112,55 @@ pub fn config_set() -> impl Parser<ConfigSet> {
         zluda,
         zluda_trace,
         nvidia_trace,
-        custom_args().map(ConfigSet::Custom).boxed(),
+        custom_args()
+            .map(|(dll_paths32, dll_paths64)| ConfigSet::Custom {
+                dll_paths32,
+                dll_paths64,
+            })
+            .boxed(),
     ])
     .fallback(ConfigSet::Zluda)
 }
 
-pub fn custom_args() -> impl Parser<Vec<LibraryWithPath>> {
-    zluda_windows::LIBRARIES.iter().fold(
-        pure(Vec::with_capacity(zluda_windows::LIBRARIES.len())).boxed(),
-        |parser, library| {
-            let dlls = library.ascii_name;
-            let arg = bpaf::long(library.short_name)
-                .help(&*format!("Path to file {dlls}"))
-                .argument::<PathBuf>("PATH")
-                .optional()
-                .hide()
-                .map(|path| path.map(|path| LibraryWithPath { library, path }));
-            construct!(parser, arg)
-                .map(|(mut acc, cur)| {
-                    if let Some(cur) = cur {
+pub fn custom_args() -> impl Parser<(Vec<Option<LibraryWithPath>>, Vec<Option<LibraryWithPath>>)> {
+    fn libraries_to_parser(
+        libraries: &'static [zluda_windows::LibraryInfo],
+    ) -> impl Parser<Vec<Option<LibraryWithPath>>> {
+        libraries.iter().fold(
+            pure(Vec::with_capacity(libraries.len())).boxed(),
+            |parser, library| {
+                let short_name = library.short_name;
+                let display_name = library.display_name();
+                let arg = bpaf::long(short_name)
+                    .help(&*format!("Path to file {display_name}"))
+                    .argument::<PathBuf>("PATH")
+                    .optional()
+                    .hide()
+                    .map(|path| {
+                        path.map(|path| LibraryWithPath {
+                            library,
+                            redirect_path: path.clone(),
+                            injections_paths: vec![path],
+                        })
+                    });
+                construct!(parser, arg)
+                    .map(|(mut acc, cur)| {
                         acc.push(cur);
-                    }
-                    acc
-                })
-                .boxed()
-        },
-    )
+                        acc
+                    })
+                    .boxed()
+            },
+        )
+    }
+    let parser32 = libraries_to_parser(&zluda_windows::LIBRARIES32);
+    let parser64 = libraries_to_parser(&zluda_windows::LIBRARIES64);
+    construct!(parser32, parser64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bpaf::ParseFailure;
 
     #[test]
     fn fail_on_duplicate_config_sets() {
@@ -128,7 +187,7 @@ mod tests {
         ];
         let parser = config_set().to_options();
         let result = parser.run_inner(&args[..]).unwrap();
-        assert!(matches!(result, ConfigSet::Custom(_)));
+        assert!(matches!(result, ConfigSet::Custom { .. }));
     }
 
     #[test]
@@ -140,5 +199,23 @@ mod tests {
         let parser = config_set().to_options();
         let err = parser.run_inner(&args[..]).unwrap_err();
         assert!(format!("{:?}", err).contains("cufoobar"));
+    }
+
+    #[test]
+    fn empty_args() {
+        let args: [&str; 0] = [];
+        let parser = arguments().to_options();
+        let empty_parse = parser.run_inner(&args[..]);
+        assert!(matches!(empty_parse, Err(ParseFailure::Stderr(_))));
+    }
+
+    #[test]
+    fn parse_positional_args() {
+        let args = ["--", "foobar.exe", "--param"];
+        let parser = arguments().to_options();
+        let parsed_args = parser.run_inner(&args[..]).unwrap();
+        assert!(matches!(parsed_args.paths, ConfigSet::Zluda));
+        assert_eq!(parsed_args.exe, OsString::from("foobar.exe"));
+        assert_eq!(parsed_args.args, [OsString::from("--param")]);
     }
 }

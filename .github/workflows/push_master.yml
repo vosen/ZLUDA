@@ -141,7 +141,8 @@ jobs:
         cargo export target/tests -- test --features ci_build --workspace \
           --exclude cuda_macros \
           --exclude ptx_parser_macros \
-          --exclude zluda_inject \
+          --exclude 'zluda_inject*' \
+          --exclude 'zluda_facade_*' \
           --exclude zluda_redirect \
           --exclude zluda32 \
           --exclude zluda64_server \

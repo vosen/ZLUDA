@@ -24,6 +24,11 @@ members = [
     "ptx_parser",
     "ptx",
     "ptxas",
+    "windows_facade/zluda_facade_common",
+    "windows_facade/zluda_facade_cublas",
+    "windows_facade/zluda_facade_cublaslt",
+    "windows_facade/zluda_facade_cufft",
+    "windows_facade/zluda_facade_cusparse",
     "xtask",
     "zluda_bindgen",
     "zluda_blas",
@@ -35,6 +40,8 @@ members = [
     "zluda_dnn9",
     "zluda_fft",
     "zluda_inject",
+    "zluda_inject_console",
+    "zluda_inject_gui",
     "zluda_ld",
     "zluda_ml",
     "zluda_precompile",
@@ -55,7 +62,7 @@ members = [
     "zluda64_server",
 ]
 
-default-members = ["zluda", "zluda_ml", "zluda_inject", "zluda_redirect", "compiler"]
+default-members = ["zluda", "zluda_ml", "zluda_redirect", "compiler"]
 
 [profile.release-lto]
 inherits = "release"

@@ -7,16 +7,12 @@
 
 1. How I can donate to ZLUDA development?
 
-    The ZLUDA project is fully funded and only accepts donations of labor.
-
-1. What organization is funding ZLUDA development?
-
-    This will be revealed in due time.
+    The ZLUDA project is my weekend project and only accepts donations of labor.
 
 1. How can I follow ZLUDA's progress
 
    * Join our [Discord](https://discord.gg/sg6BNzXuc7)
-   * Every quarter we publish a progress report on [ZLUDA's blog](https://vosen.github.io/ZLUDA/)
+   * Regularly we publish a progress report on [ZLUDA's blog](https://vosen.github.io/ZLUDA/)
 
 
 ## Hardware
@@ -60,13 +56,16 @@
 
 # Software
 
-1. PyTorch support?
+1. PyTorch and Tensorflow support?
 
-    PyTorch support is currently our top priority. We expect to have initial support fourth quarter of 2025.
+    PyTorch and Tensorflow are supported. Biggest limiting factor is procuring
+    distribution of PyTorch that ships with bundled PTX. You might want to try
+    installing a PyTorch package from a different source (e.g. conda).
 
-1. Tensorflow support?
 
-   Tensorflow support is currently a top priority for ZLUDA and will follow PyTorch support.
+2. PhysX (32bit) and GameWorks support?
+
+    Available, for details see [here](physx32.html).
 
 1. Blender support
 
@@ -76,14 +75,6 @@
 
     OptiX support is exceedingly complex. While it's built on top of CUDA, it uses its own dialect of PTX, uses its own host code and requires its own specific optimizations. It's unlikely that ZLUDA will ever support OptiX again. OptiX would require a very dedicated contributor (or team of contributors) to step in.
 
-1. Support for games using 32 bit PhysX?
-
-   We are convinced that it's possible (both for AMD GPUs and NVIDIA GPUs). Necessary groundwork has been done (log collection) and there is a plan how to implement the feature. It's not on the roadmap and we are hoping for outside contributors to step in.
-
-1. Support for games using 64 bit PhysX (GameWorks)?
-
-    It is definitely possible, pre-rollback ZLUDA had this capability. It's not on the roadmap and would require outside contributions.
-
 1. DLSS support?
 
-    Previously DLSS support was blocked by a missing functionality in AMD's Direct3D driver: ability to enqueue HIP kernels into Direct3D command list. This functionality now ships in the newest driver and DLSS support should be possible. It's not on our roadmap, but if someone steps in to implement it, we'd be happy to merge.
+    Previously DLSS support was blocked by a missing functionality in AMD's Direct3D driver: ability to enqueue HIP kernels into Direct3D command list. This functionality now ships in the newest driver and DLSS support should be possible.
