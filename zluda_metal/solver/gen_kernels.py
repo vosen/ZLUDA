@@ -241,15 +241,19 @@ def potf2(p, t):
 def getf2r(p, t):
     """{p}getf2r: getf2 with the panel's rows in registers, a thread per row (T >= m - j0 threads, up to 1024): the
     row's 32 values are carried through the column loop (rotating, so that column jj is the first: the loop stays
-    small enough for the instruction cache). Per column: the pivot (subgroup reductions, then one more over the
-    SIMD groups' results), the pivot row and row jj through threadgroup memory (the swap, and the pivot row for
-    every row's update): two barriers a column. Then (laswp) the panel's row swaps on columns [0, nsw) outside
-    the panel: each moved row gathers its new contents."""
+    small enough for the instruction cache). Rows are not moved: each thread keeps its row and its logical position
+    (cur: the swaps applied to its index) and stores the row there at the end. Per column the pivot is the largest
+    |A(i, jj)| over the rows not yet pivoted, the smallest logical position among equals (idamax's first): a
+    subgroup max and min. One SIMD group (up to 32 rows) takes the pivot row by shuffles, with no barrier; more put
+    each group's candidate row and (value, position) into threadgroup memory (two buffers, by column parity), one
+    barrier, then every thread reduces the groups' candidates and reads the winner's row. The finished columns of
+    the pivot row are zeroed, so the update is an fma per column. Then (laswp) the panel's row swaps on columns
+    [0, nsw) outside the panel: each moved row gathers its new contents."""
     INT_MAX = 0x7FFFFFFF
     k = Kernel("%sgetf2r" % p, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
                                 ("piv", buf("i32")), ("info", buf("i32")), ("nsw", "i32")],
-               workgroup=[("sv", "memref<32x%s, 3>" % t), ("si", "memref<32xi32, 3>"),
-                          ("prow", "memref<%dx%s, 3>" % (NB, t)), ("orow", "memref<%dx%s, 3>" % (NB, t))])
+               workgroup=[("sv", "memref<64x%s, 3>" % t), ("si", "memref<64xi32, 3>"),
+                          ("prow", "memref<%dx%s, 3>" % (2 * 32 * NB, t))])
     k.ids()
     tid = k.from_index(k.tid)
     T = k.from_index(k.bdim)
@@ -269,90 +273,77 @@ def getf2r(p, t):
             f.else_()
             k.yield_(zero)
         v0.append(f.results[0])
-    with k.for_(0, "jb", 1, v0 + [k.const(0, "i32"), k.const(0, "i32")]) as (jj, vz):
+
+    def bcast(x, src, ty=t):
+        """src's value of x in every lane of the SIMD group"""
+        r = k.fresh("bc")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, src, k.const(32, "i32"), ty))
+        k.types[r] = ty
+        return r
+
+    with k.for_(0, "jb", 1, v0 + [k.const(0, "i32"), k.const(0, "i32"), tid]) as (jj, vz):
         # the row rotates with the column: position q holds column (jj + q) % 32, so column jj is at 0
-        v, iz, pvl = vz[:NB], vz[NB], vz[NB + 1]
-        vj = v[0]
+        v, iz, pvl, cur = vz[:NB], vz[NB], vz[NB + 1], vz[NB + 2]
         lim = k.sub(k.const(NB, "i32"), jj)  # positions from lim on hold columns left of jj
-        cand_ok = k.band(act, k.cmpi("sge", tid, jj))
-        av = k.select(cand_ok, k.math("absf", vj), k.const(-1.0, t))
+        cand = k.band(act, k.cmpi("sge", cur, jj))
+        a0 = k.math("absf", v[0])
+        # NaN below every number (chosen only if all are NaN), rows not candidates below that
+        av = k.select(cand, k.select(k.cmpf("oeq", a0, a0), a0, k.const(-0.5, t)), k.const(-1.0, t))
         mx = k.op("gpu.subgroup_reduce maxnumf %%%s : (%s) -> %s" % (av, t, t), t)
+        key = k.add(k.mul(cur, k.const(1024, "i32")), tid)  # position, then thread
         ci = k.op("gpu.subgroup_reduce minsi %%%s : (i32) -> i32" % k.select(
-            k.band(cand_ok, k.cmpf("oeq", av, mx)), tid, k.const(INT_MAX, "i32")), "i32")
-        with k.if_(k.cmpi("eq", lane, 0)):
-            k.store(mx, "sv", grp)
-            k.store(ci, "si", grp)
-            k.yield_()
-        k.barrier()
-        live = k.cmpi("ult", lane, ngrp)
-        gv = k.select(live, k.load("sv", lane), k.const(-1.0, t))
-        gi = k.select(live, k.load("si", lane), k.const(INT_MAX, "i32"))
-        gm = k.op("gpu.subgroup_reduce maxnumf %%%s : (%s) -> %s" % (gv, t, t), t)
-        gx = k.op("gpu.subgroup_reduce minsi %%%s : (i32) -> i32" % k.select(
-            k.cmpf("oeq", gv, gm), gi, k.const(INT_MAX, "i32")), "i32")
-        pr = k.select(k.band(k.cmpi("sge", gx, jj), k.cmpi("slt", gx, rows)), gx, jj)
-        is_p = k.cmpi("eq", tid, pr)
-        is_j = k.cmpi("eq", tid, jj)
-        swap = k.cmpi("ne", pr, jj)
-        def bcast(x, src):
-            """src's value of x in every lane of the SIMD group"""
-            r = k.fresh("bc")
-            k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, src, k.const(32, "i32"), t))
-            k.types[r] = t
-            return r
-
-        def put_row(owner, mem):
-            """the row of thread owner into mem, by its SIMD group: column c to lane c by broadcasts, then a store
-            per lane"""
-            with k.if_(k.cmpi("eq", grp, k.divu(owner, 32))):
-                src = k.remu(owner, 32)
-                k.store(mux(k, [bcast(v[c], src) for c in range(NB)], bits), mem, lane)
+            k.band(cand, k.cmpf("oeq", av, mx)), key, k.const(INT_MAX, "i32")), "i32")
+        src = k.band(ci, k.const(31, "i32"))
+        with k.if_(k.cmpi("eq", ngrp, k.const(1, "i32")), [t] * NB + ["i32"]) as f:
+            # one SIMD group: the pivot row by shuffles (finished columns zeroed)
+            P = [bcast(v[c], src) for c in range(NB)]
+            k.yield_(*([P[0]] + [k.select(k.cmpi("slt", C[c], lim), P[c], zero) for c in range(1, NB)] + [ci]))
+            f.else_()
+            # each group's candidate into buffer jj % 2, then the best of the groups'
+            base = k.mul(k.band(jj, k.const(1, "i32")), k.const(32, "i32"))
+            with k.if_(k.cmpi("eq", lane, k.const(0, "i32"))):
+                k.store(mx, "sv", k.add(base, grp))
+                k.store(ci, "si", k.add(base, grp))
                 k.yield_()
-
-        put_row(pr, "prow")
-        with k.if_(swap):
-            put_row(jj, "orow")
-            k.yield_()
-        k.barrier()
-
-        # the pivot row in every lane: a threadgroup load per lane, then broadcasts (lane c has column c)
-        pl = k.load("prow", lane)
-        P = [bcast(pl, C[c]) for c in range(NB)]
+            k.store(mux(k, [bcast(v[c], src) for c in range(NB)], bits), "prow",
+                    k.add(k.mul(k.add(base, grp), k.const(NB, "i32")), lane))
+            k.barrier()
+            live = k.cmpi("ult", lane, ngrp)
+            gv = k.select(live, k.load("sv", k.add(base, lane)), k.const(-2.0, t))
+            gi = k.select(live, k.load("si", k.add(base, lane)), k.const(INT_MAX, "i32"))
+            gm = k.op("gpu.subgroup_reduce maxnumf %%%s : (%s) -> %s" % (gv, t, t), t)
+            gx = k.op("gpu.subgroup_reduce minsi %%%s : (i32) -> i32" % k.select(
+                k.cmpf("oeq", gv, gm), gi, k.const(INT_MAX, "i32")), "i32")
+            wg = k.divu(k.band(gx, k.const(1023, "i32")), k.const(32, "i32"))
+            pl = k.load("prow", k.add(k.mul(k.add(base, wg), k.const(NB, "i32")), lane))
+            pl = k.select(k.cmpi("slt", lane, lim), pl, zero)
+            k.yield_(*([bcast(pl, C[c]) for c in range(NB)] + [gx]))
+        P, gx = f.results[:NB], f.results[NB]
+        pos = k.shru(gx, k.const(10, "i32"))  # the pivot's logical position
+        is_p = k.cmpi("eq", tid, k.band(gx, k.const(1023, "i32")))
         pivot = P[0]
         nonzero = k.cmpf("une", pivot, zero)
-        with k.if_(k.cmpi("eq", tid, 0)):
-            k.store(k.add(k.add("j0", pr), 1), "piv", k.add("j0", jj))
+        with k.if_(k.cmpi("eq", tid, k.const(0, "i32"))):
+            k.store(k.add(k.add("j0", pos), k.const(1, "i32")), "piv", k.add("j0", jj))
             k.yield_()
         # the first zero pivot's column + 1 (written to info at the end)
-        iz = k.select(k.band(k.cmpi("eq", iz, 0), k.bxor(nonzero, k.const(1, "i1"))), k.add(jj, 1), iz)
-        # the swap (row jj takes the pivot row, the pivot row row jj), then below row jj the multiplier
-        # l = A(i, jj) / pivot and A(i, c) -= l A(jj, c) for c > jj
-        # only the SIMD groups of rows jj and pr change (a group-uniform branch: the shuffles need every lane)
-        mine = k.bor(k.cmpi("eq", grp, k.divu(jj, 32)), k.cmpi("eq", grp, k.divu(pr, 32)))
-        with k.if_(mine, [t] * NB) as f:
-            with k.if_(swap, [t] * NB) as g:
-                ol = k.load("orow", lane)
-                k.yield_(*[bcast(ol, C[c]) for c in range(NB)])
-                g.else_()
-                k.yield_(*v)
-            O = g.results
-            k.yield_(*[k.select(is_j, P[c], k.select(is_p, O[c], v[c])) for c in range(NB)])
+        iz = k.select(k.band(k.cmpi("eq", iz, k.const(0, "i32")), k.bxor(nonzero, k.const(1, "i1"))),
+                      k.add(jj, k.const(1, "i32")), iz)
+        # the rows left (the pivot's excluded): l = A(i, jj) / pivot, A(i, c) -= l A(pivot, c)
+        below = k.band(k.band(cand, k.bxor(is_p, k.const(1, "i1"))), nonzero)
+        with k.if_(below, [t] * NB) as f:
+            l = k.mul(v[0], k.divf(one, pivot))
+            nl = k.neg(l)
+            k.yield_(*([l] + [k.fma(nl, P[c], v[c]) for c in range(1, NB)]))
             f.else_()
             k.yield_(*v)
-        w = f.results
-        below = k.band(k.band(act, k.cmpi("sgt", tid, jj)), nonzero)
-        with k.if_(below, [t] * NB) as f:
-            l = k.mul(w[0], k.divf(one, pivot))
-            out = [l]
-            for c in range(1, NB):
-                out.append(k.select(k.cmpi("slt", C[c], lim), k.sub(w[c], k.mul(l, P[c])), w[c]))
-            k.yield_(*out)
-            f.else_()
-            k.yield_(*w)
         r = f.results
-        pvl = k.select(k.cmpi("eq", lane, jj), k.add("j0", pr), pvl)  # lane jj: column jj's pivot row
-        k.yield_(*(r[1:] + r[:1]), iz, pvl)
-    v, iz, pvl = k._last_for.results[:NB], k._last_for.results[NB], k._last_for.results[NB + 1]
+        # the swap of positions jj and pos
+        cur = k.select(is_p, jj, k.select(k.cmpi("eq", cur, jj), pos, cur))
+        pvl = k.select(k.cmpi("eq", lane, jj), k.add("j0", pos), pvl)  # lane jj: column jj's pivot row
+        k.yield_(*(r[1:] + r[:1]), iz, pvl, cur)
+    v, iz, pvl, cur = (k._last_for.results[:NB], k._last_for.results[NB], k._last_for.results[NB + 1],
+                       k._last_for.results[NB + 2])
     with k.if_(k.band(k.cmpi("eq", tid, 0), k.cmpi("ne", iz, 0))):
         with k.if_(k.cmpi("eq", k.load("info", 0), 0)):
             k.store(k.add("j0", iz), "info", 0)
@@ -361,7 +352,7 @@ def getf2r(p, t):
     for q in range(NB):
         c = k.band(k.add("jb", C[q]), k.const(NB - 1, "i32"))  # position q's column
         with k.if_(k.band(act, k.cmpi("slt", c, "jb"))):
-            k.store(v[q], "a", at(k, row, k.add("j0", c)))
+            k.store(v[q], "a", at(k, k.add("j0", cur), k.add("j0", c)))
             k.yield_()
     # the swaps on the other columns, in order (the pivots to every lane while all are active)
     prs = []
