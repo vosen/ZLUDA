@@ -983,24 +983,58 @@ extern "C++"
     {
         return (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)lo) | ((uint32_t)__builtin_bit_cast(uint16_t, (_Float16)hi) << 16);
     }
+    // binary32 operations, with nd those whose operands and results are never subnormal (__zluda_nd_*: no
+    // keep-denormals tests)
+    MX_INL float mx_fadd2(bool nd, float a, float b) { return nd ? __zluda_nd_fadd_f32(a, b) : a + b; }
+    MX_INL float mx_fsub2(bool nd, float a, float b) { return nd ? __zluda_nd_fsub_f32(a, b) : a - b; }
+    MX_INL float mx_fmul2(bool nd, float a, float b) { return nd ? __zluda_nd_fmul_f32(a, b) : a * b; }
     // s += p, the rounding error into e (TwoSum)
-    MX_INL void mx_acc2(float &s, float &e, float p)
+    MX_INL void mx_acc2(float &s, float &e, float p, bool nd)
     {
-        float t = s + p, bp = t - s, r = (s - (t - bp)) + (p - bp);
+        float t = mx_fadd2(nd, s, p), bp = mx_fsub2(nd, t, s);
+        float r = mx_fadd2(nd, mx_fsub2(nd, s, mx_fsub2(nd, t, bp)), mx_fsub2(nd, p, bp));
         s = t;
-        e += r;
+        e = mx_fadd2(nd, e, r);
     }
     // d[r] += A row (g, g + 8) . B column (2t, 2t + 1) over the 2 k of each A / B word pair
-    MX_INL void mx_hstep(float *d, float *e, uint32_t ag, uint32_t ag8, uint32_t b0, uint32_t b1, bool bf)
+    MX_INL void mx_hstep(float *d, float *e, uint32_t ag, uint32_t ag8, uint32_t b0, uint32_t b1, bool bf, bool nd)
     {
         float x0 = mx_hlo(ag, bf), x1 = mx_hhi(ag, bf), y0 = mx_hlo(ag8, bf), y1 = mx_hhi(ag8, bf);
         float p0 = mx_hlo(b0, bf), p1 = mx_hhi(b0, bf), q0 = mx_hlo(b1, bf), q1 = mx_hhi(b1, bf);
-        mx_acc2(d[0], e[0], x0 * p0); mx_acc2(d[0], e[0], x1 * p1);
-        mx_acc2(d[1], e[1], x0 * q0); mx_acc2(d[1], e[1], x1 * q1);
-        mx_acc2(d[2], e[2], y0 * p0); mx_acc2(d[2], e[2], y1 * p1);
-        mx_acc2(d[3], e[3], y0 * q0); mx_acc2(d[3], e[3], y1 * q1);
+        mx_acc2(d[0], e[0], mx_fmul2(nd, x0, p0), nd); mx_acc2(d[0], e[0], mx_fmul2(nd, x1, p1), nd);
+        mx_acc2(d[1], e[1], mx_fmul2(nd, x0, q0), nd); mx_acc2(d[1], e[1], mx_fmul2(nd, x1, q1), nd);
+        mx_acc2(d[2], e[2], mx_fmul2(nd, y0, p0), nd); mx_acc2(d[2], e[2], mx_fmul2(nd, y1, p1), nd);
+        mx_acc2(d[3], e[3], mx_fmul2(nd, y0, q0), nd); mx_acc2(d[3], e[3], mx_fmul2(nd, y1, q1), nd);
     }
+    // both bf16 halves of w zero or at least 2^-56 in magnitude (infinities and NaNs included): a multiple of 2^-63
+    MX_INL bool mx_bf2_gran(uint32_t w)
+    {
+        const uint32_t lo = w & 0x7FFFu, hi = (w >> 16) & 0x7FFFu;
+        return (lo == 0 || lo >= (71u << 7)) && (hi == 0 || hi >= (71u << 7));
+    }
+    // a binary32 zero or at least 2^-103 in magnitude: a multiple of 2^-126
+    MX_INL bool mx_f32_gran(uint32_t w) { w &= 0x7FFFFFFFu; return w == 0 || w >= (24u << 23); }
+    MX_INL mx_u32x4 mx_mma_h_sum(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc, bool nd);
+    // bf16: the products are exact in binary32 but may be subnormal, so every operation of the sum would test for
+    // subnormals. Where every element of the warp's A and B is zero or at least 2^-56 and every C zero or at least
+    // 2^-103 (a vote), all products, partial sums and rounding errors are multiples of 2^-126, never subnormal: the
+    // sum without tests (f16 products are multiples of 2^-48 anyway). Otherwise (tiny values) the generic mma, its
+    // compensated sum one product at a time with the tests (an unrolled sum with them was 4 times the code, the exact
+    // sum twice the registers).
     MX_INL mx_u32x4 mx_mma_h_fast(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc)
+    {
+        if (!bf)
+            return mx_mma_h_sum(a, b, c, bf, K, f32acc, false);
+        bool ok = mx_bf2_gran(a[0]) && mx_bf2_gran(a[1]) && mx_bf2_gran(b[0]);
+        if (K == 16)
+            ok = ok && mx_bf2_gran(a[2]) && mx_bf2_gran(a[3]) && mx_bf2_gran(b[1]);
+        if (f32acc)
+            ok = ok && mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]);
+        if ((uint32_t)air_simd_ballot(!ok) != 0u)
+            return mx_mma_h_exact(a, b, c, MX_BF16, (uint32_t)K, f32acc ? 1u : 0u);
+        return mx_mma_h_sum(a, b, c, bf, K, f32acc, true);
+    }
+    MX_INL mx_u32x4 mx_mma_h_sum(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc, bool nd)
     {
         const int l = mx_lane(), g = l >> 2, t = l & 3;
         float d[4], e[4] = {0, 0, 0, 0};
@@ -1015,14 +1049,19 @@ extern "C++"
             d[0] = mx_hlo(c[0], false); d[1] = mx_hhi(c[0], false);
             d[2] = mx_hlo(c[1], false); d[3] = mx_hhi(c[1], false);
         }
-        MX_UNROLL for (int j = 0; j < 4; j++)
-        {
-            const int la = 4 * g + j, lb0 = 8 * t + j, lb1 = 8 * t + 4 + j;
-            mx_hstep(d, e, mx_shfl(a[0], la), mx_shfl(a[1], la), mx_shfl(b[0], lb0), mx_shfl(b[0], lb1), bf);
-            if (K == 16)
-                mx_hstep(d, e, mx_shfl(a[2], la), mx_shfl(a[3], la), mx_shfl(b[1], lb0), mx_shfl(b[1], lb1), bf);
-        }
-        d[0] += e[0]; d[1] += e[1]; d[2] += e[2]; d[3] += e[3];
+#define MX_HSTEPS(ND)                                                                                                  \
+    {                                                                                                                  \
+        const int la = 4 * g + j, lb0 = 8 * t + j, lb1 = 8 * t + 4 + j;                                               \
+        mx_hstep(d, e, mx_shfl(a[0], la), mx_shfl(a[1], la), mx_shfl(b[0], lb0), mx_shfl(b[0], lb1), bf, ND);          \
+        if (K == 16)                                                                                                   \
+            mx_hstep(d, e, mx_shfl(a[2], la), mx_shfl(a[3], la), mx_shfl(b[1], lb0), mx_shfl(b[1], lb1), bf, ND);      \
+    }
+        if (nd)
+            MX_UNROLL for (int j = 0; j < 4; j++) MX_HSTEPS(true)
+        else
+            MX_UNROLL for (int j = 0; j < 4; j++) MX_HSTEPS(false)
+#undef MX_HSTEPS
+        MX_UNROLL for (int i = 0; i < 4; i++) d[i] = nd ? __zluda_nd_fadd_f32(d[i], e[i]) : d[i] + e[i];
         if (f32acc)
             return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
         return (mx_u32x4){mx_hpack(d[0], d[1]), mx_hpack(d[2], d[3]), 0, 0};

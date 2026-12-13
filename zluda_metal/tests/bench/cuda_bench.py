@@ -10,7 +10,7 @@ clang's NVPTX target: no CUDA toolkit, no nvcc). Each is compiled to PTX, loaded
 * the grid is the line's `--grid`, or 64 workgroups of its `--wg` (8 x 8 for 2D workgroups); --grid-mul N
   multiplies its x extent, for launches of several waves, where a kernel's registers decide how many of its
   workgroups each core holds (no reference hashes then: the outputs differ);
-* every pointer argument gets its own 16 MiB buffer: float-like data (`float`, `half`, `f4`, `double`, ...) a
+* every pointer argument gets its own 16 MiB buffer: float-like data (`float`, `half`, `bf16`, `f4`, `double`, ...) a
   deterministic pattern of small values, integer data zeros (index arrays then stay in bounds), CSR row pointers a
   regular pattern.
 
@@ -111,6 +111,9 @@ def buffer_data(base, pname):
         return struct.pack("<%dd" % (n // 8), *[1.0 + (i % 7) / 8.0 for i in range(n // 8)])
     if base in ("half", "half2"):
         return struct.pack("<%de" % (n // 2), *[1.0 + (i % 7) / 8.0 for i in range(n // 2)])
+    if base == "bf16":  # (the pattern's binary32 upper halves: exact, 1 + i / 8 has 3 fraction bits)
+        w = [struct.unpack("<I", struct.pack("<f", 1.0 + (i % 7) / 8.0))[0] >> 16 for i in range(7)]
+        return struct.pack("<%dH" % (n // 2), *[w[i % 7] for i in range(n // 2)])
     return bytes(n)
 
 
