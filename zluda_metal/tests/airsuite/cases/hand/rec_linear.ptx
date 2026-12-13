@@ -1,0 +1,66 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// linear recursion hundreds of levels deep (n = 0 .. 300, a different depth in each thread): each level keeps n and
+// 3n across its recursive call.
+// spec: PTX ISA 7.1 Function Declarations and Definitions, 9.7.12.2 call (a function may call itself; the depth is
+// bounded by the implementation's stack only), 9.7.12.4 ret
+.func (.param .u32 r) lin(.param .u32 n)
+{
+    .reg .u32 %n, %t, %v, %m;
+    .reg .pred %z;
+    ld.param.u32 %n, [n];
+    setp.eq.u32 %z, %n, 0;
+    mov.u32 %v, 7;
+    @%z bra DONE;
+    mul.lo.u32 %t, %n, 3;
+    sub.u32 %m, %n, 1;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %m;
+        call (pr), lin, (pn);
+        ld.param.u32 %v, [pr];
+    }
+    add.u32 %v, %v, %t;
+    xor.b32 %v, %v, %n;
+DONE:
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry link(.param .u64 p_n, .param .u64 p_out)
+{
+    .reg .u32 %t, %n, %v;
+    .reg .u64 %p, %off;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %p, [p_n];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %n, [%p];
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %n;
+        call (pr), lin, (pn);
+        ld.param.u32 %v, [pr];
+    }
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    st.global.u32 [%p], %v;
+    ret;
+}
+
+.buffer N .u32 = {
+    0, 1, 2, 3, 17, 64, 100, 129,
+    200, 255, 256, 300, 31, 5, 250, 199
+};
+.buffer OUT .u32 [16];
+.launch link <<<1, 16>>> (N, OUT);
+.expect OUT .u32 = {
+    0x00000007, 0x0000000B, 0x00000013, 0x0000001F, 0x0000021B, 0x00001847, 0x00003C6F, 0x0000620B,
+    0x0000E537, 0x00016F07, 0x00017307, 0x00020E8F, 0x00000607, 0x0000003B, 0x00016103, 0x0000E3A7
+};

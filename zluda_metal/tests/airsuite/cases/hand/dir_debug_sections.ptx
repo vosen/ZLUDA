@@ -1,0 +1,95 @@
+.version 8.0
+.target sm_80, debug
+.address_size 64
+
+// the debugging directives: .target debug, .file (with timestamp and size), .loc (with function_name / inlined_at
+// and label + immediate), .section with labels, .b8 / .b16 / .b32 / .b64 lines, negative numbers, label, label + imm
+// and label difference: debug information only, the results are those without it
+// spec: PTX ISA 11.6 Debugging Directives (11.6.2 .section, 11.6.3 .file, 11.6.4 .loc), 11.1.2 .target (debug)
+.file 1 "kernel.cu"
+.file 2 "inline.h", 1339013327, 64118
+
+.func (.param .u32 r) sq(.param .u32 p)
+{
+    .reg .u32 %v;
+    .loc 2 9 3
+    ld.param.u32 %v, [p];
+    .loc 2 10 5
+    mul.lo.u32 %v, %v, %v;
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %x, %y;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    .loc 1 20 1
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    .loc 1 21 3
+    .loc 2 9 3, function_name info_string0, inlined_at 1 21 3
+    add.u32 %x, %t, 3;
+    setp.lt.u32 %p, %x, 8;
+    .loc 1 22 3
+    .loc 2 10 5, function_name info_string1, inlined_at 1 22 3
+    .loc 2 11 7, function_name .debug_str+8, inlined_at 2 10 5
+L1:
+    @%p add.u32 %x, %x, 100;
+    {
+        .param .u32 pa;
+        .param .u32 ra;
+        st.param.u32 [pa], %x;
+        call (ra), sq, (pa);
+        ld.param.u32 %y, [ra];
+    }
+    .loc 1 30 0
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.section .debug_str
+{
+info_string0:
+    .b8 115, 113, 0, 0, 0, 0, 0, 0
+info_string1:
+    .b8 107, 0
+}
+.section .debug_abbrev
+{
+    .b8 1, 17, 1, 0, 0, 0
+}
+.section .debug_loc
+{
+    .b64 0, 0
+}
+.section .debug_info
+{
+    .b32 Linfo_end - Linfo_begin
+Linfo_begin:
+    .b8 2, 0
+    .b32 .debug_abbrev
+    .b8 8, 1, 108, 103, -11, 255, -128
+    .b16 -5, 65535, 7
+    .b32 3, 37, 176, -99
+    .b32 info_string1
+    .b32 .debug_loc+0x4
+    .b32 info_string0+2
+    .b64 -1, 0x123456789
+    .b64 info_string1
+    .b64 Linfo_end - Linfo_begin
+Linfo_end:
+}
+
+.buffer OUT .u32 [32];
+.launch k <<< 1, 32 >>> (OUT);
+.expect OUT .u32 = {
+    10609, 10816, 11025, 11236, 11449, 64, 81, 100,
+    121, 144, 169, 196, 225, 256, 289, 324,
+    361, 400, 441, 484, 529, 576, 625, 676,
+    729, 784, 841, 900, 961, 1024, 1089, 1156
+};

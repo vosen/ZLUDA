@@ -44,10 +44,12 @@ extern "C"
     // AIR intrinsics
     // ---------------------------------------------------------------------
     // mem_flags: 1 = device, 2 = threadgroup; scope: 1 = threadgroup
-    void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
-    void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
-    uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
-    uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
+    // (convergent: the set of threads executing a barrier or a SIMD-group operation together must not change, so
+    // no optimisation may move one across control flow, duplicate or merge it)
+    __attribute__((convergent)) void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
+    __attribute__((convergent)) void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
+    __attribute__((convergent)) uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
+    __attribute__((convergent)) uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
     float air_fast_sqrt(float) __asm("air.fast_sqrt.f32");
     float air_fast_rsqrt(float) __asm("air.fast_rsqrt.f32");
     float air_fast_exp2(float) __asm("air.fast_exp2.f32");
@@ -64,6 +66,16 @@ extern "C"
     float __zluda_ieee_fdiv_f32(float, float);
     float __zluda_ieee_sqrt_f32(float);
     float __zluda_ieee_fma_f32(float, float, float);
+
+    // true when the target has no binary64 (the Metal path; the AGX path emulates it): air_lower.cpp replaces it with
+    // the constant before inlining, so a helper's binary64 branch below `if (__zluda_no_f64())` is removed
+    __attribute__((const)) bool __zluda_no_f64(void);
+    // true when the module has a bar.arrive (air_lower.cpp, like __zluda_no_f64): an arrival does not wait, so every
+    // CTA barrier of the module is the software one of metal_impl/warp.inc, whatever its thread count
+    __attribute__((const)) bool __zluda_bar_arrive(void);
+    // true when the SIMD groups of a threadgroup run concurrently (the Metal path: a waiting thread polls; the AGX
+    // model runs them one after the other up to a barrier, so a wait yields with threadgroup barriers there)
+    __attribute__((const)) bool __zluda_simd_concurrent(void);
 
     // Binary32 operations whose operands and results are never subnormal (proven, or checked exhaustively, by
     // the helper using them): every denormal mode gives the IEEE result, so air_lower.cpp
@@ -137,7 +149,14 @@ extern "C"
     // ---------------------------------------------------------------------
     // Synchronization
     // ---------------------------------------------------------------------
-    void FUNC(bar_sync)(uint32_t) { air_wg_barrier(3, 1); }
+    void __zluda_ptx_impl_bar_sync_count(uint32_t id, uint32_t count);
+    void FUNC(bar_sync)(uint32_t id)
+    {
+        if (__zluda_bar_arrive())
+            __zluda_ptx_impl_bar_sync_count(id, 0);
+        else
+            air_wg_barrier(3, 1);
+    }
 
     static uint32_t ballot32(bool value) { return (uint32_t)air_simd_ballot(value); }
 
@@ -424,6 +443,7 @@ extern "C"
 #include "metal_impl/fallback_core.inc"
 #include "metal_impl/cvt.inc"
 #include "metal_impl/float.inc"
+#include "metal_impl/softf64.inc"
 #include "metal_impl/matrix.inc"
 #include "metal_impl/memory.inc"
 #include "metal_impl/tensor.inc"

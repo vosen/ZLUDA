@@ -1,0 +1,55 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// atomicity under contention: 1024 threads in 4 CTAs (8 SIMD groups each) update the same words with the atom / red
+// forms ZLUDA computes in its helper library: red / atom .add.f32 (global and generic addresses), .add.noftz.f16 on
+// the two halves of one 32-bit word, .add.noftz.bf16 (1 + 256 rounds to 256: the sum stops there), red.add.u64,
+// atom.shared.add.f32 per CTA. Every sum is exact in any order, so any lost update shows.
+// spec: PTX ISA 9.7.13.5 atom ("performs an atomic read-modify-write"), 9.7.13.6 red
+.visible .entry contend(.param .u64 p_w, .param .u64 p_cta)
+{
+    .shared .align 4 .f32 ssum;
+    .reg .u32 %t, %c;
+    .reg .u64 %w, %gw, %o, %off, %big;
+    .reg .f32 %f;
+    .reg .b16 %h, %ho;
+    .reg .pred %first;
+    mov.u32 %t, %tid.x;
+    mov.u32 %c, %ctaid.x;
+    setp.eq.u32 %first, %t, 0;
+    @!%first bra INIT_DONE;
+    st.shared.f32 [ssum], 0f00000000;
+INIT_DONE:
+    bar.sync 0;
+    ld.param.u64 %gw, [p_w];
+    cvta.to.global.u64 %w, %gw;
+    red.global.add.f32 [%w], 0f3F800000;
+    atom.global.add.f32 %f, [%w+4], 0f3F000000;
+    atom.add.f32 %f, [%gw+8], 0f3E800000;
+    mov.b16 %h, 0x3C00;
+    atom.global.add.noftz.f16 %ho, [%w+12], %h;
+    mov.b16 %h, 0x4000;
+    atom.global.add.noftz.f16 %ho, [%w+14], %h;
+    mov.b16 %h, 0x3F80;
+    atom.global.add.noftz.bf16 %ho, [%w+16], %h;
+    mov.u64 %big, 4294967297;
+    red.global.add.u64 [%w+24], %big;
+    atom.shared.add.f32 %f, [ssum], 0f3F400000;
+    bar.sync 0;
+    @!%first bra DONE;
+    ld.shared.f32 %f, [ssum];
+    ld.param.u64 %o, [p_cta];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %o, %o, %off;
+    st.global.f32 [%o], %f;
+DONE:
+    ret;
+}
+
+.buffer W .u32 [8];
+.buffer CTA .f32 [4];
+.launch contend <<< 4, 256 >>> (W, CTA);
+.expect W .u32 = { 0f44800000, 0f44000000, 0f43800000, 0x68006400, 0x00004380, 0, 0x00000400, 0x00000400 };
+.expect CTA .f32 = { 192.0, 192.0, 192.0, 192.0 };

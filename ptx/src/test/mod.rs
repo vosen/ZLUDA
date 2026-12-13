@@ -53,23 +53,13 @@ fn operands_ptx() {
     parse_and_assert(vector_add);
 }
 
+// (the NVIDIA-compiled vectorAdd modules upstream tests with are not used here: see CLAUDE.md)
 #[test]
-#[allow(non_snake_case)]
-fn vectorAdd_kernel64_ptx() -> Result<(), TranslateError> {
-    let vector_add = include_str!("vectorAdd_kernel64.ptx");
-    compile_and_assert(vector_add)
+fn vector_add_hand_ptx() -> Result<(), TranslateError> {
+    compile_and_assert(include_str!("vector_add_hand.ptx"))
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn _Z9vectorAddPKfS0_Pfi_ptx() -> Result<(), TranslateError> {
-    let vector_add = include_str!("_Z9vectorAddPKfS0_Pfi.ptx");
-    compile_and_assert(vector_add)
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn vectorAdd_11_ptx() -> Result<(), TranslateError> {
-    let vector_add = include_str!("vectorAdd_11.ptx");
-    compile_and_assert(vector_add)
+fn debug_module_hand_ptx() -> Result<(), TranslateError> {
+    compile_and_assert(include_str!("debug_module_hand.ptx"))
 }

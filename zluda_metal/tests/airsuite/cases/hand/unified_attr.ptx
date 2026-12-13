@@ -1,0 +1,71 @@
+// the .attribute directive (PTX ISA 5.4.8): a .unified variable, read-only, loaded with the .unified qualifier on the
+// address operand (9.7.10.8 ld: [a].unified, from the variable's name and from a generic address); a .managed
+// variable written and read back; a function with .attribute(.unified(..)) called. out[t] = uf[t % 4] * 2 (the
+// function) + mg (the .managed value 7, written by thread 0 before the barrier), out[32 + t] = uf[(t + 1) % 4]
+// through the generic address. Written by hand.
+// spec: PTX ISA 5.4.8 Variable and Function Attribute Directive: .attribute; 9.7.10.8 ld (.unified)
+.version 8.0
+.target sm_90
+.address_size 64
+
+.global .attribute(.unified(19,95)) .align 4 .f32 uf[4] = { 2.5, -0.75, 1000.0, 3.0 };
+.global .attribute(.managed) .s32 mg;
+
+.func .attribute(.unified(0xAB, 0xCD)) (.reg .f32 r) twice(.reg .f32 a)
+{
+    add.f32 r, a, a;
+    ret;
+}
+
+.visible .entry t(.param .u64 p_out)
+{
+    .reg .pred %p;
+    .reg .u32 %t, %k;
+    .reg .s32 %m;
+    .reg .f32 %f, %g, %h;
+    .reg .u64 %o, %off, %a, %b;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %p, %t, 0;
+    @%p st.global.s32 [mg], 7;
+    bar.sync 0;
+    ld.global.s32 %m, [mg];
+    cvt.rn.f32.s32 %h, %m;
+    and.b32 %k, %t, 3;
+    mul.wide.u32 %off, %k, 4;
+    mov.u64 %a, uf;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %f, [%a].unified;
+    call (%g), twice, (%f);
+    add.f32 %g, %g, %h;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %b, %o, %off;
+    st.global.f32 [%b], %g;
+    // the generic address of uf[(t + 1) % 4]
+    add.u32 %k, %t, 1;
+    and.b32 %k, %k, 3;
+    mul.wide.u32 %off, %k, 4;
+    cvta.global.u64 %a, uf;
+    add.u64 %a, %a, %off;
+    ld.b32 %k, [%a].unified;
+    st.global.u32 [%b+128], %k;
+    // and the variable's name itself
+    @%p ld.global.f32 %f, [uf+12].unified;
+    @%p st.global.f32 [%o+256], %f;
+    ret;
+}
+
+.buffer OUT .f32 [65];
+.launch t <<<1, 32>>> (OUT);
+.expect OUT .f32 = {
+    12.0, 5.5, 2007.0, 13.0, 12.0, 5.5, 2007.0, 13.0,
+    12.0, 5.5, 2007.0, 13.0, 12.0, 5.5, 2007.0, 13.0,
+    12.0, 5.5, 2007.0, 13.0, 12.0, 5.5, 2007.0, 13.0,
+    12.0, 5.5, 2007.0, 13.0, 12.0, 5.5, 2007.0, 13.0,
+    -0.75, 1000.0, 3.0, 2.5, -0.75, 1000.0, 3.0, 2.5,
+    -0.75, 1000.0, 3.0, 2.5, -0.75, 1000.0, 3.0, 2.5,
+    -0.75, 1000.0, 3.0, 2.5, -0.75, 1000.0, 3.0, 2.5,
+    -0.75, 1000.0, 3.0, 2.5, -0.75, 1000.0, 3.0, 2.5,
+    3.0
+};

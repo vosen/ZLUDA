@@ -353,7 +353,8 @@ fn lower_tc_ldst<'i>(ld: bool, m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instr
         } else if ai != 1 {
             return Err("tcgen05.ld operands".into());
         }
-        let n = vec_size(out.len());
+        // .red.x128: the 128 values and the reduction value (tcgen05_ld_136)
+        let n = if red && out.len() == 129 { 136 } else { vec_size(out.len()) };
         if n == 0 {
             return Err("tcgen05.ld: too many registers".into());
         }
@@ -418,11 +419,8 @@ fn lower_tc_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instruction<Pars
     let sp = has(m, "sp");
     let lut = has(m, "decompress::lut::b");
     let bs = has(m, "block_scale");
-    // .cta_group::2: the products of both CTAs of the pair (the model's tc_mma; its block-scaled mma is per CTA)
-    let pair = has(m, "cta_group::2") && !bs;
-    if pair && lut {
-        return Err("tcgen05.mma.cta_group::2 with .decompress::lut::b is not modelled".into());
-    }
+    // .cta_group::2: the products of both CTAs of the pair (the model's tc_mma)
+    let pair = has(m, "cta_group::2");
     let ws = has(m, "ws");
     // x: d taddr, d off, A taddr, A off, idesc, meta taddr, meta off, lut taddr, lut off, scale-A taddr, off,
     //    scale-B taddr, off, enable-input-d, scale-input-d, 0, disable-output-lane mask 16..23
@@ -527,9 +525,6 @@ fn lower_tc_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instruction<Pars
         | (en_reg.is_some() as u64) << 11
         | (en_neg as u64) << 14
         | (pair as u64) << 16;
-    if pair && has_mask {
-        return Err("tcgen05.mma.cta_group::2 with disable-output-lane is not modelled".into());
-    }
     // block scale vector size: 0 default, 1 block16, 2 scale_vec::2X, 3 scale_vec::4X
     ctl |= (if has(m, "block16") {
         1
@@ -592,14 +587,26 @@ fn lower_tcgen05<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         if first == "commit" {
             // an arrive-on operation on the mbarrier (the memory family's mbarrier objects)
             // .cta_group::2 arrives on the given mbarrier as ::1 does (the model)
+            let shared = m.iter().any(|x| x.starts_with("shared"));
+            let (sp, sfx) = if shared { (StateSpace::Shared, "") } else { (StateSpace::Generic, "_g") };
             if m.iter().any(|x| x.starts_with("multicast")) {
-                return Err("tcgen05.commit .multicast needs thread-block clusters".into());
+                // .multicast::cluster{::16b, ::32b}: the arrive on the mbarrier at the same offset in each CTA of
+                // ctaMask
+                if ops.len() != 2 || !ops[0].addr {
+                    return Err("tcgen05.commit .multicast operands".into());
+                }
+                return Ok(Call::new(format!("mbar_arrive_mc{sfx}"))
+                    .src_space(ops[0].op.clone(), ScalarType::B64, sp)
+                    .imm(1)
+                    .imm(0)
+                    .src(ops[1].op.clone(), ScalarType::B32)
+                    .imm(0)
+                    .build()
+                    .unwrap()?);
             }
             if ops.len() != 1 || !ops[0].addr {
                 return Err("tcgen05.commit operands".into());
             }
-            let shared = m.iter().any(|x| x.starts_with("shared"));
-            let (sp, sfx) = if shared { (StateSpace::Shared, "") } else { (StateSpace::Generic, "_g") };
             return Ok(Call::new(format!("mbar_arrive_nd{sfx}"))
                 .src_space(ops[0].op.clone(), ScalarType::B64, sp)
                 .imm(1)

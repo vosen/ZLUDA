@@ -1,0 +1,28 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %current_graph_exec: "This register is 0 if the executing kernel is not part of a CUDA device graph"
+// spec: PTX ISA 10.33
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t;
+    .reg .u64 %o, %a, %g;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u64 %g, %current_graph_exec;
+    mul.wide.u32 %a, %t, 8;
+    add.u64 %a, %o, %a;
+    st.global.u64 [%a], %g;
+    ret;
+}
+
+.buffer OUT .u64 [32];
+.launch k <<< 1, 32 >>> (OUT);
+.expect OUT .u64 = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+};

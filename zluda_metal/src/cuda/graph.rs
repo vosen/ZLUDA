@@ -588,7 +588,7 @@ unsafe fn kernel_op(p: *const CUDA_KERNEL_NODE_PARAMS, v2: bool) -> Result<Op, C
     }
     let p = &*p;
     let f = if p.func.is_null() && v2 { p.kern } else { p.func };
-    prepare_launch(f, p.grid, p.block, p.shared_mem_bytes, p.kernel_params, p.extra).map(Op::Kernel)
+    prepare_launch(f, p.grid, p.block, p.shared_mem_bytes, p.kernel_params, p.extra, None).map(Op::Kernel)
 }
 
 /// cuGraphAddKernelNode: the kernel's arguments are copied when the node is added

@@ -1,0 +1,8117 @@
+{
+"source": "PTX ISA 9.4 (PTX-formalization sail/ptx/ptx_isa_table.sail)",
+"rows": [
+[
+"abs",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.11"
+],
+[
+"abs",
+"n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.9"
+],
+[
+"abs",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.9"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"65:",
+"9.7.4.6"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"70:",
+"9.7.4.6"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"70:",
+"9.7.4.6"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.6"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"0:80",
+"9.7.4.6"
+],
+[
+"abs",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"0:80",
+"9.7.4.6"
+],
+[
+"activemask",
+"",
+"62:",
+"9.7.15.12"
+],
+[
+"activemask",
+"",
+"0:30",
+"9.7.15.12"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"80:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"80:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"92:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"92:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=u16x2",
+"92:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=s16x2",
+"92:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=u32",
+"92:",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"0:90",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"0:90",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"0:107f|0:120f",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"0:107f|0:120f",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=u16x2",
+"0:107f|0:120f",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=s16x2",
+"0:107f|0:120f",
+"9.7.1.1"
+],
+[
+"add",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=sat t=u32",
+"0:107f|0:120f",
+"9.7.1.1"
+],
+[
+"add",
+"p=cc t=u32/s32/b32",
+"12:",
+"9.7.2.1"
+],
+[
+"add",
+"p=cc t=u64/s64/b64",
+"43:",
+"9.7.2.1"
+],
+[
+"add",
+"p=cc t=u64/s64/b64",
+"0:20",
+"9.7.2.1"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2 t=f32x2",
+"86:",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2 m=rm/rp t=f64",
+"0:13",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2 m=rm/rp t=f32",
+"0:20",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f32/f64/f32x2 t=f32x2",
+"0:100",
+"9.7.3.3"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"78:",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"78:",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"0:90",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"0:90",
+"9.7.4.1"
+],
+[
+"add",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"86:",
+"9.7.5.1"
+],
+[
+"add",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=3",
+"94:",
+"9.7.5.1"
+],
+[
+"add",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"0:100",
+"9.7.5.1"
+],
+[
+"add",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=3",
+"0:107f",
+"9.7.5.1"
+],
+[
+"add",
+"x=cc t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"94:",
+"9.7.6.1"
+],
+[
+"add",
+"x=cc t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"0:100a|0:103a",
+"9.7.6.1"
+],
+[
+"addc",
+"t=u32/s32/b32",
+"12:",
+"9.7.2.2"
+],
+[
+"addc",
+"t=u64/s64/b64",
+"43:",
+"9.7.2.2"
+],
+[
+"addc",
+"t=u64/s64/b64",
+"0:20",
+"9.7.2.2"
+],
+[
+"alloca",
+"",
+"73:",
+"9.7.19.3"
+],
+[
+"alloca",
+"",
+"0:52",
+"9.7.19.3"
+],
+[
+"and",
+"",
+"10:",
+"9.7.9.1"
+],
+[
+"applypriority",
+"x=async+bulk x=async+bulk+tensor",
+"74:",
+"9.7.10.17"
+],
+[
+"applypriority",
+"x=async+bulk x=async+bulk+tensor",
+"0:80",
+"9.7.10.17"
+],
+[
+"applypriority",
+"p=async m=bulk x=tensor m=async m=bulk",
+"94:",
+"9.7.10.18"
+],
+[
+"applypriority",
+"p=async m=bulk x=tensor",
+"0:107f",
+"9.7.10.18"
+],
+[
+"applypriority",
+"p=async m=bulk m=tensor m=async m=bulk m=tensor",
+"94:",
+"9.7.10.19"
+],
+[
+"applypriority",
+"p=async m=bulk m=tensor",
+"0:107f",
+"9.7.10.19"
+],
+[
+"atom",
+"m=global",
+"11:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=shared",
+"12:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=global m=add/cas/exch t=u64/s64/b64",
+"12:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add t=f32",
+"20:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=shared m=add/cas/exch t=u64/s64/b64",
+"20:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=and/or/xor/min/max t=u64/s64/b64",
+"31:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add t=f64",
+"50:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cta/cluster/gpu/sys",
+"50:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=relaxed/acquire/release/acq_rel",
+"60:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=f16x2",
+"62:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=f16",
+"63:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cas t=b16",
+"63:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=L2::cache_hint",
+"74:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=bf16",
+"78:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=bf16x2",
+"78:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cluster",
+"78:",
+"9.7.15.5"
+],
+[
+"atom",
+"s=::cta/::cluster",
+"78:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=v2/v4/v8",
+"81:",
+"9.7.15.5"
+],
+[
+"atom",
+"t=b128",
+"83:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=sys t=b128",
+"84:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=noftz t=f32",
+"94:",
+"9.7.15.5"
+],
+[
+"atom",
+"m=global",
+"0:11",
+"9.7.15.5"
+],
+[
+"atom",
+"m=shared",
+"0:12",
+"9.7.15.5"
+],
+[
+"atom",
+"m=global m=add/cas/exch t=u64/s64/b64",
+"0:12",
+"9.7.15.5"
+],
+[
+"atom",
+"m=shared m=add/cas/exch t=u64/s64/b64",
+"0:20",
+"9.7.15.5"
+],
+[
+"atom",
+"m=and/or/xor/min/max t=u64/s64/b64",
+"0:32",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add t=f32",
+"0:20",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add t=f64",
+"0:60",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cta/cluster/gpu/sys",
+"0:60",
+"9.7.15.5"
+],
+[
+"atom",
+"m=relaxed/acquire/release/acq_rel",
+"0:70",
+"9.7.15.5"
+],
+[
+"atom",
+"!m=const/global/local/param/shared",
+"0:20",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=f16x2",
+"0:60",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=f16",
+"0:70",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cas t=b16",
+"0:70",
+"9.7.15.5"
+],
+[
+"atom",
+"m=L2::cache_hint",
+"0:80",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=bf16",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"m=add m=noftz t=bf16x2",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"m=cluster",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"s=::cta",
+"0:30",
+"9.7.15.5"
+],
+[
+"atom",
+"s=::cluster",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"m=v2/v4/v8",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"t=b128",
+"0:90",
+"9.7.15.5"
+],
+[
+"atom",
+"m=noftz t=f32",
+"0:90",
+"9.7.15.5"
+],
+[
+"bar",
+"x=warp+sync",
+"10:",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync m=arrive/red",
+"20:",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync rr",
+"20:",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync !m=arrive/red o>1",
+"20:",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync m=cta",
+"78:",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync m=arrive/red",
+"0:20",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync rr",
+"0:20",
+"9.7.15.1"
+],
+[
+"bar",
+"x=warp+sync !m=arrive/red o>1",
+"0:20",
+"9.7.15.1"
+],
+[
+"bar",
+"p=warp m=sync",
+"60:",
+"9.7.15.2"
+],
+[
+"bar",
+"p=warp m=sync",
+"0:30",
+"9.7.15.2"
+],
+[
+"barrier",
+"x=cluster",
+"60:",
+"9.7.15.1"
+],
+[
+"barrier",
+"x=cluster m=cta",
+"78:",
+"9.7.15.1"
+],
+[
+"barrier",
+"x=cluster",
+"0:30",
+"9.7.15.1"
+],
+[
+"barrier",
+"p=cluster",
+"78:",
+"9.7.15.3"
+],
+[
+"barrier",
+"p=cluster m=acquire",
+"80:",
+"9.7.15.3"
+],
+[
+"barrier",
+"p=cluster m=relaxed",
+"80:",
+"9.7.15.3"
+],
+[
+"barrier",
+"p=cluster m=release",
+"80:",
+"9.7.15.3"
+],
+[
+"barrier",
+"p=cluster",
+"0:90",
+"9.7.15.3"
+],
+[
+"bfe",
+"",
+"20:",
+"9.7.1.20"
+],
+[
+"bfe",
+"",
+"0:20",
+"9.7.1.20"
+],
+[
+"bfi",
+"",
+"20:",
+"9.7.1.21"
+],
+[
+"bfi",
+"",
+"0:20",
+"9.7.1.21"
+],
+[
+"bfind",
+"",
+"20:",
+"9.7.1.17"
+],
+[
+"bfind",
+"",
+"0:20",
+"9.7.1.17"
+],
+[
+"bmsk",
+"",
+"76:",
+"9.7.1.23"
+],
+[
+"bmsk",
+"",
+"0:70",
+"9.7.1.23"
+],
+[
+"bra",
+"",
+"10:",
+"9.7.14.3"
+],
+[
+"brev",
+"",
+"20:",
+"9.7.1.19"
+],
+[
+"brev",
+"",
+"0:20",
+"9.7.1.19"
+],
+[
+"brkpt",
+"",
+"10:",
+"9.7.21.1"
+],
+[
+"brkpt",
+"",
+"0:11",
+"9.7.21.1"
+],
+[
+"brx",
+"p=idx",
+"60:",
+"9.7.14.4"
+],
+[
+"brx",
+"p=idx",
+"0:30",
+"9.7.14.4"
+],
+[
+"call",
+"",
+"10:",
+"9.7.14.5"
+],
+[
+"call",
+"rr",
+"21:",
+"9.7.14.5"
+],
+[
+"call",
+"rr",
+"0:20",
+"9.7.14.5"
+],
+[
+"clmad",
+"",
+"93:",
+"9.7.1.5"
+],
+[
+"clmad",
+"",
+"0:80",
+"9.7.1.5"
+],
+[
+"clusterlaunchcontrol",
+"p=try_cancel",
+"86:",
+"9.7.15.18"
+],
+[
+"clusterlaunchcontrol",
+"p=try_cancel",
+"0:100",
+"9.7.15.18"
+],
+[
+"clusterlaunchcontrol",
+"p=try_cancel m=multicast::cluster::all",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|88:110f",
+"9.7.15.18"
+],
+[
+"clusterlaunchcontrol",
+"p=query_cancel",
+"86:",
+"9.7.15.19"
+],
+[
+"clusterlaunchcontrol",
+"p=query_cancel",
+"0:100",
+"9.7.15.19"
+],
+[
+"clz",
+"",
+"20:",
+"9.7.1.16"
+],
+[
+"clz",
+"",
+"0:20",
+"9.7.1.16"
+],
+[
+"cnot",
+"",
+"10:",
+"9.7.9.5"
+],
+[
+"copysign",
+"",
+"20:",
+"9.7.3.2"
+],
+[
+"copysign",
+"",
+"0:20",
+"9.7.3.2"
+],
+[
+"cos",
+"t=f32",
+"10:",
+"9.7.3.19"
+],
+[
+"cos",
+"m=approx/ftz",
+"14:",
+"9.7.3.19"
+],
+[
+"cos",
+"!m=approx",
+"-14:",
+"9.7.3.19"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive",
+"70:",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive m=L2::cache_hint",
+"74:",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive m=L2::64B/L2::128B/L2::256B",
+"74:",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive s=::cta",
+"78:",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive",
+"0:80",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async x=commit_group x=wait_group x=wait_all x=bulk x=bulk+prefetch x=bulk+tensor x=bulk+prefetch+tensor x=bulk+commit_group x=bulk+wait_group x=mbarrier+arrive s=::cta",
+"0:30",
+"9.7.10.28.3.1"
+],
+[
+"cp",
+"p=async m=commit_group x=bulk",
+"70:",
+"9.7.10.28.3.2"
+],
+[
+"cp",
+"p=async m=commit_group x=bulk",
+"0:80",
+"9.7.10.28.3.2"
+],
+[
+"cp",
+"p=async m=wait_group x=bulk",
+"70:",
+"9.7.10.28.3.3"
+],
+[
+"cp",
+"p=async m=wait_all",
+"70:",
+"9.7.10.28.3.3"
+],
+[
+"cp",
+"p=async m=wait_group x=bulk",
+"0:80",
+"9.7.10.28.3.3"
+],
+[
+"cp",
+"p=async m=wait_all",
+"0:80",
+"9.7.10.28.3.3"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group",
+"80:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group q=shared::cta,global",
+"86:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=cp_mask",
+"86:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=ignore_oob",
+"92:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=weak/relaxed/cta/cluster/gpu/sys/b128",
+"93:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=multicast::cluster::16b",
+"94:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=multicast::cluster::32b",
+"94:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=report_mechanism",
+"94:",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group",
+"0:90",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=cp_mask",
+"0:100",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=weak/relaxed/cta/cluster/gpu/sys/b128",
+"0:90a|0:100f|0:110f",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=multicast::cluster::32b",
+"0:107f",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group m=report_mechanism",
+"0:107f",
+"9.7.10.28.4.1"
+],
+[
+"cp",
+"p=reduce m=async m=bulk x=tensor",
+"80:",
+"9.7.10.28.4.2"
+],
+[
+"cp",
+"p=reduce m=async m=bulk x=tensor m=relaxed/acquire/release/acq_rel m=cta/cluster/gpu/sys",
+"93:",
+"9.7.10.28.4.2"
+],
+[
+"cp",
+"p=reduce m=async m=bulk x=tensor m=noftz t=f32",
+"94:",
+"9.7.10.28.4.2"
+],
+[
+"cp",
+"p=reduce m=async m=bulk x=tensor",
+"0:90",
+"9.7.10.28.4.2"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch x=tensor",
+"80:",
+"9.7.10.28.4.3"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch x=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"94:",
+"9.7.10.28.4.3"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch x=tensor",
+"0:90",
+"9.7.10.28.4.3"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch x=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:107f",
+"9.7.10.28.4.3"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch",
+"80:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch q=shared::cta,global",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=tile::gather4",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=tile::scatter4",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=im2col::w",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=im2col::w::128",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=cta_group",
+"86:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=multicast::cluster::16b",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=multicast::cluster::32b",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=override::global_address",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=override_attribute",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=im2col_no_offs::w",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=report_mechanism",
+"94:",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch",
+"0:90",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=tile::gather4/im2col::w m=shared::cluster",
+"0:100a|88:100f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=tile::gather4/im2col::w m=shared::cta",
+"0:100",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=tile::scatter4",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=im2col::w::128",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=cta_group",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=multicast::cluster::32b",
+"0:107f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=override::global_address",
+"0:107f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=override_attribute",
+"0:107f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=im2col_no_offs::w",
+"0:107f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=async m=bulk m=tensor x=prefetch m=report_mechanism",
+"0:107f",
+"9.7.10.28.5.5"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor",
+"80:",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=override::global_address",
+"94:",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=override_attribute",
+"94:",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=im2col_no_offs::w",
+"94:",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor",
+"0:90",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=override::global_address",
+"0:107f",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=override_attribute",
+"0:107f",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=reduce m=async m=bulk m=tensor m=im2col_no_offs::w",
+"0:107f",
+"9.7.10.28.5.6"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor",
+"80:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=tile::gather4",
+"86:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=im2col::w",
+"86:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=im2col::w::128",
+"86:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"94:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=override::global_address",
+"94:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=override_attribute",
+"94:",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor",
+"0:90",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=tile::gather4",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=im2col::w",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=im2col::w::128",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:107f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=override::global_address",
+"0:107f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=prefetch m=tensor m=override_attribute",
+"0:107f",
+"9.7.10.28.5.7"
+],
+[
+"cp",
+"p=async m=bulk m=commit_group",
+"80:",
+"9.7.10.28.6.1"
+],
+[
+"cp",
+"p=async m=bulk m=commit_group",
+"0:90",
+"9.7.10.28.6.1"
+],
+[
+"cp",
+"p=async m=bulk m=wait_group",
+"80:",
+"9.7.10.28.6.2"
+],
+[
+"cp",
+"p=async m=bulk m=wait_group",
+"0:90",
+"9.7.10.28.6.2"
+],
+[
+"cp",
+"p=async m=mbarrier m=arrive",
+"70:",
+"9.7.15.16.18"
+],
+[
+"cp",
+"p=async m=mbarrier m=arrive s=::cta",
+"78:",
+"9.7.15.16.18"
+],
+[
+"cp",
+"p=async m=mbarrier m=arrive",
+"0:80",
+"9.7.15.16.18"
+],
+[
+"createpolicy",
+"",
+"74:",
+"9.7.10.21"
+],
+[
+"createpolicy",
+"m=range m=fabric",
+"94:",
+"9.7.10.21"
+],
+[
+"createpolicy",
+"",
+"0:80",
+"9.7.10.21"
+],
+[
+"createpolicy",
+"m=range m=fabric",
+"0:100",
+"9.7.10.21"
+],
+[
+"cvt",
+"x=pack",
+"10:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=relu",
+"70:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack d=f16x2/bf16/bf16x2/tf32",
+"70:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=f32,bf16",
+"71:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=bf16,u8/s8/u16/s16/u32/s32/u64/s64/f16/f64/bf16",
+"78:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=u8/s8/u16/s16/u32/s32/u64/s64/f16/f64,bf16",
+"78:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn/rz t=tf32,f32",
+"78:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=ftz t=f32,bf16",
+"78:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=e4m3x2/e5m2x2",
+"78:90|81:89",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=satfinite t=e4m3x2/e5m2x2,f32/f16x2",
+"78:90|81:89",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=satfinite t=f16/bf16/f16x2/bf16x2/tf32,f32",
+"81:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn/rz m=satfinite t=tf32,f32",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e2m1x2/e2m3x2/e3m2x2/ue8m0x2,f32",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=f16x2,e2m1x2/e2m3x2/e3m2x2",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rp/rz t=ue8m0x2,bf16x2",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rz/rp m=satfinite t=ue8m0x2,f32",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=bf16x2,ue8m0x2",
+"86:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rs",
+"87:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rs t=e2m1x4/e4m3x4/e5m2x4/e3m2x4/e2m3x4,f32",
+"87:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e5m2x2/e4m3x2,bf16x2",
+"91:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e2m3x2/e3m2x2/e2m1x2,f16x2/bf16x2",
+"91:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=s2f6x2",
+"91:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=bf16x2,e4m3x2/e5m2x2/e3m2x2/e2m3x2/e2m1x2",
+"92:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rz d=e4m3x2/e5m2x2/e2m3x2/e3m2x2/e2m1x2",
+"94:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=pzo",
+"94:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=scaled::n1::ue8m0",
+"94:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=ue5m3x2",
+"94:",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=f64",
+"0:13",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=relu",
+"0:80",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack d=f16x2/bf16/bf16x2/tf32",
+"0:80",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=f32,bf16",
+"0:80",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=bf16,u8/s8/u16/s16/u32/s32/u64/s64/f16/f64/bf16",
+"0:90",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=u8/s8/u16/s16/u32/s32/u64/s64/f16/f64,bf16",
+"0:90",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn/rz t=tf32,f32",
+"0:90",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=ftz t=f32,bf16",
+"0:90",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=e4m3x2/e5m2x2",
+"0:89",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=satfinite t=e4m3x2/e5m2x2,f32/f16x2",
+"0:89",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn/rz m=satfinite t=tf32,f32",
+"0:100",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e2m1x2/e2m3x2/e3m2x2/ue8m0x2,f32",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=f16x2,e2m1x2/e2m3x2/e3m2x2",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rz/rp t=ue8m0x2,bf16x2",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rz/rp m=satfinite t=ue8m0x2,f32",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=bf16x2,ue8m0x2",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rs",
+"0:100a|0:103a|0:107a",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rs t=e2m1x4/e4m3x4/e5m2x4/e3m2x4/e2m3x4,f32",
+"0:100a|0:103a|0:107a",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e5m2x2/e4m3x2,bf16x2",
+"0:100f|0:110f|0:120f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn m=satfinite t=e2m3x2/e3m2x2/e2m1x2,f16x2/bf16x2",
+"0:100f|0:110f|0:120f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=s2f6x2",
+"0:100a|0:103a|0:110a|0:120a|0:121a",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rn t=bf16x2,e4m3x2/e5m2x2/e3m2x2/e2m3x2/e2m1x2",
+"0:100f|0:110f|0:120f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=rz d=e4m3x2/e5m2x2/e2m3x2/e3m2x2/e2m1x2",
+"0:107f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=pzo",
+"0:107f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack m=scaled::n1::ue8m0",
+"0:107f",
+"9.7.10.24"
+],
+[
+"cvt",
+"x=pack t=ue5m3x2",
+"0:107f",
+"9.7.10.24"
+],
+[
+"cvt",
+"p=pack",
+"65:",
+"9.7.10.25"
+],
+[
+"cvt",
+"p=pack",
+"0:72",
+"9.7.10.25"
+],
+[
+"cvt",
+"p=pack t=u4/s4/u2/s2",
+"0:75",
+"9.7.10.25"
+],
+[
+"cvta",
+"",
+"20:",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=const",
+"31:",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=to m=const",
+"31:",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=param",
+"77:",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=to m=param",
+"77:",
+"9.7.10.23"
+],
+[
+"cvta",
+"s=::cta/::cluster",
+"78:",
+"9.7.10.23"
+],
+[
+"cvta",
+"s=::entry",
+"83:",
+"9.7.10.23"
+],
+[
+"cvta",
+"",
+"0:20",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=param",
+"0:70",
+"9.7.10.23"
+],
+[
+"cvta",
+"m=to m=param",
+"0:70",
+"9.7.10.23"
+],
+[
+"cvta",
+"s=::cta",
+"0:30",
+"9.7.10.23"
+],
+[
+"cvta",
+"s=::cluster",
+"0:90",
+"9.7.10.23"
+],
+[
+"discard",
+"",
+"74:",
+"9.7.10.20"
+],
+[
+"discard",
+"",
+"0:80",
+"9.7.10.20"
+],
+[
+"div",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.9"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 t=f32",
+"10:",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 t=f64",
+"10:",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 m=approx/full/ftz/rn/rz/rm/rp",
+"14:",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 !m=approx/full/rn/rz/rm/rp",
+"-14:",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 m=rn/rz/rm/rp t=f32",
+"0:20",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 m=rn t=f64",
+"0:13",
+"9.7.3.8"
+],
+[
+"div",
+"n=1 t=f32/f64/f32x2 m=rz/rm/rp t=f64",
+"0:20",
+"9.7.3.8"
+],
+[
+"dp2a",
+"",
+"50:",
+"9.7.1.25"
+],
+[
+"dp2a",
+"",
+"0:61",
+"9.7.1.25"
+],
+[
+"dp4a",
+"",
+"50:",
+"9.7.1.24"
+],
+[
+"dp4a",
+"",
+"0:61",
+"9.7.1.24"
+],
+[
+"elect",
+"p=sync",
+"80:",
+"9.7.15.15"
+],
+[
+"elect",
+"p=sync",
+"0:90",
+"9.7.15.15"
+],
+[
+"ex2",
+"n=1 t=f32/f64/f32x2 t=f32",
+"10:",
+"9.7.3.21"
+],
+[
+"ex2",
+"n=1 t=f32/f64/f32x2 m=approx/ftz",
+"14:",
+"9.7.3.21"
+],
+[
+"ex2",
+"n=1 t=f32/f64/f32x2 !m=approx",
+"-14:",
+"9.7.3.21"
+],
+[
+"ex2",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"70:",
+"9.7.4.10"
+],
+[
+"ex2",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=approx m=ftz t=bf16/bf16x2",
+"78:",
+"9.7.4.10"
+],
+[
+"ex2",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:75",
+"9.7.4.10"
+],
+[
+"ex2",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=approx m=ftz t=bf16/bf16x2",
+"0:90",
+"9.7.4.10"
+],
+[
+"exit",
+"",
+"10:",
+"9.7.14.7"
+],
+[
+"fabric",
+"p=try_get x=async+tensor",
+"93:",
+"9.7.11.5.1"
+],
+[
+"fabric",
+"p=try_get x=async+tensor m=L2::cache_hint",
+"94:",
+"9.7.11.5.1"
+],
+[
+"fabric",
+"p=try_get x=async+tensor",
+"0:100",
+"9.7.11.5.1"
+],
+[
+"fabric",
+"p=try_put x=async+tensor",
+"93:",
+"9.7.11.5.2"
+],
+[
+"fabric",
+"p=try_put x=async+tensor m=L2::cache_hint",
+"94:",
+"9.7.11.5.2"
+],
+[
+"fabric",
+"p=try_put x=async+tensor",
+"0:100",
+"9.7.11.5.2"
+],
+[
+"fabric",
+"p=try_red x=async+tensor",
+"93:",
+"9.7.11.5.3"
+],
+[
+"fabric",
+"p=try_red x=async+tensor m=L2::cache_hint",
+"94:",
+"9.7.11.5.3"
+],
+[
+"fabric",
+"p=try_red x=async+tensor",
+"0:100",
+"9.7.11.5.3"
+],
+[
+"fabric",
+"p=try_pullred",
+"93:",
+"9.7.11.5.4"
+],
+[
+"fabric",
+"p=try_pullred",
+"0:100",
+"9.7.11.5.4"
+],
+[
+"fabric",
+"p=try_pullred m=add m=acc::f16/acc::f32",
+"0:120a|0:121a|0:100f|0:110f",
+"9.7.11.5.4"
+],
+[
+"fabric",
+"p=try_pullred m=min/max m=e4m3/e5m2",
+"0:120a|0:121a|0:100f|0:110f",
+"9.7.11.5.4"
+],
+[
+"fabric",
+"p=submit",
+"93:",
+"9.7.11.5.5"
+],
+[
+"fabric",
+"p=submit",
+"0:100",
+"9.7.11.5.5"
+],
+[
+"fabric",
+"p=wait",
+"93:",
+"9.7.11.5.6"
+],
+[
+"fabric",
+"p=wait",
+"0:100",
+"9.7.11.5.6"
+],
+[
+"fabric",
+"p=try_get m=async m=tensor",
+"94:",
+"9.7.11.5.7"
+],
+[
+"fabric",
+"p=try_get m=async m=tensor",
+"0:107f",
+"9.7.11.5.7"
+],
+[
+"fabric",
+"p=try_put m=async m=tensor",
+"94:",
+"9.7.11.5.8"
+],
+[
+"fabric",
+"p=try_put m=async m=tensor",
+"0:107f",
+"9.7.11.5.8"
+],
+[
+"fabric",
+"p=try_red m=async m=tensor",
+"94:",
+"9.7.11.5.9"
+],
+[
+"fabric",
+"p=try_red m=async m=tensor",
+"0:107f",
+"9.7.11.5.9"
+],
+[
+"fabric",
+"p=try_atom",
+"94:",
+"9.7.11.5.10"
+],
+[
+"fabric",
+"p=try_atom",
+"0:100",
+"9.7.11.5.10"
+],
+[
+"fence",
+"",
+"60:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=proxy",
+"75:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=cluster",
+"78:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=op_restrict",
+"80:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=proxy m=async",
+"80:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=tensormap::generic",
+"83:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=acquire/release !m=proxy/op_restrict",
+"86:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=sync_restrict",
+"86:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=generic::fabric/fabric::generic/fabric::fabric",
+"93:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=sync_restrict::shared::cluster::read",
+"94:",
+"9.7.15.4"
+],
+[
+"fence",
+"m=alias m=acquire/release !m=generic::fabric/fabric::generic/fabric::fabric",
+"94:",
+"9.7.15.4"
+],
+[
+"fence",
+"",
+"0:70",
+"9.7.15.4"
+],
+[
+"fence",
+"m=proxy",
+"0:70",
+"9.7.15.4"
+],
+[
+"fence",
+"m=cluster",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=op_restrict",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=proxy m=async",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=tensormap::generic",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=acquire/release !m=proxy/op_restrict",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=sync_restrict",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=generic::fabric/fabric::generic/fabric::fabric",
+"0:100",
+"9.7.15.4"
+],
+[
+"fence",
+"m=sync_restrict::shared::cluster::read",
+"0:90",
+"9.7.15.4"
+],
+[
+"fence",
+"m=alias m=acquire/release !m=generic::fabric/fabric::generic/fabric::fabric",
+"0:90",
+"9.7.15.4"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f64",
+"14:",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f32",
+"20:",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f32x2",
+"86:",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f32",
+"0:20",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f32/f64/f32x2 t=f32x2",
+"0:100",
+"9.7.3.6"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=relu t=f16/f16x2",
+"70:",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16/bf16x2",
+"70:",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=oob",
+"81:",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=relu t=f16/f16x2",
+"0:80",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16/bf16x2",
+"0:80",
+"9.7.4.4"
+],
+[
+"fma",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=oob",
+"0:90",
+"9.7.4.4"
+],
+[
+"fma",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"86:",
+"9.7.5.3"
+],
+[
+"fma",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=4",
+"94:",
+"9.7.5.3"
+],
+[
+"fma",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"0:100",
+"9.7.5.3"
+],
+[
+"fma",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=4",
+"0:107f",
+"9.7.5.3"
+],
+[
+"fma",
+"t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"94:",
+"9.7.6.4"
+],
+[
+"fma",
+"t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"0:100a|0:103a",
+"9.7.6.4"
+],
+[
+"fns",
+"",
+"60:",
+"9.7.1.18"
+],
+[
+"fns",
+"",
+"0:30",
+"9.7.1.18"
+],
+[
+"getctarank",
+"",
+"78:",
+"9.7.10.27"
+],
+[
+"getctarank",
+"",
+"0:90",
+"9.7.10.27"
+],
+[
+"griddepcontrol",
+"",
+"78:",
+"9.7.15.14"
+],
+[
+"griddepcontrol",
+"",
+"0:90",
+"9.7.15.14"
+],
+[
+"isspacep",
+"",
+"20:",
+"9.7.10.22"
+],
+[
+"isspacep",
+"m=const",
+"31:",
+"9.7.10.22"
+],
+[
+"isspacep",
+"m=param",
+"77:",
+"9.7.10.22"
+],
+[
+"isspacep",
+"s=::cta/::cluster",
+"78:",
+"9.7.10.22"
+],
+[
+"isspacep",
+"s=::entry",
+"83:",
+"9.7.10.22"
+],
+[
+"isspacep",
+"",
+"0:20",
+"9.7.10.22"
+],
+[
+"isspacep",
+"m=param",
+"0:70",
+"9.7.10.22"
+],
+[
+"isspacep",
+"s=::cta",
+"0:30",
+"9.7.10.22"
+],
+[
+"isspacep",
+"s=::cluster",
+"0:90",
+"9.7.10.22"
+],
+[
+"istypep",
+"",
+"40:",
+"9.7.12.6"
+],
+[
+"istypep",
+"",
+"0:30",
+"9.7.12.6"
+],
+[
+"ld",
+"x=global+nc",
+"10:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=volatile",
+"11:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc !m=const/global/local/param/shared",
+"20:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=ca/cg/cs/lu/cv/wb/wt",
+"20:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=cta/cluster/gpu/sys/relaxed/acquire/weak",
+"60:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"74:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::64B/L2::128B/L2::256B",
+"74:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::cache_hint",
+"74:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=cluster",
+"78:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc s=::cta/::cluster",
+"78:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=unified",
+"80:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=mmio",
+"82:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc s=::entry/::func",
+"83:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc t=b128",
+"83:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=sys t=b128",
+"84:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"88:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=v8",
+"88:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=v4 t=b64/u64/s64/f64",
+"88:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=volatile m=local",
+"91:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=acquire m=mmio",
+"93:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=proxy::readonly",
+"94:",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc t=f64",
+"0:13",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=cta/cluster/gpu/sys/relaxed/acquire/weak",
+"0:70",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc !m=const/global/local/param/shared",
+"0:20",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=ca/cg/cs/lu/cv/wb/wt",
+"0:20",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:70",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::64B/L2::128B/L2::256B",
+"0:75",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::256B",
+"0:80",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::cache_hint",
+"0:80",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=cluster",
+"0:90",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc s=::cta",
+"0:30",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc s=::cluster",
+"0:90",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=unified",
+"0:90",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=mmio",
+"0:70",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc t=b128",
+"0:70",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"0:100",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=v8",
+"0:100",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=v4 t=b64/u64/s64/f64",
+"0:100",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=acquire m=mmio",
+"0:75",
+"9.7.10.8"
+],
+[
+"ld",
+"x=global+nc m=proxy::readonly",
+"0:90",
+"9.7.10.8"
+],
+[
+"ld",
+"p=global m=nc",
+"31:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"74:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::64B/L2::128B/L2::256B",
+"74:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::cache_hint",
+"74:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc t=b128",
+"83:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"88:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=v8",
+"88:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=v4 t=b64/u64/s64/f64",
+"88:",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc",
+"0:32",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:70",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::64B/L2::128B/L2::256B",
+"0:75",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::cache_hint",
+"0:80",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc t=b128",
+"0:70",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"0:100",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=v8",
+"0:100",
+"9.7.10.9"
+],
+[
+"ld",
+"p=global m=nc m=v4 t=b64/u64/s64/f64",
+"0:100",
+"9.7.10.9"
+],
+[
+"ldmatrix",
+"",
+"65:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"s=::cta",
+"78:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=m16n16",
+"86:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=m8n16",
+"86:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"t=b8",
+"86:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=b6x16_p32/b4x16_p64",
+"86:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=b8x16",
+"86:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"t=s8,s4",
+"94:",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"",
+"0:75",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=m16n16",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=m8n16",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"t=b8",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=b6x16_p32/b4x16_p64",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"m=b8x16",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.15"
+],
+[
+"ldmatrix",
+"t=s8,s4",
+"0:90a|0:100f|0:110f|0:120f",
+"9.7.16.5.15"
+],
+[
+"ldu",
+"",
+"20:",
+"9.7.10.10"
+],
+[
+"ldu",
+"t=b128",
+"83:",
+"9.7.10.10"
+],
+[
+"ldu",
+"t=f64",
+"0:13",
+"9.7.10.10"
+],
+[
+"ldu",
+"t=b128",
+"0:70",
+"9.7.10.10"
+],
+[
+"lg2",
+"t=f32",
+"10:",
+"9.7.3.20"
+],
+[
+"lg2",
+"m=approx/ftz",
+"14:",
+"9.7.3.20"
+],
+[
+"lg2",
+"!m=approx",
+"-14:",
+"9.7.3.20"
+],
+[
+"lop3",
+"",
+"43:",
+"9.7.9.6"
+],
+[
+"lop3",
+"m=or/and",
+"82:",
+"9.7.9.6"
+],
+[
+"lop3",
+"",
+"0:50",
+"9.7.9.6"
+],
+[
+"lop3",
+"m=or/and",
+"0:70",
+"9.7.9.6"
+],
+[
+"mad",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.4"
+],
+[
+"mad",
+"p=cc t=u32/s32/b32",
+"30:",
+"9.7.2.5"
+],
+[
+"mad",
+"p=cc t=u64/s64/b64",
+"43:",
+"9.7.2.5"
+],
+[
+"mad",
+"p=cc",
+"0:20",
+"9.7.2.5"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.7"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2 t=f64 !m=rn/rz/rm/rp",
+"-14:",
+"9.7.3.7"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2 t=f32 !m=rn/rz/rm/rp",
+"-20:|0:<20",
+"9.7.3.7"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.7"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2 m=rn/rz/rm/rp t=f64",
+"0:13",
+"9.7.3.7"
+],
+[
+"mad",
+"x=cc n=1 t=f32/f64/f32x2 m=rn/rz/rm/rp t=f32",
+"0:20",
+"9.7.3.7"
+],
+[
+"mad24",
+"",
+"10:",
+"9.7.1.7"
+],
+[
+"madc",
+"t=u32/s32/b32",
+"30:",
+"9.7.2.6"
+],
+[
+"madc",
+"t=u64/s64/b64",
+"43:",
+"9.7.2.6"
+],
+[
+"madc",
+"",
+"0:20",
+"9.7.2.6"
+],
+[
+"mapa",
+"",
+"78:",
+"9.7.10.26"
+],
+[
+"mapa",
+"",
+"0:90",
+"9.7.10.26"
+],
+[
+"match",
+"p=sync",
+"60:",
+"9.7.15.11"
+],
+[
+"match",
+"p=sync",
+"0:70",
+"9.7.15.11"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"80:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"80:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=relu t=s32",
+"80:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"92:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"92:",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"0:90",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"0:90",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=relu t=s32",
+"0:90",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"0:107f|0:120f",
+"9.7.1.14"
+],
+[
+"max",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"0:107f|0:120f",
+"9.7.1.14"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 m=NaN",
+"70:",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 m=xorsign m=abs",
+"72:",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 o=4",
+"88:",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 m=NaN",
+"0:80",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 m=xorsign m=abs",
+"0:86",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f32/f64/f32x2 o=4",
+"0:100",
+"9.7.3.12"
+],
+[
+"max",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"70:",
+"9.7.4.8"
+],
+[
+"max",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=xorsign m=abs",
+"72:",
+"9.7.4.8"
+],
+[
+"max",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:80",
+"9.7.4.8"
+],
+[
+"max",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=xorsign m=abs",
+"0:86",
+"9.7.4.8"
+],
+[
+"mbarrier",
+"p=init",
+"70:",
+"9.7.15.16.12"
+],
+[
+"mbarrier",
+"p=init s=::cta",
+"78:",
+"9.7.15.16.12"
+],
+[
+"mbarrier",
+"p=init m=layout",
+"93:",
+"9.7.15.16.12"
+],
+[
+"mbarrier",
+"p=init",
+"0:80",
+"9.7.15.16.12"
+],
+[
+"mbarrier",
+"p=init m=layout",
+"0:90",
+"9.7.15.16.12"
+],
+[
+"mbarrier",
+"p=inval",
+"70:",
+"9.7.15.16.13"
+],
+[
+"mbarrier",
+"p=inval s=::cta",
+"78:",
+"9.7.15.16.13"
+],
+[
+"mbarrier",
+"p=inval",
+"0:80",
+"9.7.15.16.13"
+],
+[
+"mbarrier",
+"p=expect_tx",
+"80:",
+"9.7.15.16.14"
+],
+[
+"mbarrier",
+"p=expect_tx m=multicast::cluster::32b",
+"94:",
+"9.7.15.16.14"
+],
+[
+"mbarrier",
+"p=expect_tx",
+"0:90",
+"9.7.15.16.14"
+],
+[
+"mbarrier",
+"p=expect_tx m=multicast::cluster::32b",
+"0:107f",
+"9.7.15.16.14"
+],
+[
+"mbarrier",
+"p=complete_tx",
+"80:",
+"9.7.15.16.15"
+],
+[
+"mbarrier",
+"p=complete_tx m=multicast::cluster::32b",
+"94:",
+"9.7.15.16.15"
+],
+[
+"mbarrier",
+"p=complete_tx",
+"0:90",
+"9.7.15.16.15"
+],
+[
+"mbarrier",
+"p=complete_tx m=multicast::cluster::32b",
+"0:107f",
+"9.7.15.16.15"
+],
+[
+"mbarrier",
+"p=arrive",
+"70:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive sk",
+"71:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive s=::cta",
+"78:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive o=3 !m=noComplete/expect_tx",
+"78:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive s=::cluster",
+"80:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=expect_tx",
+"80:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=cta/cluster/gpu/sys",
+"80:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=relaxed/acquire/release/acq_rel",
+"80:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=relaxed",
+"86:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=multicast::cluster::32b",
+"94:",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive",
+"0:80",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive o=3 !m=noComplete/expect_tx",
+"0:90",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=expect_tx",
+"0:90",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive s=::cluster",
+"0:90",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=cluster",
+"0:90",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=relaxed",
+"0:90",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive m=multicast::cluster::32b",
+"0:107f",
+"9.7.15.16.16"
+],
+[
+"mbarrier",
+"p=arrive_drop",
+"70:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop s=::cta",
+"78:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop o=3 !m=noComplete/expect_tx",
+"78:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=expect_tx",
+"80:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop s=::cluster",
+"80:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=cta/cluster/gpu/sys",
+"80:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=relaxed/acquire/release/acq_rel",
+"80:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=relaxed",
+"86:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=multicast::cluster::32b",
+"94:",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop",
+"0:80",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop o=3 !m=noComplete/expect_tx",
+"0:90",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=expect_tx",
+"0:90",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop s=::cluster",
+"0:90",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=cluster",
+"0:90",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=relaxed",
+"0:90",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=arrive_drop m=multicast::cluster::32b",
+"0:107f",
+"9.7.15.16.17"
+],
+[
+"mbarrier",
+"p=test_wait m=test_wait",
+"70:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=test_wait",
+"70:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=parity",
+"71:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=parity",
+"71:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=try_wait",
+"78:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=try_wait",
+"78:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait s=::cta",
+"78:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait s=::cta",
+"78:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=cta/cluster/gpu/sys",
+"80:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=cta/cluster/gpu/sys",
+"80:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=relaxed/acquire/release/acq_rel",
+"80:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=relaxed/acquire/release/acq_rel",
+"80:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=relaxed",
+"86:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=relaxed",
+"86:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=phase_type",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=phase_type",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait dp",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait dp",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait !m2",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait !m2",
+"93:",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=test_wait",
+"0:80",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=test_wait",
+"0:80",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=try_wait",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=try_wait",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=cluster",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=cluster",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=relaxed",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=relaxed",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait m=phase_type",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait m=phase_type",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait dp",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait dp",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=test_wait !m2",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=try_wait !m2",
+"0:90",
+"9.7.15.16.19"
+],
+[
+"mbarrier",
+"p=pending_count",
+"70:",
+"9.7.15.16.20"
+],
+[
+"mbarrier",
+"p=pending_count m=layout",
+"93:",
+"9.7.15.16.20"
+],
+[
+"mbarrier",
+"p=pending_count",
+"0:80",
+"9.7.15.16.20"
+],
+[
+"mbarrier",
+"p=pending_count m=layout",
+"0:90",
+"9.7.15.16.20"
+],
+[
+"mbarrier",
+"p=check_layout",
+"93:",
+"9.7.15.16.21"
+],
+[
+"mbarrier",
+"p=check_layout",
+"0:90",
+"9.7.15.16.21"
+],
+[
+"membar",
+"m=cta/gl",
+"14:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sys",
+"20:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=proxy",
+"75:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=cluster",
+"78:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=op_restrict",
+"80:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=tensormap::generic",
+"83:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sync_restrict",
+"86:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=generic::fabric/fabric::generic/fabric::fabric",
+"93:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sync_restrict::shared::cluster::read",
+"94:",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sys",
+"0:20",
+"9.7.15.4"
+],
+[
+"membar",
+"m=proxy",
+"0:60",
+"9.7.15.4"
+],
+[
+"membar",
+"m=cluster",
+"0:90",
+"9.7.15.4"
+],
+[
+"membar",
+"m=op_restrict",
+"0:90",
+"9.7.15.4"
+],
+[
+"membar",
+"m=tensormap::generic",
+"0:90",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sync_restrict",
+"0:90",
+"9.7.15.4"
+],
+[
+"membar",
+"m=generic::fabric/fabric::generic/fabric::fabric",
+"0:100",
+"9.7.15.4"
+],
+[
+"membar",
+"m=sync_restrict::shared::cluster::read",
+"0:90",
+"9.7.15.4"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"80:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"80:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=relu t=s32",
+"80:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"92:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"92:",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u16x2",
+"0:90",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s16x2",
+"0:90",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 m=relu t=s32",
+"0:90",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"0:107f|0:120f",
+"9.7.1.13"
+],
+[
+"min",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"0:107f|0:120f",
+"9.7.1.13"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 m=NaN",
+"70:",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 m=xorsign m=abs",
+"72:",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 o=4",
+"88:",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 m=NaN",
+"0:80",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 m=xorsign m=abs",
+"0:86",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f32/f64/f32x2 o=4",
+"0:100",
+"9.7.3.11"
+],
+[
+"min",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"70:",
+"9.7.4.7"
+],
+[
+"min",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=xorsign",
+"72:",
+"9.7.4.7"
+],
+[
+"min",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:80",
+"9.7.4.7"
+],
+[
+"min",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=xorsign m=abs",
+"0:86",
+"9.7.4.7"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata",
+"64:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m8n8k4",
+"64:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m16n8k8",
+"65:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u8/s8 m=m8n8k16",
+"65:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u4/s4 m=m8n8k32",
+"65:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f64 m=m8n8k4",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m16n8k16",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=bf16 m=m16n8k8/m16n8k16",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=tf32 m=m16n8k4/m16n8k8",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u8/s8 m=m16n8k16/m16n8k32",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u4/s4 m=m16n8k32/m16n8k64",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=b1 m=m8n8k128/m16n8k128/m16n8k256",
+"70:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=and",
+"71:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f64 m=m16n8k4/m16n8k8/m16n8k16",
+"78:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e4m3/e5m2",
+"84:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e4m3/e5m2 m=m16n8k16",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e4m3/e5m2 d=f16",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e3m2/e2m3/e2m1",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=kind",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=block_scale",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=scale_vec",
+"87:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=scale_vec::4X m=ue8m0 m=kind::mxf4nvf4",
+"91:",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata",
+"0:70",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m8n8k4",
+"0:70",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m16n8k8",
+"0:75",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u8/s8 m=m8n8k16",
+"0:75",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u4/s4 m=m8n8k32",
+"0:75",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=b1 m=m8n8k128",
+"0:75",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f64 m=m8n8k4",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f16 m=m16n8k16",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=bf16 m=m16n8k8/m16n8k16",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=tf32 m=m16n8k4/m16n8k8",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u8/s8 m=m16n8k16/m16n8k32",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=u4/s4 m=m16n8k32/m16n8k64",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=b1 m=m16n8k128/m16n8k256",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=and",
+"0:80",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=f64 m=m16n8k4/m16n8k8/m16n8k16",
+"0:90",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e4m3/e5m2",
+"0:89",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=e3m2/e2m3/e2m1",
+"0:120a|88:120f",
+"9.7.16.5.14"
+],
+[
+"mma",
+"x=sp x=sp::ordered_metadata m=kind/block_scale/scale_vec",
+"0:120a|88:120f",
+"9.7.16.5.14"
+],
+[
+"mma",
+"p=sp",
+"71:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata",
+"71:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2",
+"84:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2",
+"84:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=sp::ordered_metadata",
+"85:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=sp::ordered_metadata",
+"85:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2 m=m16n8k32",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2 m=m16n8k32",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2 d=f16",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2 d=f16",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e3m2/e2m3/e2m1",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e3m2/e2m3/e2m1",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=kind",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=kind",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=block_scale",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=block_scale",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=scale_vec",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=scale_vec",
+"87:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=scale_vec::4X m=ue8m0 m=kind::mxf4nvf4",
+"91:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=scale_vec::4X m=ue8m0 m=kind::mxf4nvf4",
+"91:",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp",
+"0:80",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata",
+"0:80",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2",
+"0:89",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2",
+"0:89",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=sp::ordered_metadata",
+"0:80",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=sp::ordered_metadata",
+"0:80",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2 m=m16n8k32",
+"0:120",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2 m=m16n8k32",
+"0:120",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e4m3/e5m2 d=f16",
+"0:120",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e4m3/e5m2 d=f16",
+"0:120",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=e3m2/e2m3/e2m1",
+"0:120a|88:120f",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=e3m2/e2m3/e2m1",
+"0:120a|88:120f",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=kind/block_scale/scale_vec !m=kind::mxf4nvf4/kind::mxf4",
+"0:120a|88:120f",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=kind/block_scale/scale_vec !m=kind::mxf4nvf4/kind::mxf4",
+"0:120a|88:120f",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=kind::mxf4nvf4",
+"0:120a|0:121a",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=kind::mxf4nvf4",
+"0:120a|0:121a",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp m=kind::mxf4",
+"0:120a|0:121a",
+"9.7.16.6.3"
+],
+[
+"mma",
+"p=sp::ordered_metadata m=kind::mxf4",
+"0:120a|0:121a",
+"9.7.16.6.3"
+],
+[
+"mov",
+"",
+"10:",
+"9.7.10.3"
+],
+[
+"mov",
+"t=f64",
+"0:13",
+"9.7.10.3"
+],
+[
+"mov",
+"",
+"10:",
+"9.7.10.4"
+],
+[
+"mov",
+"t=b128",
+"83:",
+"9.7.10.4"
+],
+[
+"mov",
+"t=b128",
+"0:70",
+"9.7.10.4"
+],
+[
+"movmatrix",
+"",
+"78:",
+"9.7.16.5.17"
+],
+[
+"movmatrix",
+"",
+"0:75",
+"9.7.16.5.17"
+],
+[
+"mul",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.3"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2 t=f32x2",
+"86:",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2 m=rm/rp t=f64",
+"0:13",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2 m=rm/rp t=f32",
+"0:20",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f32/f64/f32x2 t=f32x2",
+"0:100",
+"9.7.3.5"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.4.3"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"78:",
+"9.7.4.3"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"78:",
+"9.7.4.3"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.3"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"0:90",
+"9.7.4.3"
+],
+[
+"mul",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"0:90",
+"9.7.4.3"
+],
+[
+"mul",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"94:",
+"9.7.5.4"
+],
+[
+"mul",
+"!n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"0:107f",
+"9.7.5.4"
+],
+[
+"mul",
+"t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"94:",
+"9.7.6.3"
+],
+[
+"mul",
+"t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"0:100a|0:103a",
+"9.7.6.3"
+],
+[
+"mul24",
+"",
+"10:",
+"9.7.1.6"
+],
+[
+"multimem",
+"p=st m=async",
+"93:",
+"9.7.10.13"
+],
+[
+"multimem",
+"p=st m=async",
+"0:100",
+"9.7.10.13"
+],
+[
+"multimem",
+"p=ld_reduce",
+"81:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async",
+"81:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async",
+"81:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce m=acc::f32",
+"82:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async m=acc::f32",
+"82:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async m=acc::f32",
+"82:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3x2",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3x4",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce m=acc::f16",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async m=acc::f16",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async m=acc::f16",
+"86:",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce",
+"0:90",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async",
+"0:90",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async",
+"0:90",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e5m2x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e5m2x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e5m2x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3x2",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce t=e4m3x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async t=e4m3x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async t=e4m3x4",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=ld_reduce m=acc::f16",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=st x=async m=acc::f16",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=red x=async m=acc::f16",
+"0:100a|0:101a|0:120a|0:121a|88:100f|88:101f|0:110f",
+"9.7.10.15"
+],
+[
+"multimem",
+"p=cp m=async m=bulk x=reduce",
+"91:",
+"9.7.10.28.4.4"
+],
+[
+"multimem",
+"p=cp m=async m=bulk x=reduce m=weak/relaxed/cta/cluster/gpu/sys/b128",
+"93:",
+"9.7.10.28.4.4"
+],
+[
+"multimem",
+"p=cp m=async m=bulk x=reduce",
+"0:90",
+"9.7.10.28.4.4"
+],
+[
+"multimem",
+"p=cp m=async m=bulk x=reduce m=cp_mask",
+"0:100",
+"9.7.10.28.4.4"
+],
+[
+"multimem",
+"p=cp m=async m=bulk x=reduce m=weak/relaxed/cta/cluster/gpu/sys/b128",
+"0:90a|0:100f|0:110f",
+"9.7.10.28.4.4"
+],
+[
+"multimem",
+"p=cp m=reduce m=async m=bulk",
+"91:",
+"9.7.10.28.4.5"
+],
+[
+"multimem",
+"p=cp m=reduce m=async m=bulk m=relaxed/acquire/release/acq_rel m=cta/cluster/gpu/sys",
+"93:",
+"9.7.10.28.4.5"
+],
+[
+"multimem",
+"p=cp m=reduce m=async m=bulk m=noftz t=f32",
+"94:",
+"9.7.10.28.4.5"
+],
+[
+"multimem",
+"p=cp m=reduce m=async m=bulk",
+"0:90",
+"9.7.10.28.4.5"
+],
+[
+"multimem",
+"p=red m=async",
+"93:",
+"9.7.15.8"
+],
+[
+"multimem",
+"p=red m=async",
+"0:100",
+"9.7.15.8"
+],
+[
+"nanosleep",
+"",
+"63:",
+"9.7.21.2"
+],
+[
+"nanosleep",
+"",
+"0:70",
+"9.7.21.2"
+],
+[
+"neg",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.12"
+],
+[
+"neg",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"92:",
+"9.7.1.12"
+],
+[
+"neg",
+"!t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"0:107f|0:120f",
+"9.7.1.12"
+],
+[
+"neg",
+"n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.10"
+],
+[
+"neg",
+"n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.10"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"60:",
+"9.7.4.5"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"70:",
+"9.7.4.5"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"70:",
+"9.7.4.5"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.5"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"0:80",
+"9.7.4.5"
+],
+[
+"neg",
+"n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"0:80",
+"9.7.4.5"
+],
+[
+"not",
+"",
+"10:",
+"9.7.9.4"
+],
+[
+"or",
+"",
+"10:",
+"9.7.9.2"
+],
+[
+"pmevent",
+"",
+"14:",
+"9.7.21.3"
+],
+[
+"pmevent",
+"m=mask",
+"30:",
+"9.7.21.3"
+],
+[
+"pmevent",
+"m=mask",
+"0:20",
+"9.7.21.3"
+],
+[
+"popc",
+"",
+"20:",
+"9.7.1.15"
+],
+[
+"popc",
+"",
+"0:20",
+"9.7.1.15"
+],
+[
+"prefetch",
+"",
+"20:",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=L2::evict_last/L2::evict_normal",
+"74:",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=tensormap",
+"80:",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=valid_addr",
+"94:",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=L1::32B",
+"94:",
+"9.7.10.16"
+],
+[
+"prefetch",
+"",
+"0:20",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=L2::evict_last/L2::evict_normal",
+"0:80",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=tensormap",
+"0:90",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=valid_addr",
+"0:90",
+"9.7.10.16"
+],
+[
+"prefetch",
+"m=L1::32B",
+"0:90",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"",
+"20:",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"74:",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=tensormap",
+"80:",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=valid_addr",
+"94:",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=L1::32B",
+"94:",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"",
+"0:20",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:80",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=tensormap",
+"0:90",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=valid_addr",
+"0:90",
+"9.7.10.16"
+],
+[
+"prefetchu",
+"m=L1::32B",
+"0:90",
+"9.7.10.16"
+],
+[
+"prmt",
+"",
+"20:",
+"9.7.10.7"
+],
+[
+"prmt",
+"",
+"0:20",
+"9.7.10.7"
+],
+[
+"rcp",
+"x=approx+ftz+f64 t=f32",
+"10:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 t=f64",
+"10:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rn t=f64",
+"14:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=approx/ftz",
+"14:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rz/rm/rp",
+"20:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rn t=f32",
+"20:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 !m=approx/rn/rz/rm/rp",
+"-14:",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rn/rz/rm/rp t=f32",
+"0:20",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rn t=f64",
+"0:13",
+"9.7.3.13"
+],
+[
+"rcp",
+"x=approx+ftz+f64 m=rz/rm/rp t=f64",
+"0:20",
+"9.7.3.13"
+],
+[
+"rcp",
+"p=approx m=ftz m=f64 m=approx m=ftz t=f64",
+"21:",
+"9.7.3.14"
+],
+[
+"rcp",
+"p=approx m=ftz m=f64 m=approx m=ftz t=f64",
+"0:20",
+"9.7.3.14"
+],
+[
+"red",
+"x=async",
+"12:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add t=f32",
+"20:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=shared m=add t=u64",
+"20:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=and/or/xor/min/max t=u64/s64/b64",
+"31:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add t=f64",
+"50:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=cta/cluster/gpu/sys",
+"50:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=relaxed/acquire/release/acq_rel",
+"60:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=f16x2",
+"62:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=f16",
+"63:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=L2::cache_hint",
+"74:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=bf16",
+"78:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=bf16x2",
+"78:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=cluster",
+"78:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async s=::cta/::cluster",
+"78:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=v2/v4/v8",
+"81:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=noftz t=f32",
+"94:",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=global",
+"0:11",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=shared",
+"0:12",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=global m=add t=u64",
+"0:12",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=shared m=add t=u64",
+"0:20",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=and/or/xor/min/max t=u64/s64/b64",
+"0:32",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add t=f32",
+"0:20",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add t=f64",
+"0:60",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=cta/cluster/gpu/sys",
+"0:60",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=relaxed/acquire/release/acq_rel",
+"0:70",
+"9.7.15.6"
+],
+[
+"red",
+"x=async !m=const/global/local/param/shared",
+"0:20",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=f16x2",
+"0:60",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=f16",
+"0:70",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=L2::cache_hint",
+"0:80",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=bf16",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=add m=noftz t=bf16x2",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=cluster",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"x=async s=::cta",
+"0:30",
+"9.7.15.6"
+],
+[
+"red",
+"x=async s=::cluster",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=v2/v4/v8",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"x=async m=noftz t=f32",
+"0:90",
+"9.7.15.6"
+],
+[
+"red",
+"p=async",
+"81:",
+"9.7.15.7"
+],
+[
+"red",
+"p=async m=mmio/release/global/gpu/sys",
+"87:",
+"9.7.15.7"
+],
+[
+"red",
+"p=async",
+"0:90",
+"9.7.15.7"
+],
+[
+"red",
+"p=async m=mmio/release/global/gpu/sys",
+"0:100",
+"9.7.15.7"
+],
+[
+"redux",
+"p=sync",
+"70:",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync t=f32",
+"86:",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync m=abs",
+"86:",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync m=NaN",
+"86:",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync",
+"0:80",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync t=f32",
+"0:100a|88:100f",
+"9.7.15.13"
+],
+[
+"redux",
+"p=sync m=abs/NaN",
+"0:100a|88:100f",
+"9.7.15.13"
+],
+[
+"rem",
+"",
+"10:",
+"9.7.1.10"
+],
+[
+"ret",
+"",
+"10:",
+"9.7.14.6"
+],
+[
+"rsqrt",
+"x=approx+ftz+f64 t=f32",
+"10:",
+"9.7.3.16"
+],
+[
+"rsqrt",
+"x=approx+ftz+f64 t=f64",
+"10:",
+"9.7.3.16"
+],
+[
+"rsqrt",
+"x=approx+ftz+f64 m=approx/ftz",
+"14:",
+"9.7.3.16"
+],
+[
+"rsqrt",
+"x=approx+ftz+f64 !m=approx",
+"-14:",
+"9.7.3.16"
+],
+[
+"rsqrt",
+"x=approx+ftz+f64 t=f64",
+"0:13",
+"9.7.3.16"
+],
+[
+"rsqrt",
+"p=approx m=ftz m=f64 m=approx m=ftz t=f64",
+"40:",
+"9.7.3.17"
+],
+[
+"rsqrt",
+"p=approx m=ftz m=f64 m=approx m=ftz t=f64",
+"0:20",
+"9.7.3.17"
+],
+[
+"sad",
+"",
+"10:",
+"9.7.1.8"
+],
+[
+"selp",
+"",
+"10:",
+"9.7.7.3"
+],
+[
+"selp",
+"t=f64",
+"0:13",
+"9.7.7.3"
+],
+[
+"set",
+"!t=f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.7.1"
+],
+[
+"set",
+"!t=f16/f16x2/bf16/bf16x2 t=u8x4/s8x4/u16x2/s16x2",
+"94:",
+"9.7.7.1"
+],
+[
+"set",
+"!t=f16/f16x2/bf16/bf16x2 t=f64",
+"0:13",
+"9.7.7.1"
+],
+[
+"set",
+"!t=f16/f16x2/bf16/bf16x2 t=u8x4/s8x4/u16x2/s16x2",
+"0:107f",
+"9.7.7.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u16/u32/s16/s32,f16",
+"65:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u32/s32,f16x2",
+"65:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u16/u32/s16/s32,bf16",
+"78:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u32/s32/bf16x2,bf16x2",
+"78:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=bf16,s16/u16/f16/b16/s32/u32/f32/b32/s64/u64/f64/b64",
+"78:",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u16/u32/s16/s32,bf16",
+"0:90",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=u32/s32/bf16x2,bf16x2",
+"0:90",
+"9.7.8.1"
+],
+[
+"set",
+"t=f16/f16x2/bf16/bf16x2 t=bf16,s16/u16/f16/b16/s32/u32/f32/b32/s64/u64/f64/b64",
+"0:90",
+"9.7.8.1"
+],
+[
+"setmaxnreg",
+"",
+"80:",
+"9.7.21.5"
+],
+[
+"setmaxnreg",
+"",
+"0:90a|0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.21.5"
+],
+[
+"setp",
+"!t=f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.7.2"
+],
+[
+"setp",
+"!t=f16/f16x2/bf16/bf16x2 t=f64",
+"0:13",
+"9.7.7.2"
+],
+[
+"setp",
+"t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.8.2"
+],
+[
+"setp",
+"t=f16/f16x2/bf16/bf16x2 t=bf16/bf16x2",
+"78:",
+"9.7.8.2"
+],
+[
+"setp",
+"t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.8.2"
+],
+[
+"setp",
+"t=f16/f16x2/bf16/bf16x2 t=bf16/bf16x2",
+"0:90",
+"9.7.8.2"
+],
+[
+"shf",
+"",
+"31:",
+"9.7.9.7"
+],
+[
+"shf",
+"",
+"0:32",
+"9.7.9.7"
+],
+[
+"shfl",
+"x=sync",
+"30:",
+"9.7.10.5"
+],
+[
+"shfl",
+"x=sync",
+"-64:|0:<70",
+"9.7.10.5"
+],
+[
+"shfl",
+"x=sync",
+"0:30",
+"9.7.10.5"
+],
+[
+"shfl",
+"p=sync",
+"60:",
+"9.7.10.6"
+],
+[
+"shfl",
+"p=sync",
+"0:30",
+"9.7.10.6"
+],
+[
+"shl",
+"",
+"10:",
+"9.7.9.8"
+],
+[
+"shr",
+"",
+"10:",
+"9.7.9.9"
+],
+[
+"sin",
+"t=f32",
+"10:",
+"9.7.3.18"
+],
+[
+"sin",
+"m=approx/ftz",
+"14:",
+"9.7.3.18"
+],
+[
+"sin",
+"!m=approx",
+"-14:",
+"9.7.3.18"
+],
+[
+"slct",
+"",
+"10:",
+"9.7.7.4"
+],
+[
+"slct",
+"t=f64",
+"0:13",
+"9.7.7.4"
+],
+[
+"spcompress",
+"",
+"94:",
+"9.7.10.30"
+],
+[
+"spcompress",
+"",
+"0:107a",
+"9.7.10.30"
+],
+[
+"spdecompress",
+"",
+"94:",
+"9.7.10.31"
+],
+[
+"spdecompress",
+"",
+"0:107a",
+"9.7.10.31"
+],
+[
+"sqrt",
+"t=f32",
+"10:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"t=f64",
+"10:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rn t=f64",
+"14:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=approx/ftz",
+"14:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rz/rm/rp",
+"20:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rn t=f32",
+"20:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"!m=approx/rn/rz/rm/rp",
+"-14:",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rn/rz/rm/rp t=f32",
+"0:20",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rn t=f64",
+"0:13",
+"9.7.3.15"
+],
+[
+"sqrt",
+"m=rz/rm/rp t=f64",
+"0:20",
+"9.7.3.15"
+],
+[
+"st",
+"x=async x=bulk",
+"10:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=volatile",
+"11:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk !m=const/global/local/param/shared",
+"20:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=ca/cg/cs/lu/cv/wb/wt",
+"20:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=cta/cluster/gpu/sys/relaxed/release/weak",
+"60:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"74:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L2::cache_hint",
+"74:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=cluster",
+"78:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk s=::cta/::cluster",
+"78:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=mmio",
+"82:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk s=::func",
+"83:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk t=b128",
+"83:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=sys t=b128",
+"84:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"88:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=v8",
+"88:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=v4 t=b64/u64/s64/f64",
+"88:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=volatile m=local",
+"91:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=release m=mmio",
+"93:",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk t=f64",
+"0:13",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=cta/cluster/gpu/sys/relaxed/release/weak",
+"0:70",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk !m=const/global/local/param/shared",
+"0:20",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=ca/cg/cs/lu/cv/wb/wt",
+"0:20",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate",
+"0:70",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L2::cache_hint",
+"0:80",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=cluster",
+"0:90",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk s=::cta",
+"0:30",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk s=::cluster",
+"0:90",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=mmio",
+"0:70",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk t=b128",
+"0:70",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=L2::evict_normal/L2::evict_first/L2::evict_last",
+"0:100",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=v8",
+"0:100",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=v4 t=b64/u64/s64/f64",
+"0:100",
+"9.7.10.11"
+],
+[
+"st",
+"x=async x=bulk m=release m=mmio",
+"0:75",
+"9.7.10.11"
+],
+[
+"st",
+"p=async",
+"81:",
+"9.7.10.12"
+],
+[
+"st",
+"p=async m=mmio/release/global/gpu/sys",
+"87:",
+"9.7.10.12"
+],
+[
+"st",
+"p=async t=b128",
+"92:",
+"9.7.10.12"
+],
+[
+"st",
+"p=async",
+"0:90",
+"9.7.10.12"
+],
+[
+"st",
+"p=async m=mmio/release/global/gpu/sys",
+"0:100",
+"9.7.10.12"
+],
+[
+"st",
+"p=bulk",
+"86:",
+"9.7.10.14"
+],
+[
+"st",
+"p=bulk",
+"0:100",
+"9.7.10.14"
+],
+[
+"stackrestore",
+"",
+"73:",
+"9.7.19.2"
+],
+[
+"stackrestore",
+"",
+"0:52",
+"9.7.19.2"
+],
+[
+"stacksave",
+"",
+"73:",
+"9.7.19.1"
+],
+[
+"stacksave",
+"",
+"0:52",
+"9.7.19.1"
+],
+[
+"stmatrix",
+"",
+"78:",
+"9.7.16.5.16"
+],
+[
+"stmatrix",
+"m=m16n8",
+"86:",
+"9.7.16.5.16"
+],
+[
+"stmatrix",
+"t=b8",
+"86:",
+"9.7.16.5.16"
+],
+[
+"stmatrix",
+"",
+"0:90",
+"9.7.16.5.16"
+],
+[
+"stmatrix",
+"m=m16n8",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.16"
+],
+[
+"stmatrix",
+"t=b8",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.16.5.16"
+],
+[
+"sub",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2",
+"10:",
+"9.7.1.2"
+],
+[
+"sub",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"92:",
+"9.7.1.2"
+],
+[
+"sub",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"92:",
+"9.7.1.2"
+],
+[
+"sub",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=u8x4",
+"0:107f|0:120f",
+"9.7.1.2"
+],
+[
+"sub",
+"x=cc !t=f32/f64/f32x2/f16/f16x2/bf16/bf16x2 t=s8x4",
+"0:107f|0:120f",
+"9.7.1.2"
+],
+[
+"sub",
+"p=cc t=u32/s32/b32",
+"12:",
+"9.7.2.3"
+],
+[
+"sub",
+"p=cc t=u64/s64/b64",
+"43:",
+"9.7.2.3"
+],
+[
+"sub",
+"p=cc t=u64/s64/b64",
+"0:20",
+"9.7.2.3"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2",
+"10:",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2 t=f32x2",
+"86:",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2 t=f64",
+"0:13",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2 m=rm/rp t=f64",
+"0:13",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2 m=rm/rp t=f32",
+"0:20",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f32/f64/f32x2 t=f32x2",
+"0:100",
+"9.7.3.4"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2",
+"42:",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"78:",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"78:",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2",
+"0:53",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16",
+"0:90",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc n=1 t=f16/f16x2/bf16/bf16x2 t=bf16x2",
+"0:90",
+"9.7.4.2"
+],
+[
+"sub",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"86:",
+"9.7.5.2"
+],
+[
+"sub",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=3",
+"94:",
+"9.7.5.2"
+],
+[
+"sub",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 t=f32,f16/bf16",
+"0:100",
+"9.7.5.2"
+],
+[
+"sub",
+"x=cc !n=1 !t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4 n=3",
+"0:107f",
+"9.7.5.2"
+],
+[
+"sub",
+"x=cc t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"94:",
+"9.7.6.2"
+],
+[
+"sub",
+"x=cc t=e5m2x4/e4m3x4/e3m2x4/e2m3x4/e2m1x4/e2m1p4x4/ue8m0x4",
+"0:100a|0:103a",
+"9.7.6.2"
+],
+[
+"subc",
+"t=u32/s32/b32",
+"12:",
+"9.7.2.4"
+],
+[
+"subc",
+"t=u64/s64/b64",
+"43:",
+"9.7.2.4"
+],
+[
+"subc",
+"t=u64/s64/b64",
+"0:20",
+"9.7.2.4"
+],
+[
+"suld",
+"m=b m=trap",
+"15:",
+"9.7.13.1"
+],
+[
+"suld",
+"m=clamp/zero",
+"20:",
+"9.7.13.1"
+],
+[
+"suld",
+"m=ca/cg/cs/lu/cv/wb/wt",
+"20:",
+"9.7.13.1"
+],
+[
+"suld",
+"m=b m=3d",
+"30:",
+"9.7.13.1"
+],
+[
+"suld",
+"m=b m=a1d/a2d",
+"30:",
+"9.7.13.1"
+],
+[
+"suld",
+"ir",
+"31:",
+"9.7.13.1"
+],
+[
+"suld",
+"m=clamp/zero",
+"0:20",
+"9.7.13.1"
+],
+[
+"suld",
+"m=3d",
+"0:20",
+"9.7.13.1"
+],
+[
+"suld",
+"m=a1d/a2d",
+"0:20",
+"9.7.13.1"
+],
+[
+"suld",
+"ir",
+"0:20",
+"9.7.13.1"
+],
+[
+"suld",
+"m=ca/cg/cs/lu/cv/wb/wt",
+"0:20",
+"9.7.13.1"
+],
+[
+"suq",
+"",
+"15:",
+"9.7.13.4"
+],
+[
+"suq",
+"m=channel_data_type/channel_order",
+"21:",
+"9.7.13.4"
+],
+[
+"suq",
+"ir",
+"31:",
+"9.7.13.4"
+],
+[
+"suq",
+"m=array_size",
+"41:",
+"9.7.13.4"
+],
+[
+"suq",
+"m=memory_layout",
+"42:",
+"9.7.13.4"
+],
+[
+"suq",
+"ir",
+"0:20",
+"9.7.13.4"
+],
+[
+"sured",
+"",
+"20:",
+"9.7.13.3"
+],
+[
+"sured",
+"ir",
+"31:",
+"9.7.13.3"
+],
+[
+"sured",
+"m=min/max t=u64/s64/b64",
+"81:",
+"9.7.13.3"
+],
+[
+"sured",
+"",
+"0:20",
+"9.7.13.3"
+],
+[
+"sured",
+"ir",
+"0:20",
+"9.7.13.3"
+],
+[
+"sured",
+"m=min/max t=u64/s64/b64",
+"0:50",
+"9.7.13.3"
+],
+[
+"sust",
+"m=b m=trap",
+"15:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=p",
+"20:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=clamp/zero",
+"20:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=ca/cg/cs/lu/cv/wb/wt",
+"20:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=b m=3d",
+"30:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=b m=a1d/a2d",
+"30:",
+"9.7.13.2"
+],
+[
+"sust",
+"ir",
+"31:",
+"9.7.13.2"
+],
+[
+"sust",
+"m=clamp/zero",
+"0:20",
+"9.7.13.2"
+],
+[
+"sust",
+"m=3d",
+"0:20",
+"9.7.13.2"
+],
+[
+"sust",
+"m=a1d/a2d",
+"0:20",
+"9.7.13.2"
+],
+[
+"sust",
+"m=p",
+"0:20",
+"9.7.13.2"
+],
+[
+"sust",
+"ir",
+"0:20",
+"9.7.13.2"
+],
+[
+"sust",
+"m=ca/cg/cs/lu/cv/wb/wt",
+"0:20",
+"9.7.13.2"
+],
+[
+"szext",
+"",
+"76:",
+"9.7.1.22"
+],
+[
+"szext",
+"",
+"0:70",
+"9.7.1.22"
+],
+[
+"tanh",
+"n=1 t=f32/f64/f32x2",
+"70:",
+"9.7.3.22"
+],
+[
+"tanh",
+"n=1 t=f32/f64/f32x2",
+"0:75",
+"9.7.3.22"
+],
+[
+"tanh",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"70:",
+"9.7.4.9"
+],
+[
+"tanh",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=approx t=bf16/bf16x2",
+"78:",
+"9.7.4.9"
+],
+[
+"tanh",
+"n=1 t=f16/f16x2/bf16/bf16x2",
+"0:75",
+"9.7.4.9"
+],
+[
+"tanh",
+"n=1 t=f16/f16x2/bf16/bf16x2 m=approx t=bf16/bf16x2",
+"0:90",
+"9.7.4.9"
+],
+[
+"tcgen05",
+"p=alloc",
+"86:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=dealloc",
+"86:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=relinquish_alloc_permit",
+"86:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=alloc m=exclusive",
+"94:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=dealloc m=exclusive",
+"94:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=relinquish_alloc_permit m=exclusive",
+"94:",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=alloc",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=dealloc",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=relinquish_alloc_permit",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=alloc m=exclusive",
+"0:100f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=dealloc m=exclusive",
+"0:100f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=relinquish_alloc_permit m=exclusive",
+"0:100f|0:110f",
+"9.7.18.7.1"
+],
+[
+"tcgen05",
+"p=ld",
+"86:",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=ld m=ld m=red",
+"88:",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=ld m=ld m=spcompress",
+"94:",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=ld",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=ld m=ld m=red",
+"0:101a|88:101f|88:103f|0:110f",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=ld m=ld m=spcompress",
+"0:107a",
+"9.7.18.8.3"
+],
+[
+"tcgen05",
+"p=st",
+"86:",
+"9.7.18.8.4"
+],
+[
+"tcgen05",
+"p=st",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.8.4"
+],
+[
+"tcgen05",
+"p=wait",
+"86:",
+"9.7.18.8.5"
+],
+[
+"tcgen05",
+"p=wait",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.8.5"
+],
+[
+"tcgen05",
+"p=cp",
+"86:",
+"9.7.18.9.2"
+],
+[
+"tcgen05",
+"p=cp",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.9.2"
+],
+[
+"tcgen05",
+"p=shift",
+"86:",
+"9.7.18.9.3"
+],
+[
+"tcgen05",
+"p=shift",
+"0:100a|0:101a|0:103a|0:107a|0:110a",
+"9.7.18.9.3"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp",
+"86:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=kind::mxf4nvf4",
+"87:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=block16",
+"88:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=block32",
+"88:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=kind::ti16",
+"94:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=decompress::lut::b",
+"94:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=collector::b",
+"94:",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp !m=kind::i8",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=kind::i8",
+"0:100a|0:101a|0:110a",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=scale_vec::1X/scale_vec::2X/scale_vec::4X",
+"0:100a",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=block16/block32",
+"0:100f|0:110f",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=kind::ti16",
+"0:107f",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=decompress::lut::b",
+"0:107f",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma x=sp x=ws x=ws+sp m=collector::b::discard/collector::b::fill/collector::b::lastuse/collector::b::use",
+"0:107f",
+"9.7.18.10.10.1"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws",
+"86:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::mxf4nvf4",
+"87:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=block16",
+"88:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=block32",
+"88:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::ti16",
+"94:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=collector::b",
+"94:",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws !m=kind::i8/kind::mxf4nvf4/kind::mxf4",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::i8",
+"0:100a|0:101a|0:110a",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::mxf4nvf4",
+"0:100a|0:101a|0:103a|0:107a|0:110a",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::mxf4",
+"0:100a|0:101a|0:103a|0:107a|0:110a",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=scale_vec::1X/scale_vec::2X/scale_vec::4X",
+"0:100a",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=block16/block32",
+"0:100f|0:110f",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=kind::ti16",
+"0:107f",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=sp x=ws m=collector::b::discard/collector::b::fill/collector::b::lastuse/collector::b::use",
+"0:107f",
+"9.7.18.10.10.2"
+],
+[
+"tcgen05",
+"p=mma m=ws x=sp",
+"86:",
+"9.7.18.10.10.3"
+],
+[
+"tcgen05",
+"p=mma m=ws x=sp m=kind::ti16",
+"94:",
+"9.7.18.10.10.3"
+],
+[
+"tcgen05",
+"p=mma m=ws x=sp !m=kind::i8",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.10.10.3"
+],
+[
+"tcgen05",
+"p=mma m=ws x=sp m=kind::i8",
+"0:100a|0:101a|0:110a",
+"9.7.18.10.10.3"
+],
+[
+"tcgen05",
+"p=mma m=ws x=sp m=kind::ti16",
+"0:107f",
+"9.7.18.10.10.3"
+],
+[
+"tcgen05",
+"p=mma m=ws m=sp",
+"86:",
+"9.7.18.10.10.4"
+],
+[
+"tcgen05",
+"p=mma m=ws m=sp m=kind::ti16",
+"94:",
+"9.7.18.10.10.4"
+],
+[
+"tcgen05",
+"p=mma m=ws m=sp !m=kind::i8",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.10.10.4"
+],
+[
+"tcgen05",
+"p=mma m=ws m=sp m=kind::i8",
+"0:100a|0:101a|0:110a",
+"9.7.18.10.10.4"
+],
+[
+"tcgen05",
+"p=mma m=ws m=sp m=kind::ti16",
+"0:107f",
+"9.7.18.10.10.4"
+],
+[
+"tcgen05",
+"p=fence",
+"86:",
+"9.7.18.11.1"
+],
+[
+"tcgen05",
+"p=fence",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.11.1"
+],
+[
+"tcgen05",
+"p=commit",
+"86:",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit m=sync_restrict::shared::read::mma::a",
+"94:",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit m=multicast::cluster::16b",
+"94:",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit m=multicast::cluster::32b",
+"94:",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit",
+"0:100a|0:101a|88:100f|88:101f|0:110f",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit m=sync_restrict::shared::read::mma::a",
+"0:107f",
+"9.7.18.12.1"
+],
+[
+"tcgen05",
+"p=commit m=multicast::cluster::32b",
+"0:107f",
+"9.7.18.12.1"
+],
+[
+"tensormap",
+"p=replace",
+"83:",
+"9.7.10.29"
+],
+[
+"tensormap",
+"p=replace m=swizzle_atomicity",
+"86:",
+"9.7.10.29"
+],
+[
+"tensormap",
+"p=replace",
+"0:90a|0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.29"
+],
+[
+"tensormap",
+"p=replace m=swizzle_atomicity",
+"0:100a|0:101a|0:120a|88:100f|88:101f|88:120f|0:110f",
+"9.7.10.29"
+],
+[
+"tensormap",
+"p=cp_fenceproxy",
+"83:",
+"9.7.15.17"
+],
+[
+"tensormap",
+"p=cp_fenceproxy",
+"0:90",
+"9.7.15.17"
+],
+[
+"testp",
+"",
+"20:",
+"9.7.3.1"
+],
+[
+"testp",
+"",
+"0:20",
+"9.7.3.1"
+],
+[
+"tex",
+"m=a1d/a2d",
+"23:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=cube/acube",
+"30:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=base/level/grad",
+"31:",
+"9.7.12.3"
+],
+[
+"tex",
+"ir",
+"31:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=2dms/a2dms",
+"32:",
+"9.7.12.3"
+],
+[
+"tex",
+"d=f16/f16x2",
+"42:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=grad m=cube/acube",
+"43:",
+"9.7.12.3"
+],
+[
+"tex",
+"!m=level/grad o>2",
+"43:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=level o>3",
+"43:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=grad o>4",
+"43:",
+"9.7.12.3"
+],
+[
+"tex",
+"dp",
+"71:",
+"9.7.12.3"
+],
+[
+"tex",
+"m=acube",
+"0:20",
+"9.7.12.3"
+],
+[
+"tex",
+"m=base/level/grad",
+"0:20",
+"9.7.12.3"
+],
+[
+"tex",
+"ir",
+"0:20",
+"9.7.12.3"
+],
+[
+"tex",
+"m=2dms/a2dms",
+"0:30",
+"9.7.12.3"
+],
+[
+"tex",
+"d=f16/f16x2",
+"0:53",
+"9.7.12.3"
+],
+[
+"tex",
+"m=grad m=cube/acube",
+"0:20",
+"9.7.12.3"
+],
+[
+"tex",
+"!m=level/grad o>2",
+"0:30",
+"9.7.12.3"
+],
+[
+"tex",
+"m=level o>3",
+"0:30",
+"9.7.12.3"
+],
+[
+"tex",
+"m=grad o>4",
+"0:30",
+"9.7.12.3"
+],
+[
+"tex",
+"dp",
+"0:60",
+"9.7.12.3"
+],
+[
+"tld4",
+"",
+"22:",
+"9.7.12.4"
+],
+[
+"tld4",
+"ir",
+"31:",
+"9.7.12.4"
+],
+[
+"tld4",
+"m=a2d/cube/acube",
+"43:",
+"9.7.12.4"
+],
+[
+"tld4",
+"!m=level/grad o>2",
+"43:",
+"9.7.12.4"
+],
+[
+"tld4",
+"dp",
+"71:",
+"9.7.12.4"
+],
+[
+"tld4",
+"",
+"0:20",
+"9.7.12.4"
+],
+[
+"tld4",
+"ir",
+"0:20",
+"9.7.12.4"
+],
+[
+"tld4",
+"m=a2d/cube/acube",
+"0:30",
+"9.7.12.4"
+],
+[
+"tld4",
+"!m=level/grad o>2",
+"0:30",
+"9.7.12.4"
+],
+[
+"tld4",
+"dp",
+"0:60",
+"9.7.12.4"
+],
+[
+"trap",
+"",
+"10:",
+"9.7.21.4"
+],
+[
+"txq",
+"",
+"15:",
+"9.7.12.5"
+],
+[
+"txq",
+"m=channel_data_type/channel_order",
+"21:",
+"9.7.12.5"
+],
+[
+"txq",
+"m=force_unnormalized_coords",
+"22:",
+"9.7.12.5"
+],
+[
+"txq",
+"ir",
+"31:",
+"9.7.12.5"
+],
+[
+"txq",
+"m=array_size/num_mipmap_levels/num_samples",
+"41:",
+"9.7.12.5"
+],
+[
+"txq",
+"m=level",
+"43:",
+"9.7.12.5"
+],
+[
+"txq",
+"ir",
+"0:20",
+"9.7.12.5"
+],
+[
+"txq",
+"m=num_mipmap_levels",
+"0:20",
+"9.7.12.5"
+],
+[
+"txq",
+"m=num_samples",
+"0:30",
+"9.7.12.5"
+],
+[
+"txq",
+"m=level",
+"0:30",
+"9.7.12.5"
+],
+[
+"vabsdiff",
+"",
+"20:",
+"9.7.20.1.1"
+],
+[
+"vabsdiff",
+"",
+"0:20",
+"9.7.20.1.1"
+],
+[
+"vabsdiff2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vabsdiff2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vabsdiff4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vabsdiff4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"vadd",
+"",
+"20:",
+"9.7.20.1.1"
+],
+[
+"vadd",
+"",
+"0:20",
+"9.7.20.1.1"
+],
+[
+"vadd2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vadd2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vadd4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vadd4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"vavrg2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vavrg2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vavrg4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vavrg4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"vmad",
+"",
+"20:",
+"9.7.20.1.3"
+],
+[
+"vmad",
+"",
+"0:20",
+"9.7.20.1.3"
+],
+[
+"vmax",
+"",
+"20:",
+"9.7.20.1.1"
+],
+[
+"vmax",
+"",
+"0:20",
+"9.7.20.1.1"
+],
+[
+"vmax2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vmax2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vmax4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vmax4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"vmin",
+"",
+"20:",
+"9.7.20.1.1"
+],
+[
+"vmin",
+"",
+"0:20",
+"9.7.20.1.1"
+],
+[
+"vmin2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vmin2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vmin4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vmin4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"vote",
+"x=sync",
+"12:",
+"9.7.15.9"
+],
+[
+"vote",
+"x=sync",
+"-64:|0:<70",
+"9.7.15.9"
+],
+[
+"vote",
+"x=sync",
+"0:12",
+"9.7.15.9"
+],
+[
+"vote",
+"x=sync m=ballot t=b32",
+"0:20",
+"9.7.15.9"
+],
+[
+"vote",
+"p=sync",
+"60:",
+"9.7.15.10"
+],
+[
+"vote",
+"p=sync",
+"0:30",
+"9.7.15.10"
+],
+[
+"vset",
+"",
+"20:",
+"9.7.20.1.4"
+],
+[
+"vset",
+"",
+"0:20",
+"9.7.20.1.4"
+],
+[
+"vset2",
+"",
+"30:",
+"9.7.20.2.2"
+],
+[
+"vset2",
+"",
+"0:30",
+"9.7.20.2.2"
+],
+[
+"vset4",
+"",
+"30:",
+"9.7.20.2.4"
+],
+[
+"vset4",
+"",
+"0:30",
+"9.7.20.2.4"
+],
+[
+"vshl",
+"",
+"20:",
+"9.7.20.1.2"
+],
+[
+"vshl",
+"",
+"0:20",
+"9.7.20.1.2"
+],
+[
+"vshr",
+"",
+"20:",
+"9.7.20.1.2"
+],
+[
+"vshr",
+"",
+"0:20",
+"9.7.20.1.2"
+],
+[
+"vsub",
+"",
+"20:",
+"9.7.20.1.1"
+],
+[
+"vsub",
+"",
+"0:20",
+"9.7.20.1.1"
+],
+[
+"vsub2",
+"",
+"30:",
+"9.7.20.2.1"
+],
+[
+"vsub2",
+"",
+"0:30",
+"9.7.20.2.1"
+],
+[
+"vsub4",
+"",
+"30:",
+"9.7.20.2.3"
+],
+[
+"vsub4",
+"",
+"0:30",
+"9.7.20.2.3"
+],
+[
+"wgmma",
+"p=mma_async x=sp",
+"80:",
+"9.7.17.5.2"
+],
+[
+"wgmma",
+"p=mma_async x=sp t=u8,s8",
+"84:",
+"9.7.17.5.2"
+],
+[
+"wgmma",
+"p=mma_async x=sp t=s8,u8",
+"84:",
+"9.7.17.5.2"
+],
+[
+"wgmma",
+"p=mma_async x=sp",
+"0:90a",
+"9.7.17.5.2"
+],
+[
+"wgmma",
+"p=mma_async m=sp",
+"82:",
+"9.7.17.6.3"
+],
+[
+"wgmma",
+"p=mma_async m=sp t=u8,s8",
+"84:",
+"9.7.17.6.3"
+],
+[
+"wgmma",
+"p=mma_async m=sp t=s8,u8",
+"84:",
+"9.7.17.6.3"
+],
+[
+"wgmma",
+"p=mma_async m=sp",
+"0:90a",
+"9.7.17.6.3"
+],
+[
+"wgmma",
+"p=fence",
+"80:",
+"9.7.17.7.1"
+],
+[
+"wgmma",
+"p=fence",
+"0:90a",
+"9.7.17.7.1"
+],
+[
+"wgmma",
+"p=commit_group",
+"80:",
+"9.7.17.7.2"
+],
+[
+"wgmma",
+"p=commit_group",
+"0:90a",
+"9.7.17.7.2"
+],
+[
+"wgmma",
+"p=wait_group",
+"80:",
+"9.7.17.7.3"
+],
+[
+"wgmma",
+"p=wait_group",
+"0:90a",
+"9.7.17.7.3"
+],
+[
+"wmma",
+"p=load",
+"60:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=m8n32k16",
+"61:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=m32n8k16",
+"61:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=u8/s8/s32/u4/s4/b1/m8n8k32/m8n8k128",
+"63:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=m8n8k4/m16n16k8",
+"70:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=f64/bf16/tf32",
+"70:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load !m=aligned",
+"-63:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load s=::cta",
+"78:",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=f16/f32",
+"0:70",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=u8/s8/s32",
+"0:72",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=u4/s4/b1/m8n8k32/m8n8k128",
+"0:75",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=load m=f64/bf16/tf32/m16n16k8",
+"0:80",
+"9.7.16.4.3"
+],
+[
+"wmma",
+"p=store",
+"60:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=m8n32k16",
+"61:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=m32n8k16",
+"61:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=u8/s8/s32/u4/s4/b1/m8n8k32/m8n8k128",
+"63:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=m16n16k8",
+"70:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=f64",
+"70:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store !m=aligned",
+"-63:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store s=::cta",
+"78:",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=f16/f32",
+"0:70",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=u8/s8/s32",
+"0:72",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=u4/s4/b1/m8n8k32/m8n8k128",
+"0:75",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=f64",
+"0:80",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=store m=m16n16k8",
+"0:80",
+"9.7.16.4.4"
+],
+[
+"wmma",
+"p=mma",
+"60:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=m8n32k16",
+"61:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=m32n8k16",
+"61:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=u8/s8/s32/u4/s4/b1/m8n8k32/m8n8k128",
+"63:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=f64/bf16/tf32",
+"70:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=and",
+"71:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma !m=aligned",
+"-63:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=satfinite m=f16/f32",
+"-65:",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=f16/f32",
+"0:70",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=u8/s8/s32",
+"0:72",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=u4/s4/b1/m8n8k32/m8n8k128",
+"0:75",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=f64/bf16/tf32/m16n16k8",
+"0:80",
+"9.7.16.4.5"
+],
+[
+"wmma",
+"p=mma m=and",
+"0:80",
+"9.7.16.4.5"
+],
+[
+"xor",
+"",
+"10:",
+"9.7.9.3"
+]
+]
+}

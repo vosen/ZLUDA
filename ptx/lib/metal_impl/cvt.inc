@@ -784,12 +784,14 @@
         int64_t x = v < lo ? lo : v > hi ? hi : v;
         return (uint32_t)x & ((1u << w) - 1);
     }
+    // cvt.pack.sat: a and b saturated to w bits, a above b, c's low bits above them (w < 16). ctrl: 0 signed,
+    // 8-15 w (2, 4, 8 or 16)
     uint32_t FUNC(cvt_pack_sat)(int32_t a, int32_t b, uint32_t c, uint32_t ctrl)
     {
         bool sg = ctrl & 1;
-        int w = (ctrl & 2) ? 8 : 16;
+        int w = (ctrl >> 8) & 31;
         uint32_t r = (pack_sat(a, sg, w) << w) | pack_sat(b, sg, w);
-        if (w == 8)
-            r |= c << 16;
+        if (w < 16)
+            r |= c << (2 * w);
         return r;
     }

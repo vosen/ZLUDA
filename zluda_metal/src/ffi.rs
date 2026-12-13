@@ -29,6 +29,8 @@ pub struct ZludaAirKernel {
     pub air_len: usize,
     pub globals_param_offset: u64,
     pub dyn_smem_param_offset: u64,
+    pub cluster_dims: [u32; 3],
+    pub percta_bytes: u64,
 }
 
 #[repr(C)]

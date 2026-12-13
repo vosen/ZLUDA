@@ -220,13 +220,19 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         "suld" => {
             let [d, a] = ops else { return err("suld operands") };
             let [c] = &a.items[..] else { return err("suld address") };
-            let name = match (n, wide) {
-                (1, false) => "suld_v1_32",
-                (2, false) => "suld_v2_32",
-                (_, false) => "suld_v_32",
-                (1, true) => "suld_v1_64",
-                (2, true) => "suld_v2_64",
-                (_, true) => "suld_v4_64",
+            let (name, et) = match (n, eb) {
+                (1, 1) => ("suld_v1_8", ScalarType::B8),
+                (2, 1) => ("suld_v2_8", ScalarType::B8),
+                (_, 1) => ("suld_v4_8", ScalarType::B8),
+                (1, 2) => ("suld_v1_16", ScalarType::B16),
+                (2, 2) => ("suld_v2_16", ScalarType::B16),
+                (_, 2) => ("suld_v4_16", ScalarType::B16),
+                (1, 4) => ("suld_v1_32", et),
+                (2, 4) => ("suld_v2_32", et),
+                (_, 4) => ("suld_v_32", et),
+                (1, _) => ("suld_v1_64", et),
+                (2, _) => ("suld_v2_64", et),
+                (_, _) => ("suld_v4_64", et),
             };
             let call = Call::new(name);
             let call = match (&d.op, n) {
@@ -242,7 +248,7 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
                             v.push(None);
                         }
                     }
-                    call.dst_vec(o, if wide { k as u8 } else if k == 2 { 2 } else { 4 }, et)
+                    call.dst_vec(o, if wide || eb < 4 { k as u8 } else if k == 2 { 2 } else { 4 }, et)
                 }
             };
             call.src(a.op.clone(), ScalarType::B64).src_vec(vec4(c), 4, ScalarType::B32).imm(ctrl).build()

@@ -1,0 +1,43 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// an mbarrier object in shared memory with an expected count of 256: all 256 threads (8 SIMD groups) arrive, then
+// wait for the phase with mbarrier.try_wait.parity; twice (phases 0 and 1). The arrivals of different SIMD groups
+// interleave: a lost one would leave the phase incomplete. Each thread also records the state mbarrier.arrive
+// returned (its phase bit, ISA: opaque, so only the waits' results are checked) and the pending count it saw.
+// spec: PTX ISA 9.7.13.15 mbarrier (init, arrive, try_wait.parity, phase completion)
+.visible .entry mb(.param .u64 p_out)
+{
+    .shared .align 8 .b64 bar;
+    .reg .u32 %t, %ok, %r;
+    .reg .u64 %st, %o, %off;
+    .reg .pred %first, %done;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %first, %t, 0;
+    @!%first bra INIT_DONE;
+    mbarrier.init.shared.b64 [bar], 256;
+INIT_DONE:
+    bar.sync 0;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %o, %o, %off;
+    mbarrier.arrive.shared.b64 %st, [bar];
+WAIT0:
+    mbarrier.try_wait.parity.shared.b64 %done, [bar], 0;
+    @!%done bra WAIT0;
+    mov.u32 %r, 1;
+    st.global.u32 [%o], %r;
+    mbarrier.arrive.shared.b64 %st, [bar];
+WAIT1:
+    mbarrier.try_wait.parity.shared.b64 %done, [bar], 1;
+    @!%done bra WAIT1;
+    mov.u32 %r, 2;
+    st.global.u32 [%o+4], %r;
+    ret;
+}
+
+.buffer OUT .u32 [512];
+.launch mb <<< 1, 256 >>> (OUT);
+.expect OUT .u32 = { 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 };

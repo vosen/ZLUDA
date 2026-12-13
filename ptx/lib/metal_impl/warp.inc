@@ -133,14 +133,14 @@
         return n > all ? all : n;
     }
     // kind 0: popc of the predicates; 1 and; 2 or (the reduction counts the true predicates)
-    static inline uint32_t nbar(uint32_t id, uint32_t count, bool p)
+    static inline uint32_t nbar(uint32_t id, uint32_t count, bool p, bool wait = true)
     {
         volatile SHARED_SPACE uint32_t *s = &nbar_state[(id & 15) * 4];
         uint32_t act = ballot32(true);
         uint32_t mine = __builtin_popcount(ballot32(p) & act);
         bool leader = __builtin_ctz(act) == __zluda_ptx_impl_sreg_laneid();
         uint32_t need = nbar_need(count);
-        if (need >= ((tg_volume_core() + 31u) & ~31u))
+        if (!__zluda_bar_arrive() && need >= ((tg_volume_core() + 31u) & ~31u))
         {
             // the whole CTA: the AGX threadgroup barrier
             if (tg_volume_core() && __zluda_metal_thread_position_in_threadgroup(0) == 0 &&
@@ -156,6 +156,9 @@
         }
         air_simdgroup_barrier(2, 1);
         uint32_t g = s[1];
+        // (every lane has read the generation before the leader arrives: with the warp's arrival the barrier can
+        // complete, and a lane reading the next generation would wait for one after it)
+        air_simdgroup_barrier(2, 1);
         if (leader)
         {
             __atomic_fetch_add((SHARED_SPACE uint32_t *)&s[2 + (g & 1)], mine, __ATOMIC_SEQ_CST);
@@ -167,6 +170,8 @@
                 __atomic_store_n((SHARED_SPACE uint32_t *)&s[1], g + 1, __ATOMIC_SEQ_CST);
             }
         }
+        if (!wait)
+            return 0;
         while (__atomic_load_n((SHARED_SPACE uint32_t *)&s[1], __ATOMIC_SEQ_CST) == g)
         {
         }
@@ -186,11 +191,18 @@
     // bar.sync a, b (a thread count): the threadgroup barrier when b covers the CTA, else the software barrier
     void FUNC(bar_sync_count)(uint32_t id, uint32_t count)
     {
-        if (nbar_need(count) >= ((tg_volume_core() + 31u) & ~31u))
+        if (!__zluda_bar_arrive() && nbar_need(count) >= ((tg_volume_core() + 31u) & ~31u))
             air_wg_barrier(3, 1);
         else
         {
             nbar(id, count, false);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
+    }
+    // bar.arrive a, b: the warp arrives at the software barrier without waiting (its earlier memory accesses
+    // performed before the arrival, PTX ISA 9.7.13.1)
+    void FUNC(nbar_arrive)(uint32_t id, uint32_t count)
+    {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        nbar(id, count, false, false);
     }

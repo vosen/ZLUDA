@@ -1,0 +1,85 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %lanemask_eq: "a 32-bit mask with a bit set in the position equal to the thread's lane number in the warp";
+// _le / _lt: bits at positions <= / < the lane number; _ge / _gt: bits at positions >= / > it.
+// spec: PTX ISA 10.18 - 10.22
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %l, %e, %lt, %le, %ge, %gt, %v, %f, %b;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %l, %laneid;
+    shl.b32 %e, 1, %l;
+    sub.u32 %lt, %e, 1;
+    shl.b32 %le, %e, 1;
+    sub.u32 %le, %le, 1;
+    not.b32 %ge, %lt;
+    not.b32 %gt, %le;
+    mov.u32 %f, 0;
+    mov.u32 %v, %lanemask_eq;
+    setp.eq.u32 %p, %v, %e;
+    selp.u32 %b, 1, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %lanemask_le;
+    setp.eq.u32 %p, %v, %le;
+    selp.u32 %b, 2, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %lanemask_lt;
+    setp.eq.u32 %p, %v, %lt;
+    selp.u32 %b, 4, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %lanemask_ge;
+    setp.eq.u32 %p, %v, %ge;
+    selp.u32 %b, 8, 0, %p;
+    or.b32 %f, %f, %b;
+
+    mov.u32 %v, %lanemask_gt;
+    setp.eq.u32 %p, %v, %gt;
+    selp.u32 %b, 16, 0, %p;
+    or.b32 %f, %f, %b;
+
+    // the lanes' own masks inside a divergent branch (odd lanes only)
+    and.b32 %v, %l, 1;
+    setp.eq.u32 %p, %v, 0;
+    @%p bra SKIP;
+    mov.u32 %v, %lanemask_lt;
+    setp.eq.u32 %p, %v, %lt;
+    selp.u32 %b, 32, 0, %p;
+    or.b32 %f, %f, %b;
+
+SKIP:
+    and.b32 %v, %l, 1;
+    setp.eq.u32 %p, %v, 0;
+    selp.u32 %b, 32, 0, %p;
+    or.b32 %f, %f, %b;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %f;
+
+    ret;
+}
+
+.buffer OUT .u32 [96];
+.launch k <<< 1, 96 >>> (OUT);
+.expect OUT .u32 = {
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63
+};

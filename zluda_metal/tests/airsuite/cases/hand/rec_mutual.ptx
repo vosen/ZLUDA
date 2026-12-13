@@ -1,0 +1,105 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// mutual recursion: even / odd calling each other n levels deep, and h / g, where g also calls h with n / 2.
+// spec: PTX ISA 7.1 Function Declarations and Definitions (a function declared before its definition may be called
+// from a function defined earlier), 9.7.12.2 call
+.func (.param .u32 r) odd_(.param .u32 n);
+.func (.param .u32 r) h_(.param .u32 n);
+
+.func (.param .u32 r) even_(.param .u32 n)
+{
+    .reg .u32 %n, %v;
+    .reg .pred %z;
+    ld.param.u32 %n, [n];
+    setp.eq.u32 %z, %n, 0;
+    mov.u32 %v, 1;
+    @%z bra DONE;
+    sub.u32 %n, %n, 1;
+    call (%v), odd_, (%n);
+DONE:
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.func (.param .u32 r) odd_(.param .u32 n)
+{
+    .reg .u32 %n, %v;
+    .reg .pred %z;
+    ld.param.u32 %n, [n];
+    setp.eq.u32 %z, %n, 0;
+    mov.u32 %v, 0;
+    @%z bra DONE;
+    sub.u32 %n, %n, 1;
+    call (%v), even_, (%n);
+DONE:
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.func (.param .u32 r) g_(.param .u32 n)
+{
+    .reg .u32 %n, %v, %b;
+    .reg .pred %z;
+    ld.param.u32 %n, [n];
+    setp.eq.u32 %z, %n, 0;
+    mov.u32 %v, 0;
+    @%z bra DONE;
+    shr.u32 %v, %n, 1;
+    call (%v), h_, (%v);
+    and.b32 %b, %n, 1;
+    mad.lo.u32 %v, %v, 2, %b;
+DONE:
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.func (.param .u32 r) h_(.param .u32 n)
+{
+    .reg .u32 %n, %v;
+    .reg .pred %s;
+    ld.param.u32 %n, [n];
+    setp.lt.u32 %s, %n, 2;
+    mov.u32 %v, %n;
+    @%s bra DONE;
+    sub.u32 %v, %n, 1;
+    call (%v), g_, (%v);
+    add.u32 %v, %v, 1;
+DONE:
+    st.param.u32 [r], %v;
+    ret;
+}
+
+.visible .entry mutual(.param .u64 p_n, .param .u64 p_out)
+{
+    .reg .u32 %t, %n, %e, %h;
+    .reg .u64 %p, %off;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %p, [p_n];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %n, [%p];
+    call (%e), even_, (%n);
+    call (%h), h_, (%n);
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %p, %p, %off;
+    st.global.v2.u32 [%p], {%e, %h};
+    ret;
+}
+
+.buffer N .u32 = {
+    0, 1, 2, 3, 10, 57, 100, 127,
+    150, 199, 200, 33, 64, 65, 180, 7
+};
+.buffer OUT .u32 [32];
+.launch mutual <<<1, 16>>> (N, OUT);
+.expect OUT .u32 = {
+    1, 0, 0, 1, 1, 2, 0, 3,
+    1, 10, 0, 57, 1, 100, 0, 127,
+    1, 150, 0, 199, 1, 200, 0, 33,
+    1, 64, 0, 65, 1, 180, 0, 7
+};

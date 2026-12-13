@@ -8,14 +8,11 @@
 //!   candidate (the .calltargets, or the module's functions of the prototype's shape) and calls it directly: AGX
 //!   has no indirect calls;
 //! * `brx.idx i, Tab;` is a comparison chain over the .branchtargets (label ranges `N<3>` expanded);
-//! * a function that calls itself is unrolled into copies of bounded depth (AGX has no recursion; the depth bound
-//!   is RECURSION_DEPTH);
 //! * weak definitions: the first weak definition of a name is kept unless a strong one exists, extern declarations
 //!   of defined names are dropped (linking, 11.6).
 use std::collections::{HashMap, HashSet};
 
 const FN_ID_BASE: u64 = 0xF_0000;
-const RECURSION_DEPTH: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Formal {
@@ -303,7 +300,6 @@ pub(crate) fn needs_work(t: &str) -> bool {
 pub(crate) fn rewrite(text: &str) -> String {
     let t = blank_comments(text);
     let t = link_weak(&t);
-    let t = unroll_recursion(&t);
     let t = size_unsized_formals(&t);
     let funcs = functions(&t);
     if funcs.is_empty() {
@@ -925,108 +921,3 @@ fn module_item(st: &str) -> Option<(String, bool, bool)> {
     Some((name, weak, ext))
 }
 
-/// a function that calls itself: copies f, f__zluda_r1 .. f__zluda_rN where copy k calls copy k + 1 and the last
-/// copy's recursive calls are removed (the depth bound)
-fn unroll_recursion(t: &str) -> String {
-    let funcs = functions(t);
-    let mut out = t.to_string();
-    for f in funcs.iter().rev() {
-        let (Some((bs, be)), false) = (f.body, f.entry) else { continue };
-        let body = &t[bs..be];
-        if !calls_name(body, &f.name) {
-            continue;
-        }
-        let def = &t[f.start..f.end];
-        let mut copies = String::new();
-        for k in 1..=RECURSION_DEPTH {
-            let name_k = format!("{}__zluda_r{k}", f.name);
-            let next = format!("{}__zluda_r{}", f.name, k + 1);
-            let mut d = rename_def(def, &f.name, &name_k);
-            if k < RECURSION_DEPTH {
-                d = rename_calls(&d, &f.name, &next);
-            } else {
-                d = rename_calls(&d, &f.name, "__zluda_recursion_limit");
-            }
-            copies.push('\n');
-            copies.push_str(&d);
-        }
-        let first = rename_calls(def, &f.name, &format!("{}__zluda_r1", f.name));
-        // declarations of the copies before the function, the copies after it (in reverse dependency order: a copy
-        // calls the next one, which must be declared first)
-        let mut decls = String::new();
-        if let Some(h) = def.find('{') {
-            for k in 1..=RECURSION_DEPTH {
-                let hd = rename_def(&def[..h], &f.name, &format!("{}__zluda_r{k}", f.name));
-                let hd = hd.replace(".visible", "").replace(".weak", "");
-                decls.push_str(&format!("{};\n", hd.trim()));
-            }
-        }
-        out.replace_range(f.start..f.end, &format!("{decls}{first}{copies}"));
-    }
-    if out.contains("__zluda_recursion_limit") {
-        // calls beyond the depth bound are removed
-        let mut r = String::new();
-        for st in out.split_inclusive(';') {
-            if st.contains("__zluda_recursion_limit") && st.contains("call") {
-                // keep everything before the call statement's start (labels, braces)
-                let p = st.rfind(|c| c == '{' || c == '}' || c == '\n').map_or(0, |p| p + 1);
-                r.push_str(&st[..p]);
-                r.push_str(" trap;");
-            } else {
-                r.push_str(st);
-            }
-        }
-        out = r;
-    }
-    out
-}
-
-fn calls_name(body: &str, name: &str) -> bool {
-    body.split(';').any(|st| {
-        let s = st.trim_start();
-        let s = s.trim_start_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
-        (s.starts_with("call") || s.contains(" call") || s.contains("\tcall")) && call_target(s) == Some(name)
-    })
-}
-
-fn call_target(st: &str) -> Option<&str> {
-    let p = st.find("call")?;
-    let mut rest = &st[p..];
-    rest = rest[rest.find(char::is_whitespace)?..].trim_start();
-    if rest.starts_with('(') {
-        let (_, after) = paren_list(rest)?;
-        rest = after.trim_start().strip_prefix(',')?.trim_start();
-    }
-    let e = rest.find(|c: char| c == ',' || c == ';' || c.is_whitespace()).unwrap_or(rest.len());
-    Some(&rest[..e])
-}
-
-fn rename_def(def: &str, from: &str, to: &str) -> String {
-    // the name in the header (first occurrence after .func)
-    let p = def.find(".func").unwrap_or(0);
-    let head_end = def[p..].find(|c| c == '{' || c == ';').map_or(def.len(), |e| p + e);
-    let head = &def[..head_end];
-    let q = find_word(head, from, p).unwrap_or(head.len());
-    if q >= head.len() {
-        return def.to_string();
-    }
-    format!("{}{}{}", &def[..q], to, &def[q + from.len()..])
-}
-
-fn rename_calls(def: &str, from: &str, to: &str) -> String {
-    let mut out = String::new();
-    for st in def.split_inclusive(';') {
-        if call_target(st) == Some(from) {
-            let p = st.find("call").unwrap();
-            let rest = &st[p..];
-            let q = find_word(rest, from, 0).unwrap();
-            out.push_str(&st[..p]);
-            out.push_str(&rest[..q]);
-            out.push_str(to);
-            out.push_str(&rest[q + from.len()..]);
-        } else {
-            out.push_str(st);
-        }
-    }
-    out
-}

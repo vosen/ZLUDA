@@ -1,0 +1,3 @@
+# written by gen.py at the start of every run.py (deterministic)
+cases/gen/
+__pycache__/

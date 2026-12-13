@@ -249,7 +249,7 @@ extern "C" void zmtl_kernel_destroy(ZmtlKernel *kernel)
 }
 
 extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uint32_t block[3], const void *params,
-                           size_t params_size, uint32_t dynamic_shared, char **error)
+                           size_t params_size, uint32_t dynamic_shared, uint64_t percta, char **error)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -269,6 +269,18 @@ extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uin
     }
     if (dynamic_shared)
         enc->setThreadgroupMemoryLength((dynamic_shared + 15) & ~15u, 0);
+    if (percta)
+    {
+        auto it = s.buffers.upper_bound(percta);
+        if (it == s.buffers.begin() || percta >= std::prev(it)->first + std::prev(it)->second->length())
+        {
+            enc->endEncoding();
+            pool->release();
+            return setError(error, "per-CTA memory address outside every allocation");
+        }
+        --it;
+        enc->setBuffer(it->second, percta - it->first, 1);
+    }
     // Kernels reach memory through raw GPU addresses: make every allocation resident
     std::vector<const MTL::Resource *> resident;
     resident.reserve(s.buffers.size());

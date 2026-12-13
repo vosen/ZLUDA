@@ -1,0 +1,72 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %gridid: "the per-grid temporal grid identifier ... used by debuggers to distinguish CTAs and clusters within
+// concurrent (small) grids ... the temporal grid launch number for this context": every thread of a launch reads one
+// value, the next launch another. "16-bit and 32-bit mov and cvt instructions may be used to read the lower 16-bits
+// or 32-bits": a thread whose 32-bit read differs stores the complement, which the check sees.
+// spec: PTX ISA 10.10
+.visible .entry k(.param .u64 p_g)
+{
+    .reg .u32 %t, %c, %lo, %l2;
+    .reg .u64 %g, %a, %v;
+    .reg .pred %p;
+    ld.param.u64 %g, [p_g];
+    cvta.to.global.u64 %g, %g;
+    mov.u32 %t, %tid.x;
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %t, %c, 32, %t;
+    mov.u64 %v, %gridid;
+    mov.u32 %lo, %gridid;
+    cvt.u32.u64 %l2, %v;
+    setp.ne.u32 %p, %lo, %l2;
+    @%p not.b64 %v, %v;
+    mul.wide.u32 %a, %t, 8;
+    add.u64 %a, %g, %a;
+    st.global.u64 [%a], %v;
+    ret;
+}
+
+// OUT[0] = 1: G1's 128 values are one, G2's are one, and the two differ
+.visible .entry check(.param .u64 p_g1, .param .u64 p_g2, .param .u64 p_out)
+{
+    .reg .u32 %i, %ok;
+    .reg .u64 %g1, %g2, %o, %a, %x, %v, %v0, %w0;
+    .reg .pred %p;
+    ld.param.u64 %g1, [p_g1];
+    cvta.to.global.u64 %g1, %g1;
+    ld.param.u64 %g2, [p_g2];
+    cvta.to.global.u64 %g2, %g2;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.global.u64 %v0, [%g1];
+    ld.global.u64 %w0, [%g2];
+    mov.u32 %ok, 1;
+    setp.eq.u64 %p, %v0, %w0;
+    @%p mov.u32 %ok, 0;
+    mov.u32 %i, 0;
+L:
+    mul.wide.u32 %a, %i, 8;
+    add.u64 %x, %g1, %a;
+    ld.global.u64 %v, [%x];
+    setp.ne.u64 %p, %v, %v0;
+    @%p mov.u32 %ok, 0;
+    add.u64 %x, %g2, %a;
+    ld.global.u64 %v, [%x];
+    setp.ne.u64 %p, %v, %w0;
+    @%p mov.u32 %ok, 0;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 128;
+    @%p bra L;
+    st.global.u32 [%o], %ok;
+    ret;
+}
+
+.buffer G1 .u64 [128];
+.buffer G2 .u64 [128];
+.buffer OUT .u32 [1];
+.launch k <<< 4, 32 >>> (G1);
+.launch k <<< 4, 32 >>> (G2);
+.launch check <<< 1, 1 >>> (G1, G2, OUT);
+.expect OUT .u32 = { 1 };

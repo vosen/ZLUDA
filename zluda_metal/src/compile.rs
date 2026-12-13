@@ -33,6 +33,49 @@ pub struct Kernel {
     pub globals_param_offset: Option<u64>,
     /// Where the launch's dynamic shared memory size (u32) goes in the parameter buffer (%dynamic_smem_size)
     pub dyn_smem_param_offset: Option<u64>,
+    /// The kernel's `.reqnctapercluster`, when its clusters have more than one CTA
+    pub cluster: Option<[u32; 3]>,
+    /// Bytes of per-CTA global memory each CTA gets (wgmma scratch, tcgen05 tensor memory), 0 for none
+    pub percta_bytes: u64,
+    /// The kernel's launch directives (chapter 11), checked at launch
+    pub launch: LaunchDirectives,
+}
+
+/// What a kernel's performance-tuning and cluster directives require of its launches
+#[derive(Clone, Debug, Default)]
+pub struct LaunchDirectives {
+    /// `.reqntid` (11.5.3): the CTA must have exactly these dimensions
+    pub reqntid: Option<[u32; 3]>,
+    /// `.maxntid` (11.5.2): the CTA's thread count must not exceed the product
+    pub maxntid: Option<u64>,
+    /// `.reqnctapercluster` (11.8.1), as written
+    pub reqnctapercluster: Option<[u32; 3]>,
+    /// `.explicitcluster` (11.8.2): launched with cluster dimensions given at launch or by `.reqnctapercluster`
+    pub explicitcluster: bool,
+    /// `.blocksareclusters` (11.9.1): the launch's grid counts clusters of `.reqnctapercluster` CTAs
+    pub blocksareclusters: bool,
+}
+
+fn launch_directives(ast: &ptx_parser::Module) -> std::collections::HashMap<String, LaunchDirectives> {
+    use ptx_parser::{Directive, MethodName, TuningDirective as T};
+    let mut out = std::collections::HashMap::new();
+    for d in &ast.directives {
+        let Directive::Method(_, f) = d else { continue };
+        let MethodName::Kernel(name) = f.func_directive.name else { continue };
+        let mut l = LaunchDirectives::default();
+        for t in &f.tuning {
+            match *t {
+                T::ReqNtid(x, y, z) => l.reqntid = Some([x, y, z]),
+                T::MaxNtid(x, y, z) => l.maxntid = Some(x as u64 * y as u64 * z as u64),
+                T::ReqNCtaPerCluster(x, y, z) => l.reqnctapercluster = Some([x, y, z]),
+                T::ExplicitCluster => l.explicitcluster = true,
+                T::BlocksAreClusters => l.blocksareclusters = true,
+                _ => {}
+            }
+        }
+        out.insert(name.to_string(), l);
+    }
+    out
 }
 
 /// Writable module-scope device variable, a slice of the globals buffer
@@ -130,6 +173,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
             .join("\n")
     })?;
     lap("parse");
+    let launch = launch_directives(&ast);
     let module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
@@ -144,7 +188,12 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let main_bc = module.llvm_ir.write_bitcode_to_memory();
     let attributes_bc = module.attributes_ir.write_bitcode_to_memory();
     lap("translate");
-    let lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz)?;
+    let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz)?;
+    for k in &mut lowered.kernels {
+        if let Some(l) = launch.get(&k.name) {
+            k.launch = l.clone();
+        }
+    }
     lap("air-lower");
     let metallib = write_metallib(&lowered.kernels)?;
     lap("metallib");
@@ -243,6 +292,9 @@ fn lower_to_air(
             globals_param_offset: (k.globals_param_offset != u64::MAX)
                 .then_some(k.globals_param_offset),
             dyn_smem_param_offset: (k.dyn_smem_param_offset != u64::MAX).then_some(k.dyn_smem_param_offset),
+            cluster: (k.cluster_dims.iter().product::<u32>() > 1).then_some(k.cluster_dims),
+            percta_bytes: k.percta_bytes,
+            launch: LaunchDirectives::default(),
         });
     }
     let globals = (0..output.global_count)

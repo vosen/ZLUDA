@@ -53,6 +53,7 @@ extern "C" {
         params: *const c_void,
         params_size: usize,
         dynamic_shared: u32,
+        percta: u64,
         error: *mut *mut c_char,
     ) -> c_int;
 }
@@ -157,9 +158,11 @@ impl Kernel {
             KernelImpl::Metal(_) => None,
         }
     }
-    pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32) -> Result<(), String> {
+    /// `percta`: on the Metal backend, the device address of the kernel's per-CTA global memory (0 for none; the AGX
+    /// backend allocates its own from the kernel's record)
+    pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32, percta: u64) -> Result<(), String> {
         match &self.imp {
-            KernelImpl::Metal(k) => k.launch(grid, block, params, dynamic_shared),
+            KernelImpl::Metal(k) => k.launch(grid, block, params, dynamic_shared, percta),
             KernelImpl::Agx(k) => k.launch(grid, block, params, dynamic_shared),
         }
     }
@@ -282,6 +285,7 @@ impl MetalKernel {
         block: [u32; 3],
         params: &[u8],
         dynamic_shared: u32,
+        percta: u64,
     ) -> Result<(), String> {
         let mut e = ptr::null_mut();
         check(
@@ -293,6 +297,7 @@ impl MetalKernel {
                     params.as_ptr().cast(),
                     params.len(),
                     dynamic_shared,
+                    percta,
                     &mut e,
                 )
             },

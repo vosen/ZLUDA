@@ -1,0 +1,64 @@
+.version 8.0
+.target sm_80
+.address_size 64
+// fib(0) .. fib(9)
+
+// a recursive .func (each call has its own parameters and registers): fib(n) for n = tid.x.
+// spec: PTX ISA 7.1 Function Declarations and Definitions, 9.7.12.2 call (a function may call itself; the ISA
+// sets no depth limit), 9.7.12.4 ret
+.func (.param .u32 r) fib(.param .u32 n)
+{
+    .reg .u32 %n, %a, %b, %m;
+    .reg .pred %small;
+    ld.param.u32 %n, [n];
+    setp.lt.u32 %small, %n, 2;
+    @%small bra BASE;
+    sub.u32 %m, %n, 1;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %m;
+        call (pr), fib, (pn);
+        ld.param.u32 %a, [pr];
+    }
+    sub.u32 %m, %n, 2;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %m;
+        call (pr), fib, (pn);
+        ld.param.u32 %b, [pr];
+    }
+    add.u32 %n, %a, %b;
+BASE:
+    st.param.u32 [r], %n;
+    ret;
+}
+
+.visible .entry fibk(.param .u64 p_out)
+{
+    .reg .u32 %t, %v;
+    .reg .u64 %o, %off;
+    mov.u32 %t, %tid.x;
+    {
+        .param .u32 pn;
+        .param .u32 pr;
+        st.param.u32 [pn], %t;
+        call (pr), fib, (pn);
+        ld.param.u32 %v, [pr];
+    }
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    ret;
+}
+
+
+.buffer OUT .u32 [10];
+.launch fibk <<<1, 10>>> (OUT);
+.expect OUT .u32 = {
+    0x0, 0x1, 0x1, 0x2, 0x3, 0x5, 0x8, 0xD,
+    0x15, 0x22
+};

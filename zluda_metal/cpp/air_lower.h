@@ -37,6 +37,12 @@ typedef struct ZludaAirKernel
     uint64_t globals_param_offset;
     // Offset in the parameter buffer of a u32 the launch sets to its dynamic shared memory size, or UINT64_MAX
     uint64_t dyn_smem_param_offset;
+    // the kernel's .reqnctapercluster (1, 1, 1 without clusters)
+    uint32_t cluster_dims[3];
+    // bytes of per-CTA global memory (wgmma scratch, tcgen05 tensor memory) each CTA gets, 0 for none: the launch
+    // binds a device buffer of (number of CTAs) * percta_bytes at buffer(1), CTA x + nx (y + ny z) at that times
+    // percta_bytes
+    uint64_t percta_bytes;
 } ZludaAirKernel;
 
 // A writable module-scope `.global` variable, emulated as a slice of a

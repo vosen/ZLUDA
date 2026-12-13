@@ -1,0 +1,41 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// a .noreturn function that ends the thread (exit): the calling threads never store
+// spec: PTX ISA 11.5.6 .noreturn, 9.7.12.6 exit
+.func stop .noreturn
+{
+    exit;
+}
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %y;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    and.b32 %y, %t, 3;
+    setp.eq.u32 %p, %y, 1;
+    @%p call stop;
+    add.u32 %y, %t, 1000;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch k <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    1000, 0, 1002, 1003, 1004, 0, 1006, 1007,
+    1008, 0, 1010, 1011, 1012, 0, 1014, 1015,
+    1016, 0, 1018, 1019, 1020, 0, 1022, 1023,
+    1024, 0, 1026, 1027, 1028, 0, 1030, 1031,
+    1032, 0, 1034, 1035, 1036, 0, 1038, 1039,
+    1040, 0, 1042, 1043, 1044, 0, 1046, 1047,
+    1048, 0, 1050, 1051, 1052, 0, 1054, 1055,
+    1056, 0, 1058, 1059, 1060, 0, 1062, 1063
+};

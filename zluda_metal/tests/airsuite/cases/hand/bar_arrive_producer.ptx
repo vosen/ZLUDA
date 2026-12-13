@@ -1,0 +1,50 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// producer / consumer with bar.arrive: warp 0 writes shared memory and arrives at barrier 3 (64 threads) without
+// waiting; warp 1 waits there with bar.sync 3, 64 and then reads what warp 0 wrote.
+// spec: PTX ISA 9.7.13.1 bar.arrive ("does not cause any waiting by the executing threads"), bar.sync a, b
+.visible .entry pc(.param .u64 p_out)
+{
+    .shared .align 4 .u32 buf[32];
+    .reg .u32 %t, %l, %v;
+    .reg .u64 %s, %off, %o;
+    .reg .pred %prod;
+    mov.u32 %t, %tid.x;
+    and.b32 %l, %t, 31;
+    mov.u64 %s, buf;
+    mul.wide.u32 %off, %l, 4;
+    add.u64 %s, %s, %off;
+    setp.lt.u32 %prod, %t, 32;
+    @!%prod bra CONSUMER;
+    mul.lo.u32 %v, %l, %l;
+    add.u32 %v, %v, 7;
+    st.shared.u32 [%s], %v;
+    bar.arrive 3, 64;
+    bra DONE;
+CONSUMER:
+    bar.sync 3, 64;
+    xor.b32 %l, %l, 31;
+    mov.u64 %s, buf;
+    mul.wide.u32 %off, %l, 4;
+    add.u64 %s, %s, %off;
+    ld.shared.u32 %v, [%s];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    and.b32 %l, %t, 31;
+    mul.wide.u32 %off, %l, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+DONE:
+    ret;
+}
+
+.buffer OUT .u32 [32];
+.launch pc <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    968, 907, 848, 791, 736, 683, 632, 583,
+    536, 491, 448, 407, 368, 331, 296, 263,
+    232, 203, 176, 151, 128, 107, 88, 71,
+    56, 43, 32, 23, 16, 11, 8, 7
+};

@@ -1,0 +1,74 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// atom.shared on a shared word and atom.global.add.f32: the float sum of exactly representable halves is exact in
+// any order; atom.shared.add.u32 / max.s32 / exch, then thread 0 copies the shared words out after bar.sync.
+// spec: PTX ISA 9.7.13.5 atom (.shared, .add.f32), 9.7.13.6 red
+.visible .entry sh(.param .u64 p_in, .param .u64 p_out, .param .u64 p_fsum)
+{
+    .shared .align 4 .u32 words[3];
+    .reg .u32 %t, %old, %neg, %v;
+    .reg .u64 %p, %off, %o;
+    .reg .f32 %f, %fo;
+    .reg .pred %zero;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %zero, %t, 0;
+    @!%zero bra INIT_DONE;
+    st.shared.u32 [words], 5;
+    st.shared.u32 [words+4], -1000;
+    st.shared.u32 [words+8], 0;
+INIT_DONE:
+    bar.sync 0;
+    atom.shared.add.u32 %old, [words], %t;
+    sub.u32 %neg, 0, %t;
+    mul.lo.u32 %neg, %neg, 3;
+    add.u32 %neg, %neg, 200;
+    atom.shared.max.s32 %old, [words+4], %neg;
+    red.shared.or.b32 [words+8], %t;
+    ld.param.u64 %p, [p_in];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %p, %p, %off;
+    ld.global.f32 %f, [%p];
+    ld.param.u64 %o, [p_fsum];
+    cvta.to.global.u64 %o, %o;
+    atom.global.add.f32 %fo, [%o], %f;
+    red.global.add.f32 [%o+4], %f;
+    bar.sync 0;
+    @!%zero bra DONE;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    ld.shared.u32 %v, [words];
+    st.global.u32 [%o], %v;
+    ld.shared.u32 %v, [words+4];
+    st.global.u32 [%o+4], %v;
+    ld.shared.u32 %v, [words+8];
+    st.global.u32 [%o+8], %v;
+DONE:
+    ret;
+}
+
+.buffer IN .f32 = {
+    0fC0B00000, 0fC0000000, 0f3FC00000, 0f40A00000, 0fC0400000, 0f3F000000, 0f40800000, 0fC0800000,
+    0fBF000000, 0f40400000, 0fC0A00000, 0fBFC00000, 0f40000000, 0f40B00000, 0fC0200000, 0f3F800000,
+    0f40900000, 0fC0600000, 0f00000000, 0f40600000, 0fC0900000, 0fBF800000, 0f40200000, 0fC0B00000,
+    0fC0000000, 0f3FC00000, 0f40A00000, 0fC0400000, 0f3F000000, 0f40800000, 0fC0800000, 0fBF000000,
+    0f40400000, 0fC0A00000, 0fBFC00000, 0f40000000, 0f40B00000, 0fC0200000, 0f3F800000, 0f40900000,
+    0fC0600000, 0f00000000, 0f40600000, 0fC0900000, 0fBF800000, 0f40200000, 0fC0B00000, 0fC0000000,
+    0f3FC00000, 0f40A00000, 0fC0400000, 0f3F000000, 0f40800000, 0fC0800000, 0fBF000000, 0f40400000,
+    0fC0A00000, 0fBFC00000, 0f40000000, 0f40B00000, 0fC0200000, 0f3F800000, 0f40900000, 0fC0600000,
+    0f00000000, 0f40600000, 0fC0900000, 0fBF800000, 0f40200000, 0fC0B00000, 0fC0000000, 0f3FC00000,
+    0f40A00000, 0fC0400000, 0f3F000000, 0f40800000, 0fC0800000, 0fBF000000, 0f40400000, 0fC0A00000,
+    0fBFC00000, 0f40000000, 0f40B00000, 0fC0200000, 0f3F800000, 0f40900000, 0fC0600000, 0f00000000,
+    0f40600000, 0fC0900000, 0fBF800000, 0f40200000, 0fC0B00000, 0fC0000000, 0f3FC00000, 0f40A00000,
+    0fC0400000, 0f3F000000, 0f40800000, 0fC0800000, 0fBF000000, 0f40400000, 0fC0A00000, 0fBFC00000,
+    0f40000000, 0f40B00000, 0fC0200000, 0f3F800000, 0f40900000, 0fC0600000, 0f00000000, 0f40600000,
+    0fC0900000, 0fBF800000, 0f40200000, 0fC0B00000, 0fC0000000, 0f3FC00000, 0f40A00000, 0fC0400000,
+    0f3F000000, 0f40800000, 0fC0800000, 0fBF000000, 0f40400000, 0fC0A00000, 0fBFC00000, 0f40000000
+};
+.buffer OUT .u32 [3];
+.buffer FSUM .f32 = { 0.25, 0.0 };
+.launch sh <<< 1, 128 >>> (IN, OUT, FSUM);
+.expect OUT .u32 = { 8133, 200, 127 };
+.expect FSUM .f32 = { 0fC0A80000, 0fC0B00000 };

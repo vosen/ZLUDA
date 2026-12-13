@@ -1,0 +1,180 @@
+// fma.rn.oob{.relu}.{f16, f16x2, bf16, bf16x2} (PTX ISA 9.7.4.4): the operands come from shared memory filled by
+// cp.async.bulk.tensor from 1-D tensors of 6 f16 and 9 bf16 elements (small integers) with a box of 16
+// elements and OOB-NaN fill (5.5.3.3): elements 6.. / 9.. of the box are the OOB NaN. Each thread takes six
+// element indices (IDX); a lane's result is +0.0 when one of its three operands is the OOB NaN, else a * b + c (exact:
+// small integers), with .relu 0 if negative. The f16x2 / bf16x2 forms test their two halves independently.
+// Written by hand.
+// spec: PTX ISA 9.7.4.4 fma (half precision, .oob); 5.5.3.3 out of boundary access; 9.7.10.28.5.3 cp.async.bulk.tensor
+.version 8.6
+.target sm_90
+.address_size 64
+
+.visible .entry t(.param .u64 p_th, .param .u64 p_tb, .param .u64 p_idx, .param .u64 p_out)
+{
+    .shared .align 128 .b16 hf[16];
+    .shared .align 128 .b16 bf[16];
+    .shared .align 8 .b64 mbar;
+    .reg .pred %p, %done;
+    .reg .u32 %t, %i<6>, %ad, %base, %r, %xa, %xb, %xc;
+    .reg .b16 %a, %b, %c, %a2, %b2, %c2, %h;
+    .reg .u64 %th, %tb, %idx, %out, %pi, %po, %off, %st;
+    ld.param.u64 %th, [p_th];
+    ld.param.u64 %tb, [p_tb];
+    ld.param.u64 %idx, [p_idx];
+    cvta.to.global.u64 %idx, %idx;
+    ld.param.u64 %out, [p_out];
+    cvta.to.global.u64 %out, %out;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %p, %t, 0;
+    @%p mbarrier.init.shared::cta.b64 [mbar], 1;
+    bar.sync 0;
+    @%p mbarrier.arrive.expect_tx.shared::cta.b64 %st, [mbar], 64;
+    @%p cp.async.bulk.tensor.1d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [hf], [%th, {0}], [mbar];
+    @%p cp.async.bulk.tensor.1d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [bf], [%tb, {0}], [mbar];
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %done, [mbar], 0;
+    @!%done bra WAIT;
+    mul.lo.u32 %r, %t, 24;
+    cvt.u64.u32 %off, %r;
+    add.u64 %pi, %idx, %off;
+    ld.global.u32 %i0, [%pi];
+    ld.global.u32 %i1, [%pi+4];
+    ld.global.u32 %i2, [%pi+8];
+    ld.global.u32 %i3, [%pi+12];
+    ld.global.u32 %i4, [%pi+16];
+    ld.global.u32 %i5, [%pi+20];
+    mul.wide.u32 %off, %t, 32;
+    add.u64 %po, %out, %off;
+    mov.u32 %base, hf;
+    mad.lo.u32 %ad, %i0, 2, %base;
+    ld.shared.b16 %a, [%ad];
+    mad.lo.u32 %ad, %i1, 2, %base;
+    ld.shared.b16 %b, [%ad];
+    mad.lo.u32 %ad, %i2, 2, %base;
+    ld.shared.b16 %c, [%ad];
+    mad.lo.u32 %ad, %i3, 2, %base;
+    ld.shared.b16 %a2, [%ad];
+    mad.lo.u32 %ad, %i4, 2, %base;
+    ld.shared.b16 %b2, [%ad];
+    mad.lo.u32 %ad, %i5, 2, %base;
+    ld.shared.b16 %c2, [%ad];
+    mov.b32 %xa, {%a, %a2};
+    mov.b32 %xb, {%b, %b2};
+    mov.b32 %xc, {%c, %c2};
+    fma.rn.oob.f16 %h, %a, %b, %c;
+    cvt.u32.u16 %r, %h;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.relu.f16 %h, %a, %b, %c;
+    cvt.u32.u16 %r, %h;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.f16x2 %r, %xa, %xb, %xc;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.relu.f16x2 %r, %xa, %xb, %xc;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    mov.u32 %base, bf;
+    mad.lo.u32 %ad, %i0, 2, %base;
+    ld.shared.b16 %a, [%ad];
+    mad.lo.u32 %ad, %i1, 2, %base;
+    ld.shared.b16 %b, [%ad];
+    mad.lo.u32 %ad, %i2, 2, %base;
+    ld.shared.b16 %c, [%ad];
+    mad.lo.u32 %ad, %i3, 2, %base;
+    ld.shared.b16 %a2, [%ad];
+    mad.lo.u32 %ad, %i4, 2, %base;
+    ld.shared.b16 %b2, [%ad];
+    mad.lo.u32 %ad, %i5, 2, %base;
+    ld.shared.b16 %c2, [%ad];
+    mov.b32 %xa, {%a, %a2};
+    mov.b32 %xb, {%b, %b2};
+    mov.b32 %xc, {%c, %c2};
+    fma.rn.oob.bf16 %h, %a, %b, %c;
+    cvt.u32.u16 %r, %h;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.relu.bf16 %h, %a, %b, %c;
+    cvt.u32.u16 %r, %h;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.bf16x2 %r, %xa, %xb, %xc;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    fma.rn.oob.relu.bf16x2 %r, %xa, %xb, %xc;
+    st.global.u32 [%po], %r;
+    add.u64 %po, %po, 4;
+    ret;
+}
+
+.buffer H .u32 = {
+    0x3C004400, 0x47004600, 0xC7000000, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00, 0x3C003C00
+};
+.buffer B .u32 = {
+    0x4040C100, 0xC04040C0, 0xC0E04000, 0xC0004100, 0x3F803F80, 0x3F803F80, 0x3F803F80, 0x3F803F80
+};
+.buffer IDX .u32 = {
+    4, 2, 5, 4, 5, 0, 1, 1,
+    5, 2, 2, 0, 5, 0, 2, 5,
+    5, 3, 3, 2, 0, 4, 5, 1,
+    4, 4, 3, 0, 5, 0, 5, 2,
+    4, 2, 1, 5, 8, 3, 8, 1,
+    5, 1, 4, 3, 9, 5, 1, 15,
+    0, 5, 15, 2, 3, 10, 0, 13,
+    0, 6, 4, 2, 2, 8, 12, 7,
+    2, 10, 15, 1, 13, 0, 3, 13,
+    5, 1, 5, 2, 4, 5, 13, 2,
+    13, 0, 0, 5, 4, 3, 5, 4,
+    0, 0, 4, 5, 3, 2, 9, 13,
+    2, 3, 5, 5, 3, 2, 3, 4,
+    1, 8, 5, 2, 2, 13, 1, 12,
+    3, 3, 0, 12, 3, 1, 10, 4,
+    2, 4, 0, 1, 2, 5, 8, 3,
+    3, 2, 0, 4, 5, 9, 0, 7,
+    1, 9, 5, 4, 0, 12, 6, 1,
+    5, 3, 2, 2, 3, 11, 1, 0,
+    3, 3, 4, 2, 0, 15, 3, 2,
+    4, 2, 15, 2, 4, 10, 3, 2,
+    3, 1, 14, 2, 9, 0, 2, 5,
+    2, 3, 2, 4, 1, 9, 3, 11,
+    0, 2, 9, 4, 0, 4, 5, 10
+};
+.tensormap TH .f16 H .dims { 6 } .strides { } .box { 16 } .swizzle 256;
+.tensormap TB .bf16 B .dims { 9 } .strides { } .box { 16 } .swizzle 256;
+.buffer OUT .u32 [256];
+.launch t <<<1, 32>>> (TH, TB, IDX, OUT);
+.expect OUT .u32 = {
+    0x0000C700, 0x00000000, 0x4400C700, 0x44000000, 0x000040A0, 0x000040A0, 0xC1B040A0, 0x000040A0,
+    0x0000C600, 0x00000000, 0x5100C600, 0x51000000, 0x00004000, 0x00004000, 0x41E04000, 0x41E04000,
+    0x0000CD80, 0x00000000, 0x5300CD80, 0x53000000, 0x00004278, 0x00004278, 0x42384278, 0x42384278,
+    0x000051C0, 0x000051C0, 0x3C0051C0, 0x3C0051C0, 0x0000C1D0, 0x00000000, 0xC130C1D0, 0x00000000,
+    0x00004700, 0x00004700, 0xCE004700, 0x00004700, 0x00003F80, 0x00003F80, 0x42403F80, 0x42403F80,
+    0x0000D140, 0x00000000, 0xBC00D140, 0x00000000, 0x0000C220, 0x00000000, 0x4130C220, 0x41300000,
+    0x00000000, 0x00000000, 0xC6000000, 0x00000000, 0x0000C000, 0x00000000, 0xC190C000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x41B00000, 0x41B00000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x0000CB00, 0x00000000, 0xC700CB00, 0x00000000, 0x0000C1E0, 0x00000000, 0x40A0C1E0, 0x40A00000,
+    0x00000000, 0x00000000, 0x48800000, 0x48800000, 0x00000000, 0x00000000, 0x42640000, 0x42640000,
+    0x0000C700, 0x00000000, 0x4400C700, 0x44000000, 0x0000C150, 0x00000000, 0xC1C0C150, 0x00000000,
+    0x00004700, 0x00004700, 0x00004700, 0x00004700, 0x0000C188, 0x00000000, 0x0000C188, 0x00000000,
+    0x00005060, 0x00005060, 0xD1605060, 0x00005060, 0x0000C1C8, 0x00000000, 0x41D8C1C8, 0x41D80000,
+    0x00003C00, 0x00003C00, 0x00003C00, 0x00003C00, 0x0000C040, 0x00000000, 0xBF80C040, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00004400, 0x00004400, 0xBC004400, 0x00004400, 0x00004080, 0x00004080, 0x41304080, 0x41304080,
+    0x00000000, 0x00000000, 0x4E000000, 0x4E000000, 0x0000C0C0, 0x00000000, 0xC238C0C0, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00004400, 0x00004400, 0x00004400, 0x00004400, 0x0000C1B0, 0x00000000, 0x0000C1B0, 0x00000000,
+    0x0000D160, 0x00000000, 0x0000D160, 0x00000000, 0x000041D8, 0x000041D8, 0x000041D8, 0x000041D8,
+    0x00004980, 0x00004980, 0x46004980, 0x46004980, 0x0000C1D8, 0x00000000, 0x0000C1D8, 0x00000000,
+    0x00000000, 0x00000000, 0x46000000, 0x46000000, 0x00000000, 0x00000000, 0x41900000, 0x41900000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x0000D080, 0x00000000, 0x5140D080, 0x51400000, 0x0000C210, 0x00000000, 0xC180C210, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
+};

@@ -466,6 +466,11 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
                     self.emit_fn_attribute_string(fn_, "zluda-explicit-cluster", "1");
                 }
                 ptx_parser::TuningDirective::MaxClusterRank(_) => {}
+                // launch-time: zluda_metal's compile.rs reads the launch directives from the AST
+                ptx_parser::TuningDirective::BlocksAreClusters
+                | ptx_parser::TuningDirective::AbiPreserve(_)
+                | ptx_parser::TuningDirective::AbiPreserveControl(_)
+                | ptx_parser::TuningDirective::Language => {}
             }
         }
     }
@@ -598,6 +603,7 @@ fn get_input_argument_type(
         ast::StateSpace::ParamEntry
         | ast::StateSpace::Shared
         | ast::StateSpace::Global
+        | ast::StateSpace::Const
         | ast::StateSpace::Generic => {
             Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) })
         }
@@ -859,6 +865,36 @@ impl<'a> MethodEmitContext<'a> {
     ) -> Result<(), TranslateError> {
         let builder = self.builder;
         let underlying_type = get_type(self.context, &data.typ)?;
+        // a vector ld.relaxed / .acquire / .volatile: the memory consistency model treats a vector access as a set
+        // of accesses to its elements (PTX ISA 8.x, Vector Data-types), so each element is its own atomic load
+        if let (ast::Type::Vector(n, scalar), false) =
+            (&data.typ, matches!(data.qualifier, ast::LdStQualifier::Weak))
+        {
+            let src = self.resolver.value(arguments.src)?;
+            let el_type = get_scalar_type(self.context, *scalar);
+            let size = scalar.size_of() as u64;
+            let mut vec = unsafe { LLVMGetPoison(underlying_type) };
+            for k in 0..*n as u64 {
+                unsafe {
+                    let i64t = LLVMInt64TypeInContext(self.context);
+                    let mut off = LLVMConstInt(i64t, k * size, 0);
+                    let i8t = get_scalar_type(self.context, ast::ScalarType::B8);
+                    let p = LLVMBuildInBoundsGEP2(builder, i8t, src, &mut off, 1, LLVM_UNNAMED.as_ptr());
+                    let el = LLVMBuildLoad2(builder, el_type, p, LLVM_UNNAMED.as_ptr());
+                    apply_qualifier(el, data.qualifier)?;
+                    LLVMSetAlignment(el, size as u32);
+                    vec = LLVMBuildInsertElement(
+                        builder,
+                        vec,
+                        el,
+                        LLVMConstInt(LLVMInt32TypeInContext(self.context), k, 0),
+                        LLVM_UNNAMED.as_ptr(),
+                    );
+                }
+            }
+            self.resolver.register(arguments.dst, vec);
+            return Ok(());
+        }
         let needs_cast = not_supported_by_atomics(data.qualifier, underlying_type);
         let op_type = if needs_cast {
             unsafe {
@@ -1340,6 +1376,32 @@ impl<'a> MethodEmitContext<'a> {
     ) -> Result<(), TranslateError> {
         let ptr = self.resolver.value(arguments.src1)?;
         let underlying_type = get_type(self.context, &data.typ)?;
+        // a vector st.relaxed / .release / .volatile: one atomic store per element (see emit_ld)
+        if let (ast::Type::Vector(n, scalar), false) =
+            (&data.typ, matches!(data.qualifier, ast::LdStQualifier::Weak))
+        {
+            let value = self.resolver.value(arguments.src2)?;
+            let size = scalar.size_of() as u64;
+            for k in 0..*n as u64 {
+                unsafe {
+                    let i64t = LLVMInt64TypeInContext(self.context);
+                    let mut off = LLVMConstInt(i64t, k * size, 0);
+                    let i8t = get_scalar_type(self.context, ast::ScalarType::B8);
+                    let p =
+                        LLVMBuildInBoundsGEP2(self.builder, i8t, ptr, &mut off, 1, LLVM_UNNAMED.as_ptr());
+                    let el = LLVMBuildExtractElement(
+                        self.builder,
+                        value,
+                        LLVMConstInt(LLVMInt32TypeInContext(self.context), k, 0),
+                        LLVM_UNNAMED.as_ptr(),
+                    );
+                    let store = LLVMBuildStore(self.builder, el, p);
+                    apply_qualifier(store, data.qualifier)?;
+                    LLVMSetAlignment(store, size as u32);
+                }
+            }
+            return Ok(());
+        }
         let needs_cast = not_supported_by_atomics(data.qualifier, underlying_type);
         let mut value = self.resolver.value(arguments.src2)?;
         if needs_cast {
@@ -2465,10 +2527,14 @@ impl<'a> MethodEmitContext<'a> {
         arguments: ptx_parser::CvtArgs<SpirvWord>,
     ) -> Result<(), TranslateError> {
         let clamped = self.emit_saturate_integer(from, to, arguments.src)?;
-        let resize_fn = if to.layout().size() >= from.layout().size() {
-            LLVMBuildSExtOrBitCast
-        } else {
+        // the clamped value is in the destination's range; widening keeps the source's signedness (cvt.sat.s32.u8
+        // of 0x80 is 128, not -128)
+        let resize_fn = if to.layout().size() < from.layout().size() {
             LLVMBuildTrunc
+        } else if from.kind() == ptx_parser::ScalarKind::Unsigned {
+            LLVMBuildZExtOrBitCast
+        } else {
+            LLVMBuildSExtOrBitCast
         };
         let to_llvm = get_scalar_type(self.context, to);
         self.resolver.with_result(arguments.dst, |dst| unsafe {
@@ -3878,7 +3944,11 @@ impl<'a> MethodEmitContext<'a> {
 
     fn emit_exit(&mut self) -> Result<(), TranslateError> {
         if !self.is_kernel {
-            return Err(error_todo());
+            // exit in a .func ends the thread: a call to __zluda_metal_exit, which the Metal lowering turns into the
+            // kernel's return once the function is inlined (air_lower.cpp)
+            self.emit_intrinsic(c"__zluda_metal_exit", None, vec![], vec![])?;
+            unsafe { LLVMBuildUnreachable(self.builder) };
+            return Ok(());
         }
         unsafe {
             LLVMBuildRetVoid(self.builder);
@@ -4021,7 +4091,8 @@ fn get_scope(scope: ast::MemScope) -> Result<*const std::ffi::c_char, TranslateE
         ast::MemScope::Cta => c"workgroup-one-as",
         ast::MemScope::Gpu => c"agent-one-as",
         ast::MemScope::Sys => c"one-as",
-        ast::MemScope::Cluster => return Err(error_todo()),
+        // the CTAs of a cluster run on one device: the device scope includes them
+        ast::MemScope::Cluster => c"agent-one-as",
     }
     .as_ptr())
 }
@@ -4032,7 +4103,7 @@ fn get_scope_membar(scope: ast::MemScope) -> Result<*const std::ffi::c_char, Tra
         ast::MemScope::Gpu => c"agent",
         // Don't change to "system", this is the same as __threadfence_system,  AMDPGU LLVM expects "" here
         ast::MemScope::Sys => c"",
-        ast::MemScope::Cluster => return Err(error_todo()),
+        ast::MemScope::Cluster => c"agent",
     }
     .as_ptr())
 }

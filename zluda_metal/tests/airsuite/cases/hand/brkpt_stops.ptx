@@ -1,0 +1,23 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// brkpt suspends execution; with no debugger attached the launch ends with an error (as trap)
+// spec: PTX ISA 9.7.19.4 brkpt
+// expect-launch-error: trap
+.visible .entry bp(.param .u64 p_out)
+{
+    .reg .u32 %t;
+    .reg .u64 %o;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %p, %t, 3;
+    @%p brkpt;
+    st.global.u32 [%o], %t;
+    ret;
+}
+
+.buffer OUT .u32 [1];
+.launch bp <<< 1, 32 >>> (OUT);

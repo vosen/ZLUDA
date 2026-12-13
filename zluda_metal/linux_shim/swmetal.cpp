@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <sys/mman.h>
 
 namespace zshim
 {
@@ -48,6 +49,7 @@ struct DeviceObj : Object
 struct BufferObj : Object
 {
     void *memory = nullptr;
+    size_t mapped = 0; // bytes of a low mapping (low_alloc), 0 for heap memory
     uint64_t length = 0;
     uint64_t options = 0;
     Object *label = nullptr;
@@ -73,11 +75,44 @@ struct QueueObj : Object
     std::mutex executionMutex;
 };
 
+// setBytes data of a dispatch: below 4 GiB where the system allows it, like buffers (newBuffer), so that the 32-bit
+// generic address of a kernel parameter (cvta.param.u32 in an .address_size 32 module) reaches it
+struct LowBytes
+{
+    uint8_t *p = nullptr;
+    size_t mapped = 0;
+    explicit LowBytes(const std::vector<uint8_t> &src)
+    {
+        size_t n = src.size() ? src.size() : 16;
+#ifdef MAP_32BIT
+        size_t pages = (n + 4095) & ~(size_t)4095;
+        void *m = mmap(nullptr, pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        if (m != MAP_FAILED)
+        {
+            p = (uint8_t *)m;
+            mapped = pages;
+        }
+#endif
+        if (!p)
+            p = (uint8_t *)aligned_alloc(256, (n + 255) & ~(size_t)255);
+        memcpy(p, src.data(), src.size());
+    }
+    ~LowBytes()
+    {
+        if (mapped)
+            munmap(p, mapped);
+        else
+            free(p);
+    }
+    LowBytes(const LowBytes &) = delete;
+    LowBytes &operator=(const LowBytes &) = delete;
+};
+
 struct Dispatch
 {
     std::shared_ptr<zsw::CompiledKernel> kernel;
     zsw::DispatchArgs args;
-    std::vector<std::vector<uint8_t>> inlineBytes; // keeps setBytes data alive
+    std::vector<std::shared_ptr<LowBytes>> inlineBytes; // keeps setBytes data alive
 };
 
 struct CommandBufferObj : Object
@@ -122,17 +157,40 @@ id devNewBuffer(id, SEL, uint64_t length, uint64_t options)
     BufferObj *b = make<BufferObj>(g_buffer);
     b->length = length;
     b->options = options;
-    size_t alloc = length ? (length + 255) & ~size_t(255) : 256;
-    b->memory = aligned_alloc(256, alloc);
+    // Metal's buffers of a page or more start on a page (the multimem windows of the conformance harness rely on
+    // it, ptx/lib/metal_impl/multimem.inc); smaller ones on 256 bytes (cuMemAlloc's guarantee)
+    size_t align = length >= 4096 ? 4096 : 256;
+    size_t alloc = length ? (length + align - 1) & ~(align - 1) : 256;
+    // buffer addresses are their GPU addresses: kept below 4 GiB where the system allows it, so that the 32-bit
+    // pointers of .address_size 32 modules reach them (heap memory can come from an arena above 4 GiB when another
+    // thread holds the main one)
+#ifdef MAP_32BIT
+    {
+        size_t pages = (alloc + 4095) & ~(size_t)4095;
+        void *m = mmap(nullptr, pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        if (m != MAP_FAILED)
+        {
+            b->memory = m; // zero-filled
+            b->mapped = pages;
+        }
+    }
+#endif
     if (!b->memory)
     {
-        delete b;
-        return nullptr;
+        b->memory = aligned_alloc(align, alloc);
+        if (!b->memory)
+        {
+            delete b;
+            return nullptr;
+        }
+        memset(b->memory, 0, alloc);
     }
-    memset(b->memory, 0, alloc);
     b->destroy = [](Object *p) {
         BufferObj *buf = (BufferObj *)p;
-        free(buf->memory);
+        if (buf->mapped)
+            munmap(buf->memory, buf->mapped);
+        else
+            free(buf->memory);
         release(buf->label);
         delete buf;
     };
@@ -324,14 +382,14 @@ void encDispatchThreadgroups(id self, SEL, Size3 groups, Size3 threads)
     d->args.threadsPerThreadgroup[1] = uint32_t(threads.height);
     d->args.threadsPerThreadgroup[2] = uint32_t(threads.depth);
     for (auto &b : e->bytes)
-        d->inlineBytes.push_back(*b);
+        d->inlineBytes.push_back(std::make_shared<LowBytes>(*b));
     // re-point inline byte bindings to the dispatch's own copies
     size_t k = 0;
     for (unsigned i = 0; i < zsw::MAX_BUFFERS; i++)
         for (size_t j = 0; j < e->bytes.size(); j++)
             if (e->args.buffers[i] == e->bytes[j]->data())
             {
-                d->args.buffers[i] = d->inlineBytes[j].data();
+                d->args.buffers[i] = d->inlineBytes[j]->p;
                 k++;
             }
     (void)k;

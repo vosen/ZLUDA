@@ -1,0 +1,35 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// trap ends the kernel with an error that the launch reports; the first launch (no thread traps) completes and its
+// results hold, the second (thread 5 traps, the others go on) fails.
+// spec: PTX ISA 9.7.19.1 trap
+// expect-launch-error: trap
+.visible .entry maybe_trap(.param .u64 p_out, .param .u32 p_who)
+{
+    .reg .u32 %t, %who, %v;
+    .reg .u64 %o, %off;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    ld.param.u32 %who, [p_who];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %p, %t, %who;
+    @%p trap;
+    add.u32 %v, %t, 100;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    ret;
+}
+
+.buffer OUT .u32 [32];
+.launch maybe_trap <<< 1, 32 >>> (OUT, 0xFFFFFFFF);
+.expect OUT .u32 = {
+    100, 101, 102, 103, 104, 105, 106, 107,
+    108, 109, 110, 111, 112, 113, 114, 115,
+    116, 117, 118, 119, 120, 121, 122, 123,
+    124, 125, 126, 127, 128, 129, 130, 131
+};
+.launch maybe_trap <<< 1, 32 >>> (OUT, 5);

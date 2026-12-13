@@ -41,9 +41,10 @@ int zmtl_kernel_create(ZmtlLibrary *lib, const char *name, ZmtlKernel **kernel, 
                        uint64_t *static_shared, char **error);
 void zmtl_kernel_destroy(ZmtlKernel *kernel);
 
-// Enqueues one dispatch. `params` is the packed CUDA parameter buffer.
+// Enqueues one dispatch. `params` is the packed CUDA parameter buffer. `percta`, when not 0, is the device address
+// (inside an allocation) bound at buffer(1): the kernel's per-CTA global memory.
 int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uint32_t block[3], const void *params,
-                size_t params_size, uint32_t dynamic_shared, char **error);
+                size_t params_size, uint32_t dynamic_shared, uint64_t percta, char **error);
 
 #ifdef __cplusplus
 }

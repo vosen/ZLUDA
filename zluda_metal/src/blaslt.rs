@@ -462,7 +462,51 @@ pub unsafe extern "system" fn cublasLtGetStatusString(st: St) -> *const c_char {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::blas::half_to_f32;
+
+    // Round-to-nearest-even f32 -> IEEE binary16 (test-only reference).
+    fn f32_to_half(x: f32) -> u16 {
+        let b = x.to_bits();
+        let s = ((b >> 16) & 0x8000) as u16;
+        let e = ((b >> 23) & 0xff) as i32;
+        let m = b & 0x7f_ffff;
+        if e == 0xff {
+            return s | 0x7c00 | if m != 0 { 0x200 } else { 0 };
+        }
+        let e16 = e - 127 + 15;
+        if e16 >= 31 {
+            return s | 0x7c00;
+        }
+        if e16 <= 0 {
+            if e16 < -10 {
+                return s;
+            }
+            let mm = m | 0x80_0000;
+            let shift = (14 - e16) as u32;
+            let mut h = mm >> shift;
+            let rem = mm & ((1 << shift) - 1);
+            let half = 1 << (shift - 1);
+            if rem > half || (rem == half && h & 1 == 1) {
+                h += 1;
+            }
+            return s | h as u16;
+        }
+        let mut h = ((e16 as u32) << 10) | (m >> 13);
+        let rem = m & 0x1fff;
+        if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+            h += 1;
+        }
+        s | h as u16
+    }
+
+    // Round-to-nearest-even f32 -> bfloat16 (test-only reference).
+    fn f32_to_bf16(x: f32) -> u16 {
+        let b = x.to_bits();
+        if x.is_nan() {
+            return ((b >> 16) | 0x40) as u16;
+        }
+        ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+    }
 
     #[test]
     fn half_round_trip() {

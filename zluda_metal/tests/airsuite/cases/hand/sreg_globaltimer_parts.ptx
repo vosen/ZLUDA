@@ -1,0 +1,62 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// %globaltimer_lo / %globaltimer_hi: "The lower / upper 32-bits of %globaltimer", a 64-bit nanosecond timer: read
+// between two reads of %globaltimer, _hi lies between their upper halves, and _lo between their lower halves when
+// those upper halves are equal
+// spec: PTX ISA 10.28
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %lo, %hi, %l1, %l2, %h1, %h2, %f, %b;
+    .reg .u64 %o, %a, %x, %y, %z;
+    .reg .pred %p, %q;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %f, 0;
+    mov.u64 %x, %globaltimer;
+    mov.u32 %hi, %globaltimer_hi;
+    mov.u32 %lo, %globaltimer_lo;
+    mov.u64 %y, %globaltimer;
+    setp.le.u64 %p, %x, %y;
+    selp.u32 %b, 1, 0, %p;
+    or.b32 %f, %f, %b;
+
+    cvt.u32.u64 %l1, %x;
+    shr.u64 %z, %x, 32;
+    cvt.u32.u64 %h1, %z;
+    cvt.u32.u64 %l2, %y;
+    shr.u64 %z, %y, 32;
+    cvt.u32.u64 %h2, %z;
+    setp.le.u32 %p, %h1, %hi;
+    setp.le.and.u32 %p, %hi, %h2, %p;
+    selp.u32 %b, 2, 0, %p;
+    or.b32 %f, %f, %b;
+
+    // with equal upper halves: l1 <= lo <= l2
+    setp.ne.u32 %q, %h1, %h2;
+    setp.le.u32 %p, %l1, %lo;
+    setp.le.and.u32 %p, %lo, %l2, %p;
+    or.pred %p, %p, %q;
+    selp.u32 %b, 4, 0, %p;
+    or.b32 %f, %f, %b;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %f;
+
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch k <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7
+};

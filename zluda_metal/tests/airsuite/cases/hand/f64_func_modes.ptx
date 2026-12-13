@@ -1,0 +1,94 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// binary64 through a .func (parameters and return value .f64), and rounding modes that change from instruction to
+// instruction with binary32 operations between the binary64 ones: div.rn, sqrt.rz, rcp.rp, fma.rz, mul.rp,
+// sub.rz (f64) and add.rm / add.rp (f32). Each result is rounded in its own instruction's mode only.
+// spec: PTX ISA 9.7.4.5 div.f64, 9.7.4.12 sqrt.f64, 9.7.4.11 rcp.f64, 9.7.4.4 fma, 9.7.4.3 mul, 9.7.4.1 add /
+// 9.7.4.2 sub (rounding modifiers .rn .rz .rm .rp), 9.7.3.1 add.f32, 7.1 function parameters
+.func (.param .f64 r_q) quot(.param .f64 a, .param .f64 b)
+{
+    .reg .f64 %a, %b, %q;
+    ld.param.f64 %a, [a];
+    ld.param.f64 %b, [b];
+    div.rn.f64 %q, %a, %b;
+    st.param.f64 [r_q], %q;
+    ret;
+}
+
+.visible .entry modes(.param .u64 p_out, .param .u64 p_in)
+{
+    .reg .u32 %t;
+    .reg .u64 %o, %p, %off, %pk;
+    .reg .b32 %gb, %hb;
+    .reg .f32 %af, %bf, %g, %h;
+    .reg .f64 %a, %b, %q, %s, %r, %fz, %m, %e;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %p, [p_in];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 16;
+    add.u64 %p, %p, %off;
+    ld.global.f64 %a, [%p];
+    ld.global.f64 %b, [%p+8];
+    {
+        .param .f64 pa;
+        .param .f64 pb;
+        .param .f64 pr;
+        st.param.f64 [pa], %a;
+        st.param.f64 [pb], %b;
+        call (pr), quot, (pa, pb);
+        ld.param.f64 %q, [pr];
+    }
+    abs.f64 %s, %a;
+    sqrt.rz.f64 %s, %s;
+    rcp.rp.f64 %r, %b;
+    fma.rz.f64 %fz, %a, %b, %q;
+    cvt.rn.f32.f64 %af, %a;
+    cvt.rn.f32.f64 %bf, %b;
+    add.rm.f32 %g, %af, %bf;
+    mul.rp.f64 %m, %a, %b;
+    add.rp.f32 %h, %af, %bf;
+    neg.f64 %e, %b;
+    sub.rz.f64 %e, %a, %e;
+    mov.b32 %gb, %g;
+    mov.b32 %hb, %h;
+    mov.b64 %pk, {%gb, %hb};
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 56;
+    add.u64 %o, %o, %off;
+    st.global.f64 [%o], %q;
+    st.global.f64 [%o+8], %s;
+    st.global.f64 [%o+16], %r;
+    st.global.f64 [%o+24], %fz;
+    st.global.f64 [%o+32], %m;
+    st.global.f64 [%o+40], %e;
+    st.global.u64 [%o+48], %pk;
+    ret;
+}
+
+.buffer IN .f64 = {
+    0d4000000000000000, 0d4008000000000000, 0d01A56E1FC2F8F359, 0d401C000000000000,
+    0dC016000000000000, 0d3FB999999999999A, 0d3FD5555555555555, 0d4008000000000000,
+    0d405EDD2F1A9FBE77, 0dBF50624DD2F1A9FC, 0d0000000000004000, 0d3FF8000000000000,
+    0d4022000000000000, 0d7E70000000000000, 0d3FE6666666666666, 0d3FE6666666666666
+};
+.buffer OUT .b64 [56];
+.launch modes <<<1, 8>>> (OUT, IN);
+.expect OUT .b64 = {
+    0x3FE5555555555555, 0x3FF6A09E667F3BCC, 0x3FD5555555555556, 0x401AAAAAAAAAAAAA,
+    0x4018000000000000, 0x4014000000000000, 0x40A0000040A00000, 0x01787DDB27F7F18A,
+    0x20CA2FE76A3F9475, 0x3FC2492492492493, 0x01D322533739B4B4, 0x01D2C05BCA99D4EE,
+    0x401C000000000000, 0x40E0000040E00000, 0xC04B800000000000, 0x4002C2FC595456A6,
+    0x4024000000000000, 0xC04BC66666666666, 0xBFE1999999999999, 0xC015999999999999,
+    0xC0ACCCCCC0ACCCCD, 0x3FBC71C71C71C71C, 0x3FE279A74590331C, 0x3FD5555555555556,
+    0x3FF1C71C71C71C71, 0x3FF0000000000000, 0x400AAAAAAAAAAAAA, 0x4055555640555555,
+    0xC0FE240000000000, 0x402638DEE52C80EC, 0xC08F3FFFFFFFFFFF, 0xC0FE2401F9ACFFA7,
+    0xBFBF9ACFFA7EB6BF, 0x405EDD1EB851EB85, 0x42F6E8F642F6E8F5, 0x0000000000002AAB,
+    0x1ED0000000000000, 0x3FE5555555555556, 0x0000000000008AAB, 0x0000000000006000,
+    0x3FF8000000000000, 0x3FC000003FC00000, 0x01A2000000000000, 0x4008000000000000,
+    0x0170000000000000, 0x7EA2000000000000, 0x7EA2000000000000, 0x7E70000000000000,
+    0x7F8000007F800000, 0x3FF0000000000000, 0x3FEAC5EB3F7AB2F7, 0x3FF6DB6DB6DB6DB8,
+    0x3FF7D70A3D70A3D6, 0x3FDF5C28F5C28F5C, 0x3FF6666666666666, 0x3FB333333FB33333
+};

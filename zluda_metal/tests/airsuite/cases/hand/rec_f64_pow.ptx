@@ -1,0 +1,70 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// binary64 values in a recursive function: x^n by squaring, x * pow(x, n - 1) for odd n and pow(x, n / 2)^2 for
+// even n, each product rounded (mul.rn.f64) in that order; the .f64 parameter and result pass through every frame.
+// spec: PTX ISA 9.7.12.2 call (.param .f64 arguments and results), 9.7.4.3 mul.f64
+.func (.param .f64 r) rpow(.param .f64 x, .param .u32 n)
+{
+    .reg .f64 %x, %v;
+    .reg .u32 %n, %b, %m;
+    .reg .pred %z, %odd;
+    ld.param.f64 %x, [x];
+    ld.param.u32 %n, [n];
+    setp.eq.u32 %z, %n, 0;
+    mov.f64 %v, 0d3FF0000000000000;
+    @%z bra DONE;
+    and.b32 %b, %n, 1;
+    setp.ne.u32 %odd, %b, 0;
+    @!%odd bra EVEN;
+    sub.u32 %m, %n, 1;
+    call (%v), rpow, (%x, %m);
+    mul.rn.f64 %v, %x, %v;
+    bra DONE;
+EVEN:
+    shr.u32 %m, %n, 1;
+    call (%v), rpow, (%x, %m);
+    mul.rn.f64 %v, %v, %v;
+DONE:
+    st.param.f64 [r], %v;
+    ret;
+}
+
+.visible .entry powk(.param .u64 p_x, .param .u64 p_n, .param .u64 p_out)
+{
+    .reg .u32 %t, %n;
+    .reg .f64 %x, %v;
+    .reg .u64 %p, %off;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %p, [p_n];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %n, [%p];
+    mul.wide.u32 %off, %t, 8;
+    ld.param.u64 %p, [p_x];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    ld.global.f64 %x, [%p];
+    call (%v), rpow, (%x, %n);
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    st.global.f64 [%p], %v;
+    ret;
+}
+
+.buffer X .f64 = {
+    0d3FF000001AD7F29B, 0d3FEFF7CED916872B, 0dBFF8000000000000, 0d4000000000000000,
+    0d3FF199999999999A, 0d4008000000000000, 0dBFE0000000000000, 0d3FF0000000000001
+};
+.buffer N .u32 = {
+    1000, 777, 33, 1023, 7, 0, 1074, 4096
+};
+.buffer OUT .f64 [8];
+.launch powk <<<1, 8>>> (X, N, OUT);
+.expect OUT .f64 = {
+    0d3FF00068DCE2F121, 0d3FDD6A2958545133, 0dC123BFEFA65ABB83, 0d7FE0000000000000,
+    0d3FFF2DF1FB5A7ED8, 0d3FF0000000000000, 0d0000000000000001, 0d3FF0000000001000
+};
