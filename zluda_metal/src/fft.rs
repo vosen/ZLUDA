@@ -1126,6 +1126,21 @@ unsafe fn run_blue(pre: &str, double: bool, b: &Blue, n: i64, total: i64, cur: u
     // M in one {pre}fft_small pass or a split one: the chirp products and the kernel's spectrum fused into the
     // loads and stores of the first and last passes ({pre}fft_small_bf / _bi; _cbf, _tbm and _tbi): 1009 x 64
     // 73.6 -> 50.8 us, two launches instead of five
+    // M in one {pre}fft_smix: the whole convolution in one launch ({pre}fft_smix_bs: the chirp products, both
+    // transforms and the kernel's spectrum in threadgroup memory)
+    let forced = match (m <= small_max(double) / 2, env_i64("ZLUDA_FFT_BLUE_SMIX_MIN", i64::MAX), mix_rad(m, double)) {
+        (true, lo, Some(rad)) if m >= lo => Some((m, -3, rad, 1, b.ax.tw.0, 0)),
+        _ => None,
+    };
+    let one = match &passes[..] {
+        [q @ (_, -3, ..)] => Some(*q),
+        _ => forced,
+    };
+    if let (Some(q), None) = (one, std::env::var_os("ZLUDA_FFT_NO_BLUE_SMIX")) {
+        let spec = if inv { b.bi.0 } else { b.bf.0 };
+        let extra = [i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec)];
+        return run_pass_v(pre, double, &q, mt, cur, dst, &fwd_sgn(double), Some("_bs"), &extra);
+    }
     let fused: Option<[&[Option<&str>]; 2]> = match passes[..] {
         [(_, 0, ..)] => Some([&[Some("_bf")], &[Some("_bi")]]),
         [(_, -1, ..), (_, -2, ..)] => Some([&[Some("_cbf"), Some("_tbm")], &[None, Some("_tbi")]]),
@@ -1214,10 +1229,17 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
         let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
         // radices all <= 5: {pre}fft_smix5 (fewer registers)
         let v5 = (0..(ns >> 32)).all(|i| (ns >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
-        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if s > 1 && c > 1 { "_s" } else { "" }), grid, block, &[
+        let mode = match fv { Some(v) => v, None if s > 1 && c > 1 => "_s", None => "" };
+        let mut args = vec![
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
             Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
-        ])?;
+        ];
+        args.extend(extra.iter().map(|a| match a {
+            Arg::Bytes(b) => Arg::Bytes(b),
+            Arg::Addr(x) => Arg::Addr(*x),
+            Arg::Value(v) => Arg::Value(v.clone()),
+        }));
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, mode), grid, block, &args)?;
         return Ok(());
     }
     // the halves of a mixed-radix split (n = n1 n2, ns = n2): -6 the n1-point columns (stride n2, times the n-point

@@ -251,8 +251,12 @@ Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py`
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
 * `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
   ranks 1 to 3, batches
-* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms; large prime lengths cost O(n p) (no
-  Bluestein yet)
+* contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
+  points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
+  (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
+  on the store; c2c 1009 x1 46.8 -> 32.4 us, five launches to one). `ZLUDA_FFT_NO_BLUE_SMIX=1` turns it off,
+  `ZLUDA_FFT_BLUE_SMIX_MIN=M` uses it for every M from M up to the workgroup's buffer
+* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms
 
 ### cuSPARSE (`src/sparse.rs`)
 
