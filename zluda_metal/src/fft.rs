@@ -485,6 +485,22 @@ fn is_double(kind: c_int) -> bool {
     matches!(kind, CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
 }
 
+/// The argument errors of the estimate / size queries: a size or batch below 1, an unknown transform type
+/// A status as a result
+fn ok(r: cufftResult) -> R {
+    if r == CUFFT_SUCCESS { Ok(()) } else { Err(r) }
+}
+
+fn estimate_args(dims: &[i64], kind: c_int, batch: i64) -> Result<(), cufftResult> {
+    if dims.iter().any(|&d| d < 1) || batch < 1 {
+        return Err(CUFFT_INVALID_SIZE);
+    }
+    if !kind_ok(kind) {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    Ok(())
+}
+
 fn kind_ok(kind: c_int) -> bool {
     matches!(kind, CUFFT_R2C | CUFFT_C2R | CUFFT_C2C | CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
 }
@@ -1494,6 +1510,7 @@ entry! {
         if work.is_null() {
             return Err(CUFFT_INVALID_VALUE);
         }
+        estimate_args(&[nx as i64], kind, batch as i64)?;
         *work = estimate(&[nx as i64], kind, batch as i64);
         Ok(())
     }
@@ -1501,6 +1518,7 @@ entry! {
         if work.is_null() {
             return Err(CUFFT_INVALID_VALUE);
         }
+        estimate_args(&[nx as i64, ny as i64], kind, 1)?;
         *work = estimate(&[nx as i64, ny as i64], kind, 1);
         Ok(())
     }
@@ -1508,6 +1526,7 @@ entry! {
         if work.is_null() {
             return Err(CUFFT_INVALID_VALUE);
         }
+        estimate_args(&[nx as i64, ny as i64, nz as i64], kind, 1)?;
         *work = estimate(&[nx as i64, ny as i64, nz as i64], kind, 1);
         Ok(())
     }
@@ -1518,25 +1537,54 @@ entry! {
             return Err(CUFFT_INVALID_VALUE);
         }
         let dims: Vec<i64> = (0..rank as usize).map(|k| *n.add(k) as i64).collect();
+        estimate_args(&dims, kind, batch as i64)?;
         *work = estimate(&dims, kind, batch as i64);
         Ok(())
     }
-    fn cufftGetSize1d(_plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
-        cufftEstimate1d(nx, kind, batch, work);
-        Ok(())
+    fn cufftGetSize1d(plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate1d(nx, kind, batch, work))
     }
-    fn cufftGetSize2d(_plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
-        cufftEstimate2d(nx, ny, kind, work);
-        Ok(())
+    fn cufftGetSize2d(plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate2d(nx, ny, kind, work))
     }
-    fn cufftGetSize3d(_plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
-        cufftEstimate3d(nx, ny, nz, kind, work);
-        Ok(())
+    fn cufftGetSize3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate3d(nx, ny, nz, kind, work))
     }
-    fn cufftGetSizeMany(_plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
+    fn cufftGetSizeMany(plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
                         idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int,
                         work: *mut usize) {
+        with_plan(plan, |_| ())?;
         match cufftEstimateMany(rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftGetSizeMany64(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
+                          istride: c_longlong, idist: c_longlong, onembed: *mut c_longlong, ostride: c_longlong,
+                          odist: c_longlong, kind: c_int, batch: c_longlong, work: *mut usize) {
+        // the 32-bit form's estimate (sizes, strides and distances beyond 2^31 are not supported)
+        with_plan(plan, |_| ())?;
+        if n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let i32of = |v: i64| if (0..=i32::MAX as i64).contains(&v) { Ok(v as c_int) } else { Err(CUFFT_INVALID_SIZE) };
+        let mut dims = [[0 as c_int; 3]; 3];
+        for k in 0..rank as usize {
+            dims[0][k] = i32of(*n.add(k))?;
+            if !inembed.is_null() {
+                dims[1][k] = i32of(*inembed.add(k))?;
+            }
+            if !onembed.is_null() {
+                dims[2][k] = i32of(*onembed.add(k))?;
+            }
+        }
+        let emb = |p: *mut c_longlong, i: usize, d: &mut [[c_int; 3]; 3]| if p.is_null() { std::ptr::null_mut() } else { d[i].as_mut_ptr() };
+        let (ie, oe) = (emb(inembed, 1, &mut dims), emb(onembed, 2, &mut dims));
+        match cufftEstimateMany(rank, dims[0].as_mut_ptr(), ie, i32of(istride)?, i32of(idist)?, oe, i32of(ostride)?,
+                                i32of(odist)?, kind, i32of(batch)?, work) {
             0 => Ok(()),
             e => Err(e),
         }

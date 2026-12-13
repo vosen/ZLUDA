@@ -190,6 +190,12 @@ fn grid1(n: i32, block: u32) -> u32 {
 }
 
 /// Element types of the S / D routines
+/// Whether a scalar's bytes are zero (+0 or -0 in each `w`-byte component): alpha = 0 must not read A or B (the
+/// reference BLAS), so NaN there stays out of the result
+fn zero_scalar(v: &[u8], w: usize) -> bool {
+    !v.is_empty() && v.chunks(w).all(|c| c[..c.len() - 1].iter().all(|&x| x == 0) && c[c.len() - 1] & 0x7f == 0)
+}
+
 pub(crate) trait Elem: Copy + Default + 'static {
     const P: &'static str;
     fn bytes(self) -> Vec<u8>;
@@ -365,6 +371,8 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if m == 0 || n == 0 || batch == 0 {
         return Ok(());
     }
+    // alpha = 0: C = beta C, A and B not read: a product with no k
+    let k = if zero_scalar(&alpha, if alpha.len() == 2 { 2 } else if alpha.len() == 4 || name.starts_with('c') { 4 } else { 8 }) { 0 } else { k };
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
     // evenly spaced pointer arrays (C blocks not overlapping): the strided-batched paths, one launch
     // (ZLUDA_BLAS_UNIFORM=0 disables)
@@ -1139,6 +1147,8 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
     if rows <= 0 || batch <= 0 {
         return Ok(());
     }
+    // alpha = 0: y = beta y, A and x not read
+    let cols = if zero_scalar(&al.bytes(), std::mem::size_of::<T>()) { 0 } else { cols };
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
     if big(sa) || big(sx) || big(sy) || big(sa * batch as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
@@ -1556,6 +1566,11 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
     }
     elems(lda, k)?;
     elems(ldb, n)?;
+    if zero_scalar(&al.bytes(), std::mem::size_of::<T>()) {
+        // alpha = 0: X = 0, A and B not read
+        return geam_launch::<T>(m, n, 0, T::default(), b as u64, 0, 1, ldb, 0, 0, T::default(), b as u64, 0, 1, ldb,
+                                b as u64, 0, 1, ldb);
+    }
     let unit = diag == DIAG_UNIT;
     if side == SIDE_LEFT {
         // each column of B: op(A) x = alpha b
@@ -1628,6 +1643,11 @@ unsafe fn trmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 {
         return Ok(());
+    }
+    if zero_scalar(&al.bytes(), std::mem::size_of::<T>()) {
+        // alpha = 0: C = 0, A and B not read
+        return geam_launch::<T>(m, n, 0, T::default(), c as u64, 0, 1, ldc, 0, 0, T::default(), c as u64, 0, 1, ldc,
+                                c as u64, 0, 1, ldc);
     }
     let t = expand::<T>(k, k, G_FULL | smode(false, uplo, diag), a as u64, lda, 0, 0)?;
     // in place (C = B): B through a copy
