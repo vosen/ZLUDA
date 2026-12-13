@@ -435,11 +435,15 @@ Type *flatType(Type *t)
     return t;
 }
 
-// a constant GEP of a null (or another such) pointer, in the flat address space: an integer sentinel the lowering
-// turned into a pointer on one path of a phi (null - 1, which the other path's checks keep from being dereferenced)
+// a constant GEP of a null (or another such) pointer or an integer constant cast to a pointer, in the flat address
+// space: an integer sentinel the lowering turned into a pointer on one path of a phi (null - 1, which the other
+// path's checks keep from being dereferenced)
 Constant *flatGepConstant(Constant *k)
 {
     auto *ce = dyn_cast<ConstantExpr>(k);
+    // (which constant folding makes an integer to pointer cast of the constant)
+    if (ce && ce->getOpcode() == Instruction::IntToPtr && isa<ConstantInt>(ce->getOperand(0)))
+        return ConstantExpr::getIntToPtr(ce->getOperand(0), flatType(ce->getType()));
     if (!ce || ce->getOpcode() != Instruction::GetElementPtr)
         return nullptr;
     auto *gep = cast<GEPOperator>(ce);
@@ -515,7 +519,12 @@ void flattenAddressSpaces(Module &m)
                 else if (Constant *fk = flatGepConstant(k))
                     u.set(fk);
                 else
-                    fail("unsupported pointer constant in AIR");
+                {
+                    std::string text;
+                    raw_string_ostream os(text);
+                    k->print(os);
+                    fail("unsupported pointer constant in AIR: " + os.str());
+                }
             }
             i.mutateType(flatType(i.getType()));
             if (auto *cb = dyn_cast<CallBase>(&i))
