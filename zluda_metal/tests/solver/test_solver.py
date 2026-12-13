@@ -693,6 +693,35 @@ def getrf_matches_lapack(s):
 
 
 @case
+def getrf_pivot_ties(s):
+    """entries in {-1, 0, 1}: every column has many equal |values|, and LAPACK takes the first in the current
+    row order (the register kernel keeps rows in place and breaks ties by their position after the swaps, across
+    SIMD groups too). The pivots equal scipy's (LAPACK) and P L U reproduces A"""
+    import scipy.linalg
+    r = np.random.default_rng(17)
+    for p, dt, tol in TYPES:
+        for (m, n) in ((32, 32), (40, 40), (70, 50), (130, 64), (33, 90)):
+            a = r.integers(-1, 2, (m, n)).astype(dt)
+            pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(4 * min(m, n))), s.info()
+            s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, m, n, c_void_p(pa), m, None, c_void_p(ipiv), c_void_p(inf)),
+                 "getrf")
+            got = s.get(pa, (m, n), dt).astype(np.float64)
+            mine = s.get(ipiv, (min(m, n),), np.int32)
+            _, piv = scipy.linalg.lu_factor(a.astype(np.float64), check_finite=False)
+            # in f32 later columns round differently from f64 LAPACK; the first panel's pivots are exact ties
+            k = min(m, n) if dt == np.float64 else 1
+            assert np.array_equal(mine[:k], piv[:k] + 1), "%s %dx%d: pivots %s vs LAPACK %s" % (
+                p, m, n, mine[:12], piv[:12] + 1)
+            kk = min(m, n)
+            L = np.tril(got[:, :kk], -1) + np.eye(m, kk)
+            U = np.triu(got[:kk])
+            pa_ = a.astype(np.float64).copy()
+            for i, q in enumerate(mine):
+                pa_[[i, q - 1]] = pa_[[q - 1, i]]
+            close(L @ U, pa_, tol * max(m, n), "%s P L U %dx%d" % (p, m, n))
+
+
+@case
 def getrf_singular_cases(s):
     for p, dt, _ in TYPES:
         # a zero column inside the second panel: info names it, the rest is still factored
