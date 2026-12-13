@@ -192,7 +192,15 @@ any other result fails the run. `--update-expected` records the current results.
   (`{.abs.}`, `.oob.{relu}`, `. vec_16_bit`), and a template line still not read is reported, never dropped
   silently. A set of
   sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
-  each of its values. `python3 synqual.py --list` prints what no case uses.
+  each of its values. `python3 synqual.py --list` prints what no case uses. A set defined twice in one block (9.7.18.8.3's
+  `.num`, for tcgen05.ld and again for `.spcompress`) is read in the group of templates it follows, bare templates
+  (`brkpt;`, `exit;`, `trap;`) are read, footnote marks (`.64x128b**`) are not part of a value, and a value of a set
+  some template uses that still cannot be read is reported.
+  `python3 synqual.py --conform` checks the converse: every distinct instruction of every case (24034) is a form of
+  some template, with no value its Description forbids there. `run.py` runs it after generating, with
+  `featcov.py --targets`. It found dense `wgmma` with `.u8` / `.s8` at N = 240 and 256: the syntax block of 9.7.17.5.2
+  ends that `.shape` set at `.m64n224k32`, while the table of 9.7.17.2 goes on to `.m64n256k32`. The cases now use only
+  the shapes both give (sparse integer `wgmma`, where both go to N = 256, keeps them).
 * `featcov.py` measures coverage against the rows of the ISA's "PTX ISA Notes" / "Target ISA Notes" (`isa94_forms.json`:
   each row an instruction form, a pattern over qualifiers, types and operands, with the PTX ISA version and targets
   that introduced it). Rows that are not forms of the syntax (a Note naming another form's qualifier, a set's name)

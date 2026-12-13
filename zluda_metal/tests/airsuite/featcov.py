@@ -76,9 +76,12 @@ def split_top(s, sep=","):
 INSN = re.compile(r"^\s*(?:@!?%?\w+\s+)?([a-z][a-z0-9_]*(?:\.[A-Za-z0-9_:]+)*)\s*(.*)$", re.S)
 
 
-def instructions(text):
-    """(opcode, qualifiers, types, operands) of every instruction statement of a PTX module"""
+def instructions(text, operand_quals=False):
+    """(opcode, qualifiers, types, operands) of every instruction statement of a PTX module; operand_quals: ld's
+    address operand [a].unified (9.7.10.8 syntax) counted as the qualifier .unified, which the table names so"""
     body = strip_comments(text)
+    # .nv_intermediate_source_section: the source text of another language between .source_begin / .source_end
+    body = re.sub(r"\.source_begin\b.*?\.source_end\b", "", body, flags=re.S)
     # harness directives after the module (.buffer, .launch, .expect ...) are not PTX
     for stmt in body.split(";"):
         stmt = stmt.strip()
@@ -99,8 +102,8 @@ def instructions(text):
         mods = [p for p in rest if p not in TY]
         tys = [p for p in rest if p in TY]
         ops = split_top(m.group(2).replace("\n", " "))
-        # ld's address operand [a].unified (9.7.10.8 syntax): the table names it as a qualifier
-        mods += [o.rsplit(".", 1)[1] for o in ops if re.search(r"\]\s*\.unified$", o)]
+        if operand_quals:
+            mods += [o.rsplit(".", 1)[1] for o in ops if re.search(r"\]\s*\.unified$", o)]
         yield base, mods, tys, ops
 
 
@@ -348,7 +351,7 @@ def check_targets(rows, verbose):
                     print("%s: %s (%s) needs %d:%s; module is %d.%d %s" % (rel, pat, sec, v, t, ver // 10, ver % 10,
                                                                          arch))
             seen = set()
-            for ins in instructions(text):
+            for ins in instructions(text, True):
                 for pat, alts, sec in by_op.get(ins[0], []):
                     if (pat, alts, sec) in seen or not matches(pat, ins) or row_meets(alts, ver, num, suf):
                         continue
@@ -396,7 +399,7 @@ def main():
         for fn in sorted(files):
             if fn.endswith(".ptx"):
                 p = os.path.join(root, fn)
-                for ins in instructions(open(p).read()):
+                for ins in instructions(open(p).read(), True):
                     by_op[ins[0]].append((os.path.relpath(p, CASES), ins))
     stats = collections.OrderedDict()
     missing, removed_forms, not_forms = [], [], []

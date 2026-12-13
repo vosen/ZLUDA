@@ -90,6 +90,9 @@ for _sec, _tis in ASHIFT_REQUIRED.items():
     for _ti in _tis:
         EXCLUDED[(_sec, _ti)] = [(".collector_a_usage", ["collector::a::fill", "collector::a::use"],
                                   ".collector::a::fill / ::use are illegal with .ashift")]
+# tcgen05.ld.red (templates 2-5): "When .red qualifier is specified, .num modifier must be at least .x2"
+for _ti in (2, 3, 4, 5):
+    EXCLUDED[("9.7.18.8.3", _ti)] = [(".num", ["x1"], ".red: .num at least .x2")]
 # tex .level / .grad (templates 5, 6, 8, 9): "Geometries .2dms and .a2dms are not supported in this mode"
 for _ti in (5, 6, 8, 9):
     EXCLUDED[("9.7.12.3", _ti)] = [(".geom", ["2dms", "a2dms"], ".level / .grad: no .2dms / .a2dms")]
@@ -166,6 +169,7 @@ def parse_block(text):
     text = re.sub(r"\.\{(\s*\w+\s*(?:,\s*\w+\s*)+)\}", name_set, text)
     text += "\n" + "\n".join(inline) + "\n"
     defs = []  # (position, name, values)
+    unread = []  # (set, text) of values that are not qualifiers
     nested = {}  # set name -> optional sets nested in its values (`.a{.b}`: .b may follow .a)
     chains = {}  # set name -> the chain of qualifiers it stands for
     for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.S):
@@ -177,7 +181,11 @@ def parse_block(text):
         body = re.sub(r"(\.?[\w:]+(?:\.[\w:]+)*)\{([^{}]*)\}", lambda g: ", ".join(
             ([] if g.group(1).endswith("::") else [g.group(1)]) +
             [g.group(1) + x.strip() for x in g.group(2).split(",")]), body)
-        vals = [v.strip().lstrip(".") for v in body.replace("\n", " ").split(",")]
+        # footnote marks (`.64x128b**` in 9.7.18.9.2) are not part of the value
+        vals = [v.strip().rstrip("*").strip().lstrip(".") for v in body.replace("\n", " ").split(",")]
+        for v in vals:
+            if v and not re.match(r"^[\w:]+(\.[\w:]+)*$", v):
+                unread += [(name, v) for name in re.findall(r"\.[\w:]+", m.group(1))]
         # a set whose one value is a chain of qualifiers and sets (`.cp_qualifiers = { .global.shared::cta }`):
         # written in place in the templates that use it
         if len(vals) == 1 and "." in vals[0] and not inner:
@@ -213,7 +221,8 @@ def parse_block(text):
             continue
         chain = m.group(1)
         if "." not in chain and "{" not in chain:
-            if not re.match(r"^\s*[a-z][a-z0-9_]*\s+[\[{%a-z_]", line):
+            # a bare opcode: with operands, or alone (`brkpt;`, `exit;`, `trap;`)
+            if not re.match(r"^\s*[a-z][a-z0-9_]*(\s+[\[{%a-z_]|\s*;\s*(//.*)?$)", line):
                 continue
         op = re.match(r"[a-z][a-z0-9_]*", chain).group(0)
         elems = [("op", False, [op])]
@@ -226,26 +235,42 @@ def parse_block(text):
                 elems.append((em.group(2), False, None, lpos))
         for opc in opsets.get(op, [op]):
             templates.append([("op", False, [opc])] + elems[1:])
+        defs.append((lpos, None, None))
+    # a value of a set some template uses that is not read: said (sets of operand selectors, `a{.asel}`, are not
+    # template elements)
+    used = {e[0] for t in templates for e in t[1:]}
+    for name, v in unread:
+        if name in used:
+            print("synqual: value not read: %s = { ... %s ... }" % (name, v), file=sys.stderr)
     # the nested optional sets: after the element whose set holds them
     for t in templates:
         k = 1
         while k < len(t):
             name, at = t[k][0], t[k][3]
-            after = [d for d in defs if d[1] == name and d[0] > at]
-            before = [d for d in defs if d[1] == name and d[0] < at]
-            d = after[0] if after else (before[-1] if before else None)
+            d = lookup_def(name, at, defs)
             for inn in (nested.get((d[0], name), []) if d else []):
                 t.insert(k + 1, (inn, True, None, at))
             k += 1
     return templates, defs
 
 
-def lookup(name, at, defs):
+def lookup_def(name, at, defs):
+    """the definition of set name for a template at position at: the first one after it, unless that one belongs to
+    a later group of templates (a template line lies between them after some definition, as in 9.7.18.8.3, where
+    .num is defined for tcgen05.ld and again for .spcompress), else the last one before it. defs also holds the
+    template lines, with the name None"""
     after = [d for d in defs if d[1] == name and d[0] > at]
     if after:
-        return after[0][2]
+        first = min((d[0] for d in defs if d[1] is not None and at < d[0] < after[0][0]), default=after[0][0])
+        if not any(d[1] is None and first < d[0] < after[0][0] for d in defs):
+            return after[0]
     before = [d for d in defs if d[1] == name and d[0] < at]
-    return before[-1][2] if before else None
+    return before[-1] if before else (after[0] if after else None)
+
+
+def lookup(name, at, defs):
+    d = lookup_def(name, at, defs)
+    return d[2] if d else None
 
 
 # sets a syntax block uses without defining them, with the values other blocks and the Description give them
@@ -315,12 +340,42 @@ def assign(parts, elems):
     return best
 
 
+def conform(secs, by_op):
+    """every distinct instruction (opcode and qualifiers) of the cases must be accepted by some template of its
+    opcode without a value that the Description forbids in that template (EXCLUDED)"""
+    tpl_by_op = collections.defaultdict(list)
+    for sec, title, tpls in secs:
+        for ti, t in enumerate(tpls):
+            for op in t[0][2]:
+                tpl_by_op[op].append((sec, ti, t))
+    forms = collections.OrderedDict()
+    for op, uses in by_op.items():
+        for case, parts in uses:
+            forms.setdefault((op, tuple(parts)), case)
+    bad = []
+    for (op, parts), case in forms.items():
+        ok = False
+        for sec, ti, t in tpl_by_op.get(op, []):
+            asg = assign(list(parts), t[1:])
+            if asg is not None and not any(excluded(sec, ti, t[k + 1][0], v) for k, v in asg):
+                ok = True
+                break
+        if not ok:
+            bad.append((op, parts, case))
+    for op, parts, case in sorted(bad):
+        print("not a form of any template: %s   (%s)" % (".".join((op,) + parts), case))
+    print("distinct instruction forms in the cases: %d, not forms of the syntax: %d" % (len(forms), len(bad)))
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--import", dest="imp")
     ap.add_argument("-s", dest="sec")
     ap.add_argument("--list", action="store_true", help="print every uncovered value")
     ap.add_argument("--also", action="append", default=[], help="another directory of cases to count")
+    ap.add_argument("--conform", action="store_true",
+                    help="the converse: every instruction of every case is a form of some template (status 1 if not)")
     a = ap.parse_args()
     if a.imp:
         d = import_html(a.imp)
@@ -345,6 +400,8 @@ def main():
                 p = os.path.relpath(os.path.join(root, fn), top)
                 for base, mods, tys, ops in instructions(open(os.path.join(root, fn)).read()):
                     by_op[base].append((p, mods + tys))
+    if a.conform:
+        return conform(secs, by_op)
     # covered[(sec, ti, ei)] = set of values
     covered = collections.defaultdict(set)
     tused = set()

@@ -185,6 +185,11 @@ def main():
     if tg.returncode != 0:
         print("featcov.py --targets: cases whose .version / .target the ISA Notes do not allow\n" + tg.stdout[-4000:])
         sys.exit(2)
+    # and every instruction is a form of a template of the ISA's syntax blocks
+    cf_ = subprocess.run([sys.executable, os.path.join(HERE, "synqual.py"), "--conform"], capture_output=True, text=True)
+    if cf_.returncode != 0:
+        print("synqual.py --conform: instructions that are not forms of the syntax\n" + cf_.stdout[-4000:])
+        sys.exit(2)
     if not (LLVM_DIS and LLVM_AS) and not a.no_air:
         print("llvm-dis and llvm-as (LLVM 18) are needed for the AIR checks (or --no-air)")
         sys.exit(2)

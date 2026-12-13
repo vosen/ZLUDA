@@ -391,6 +391,10 @@ def build(G, rng):
                  nxt((1, -1)), nxt((-1, 1, 1)), i % 5 != 3)
         pairs = (("s8", "s8"), ("u8", "u8"), ("s8", "u8"), ("u8", "s8"))
         for i, n in enumerate(N_INT):
+            if n > 224:
+                # dense .u8 / .s8: the syntax block's .shape (9.7.17.5.2) ends at .m64n224k32, the table of 9.7.17.2
+                # goes on to .m64n256k32: only the shapes both give
+                continue
             at, bt = pairs[i % 4]
             case(G, rng, n, "s32", at, bt, areg, nxt((0, 1, 2, 3)), nxt((2, 0, 3, 1)), 0, 0, 1, 1, i % 6 != 5,
                  sat=(i // 4) % 2 == 1)
