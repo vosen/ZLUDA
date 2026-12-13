@@ -337,7 +337,11 @@ capture; handle, plan and descriptor calls still work.
   transforms, or of more as 2 to 16 neighbouring transforms per workgroup (each row read and written as one run,
   at least 32 workgroups; `ZLUDA_FFT_SMEM_G` caps the count); f64 up to 2048 points in place there
   (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
-  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Contiguous C2C data is read and written
+  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Longer f64 axes
+  (n = n1 n2, both within threadgroup memory) run as four steps: the n1-point transforms with stride n2, a
+  twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in natural order
+  (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; `ZLUDA_FFT_FOUR=0` / `1` turns it off / on
+  for every length that splits). Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
   transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the
@@ -379,8 +383,12 @@ capture; handle, plan and descriptor calls still work.
   host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
   on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
   A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
-  round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
-  width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
+  round-robin rounds of 8-column blocks (16 beyond 256 columns), a workgroup per block pair (`ZLUDA_SOLVER_JB` sets
+  the block width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a
+  rotation in registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`; syevd 160: a
+  sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
+  452 us). The wider variants are used where their registers still allow a SIMD group per pair
+  (`ZLUDA_SOLVER_JRU=0` turns them off). syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
   eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
   on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the

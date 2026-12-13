@@ -546,12 +546,34 @@ def rpre(p, t):
     return k.text()
 
 
+def twt(p, t):
+    """{p}fft_twt: the middle step of a four-step transform of length n = n1 n2 (src/fft.rs Axis::Four). x holds
+    the n1-point transforms along j1 of element j1 n2 + j2 at k1 n2 + j2; y gets them times w_n^(k1 j2) (conjugate
+    for sgn < 0) at j2 n1 + k1, where the n2-point transforms along j2 (inner n1) leave frequency k1 + n1 k2 in
+    natural order. Element i of a block of `inner` (the axis's stride) at index * inner + i; total elements."""
+    k = Kernel("%sfft_twt" % p, [
+        ("n1", "i32"), ("n2", "i32"), ("inner", "i32"), ("total", "i32"), ("sgn", t),
+        ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))])
+    n = k.mul("n1", "n2")
+    with k.grid_loop("total") as e:
+        i = k.remu(e, "inner")
+        q = k.divu(e, "inner")
+        r = k.remu(q, n)
+        b = k.divu(q, n)
+        k1 = k.divu(r, "n2")
+        j2 = k.remu(r, "n2")
+        w = load_cx(k, "tw", k.mul(k1, j2))
+        v = cmul(k, load_cx(k, "x", e), Cx(w.re, sg(k, w.im)))
+        store_cx(k, v, "y", k.add(k.mul(k.add(k.mul(b, n), k.add(k.mul(j2, "n1"), k1)), "inner"), i))
+    return k.text()
+
+
 def main():
     funcs = []
     for p, t in TYPES.items():
         for R in RADICES:
             funcs.append(radix_pass(p, t, R))
-        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, smem_grouped, rpost, rpre):
+        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, smem_grouped, rpost, rpre, twt):
             funcs.append(f(p, t))
         if p in SMEM_IP_MAX:
             funcs.append(smem_ip(p, t))

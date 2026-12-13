@@ -437,6 +437,47 @@ def eig_svd_hard(s):
 
 
 @case
+def jacobi_row_ranges(s):
+    """syevd and gesvd at the sizes of each Jacobi variant's register path: columns of 33 to 64 rows in threadgroup
+    memory (jsmall2), 129 to 256 rows by column blocks (jblock8), and around the edges (32, 64, 128, 256 rows)"""
+    for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
+        r = np.random.default_rng(23)
+        for n in (33, 40, 64, 129, 150, 256):
+            a = r.standard_normal((n, n))
+            a = (a + a.T).astype(dt)
+            ref = np.linalg.eigvalsh(a.astype(np.float64))
+            scale = max(1.0, float(np.max(np.abs(ref))))
+            pa = s.put(np.tril(a))
+            w, inf = s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+            s.ok(s.f("cusolverDn%ssyevd" % p)(s.h, 1, LOWER, n, c_void_p(pa), n, c_void_p(w), None, 0,
+                                              c_void_p(inf)), "syevd")
+            what = "%ssyevd n %d" % (p, n)
+            ev = s.get(w, (n,), dt).astype(np.float64)
+            close(ev, ref, tol * n * scale, what + " values")
+            v = s.get(pa, (n, n), dt).astype(np.float64)
+            close(v.T @ v, np.eye(n), tol * n, what + " orthonormal")
+            close(a.astype(np.float64) @ v, v * ev, tol * n * scale, what + " A V = V L")
+            assert s.read_info(inf) == 0
+        isz = np.dtype(dt).itemsize
+        for m, n in ((32, 32), (48, 20), (64, 64), (128, 40), (200, 30), (180, 140), (256, 16)):
+            a = r.standard_normal((m, n)).astype(dt)
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            pa = s.put(a)
+            ps, pu, pvt, inf = (s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(m * n * isz)),
+                                s.cu.alloc(bytes(n * n * isz)), s.info())
+            s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, b"S", b"S", m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
+                 "gesvd")
+            what = "%sgesvd %d x %d" % (p, m, n)
+            sv = s.get(ps, (n,), dt).astype(np.float64)
+            close(sv, ref, tol * m * ref[0], what + " values")
+            u = s.get(pu, (m, n), dt).astype(np.float64)
+            vt = s.get(pvt, (n, n), dt).astype(np.float64)
+            close(u.T @ u, np.eye(n), tol * m, what + " U orthonormal")
+            close(vt @ vt.T, np.eye(n), tol * m, what + " VT orthogonal")
+            close(u @ np.diag(sv) @ vt, a.astype(np.float64), tol * m * ref[0], what + " U S VT = A")
+
+
+@case
 def gesvd_tall(s):
     """gesvd of 4100 x 6 (B of 4096 rows or more: a workgroup per column pair) and of the same with a zero column (U
     completed on the host)"""

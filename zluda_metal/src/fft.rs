@@ -5,7 +5,9 @@
 //! The device code is MLIR (fft/gen_kernels.py, compiled like cuBLAS's, src/mlirlib.rs). A transform runs as:
 //! gather (the user's layout: strides, distances, embeddings; real, complex or Hermitian half-spectrum data) into a
 //! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13;
-//! the largest power of two by max_radix) along each dimension, ping-ponging between two work buffers, and scatter into the user's output. Lengths with a
+//! the largest power of two by max_radix) along each dimension, ping-ponging between two work buffers, and scatter
+//! into the user's output; f64 lengths beyond threadgroup memory run as four steps (Four: two sets of shorter
+//! transforms in threadgroup memory around a twiddle and transpose). Lengths with a
 //! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms of an
 //! even last length n are complex transforms of length n / 2 of the reals in pairs, split into the n / 2 + 1
 //! outputs (C2R: merged from them) by one kernel (exec_half); odd lengths are complex transforms of the real data
@@ -90,19 +92,36 @@ struct Bluestein {
     bft: Tmp,
 }
 
+/// A four-step transform of length n = n1 n2 (lengths beyond one workgroup's threadgroup memory): the n1-point
+/// transforms along j1 of element j1 n2 + j2 (inner n2, `a`), the twiddles w_n^(k1 j2) with a transpose
+/// ({p}fft_twt), then the n2-point transforms along j2 (inner n1, `b`), which leave frequency k1 + n1 k2 in place:
+/// three launches in threadgroup memory instead of a pass per radix over the whole GPU
+struct Four {
+    n1: u32,
+    n2: u32,
+    a: Chain,
+    b: Chain,
+    /// w_n^m, m < n
+    tw: Tmp,
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     /// a Stockham pass of radix r of axis `axis` (ns: the product of the radices before it)
     Pass { axis: usize, r: u32, ns: u32, inner: u32, ntr: u32 },
     /// Bluestein's convolution along axis `axis`
     Blu { axis: usize, inner: u32, ntr: u32 },
-    /// every pass of axis `axis` in one launch, in threadgroup memory ({p}fft_smem)
-    Smem { axis: usize, inner: u32, ntr: u32 },
+    /// every pass of axis `axis` in one launch, in threadgroup memory ({p}fft_smem); part: the chain (0), or a
+    /// four-step axis's first (1) or second (2)
+    Smem { axis: usize, part: u8, inner: u32, ntr: u32 },
+    /// a four-step axis's twiddles and transpose over `total` elements
+    Twt { axis: usize, inner: u32, total: u64 },
 }
 
 enum Axis {
     Chain(Chain),
     Bluestein(Bluestein),
+    Four(Four),
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -217,6 +236,32 @@ fn chain(n: u32, double: bool) -> Result<Chain, String> {
     Ok(Chain { n, radices, tw: to_device(&tw, double)?, rev })
 }
 
+/// n = n1 n2 for a four-step transform (Four), n1 <= n2 as close as they come, both within threadgroup memory: f64
+/// lengths beyond {p}fft_smem_ip (simulated M2 Max, z2z 4096: 134 us in twelve radix-2 passes); f32 keeps its
+/// radix-16 passes. ZLUDA_FFT_FOUR=0 / 1 turns it off / on for every length that splits.
+fn four_split(n: u32, double: bool) -> Option<(u32, u32)> {
+    let max = SMEM_MAX[double as usize];
+    let on = match std::env::var("ZLUDA_FFT_FOUR").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => double && n > SMEM_IP_MAX[1],
+    };
+    if !on || n > max * max {
+        return None;
+    }
+    let mut n1 = (n as f64).sqrt() as u32;
+    while n1 >= 4 {
+        let n2 = n / n1;
+        // both chains in threadgroup memory (Plan::smem_ok)
+        let ok = |l: u32| factor_max(l, max_radix(l, double)).is_some_and(|r| (2..=12).contains(&r.len()));
+        if n % n1 == 0 && n2 <= max && ok(n1) && ok(n2) {
+            return Some((n1, n2));
+        }
+        n1 -= 1;
+    }
+    None
+}
+
 /// The longest transform in threadgroup memory (32 KB): f32, f64; {p}fft_smem (two buffers)
 const SMEM_MAX: [u32; 2] = [2048, 1024];
 /// {p}fft_smem_ip (one buffer, in place): f64 only (for f32 the passes over the whole GPU are faster)
@@ -271,6 +316,11 @@ fn host_fft(a: &mut [(f64, f64)]) {
 
 fn axis(n: u32, double: bool) -> Result<Axis, String> {
     if factor(n).is_some() {
+        if let Some((n1, n2)) = four_split(n, double) {
+            let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
+            let (a, b) = (chain(n1, double)?, chain(n2, double)?);
+            return Ok(Axis::Four(Four { n1, n2, a, b, tw: to_device(&tw, double)? }));
+        }
         return chain(n, double).map(Axis::Chain);
     }
     let m = (2 * n as u64 - 1).next_power_of_two() as u32;
@@ -447,7 +497,13 @@ impl Plan {
                 // (simulated 2D 128 x 128, the strided axis: about 20 us in passes, 18.6 us a transform per
                 // workgroup, 12.5 us four)
                 Axis::Chain(c) if (inner == 1 || strided_smem(c)) && self.smem_ok(c) => {
-                    out.push(Stage::Smem { axis: ai, inner, ntr: (total / c.n as u64) as u32 })
+                    out.push(Stage::Smem { axis: ai, part: 0, inner, ntr: (total / c.n as u64) as u32 })
+                }
+                Axis::Four(f) => {
+                    let (n1, n2) = (f.n1 as u64, f.n2 as u64);
+                    out.push(Stage::Smem { axis: ai, part: 1, inner: inner * f.n2, ntr: (total / n1) as u32 });
+                    out.push(Stage::Twt { axis: ai, inner, total });
+                    out.push(Stage::Smem { axis: ai, part: 2, inner: inner * f.n1, ntr: (total / n2) as u32 });
                 }
                 Axis::Chain(c) => {
                     let ntr = (total / c.n as u64) as u32;
@@ -534,12 +590,21 @@ impl Plan {
         match *st {
             Stage::Pass { axis, r, ns, inner, ntr } => match &self.axes[axis].1 {
                 Axis::Chain(c) => self.pass(c, r, ns, inner, ntr, sgn, src, dst),
-                Axis::Bluestein(_) => Err(CUFFT_INTERNAL_ERROR),
+                _ => Err(CUFFT_INTERNAL_ERROR),
             },
-            Stage::Smem { axis, inner, ntr } => match &self.axes[axis].1 {
-                Axis::Chain(c) => self.smem(c, inner, ntr, sgn, src, dst),
-                Axis::Bluestein(_) => Err(CUFFT_INTERNAL_ERROR),
+            Stage::Smem { axis, part, inner, ntr } => match (&self.axes[axis].1, part) {
+                (Axis::Chain(c), 0) => self.smem(c, inner, ntr, sgn, src, dst),
+                (Axis::Four(f), 1) => self.smem(&f.a, inner, ntr, sgn, src, dst),
+                (Axis::Four(f), 2) => self.smem(&f.b, inner, ntr, sgn, src, dst),
+                _ => Err(CUFFT_INTERNAL_ERROR),
             },
+            Stage::Twt { axis, inner, total } => {
+                let Axis::Four(f) = &self.axes[axis].1 else { return Err(CUFFT_INTERNAL_ERROR) };
+                launch(&format!("{}fft_twt", self.p()), total, &[
+                    i32a(f.n1 as i32), i32a(f.n2 as i32), i32a(inner as i32), i32a(total as i32), self.real(sgn),
+                    ptr(src), ptr(dst), ptr(f.tw.0),
+                ])
+            }
             Stage::Blu { axis, inner, ntr } => {
                 let Axis::Bluestein(b) = &self.axes[axis].1 else { return Err(CUFFT_INTERNAL_ERROR) };
                 let s = self.scratch.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;

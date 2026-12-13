@@ -615,8 +615,9 @@ unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -
 /// One-sided Jacobi on the device (solver/gen_kernels.py): B (m x n, ld m) := B V with orthogonal columns,
 /// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of rotations on disjoint column pairs until a sweep rotates
 /// nothing. B and V in threadgroup memory if they fit ({p}jsmall: every sweep in one launch); else round-robin
-/// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 128 columns, 16 beyond,
-/// `ZLUDA_SOLVER_JB` overrides); very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
+/// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 256 columns, 16 beyond,
+/// `ZLUDA_SOLVER_JB` overrides; syevd 160, a sweep: 908 us with nb = 16, 808 with 8, 593 with 8 and jblock8);
+/// very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
 unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R {
     if n < 2 {
         return Ok(());
@@ -631,13 +632,13 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let cap = if T::P == "s" { 7936 } else { 3968 };
     let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
     if small && m * n + if withv { n * n } else { 0 } <= cap {
-        let name = format!("{}jsmall", T::P);
+        let name = variant(&format!("{}jsmall", T::P), "2", if withv { m.max(n) } else { m }, 64, nn / 2);
         return klaunch(&name, 1, groups(&name, nn / 2), &[
             i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(60), ptr(flag.0),
         ]);
     }
     let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok())
-        .unwrap_or(if n <= 128 { 8 } else { 16 });
+        .unwrap_or(if n <= 256 { 8 } else { 16 });
     let tall = m >= 4096;
     let nblk = (n + jb - 1) / jb;
     let nblk = (nblk + (nblk & 1)).max(2);
@@ -651,7 +652,7 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
                 ])?;
             }
         } else {
-            let name = format!("{}jblock", T::P);
+            let name = variant(&format!("{}jblock", T::P), "8", if withv { m.max(n) } else { m }, 256, jb);
             for rnd in 0..nblk - 1 {
                 klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
                     i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
@@ -664,6 +665,20 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
         }
     }
     Ok(())
+}
+
+/// A Jacobi kernel's variant with more rows per lane (suffix), which keeps a rotation's columns of up to `max`
+/// rows in registers, for columns of more rows than the base kernel's register path (max / 2) and at most `max`,
+/// if its registers still allow a SIMD group for each of the `pairs` pairs it rotates at a time (syevd 48: jsmall2's
+/// 640 threads for 24 pairs, 775 us, against jsmall's 768, 698 us). `ZLUDA_SOLVER_JRU=0` keeps the base kernels.
+fn variant(base: &str, suffix: &str, rows: c_int, max: c_int, pairs: c_int) -> String {
+    let off = std::env::var("ZLUDA_SOLVER_JRU").map(|v| v == "0").unwrap_or(false);
+    let name = format!("{base}{suffix}");
+    if !off && rows > max / 2 && rows <= max && LIB.max_block(&name) >= pairs.clamp(1, 32) as u32 * 32 {
+        name
+    } else {
+        base.to_string()
+    }
 }
 
 /// Threads for `want` SIMD groups (1 to 32) of a kernel that loops over its groups: as many as its registers allow

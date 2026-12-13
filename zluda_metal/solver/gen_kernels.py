@@ -727,13 +727,13 @@ def tournament(k, x, rnd, n1):
     return k.select(k.cmpi("eq", x, 0), k.const(0, "i32"), r)
 
 
-def jblock(p, t):
+def jblock(p, t, ru=None):
     """{p}jblock(m, n, nb, nblk, rnd, b, ldb, v, ldv, withv, tol, flag): outer round rnd of a round-robin of nblk
     (even) blocks of nb columns, a workgroup per block pair (I, J): an inner sweep over the 2 nb columns of I and J
     (2 nb - 1 rounds, a SIMD group per pair, a barrier between rounds), columns beyond n skipped"""
-    k = Kernel("%sjblock" % p, [("m", "i32"), ("n", "i32"), ("nb", "i32"), ("nblk", "i32"), ("rnd", "i32"),
-                                ("b", buf(t)), ("ldb", "i32"), ("v", buf(t)), ("ldv", "i32"), ("withv", "i32"),
-                                ("tol", t), ("flag", buf("i32"))])
+    k = Kernel("%sjblock%s" % (p, ru or ""), [("m", "i32"), ("n", "i32"), ("nb", "i32"), ("nblk", "i32"),
+                                              ("rnd", "i32"), ("b", buf(t)), ("ldb", "i32"), ("v", buf(t)),
+                                              ("ldv", "i32"), ("withv", "i32"), ("tol", t), ("flag", buf("i32"))])
     k.ids()
     tid = k.from_index(k.tid)
     bid = k.from_index(k.bid)
@@ -760,7 +760,7 @@ def jblock(p, t):
             pe = k.select(k.cmpi("slt", pc, "n"), pc, k.const(0, "i32"))
             qe = k.select(valid, qc, pe)
             big = rotate_pair(k, t, "b", k.mul(pe, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
-                              "v", k.mul(pe, "ldv"), k.mul(qe, "ldv"), "n", wv)
+                              "v", k.mul(pe, "ldv"), k.mul(qe, "ldv"), "n", wv, ru=ru)
             k.yield_(k.select(big, k.const(1, "i32"), rot))
         k.barrier()
         k.yield_(k._last_for.results[0])
@@ -773,12 +773,13 @@ def jblock(p, t):
 JCAP = {"f32": 7936, "f64": 3968}
 
 
-def jsmall(p, t):
+def jsmall(p, t, ru=1):
     """the whole Jacobi (up to maxsw sweeps) in one workgroup with B (m x n) and V (n x n, withv) in threadgroup memory
     ((m + n) n <= JCAP): a SIMD group per pair, barriers between rounds; flag[0] = the sweeps done"""
     cap = JCAP[t]
-    k = Kernel("%sjsmall" % p, [("m", "i32"), ("n", "i32"), ("nn", "i32"), ("b", buf(t)), ("v", buf(t)),
-                                ("withv", "i32"), ("tol", t), ("maxsw", "i32"), ("flag", buf("i32"))],
+    k = Kernel("%sjsmall%s" % (p, "" if ru == 1 else ru), [("m", "i32"), ("n", "i32"), ("nn", "i32"),
+                                                           ("b", buf(t)), ("v", buf(t)), ("withv", "i32"),
+                                                           ("tol", t), ("maxsw", "i32"), ("flag", buf("i32"))],
                workgroup=[("sh", "memref<%dx%s, 3>" % (cap, t)), ("gf", "memref<32xi32, 3>")])
     k.ids()
     tid = k.from_index(k.tid)
@@ -812,7 +813,7 @@ def jsmall(p, t):
                     valid = k.cmpi("slt", qc, "n")
                     qe = k.select(valid, qc, pc)
                     big = rotate_pair(k, t, "sh", k.mul(pc, "m"), k.mul(qe, "m"), lane, "m", valid, "tol",
-                                      "sh", k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n")), "n", wv, ru=1)
+                                      "sh", k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n")), "n", wv, ru=ru)
                     k.yield_(k.select(big, k.const(1, "i32"), rot))
                 k.barrier()
                 k.yield_(k._last_for.results[0])
@@ -900,7 +901,7 @@ def permcols(p, t):
 def main():
     funcs = []
     for p, t in TYPES.items():
-        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsmall(p, t), jblock(p, t), jinit(p, t),
+        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
                   diagadd(p, t), coldot(p, t), permcols(p, t)]
     print(module("zluda_solver", funcs))
 

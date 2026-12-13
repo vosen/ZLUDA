@@ -454,6 +454,29 @@ def smem_limits(f):
 
 
 @case
+def four_step(f):
+    """f64 lengths beyond threadgroup memory as four steps (n1 x n2 in threadgroup memory around a twiddle and
+    transpose): powers of two, mixed radices, uneven splits (8192 = 64 x 128), forward and inverse, in place, a
+    batch, as a non-last axis (inner > 1) and the last of a 2-D one, real transforms of the half length, and f32
+    forced through it (ZLUDA_FFT_FOUR=1)"""
+    for n in (2304, 3072, 4096, 6000, 8192, 3 * 5 * 7 * 32):
+        c2c(f, [n], 1, True, FWD)
+    c2c(f, [4096], 3, True, INV)
+    c2c(f, [16384], 1, True, INV, in_place=True)
+    c2c(f, [4096, 3], 1, True, FWD)
+    c2c(f, [2, 4608], 2, True, INV)
+    r2c(f, [8192], 2, True)
+    c2r(f, [10000], 1, True)
+    os.environ["ZLUDA_FFT_FOUR"] = "1"
+    try:
+        for n in (64, 1000, 4096, 16384):
+            c2c(f, [n], 2, False, FWD)
+        c2c(f, [3000, 5], 1, False, INV)
+    finally:
+        del os.environ["ZLUDA_FFT_FOUR"]
+
+
+@case
 def in_place_stage_counts(f):
     # one pass (16), one launch in threadgroup memory (256), several passes (8192), Bluestein (17), 2-D (16 x 256)
     for dims in ([16], [256], [8192], [17], [16, 256]):
