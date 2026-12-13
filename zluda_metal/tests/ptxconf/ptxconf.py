@@ -700,7 +700,16 @@ def main():
     ap.add_argument("--fp-mode", choices=["strict", "fast"], default="strict")
     ap.add_argument("--ulp", type=int, default=4)
     a = ap.parse_args()
+    sibling = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "llvm-project", "build", "bin",
+                                            "llvm-air2agx"))
     if a.one:
+        # run directly (not as a child, whose environment already names the backend): --backend picks it
+        os.environ.setdefault("ZLUDA_METAL_BACKEND", a.backend)
+        os.environ.setdefault("ZLUDA_FP_MODE", a.fp_mode)
+        global FAST
+        FAST = os.environ["ZLUDA_FP_MODE"] == "fast"
+        if "ZLUDA_AGX_AIR2AGX" not in os.environ and os.path.exists(sibling):
+            os.environ["ZLUDA_AGX_AIR2AGX"] = sibling
         # the translator recurses deeply: run on a thread with a large stack
         import threading
         out = {}
@@ -721,8 +730,6 @@ def main():
         os._exit(0)
     env = dict(os.environ, ZLUDA_METAL_BACKEND=a.backend, ZLUDA_FP_MODE=a.fp_mode, ZLUDA_PTXCONF_ULP=str(a.ulp))
     # a sibling llvm-project checkout's build (the AGX backend's fork)
-    sibling = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "llvm-project", "build", "bin",
-                                            "llvm-air2agx"))
     if "ZLUDA_AGX_AIR2AGX" not in env and os.path.exists(sibling):
         env["ZLUDA_AGX_AIR2AGX"] = sibling
     files = collect(a.paths, a.k)

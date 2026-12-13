@@ -118,9 +118,9 @@ struct DynBarrier
 constexpr unsigned SIMD_WIDTH = 32;
 
 // One SIMD-group's lanes, each a host thread. A SIMD-group operation (barrier, shuffle, ballot) completes once
-// no lane of the group is running: the lanes waiting at the call site of the lowest waiting lane take part, the
+// no lane of the group is running: the lanes waiting at the earliest call site in program order take part, the
 // others (at another call site, at the threadgroup barrier, or exited) are inactive for it - what a divergent
-// SIMD-group does on a GPU. Requiring every lane deadlocked as soon as one branch of a divergent `if` used one.
+// SIMD-group does on a GPU, which reconverges at the join of a divergent branch. Requiring every lane deadlocked as soon as one branch of a divergent `if` used one.
 struct SimdGroup
 {
     enum State : uint8_t
@@ -147,6 +147,7 @@ struct SimdGroup
     bool done[SIMD_WIDTH];
     bool active[SIMD_WIDTH];
     unsigned size = 0;
+    unsigned starved = 0;
 
     void reset()
     {
@@ -157,21 +158,35 @@ struct SimdGroup
             done[i] = false;
             active[i] = i < size;
         }
+        starved = 0;
     }
     // (with m held)
     void resolveLocked()
     {
-        int first = -1;
+        int first = -1, earliest = -1;
         for (unsigned i = 0; i < size; i++)
         {
             if (state[i] == Running)
                 return;
-            if (state[i] == AtOp && first < 0)
+            if (state[i] != AtOp)
+                continue;
+            if (first < 0)
                 first = int(i);
+            if (earliest < 0 || (uintptr_t)site[i] < (uintptr_t)site[earliest])
+                earliest = int(i);
         }
         if (first < 0)
             return;
-        const void *at = site[first];
+        // the earliest call site in program order goes first (min-PC reconvergence): the lanes of a divergent
+        // branch finish its SIMD-group operations before the others, waiting at the join, take part in the join's
+        // with them. A run of resolutions that leave lanes waiting elsewhere (a spin loop with a SIMD-group operation
+        // waiting for a lane at a later site) falls back to the lowest waiting lane's site now and then.
+        const void *at = site[earliest];
+        if (++starved > 4096)
+        {
+            at = site[first];
+            starved = 0;
+        }
         uint64_t part = 0, ballot = 0;
         for (unsigned i = 0; i < size; i++)
             if (state[i] == AtOp && site[i] == at)
@@ -197,6 +212,11 @@ struct SimdGroup
                 done[i] = true;
                 state[i] = Running;
             }
+        bool left = false;
+        for (unsigned i = 0; i < size; i++)
+            left |= state[i] == AtOp;
+        if (!left)
+            starved = 0;
         cv.notify_all();
     }
     uint64_t operate(unsigned lane, Op o, const void *at, uint32_t v, uint32_t a)
