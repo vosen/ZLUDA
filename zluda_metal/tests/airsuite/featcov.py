@@ -120,7 +120,9 @@ def term(t, mods, tys, ops):
     if k == "m=":
         r = any(any(pre(n, a) for n in names) for a in v.split("/"))
     elif k == "p=":
-        r = bool(mods) and any(pre(mods[0], a) for a in v.split("/"))
+        # the half of mad{.hi,.lo}.cc / madc is its mode, not its first qualifier, in the table's rows (p=cc)
+        lead = mods[1:] if mods and mods[0] in ("hi", "lo") and len(mods) > 1 and mods[1] == "cc" else mods
+        r = bool(lead) and any(pre(lead[0], a) for a in v.split("/"))
     elif k == "x=":
         r = not all(any(pre(n, a) for n in names) for a in v.split("+"))
     elif k == "t=":
@@ -157,6 +159,61 @@ def matches(pattern, ins):
     return all(term(t, mods, tys, ops) for t in pattern.split() if t)
 
 
+# Rows of the table that are not instruction forms of the ISA's syntax: the table was made from the Notes, and a Note
+# that names a qualifier of one form, or a set's name, became a row on every form of its section. Reported apart, not
+# counted. (section, opcode, pattern) -> why
+_ACC = "the .acc_prec qualifiers are ld_reduce's only (9.7.10.15 syntax); the Note does not name the form"
+_F8 = "multimem.red's .redtype has no .e5m2 / .e4m3 types (9.7.10.15 syntax); they are .type's, of ld_reduce and st"
+_PFU = "prefetchu has the one form prefetchu.L1 [a]; the qualifiers are prefetch's (9.7.10.16 syntax)"
+_SETNAME = "the pattern names a set (%s), not a qualifier: its values are covered"
+_MEMBAR = "a Note of fence filed under membar: membar.level / membar.proxy.proxykind take no such qualifier"
+NOT_FORMS = {
+    ("9.7.10.15", "multimem", "p=st x=async m=acc::f32"): _ACC,
+    ("9.7.10.15", "multimem", "p=red x=async m=acc::f32"): _ACC,
+    ("9.7.10.15", "multimem", "p=st x=async m=acc::f16"): _ACC,
+    ("9.7.10.15", "multimem", "p=red x=async m=acc::f16"): _ACC,
+    ("9.7.10.15", "multimem", "p=red x=async t=e5m2"): _F8,
+    ("9.7.10.15", "multimem", "p=red x=async t=e5m2x2"): _F8,
+    ("9.7.10.15", "multimem", "p=red x=async t=e5m2x4"): _F8,
+    ("9.7.10.15", "multimem", "p=red x=async t=e4m3"): _F8,
+    ("9.7.10.15", "multimem", "p=red x=async t=e4m3x2"): _F8,
+    ("9.7.10.15", "multimem", "p=red x=async t=e4m3x4"): _F8,
+    ("9.7.10.16", "prefetchu", "m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/L1::evict_last/L1::no_allocate"):
+        _PFU,
+    ("9.7.10.16", "prefetchu", "m=tensormap"): _PFU,
+    ("9.7.10.16", "prefetchu", "m=valid_addr"): _PFU,
+    ("9.7.10.16", "prefetchu", "m=L1::32B"): _PFU,
+    ("9.7.10.28.4.1", "cp", "p=async m=bulk x=prefetch x=tensor x=prefetch+tensor x=commit_group x=wait_group "
+                            "m=report_mechanism"): _SETNAME % ".report_mechanism",
+    ("9.7.10.28.4.3", "cp", "p=async m=bulk m=prefetch x=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/"
+                            "L1::evict_last/L1::no_allocate"):
+        "cp.async.bulk.prefetch has L2 qualifiers only (9.7.10.28.4.3 syntax)",
+    ("9.7.10.28.5.5", "cp", "p=async m=bulk m=tensor x=prefetch m=override_attribute"): _SETNAME % ".override_attribute",
+    ("9.7.10.28.5.5", "cp", "p=async m=bulk m=tensor x=prefetch m=report_mechanism"): _SETNAME % ".report_mechanism",
+    ("9.7.10.28.5.6", "cp", "p=reduce m=async m=bulk m=tensor m=override_attribute"): _SETNAME % ".override_attribute",
+    ("9.7.10.28.5.7", "cp", "p=async m=bulk m=prefetch m=tensor m=L1::evict_normal/L1::evict_unchanged/L1::evict_first/"
+                            "L1::evict_last/L1::no_allocate"):
+        "cp.async.bulk.prefetch.tensor has L2 qualifiers only (9.7.10.28.5.7 syntax)",
+    ("9.7.10.28.5.7", "cp", "p=async m=bulk m=prefetch m=tensor m=override_attribute"): _SETNAME % ".override_attribute",
+    ("9.7.15.4", "fence", "m=op_restrict"): _SETNAME % ".op_restrict",
+    ("9.7.15.4", "membar", "m=cluster"): _MEMBAR,
+    ("9.7.15.4", "membar", "m=op_restrict"): _MEMBAR,
+    ("9.7.15.4", "membar", "m=tensormap::generic"): _MEMBAR,
+    ("9.7.15.4", "membar", "m=sync_restrict"): _MEMBAR,
+    ("9.7.15.4", "membar", "m=generic::fabric/fabric::generic/fabric::fabric"): _MEMBAR,
+    ("9.7.15.4", "membar", "m=sync_restrict::shared::cluster::read"): _MEMBAR,
+    ("9.7.15.11", "match", "p=sync"): "match is match.any.sync / match.all.sync (9.7.15.11 syntax)",
+    ("9.7.15.16.19", "mbarrier", "p=try_wait m=test_wait"): "an instruction is test_wait or try_wait, not both",
+    ("9.7.15.16.19", "mbarrier", "p=test_wait m=try_wait"): "an instruction is test_wait or try_wait, not both",
+    ("9.7.16.6.3", "mma", "p=sp m=e4m3/e5m2 m=m16n8k32"):
+        "sparse mma with .e4m3 / .e5m2 is .m16n8k64 (9.7.16.6.3 syntax); .m16n8k32 is dense",
+    ("9.7.16.6.3", "mma", "p=sp::ordered_metadata m=e4m3/e5m2 m=m16n8k32"):
+        "sparse mma with .e4m3 / .e5m2 is .m16n8k64 (9.7.16.6.3 syntax); .m16n8k32 is dense",
+    ("9.7.18.7.1", "tcgen05", "p=relinquish_alloc_permit m=exclusive"):
+        "tcgen05.relinquish_alloc_permit has no .exclusive (9.7.18.7.1 syntax)",
+}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-v", action="store_true")
@@ -187,9 +244,12 @@ def main():
                 for ins in instructions(open(p).read()):
                     by_op[ins[0]].append((os.path.relpath(p, CASES), ins))
     stats = collections.OrderedDict()
-    missing, removed_forms = [], []
+    missing, removed_forms, not_forms = [], [], []
     for (op, pat, sec), removed in forms.items():
         hit = next((c for c, ins in by_op.get(op, []) if matches(pat, ins)), None)
+        if (sec, op, pat) in NOT_FORMS:
+            not_forms.append((sec, op, pat, NOT_FORMS[(sec, op, pat)]))
+            continue
         if removed:
             removed_forms.append((sec, op, pat, hit))
             continue
@@ -210,6 +270,13 @@ def main():
         print("not covered:")
         for sec, op, pat in sorted(missing, key=lambda x: [int(y) for y in x[0].split(".")]):
             print("    %-10s %-16s %s" % (sec, op, pat or "(any)"))
+    print("rows that are not forms of the syntax (NOT_FORMS, not counted): %d" % len(not_forms))
+    if a.v:
+        for sec, op, pat, why in not_forms:
+            print("    %-10s %-16s %s: %s" % (sec, op, pat, why))
+    stale = set(NOT_FORMS) - {(s_, o, p) for s_, o, p, _ in not_forms}
+    for k in sorted(stale):
+        print("NOT_FORMS entry matches no row: %s" % (k,))
     print("forms removed from the ISA (valid only below a version): %d, of which the cases use %d"
           % (len(removed_forms), sum(1 for r in removed_forms if r[3])))
     return 1 if a.strict and missing else 0

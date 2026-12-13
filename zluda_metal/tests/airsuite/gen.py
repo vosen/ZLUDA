@@ -1439,6 +1439,45 @@ def gen_video(rng):
                                                                          None, None, a, b, c, cmp=cmp))
 
 
+def gen_cvt_bf16(rng):
+    """cvt between .bf16 and the integer types, .f16 and .f64 (PTX ISA 7.8, sm_90; 9.7.10.24): float to integer with
+    an integer rounding (saturating; NaN gives 0, or 1 << 63 for a 64-bit destination), integer to .bf16 and the
+    float conversions that can lose precision (.f16 <-> .bf16, .f64 -> .bf16) with a float rounding, .bf16 -> .f64
+    exact; and cvt.ftz.f32.bf16 (.ftz flushes the .f32 result: a .bf16 subnormal is an .f32 subnormal)"""
+    ints = ["u8", "s8", "u16", "s16", "u32", "s32", "u64", "s64"]
+    kw = dict(version="7.8", target="sm_90")
+    fb = [(x,) for x in float_specials("bf16") + float_vals("bf16", rng, 300)] + \
+        [(fbits(Fraction(k, 2), "bf16"),) for k in range(-9, 10)] + \
+        [(fbits(Fraction(2 ** w), "bf16"),) for w in (7, 8, 15, 16, 31, 32, 63, 64)] + \
+        [(fbits(-Fraction(2 ** w), "bf16"),) for w in (7, 8, 15, 16, 31, 32, 63, 64)]
+    for it in ints:
+        for rnd in ("rni", "rzi", "rmi", "rpi"):
+            case("cvt", "cvt_%s_%s_bf16" % (rnd, it), "cvt.%s.%s.bf16 (saturating; NaN -> 0)" % (rnd, it),
+                 "cvt.%s.%s.bf16 {d0}, {a};" % (rnd, it), ["bf16"], [it], fb,
+                 lambda a, it=it, rnd=rnd: ext_reg(R.f2i(a, "bf16", it, rnd), it), SPEC_CVT, **kw)
+        sp = int_specials(it if R.width(it) > 8 else "u8")
+        vals = [(x,) for x in sp + int_vals(it, rng, 200)]
+        for rnd in RNDS:
+            case("cvt", "cvt_%s_bf16_%s" % (rnd, it), "cvt.%s.bf16.%s" % (rnd, it),
+                 "cvt.%s.bf16.%s {d0}, {a};" % (rnd, it), [it], ["bf16"], vals,
+                 lambda a, it=it, rnd=rnd: R.i2f(a & R.mask(it if R.width(it) > 8 else "u8"), it, "bf16", rnd),
+                 SPEC_CVT, **kw)
+    f16 = [(x,) for x in float_specials("f16") + float_vals("f16", rng, 300)]
+    f64 = [(x,) for x in float_specials("f64") + float_vals("f64", rng, 300)] + \
+        [(fbits(Fraction(2 ** 8 + 1, 2 ** 8) * 2 ** k, "f64"),) for k in (-140, -133, -127, -126, 0, 127)]
+    for rnd in RNDS:
+        case("cvt", "cvt_%s_f16_bf16" % rnd, "cvt.%s.f16.bf16" % rnd, "cvt.%s.f16.bf16 {d0}, {a};" % rnd, ["bf16"],
+             ["f16"], fb, lambda a, rnd=rnd: R.f2f(a, "bf16", "f16", rnd), SPEC_CVT, **kw)
+        case("cvt", "cvt_%s_bf16_f16" % rnd, "cvt.%s.bf16.f16" % rnd, "cvt.%s.bf16.f16 {d0}, {a};" % rnd, ["f16"],
+             ["bf16"], f16, lambda a, rnd=rnd: R.f2f(a, "f16", "bf16", rnd), SPEC_CVT, **kw)
+        case("cvt", "cvt_%s_bf16_f64" % rnd, "cvt.%s.bf16.f64" % rnd, "cvt.%s.bf16.f64 {d0}, {a};" % rnd, ["f64"],
+             ["bf16"], f64, lambda a, rnd=rnd: R.f2f(a, "f64", "bf16", rnd), SPEC_CVT, **kw)
+    case("cvt", "cvt_f64_bf16", "cvt.f64.bf16 (exact)", "cvt.f64.bf16 {d0}, {a};", ["bf16"], ["f64"], fb,
+         lambda a: R.f2f(a, "bf16", "f64"), SPEC_CVT, **kw)
+    case("cvt", "cvt_ftz_f32_bf16", "cvt.ftz.f32.bf16 (subnormal results flushed)", "cvt.ftz.f32.bf16 {d0}, {a};",
+         ["bf16"], ["f32"], fb, lambda a: R.f2f(a, "bf16", "f32", "rn", True), SPEC_CVT, **kw)
+
+
 def ext_reg(v, dt):
     """8-bit results live in 16-bit registers: the ISA extends the chopped result to the register width by the
     destination format (6.5.1, footnote: sign extension for .s8, zero extension for .u8)"""
@@ -1456,6 +1495,7 @@ def build():
     gen_float(rng, "f64")
     gen_half(rng)
     gen_cvt(rng)
+    gen_cvt_bf16(random.Random(20261231))
     gen_more(random.Random(20261214))
     import gen_alu
     gen_alu.build(sys.modules[__name__], random.Random(20261215))

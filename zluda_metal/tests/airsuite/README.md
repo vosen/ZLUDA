@@ -44,7 +44,8 @@ any other result fails the run. `--update-expected` records the current results.
     correct rounding in every mode, subnormal flushing, the ISA's NaN rules, saturation and the `cvt` rules.
   - Vectors the ISA leaves unspecified are left out: integer division by zero, `abs`/`neg` of the most negative
     value, the sign of NaN results, and so on.
-  - Families: `int`, `bits`, `cmp`, `f32`, `f64`, `f16`, `bf16`, `approx`, `cvt`, `mixed` (the mixed-precision
+  - Families: `int`, `bits`, `cmp`, `f32`, `f64`, `f16`, `bf16`, `approx`, `cvt` (also every conversion between
+    `.bf16` and the integer types, `.f16` and `.f64` in each rounding, and `cvt.ftz.f32.bf16`), `mixed` (the mixed-precision
     `add`/`sub`/`fma.f32.f16`/`.bf16` forms in every rounding mode, with `.sat`), `video` (`vadd`, `vsub`,
     `vabsdiff`, `vmin`, `vmax`, `vshl`, `vshr`, `vmad`, `vset` and the SIMD forms `v*2`, `v*4`, `vavrg2/4`).
 * More generators fill `cases/gen/` with whole programs per instruction form. They are called from `gen.build()`,
