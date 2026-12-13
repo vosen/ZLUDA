@@ -927,9 +927,14 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                 arguments: ast::LdArgs { dst: d.op.clone(), src: a },
             }))
         }
-        // fence.sc / fence.acq_rel (and fence.mbarrier_init.release.cluster): a memory fence of the scope (a cluster
+        // a fence with a .sem (9.7.15.4): fence.sc / acq_rel / acquire / release.scope, fence.mbarrier_init.release,
+        // the .sync_restrict forms, and the proxy fences with a .sem (fence.proxy.proxykind.sem.scope, the
+        // uni-directional .tensormap::generic / .async::generic / fabric forms, fence.alias.sync_restrict::read): each
+        // takes part in release / acquire patterns between threads, so it is a memory fence of its scope (a cluster
         // is ordered at the device's); SIMD groups run concurrently and memory is weakly ordered on Metal
-        "fence" if ops.is_empty() && !has(m, "proxy") && (has(m, "sc") || has(m, "acq_rel") || has(m, "release")) => {
+        // (fence.scope without a .sem is fence.acq_rel.scope)
+        "fence" if ops.len() <= 2
+            && (!has(m, "proxy") || ["sc", "acq_rel", "acquire", "release"].iter().any(|s| has(m, s))) => {
             let data = if has(m, "cta") {
                 crate::MemScope::Cta
             } else if has(m, "sys") {
@@ -939,8 +944,11 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             };
             Some(Ok(ast::Instruction::Membar { data }))
         }
-        // fence.proxy.*: the asynchronous proxies' operations complete at issue here, so they are ordered already
-        "fence" if ops.len() <= 2 => Call::new("mem_fence").build(),
+        // the bi-directional proxy fences without a .sem, fence.proxy.proxykind and its synonym membar.proxy.proxykind:
+        // they order one thread's accesses between proxies, and the asynchronous proxies' operations complete at issue
+        // here (aliased addresses are one location), so they are ordered already
+        "fence" if ops.is_empty() && has(m, "proxy") => Call::new("mem_fence").build(),
+        "membar" if ops.is_empty() && m.first() == Some(&"proxy") => Call::new("mem_fence").build(),
         "isspacep" => {
             // isspacep.space p, a;  a is a generic address (decided statically, air_lower.cpp resolveIsSpacep)
             let [p, a] = ops else { return err("isspacep operands") };

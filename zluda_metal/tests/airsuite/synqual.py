@@ -55,7 +55,10 @@ PARAMS = ["param", "param::entry", "param::func"]
 SHARED = ["shared", "shared::cta", "shared::cluster"]
 # sets a template takes from a definition the nearest-definition rule of parse_block does not pick: sured defines
 # .ctype twice, "// for sured.b" and "// for sured.p" (the comments name the template)
-SET_FOR = {("9.7.13.3", 1, ".ctype"): ["b32", "b64"]}
+SET_FOR = {("9.7.13.3", 1, ".ctype"): ["b32", "b64"],
+           # fma.rnd.oob{.relu}.type: .type is not defined in the block; the Description and Target ISA Notes give
+           # fma.oob.{f16, f16x2, bf16, bf16x2}
+           ("9.7.4.4", 6, ".type"): ["f16", "f16x2", "bf16", "bf16x2"]}
 
 EXCLUDED = {
     ("9.7.10.8", 2): [(".ss", ["const"] + PARAMS, ".volatile: .global, .shared and .local only")],
@@ -77,6 +80,8 @@ EXCLUDED = {
     ("9.7.10.29", 3): [(".type", ["b32"], ".global_address takes a .b64 new_val")],
     ("9.7.10.29", 4): [(".alloc_class", ["alloc_same"], "without a field only .alloc_small / .alloc_large")],
     ("9.7.16.5.15", 2): [(".num", ["x4"], "with .shape .m16n16 only .x1 and .x2 are valid")],
+    ("9.7.15.19", 2): [(".sub1", ["get_first_ctaid"],
+                        "get_first_ctaid without ::x / ::y / ::z returns the .v4 vector (the template before)")],
 }
 # tcgen05.mma{.sp}: "It is illegal to specify either of .collector::a::use or .collector::a::fill along with .ashift"
 # (the templates where .ashift is required)
@@ -126,6 +131,28 @@ def parse_block(text):
     # a template continued on an indented line that starts with a qualifier or an optional one
     # (applypriority.async.bulk.tensor, fabric.try_get.async.tensor)
     text = re.sub(r"\n[ \t]+(?=\{?\.[\w:]+[{}.\s])", "", text)
+    # misprints of the ISA's syntax blocks: a dot too many (`{.abs.}` of redux.sync, `.oob.{relu}` of fma) or a
+    # space after one (`. vec_16_bit` of red)
+    text = text.replace("{.abs.}", "{.abs}").replace(".oob.{relu}", ".oob{.relu}").replace(". vec_16_bit", ".vec_16_bit")
+    # in a template: optional sub-qualifiers, `.shared{::cta}` (a set: shared, shared::cta; `{::dimension}` names a
+    # set of sub-qualifiers), and optional alternatives, `madc{.hi,.lo}` (an optional set: hi, lo)
+    subs = []
+
+    def sub_set(m):
+        vals = [m.group(1)] + [m.group(1) + v.strip() for v in m.group(2).split(",")]
+        subs.append(".sub%d = { %s };" % (len(subs) + 1, ", ".join(vals)))
+        return ".sub%d" % len(subs)
+
+    def alt_set(m):
+        subs.append(".sub%d = { %s };" % (len(subs) + 1, m.group(1).strip()))
+        return "{.sub%d}" % len(subs)
+    lines = []
+    for line in text.split("\n"):
+        if re.match(r"^\s*[a-z]", line):
+            line = re.sub(r"(\.[\w:]+)\{(\s*::\w+(?:\s*,\s*::\w+)*\s*)\}", sub_set, line)
+            line = re.sub(r"(?<=[\w}])\{(\s*\.\w+\s*(?:,\s*\.\w+\s*)+)\}", alt_set, line)
+        lines.append(line)
+    text = "\n".join(lines) + "\n" + "\n".join(subs) + "\n"
     # a set named by a chain of qualifiers, `.sem.sco = { .relaxed.sys }` (fabric.try_atom): one set name
     for m in re.finditer(r"^[ \t]*((?:\.\w+){2,})[ \t]*=", text, re.M):
         text = text.replace(m.group(1), "." + m.group(1).lstrip(".").replace(".", "_"))
@@ -146,8 +173,10 @@ def parse_block(text):
         inner = re.findall(r"\{\s*(\.[\w:]+)\s*\}", body)
         body = re.sub(r"\{\s*\.[\w:]+\s*\}", "", body)
         # a value with sub-qualifiers, `.shared{::cta, ::cluster}`: shared, shared::cta and shared::cluster
-        body = re.sub(r"(\.?[\w:]+)\{([^{}]*)\}", lambda g: ", ".join(
-            [g.group(1)] + [g.group(1) + x.strip() for x in g.group(2).split(",")]), body)
+        # (`.async.shared::{cta, cluster}`: async.shared::cta and async.shared::cluster, the bare `::` is no value)
+        body = re.sub(r"(\.?[\w:]+(?:\.[\w:]+)*)\{([^{}]*)\}", lambda g: ", ".join(
+            ([] if g.group(1).endswith("::") else [g.group(1)]) +
+            [g.group(1) + x.strip() for x in g.group(2).split(",")]), body)
         vals = [v.strip().lstrip(".") for v in body.replace("\n", " ").split(",")]
         # a set whose one value is a chain of qualifiers and sets (`.cp_qualifiers = { .global.shared::cta }`):
         # written in place in the templates that use it
@@ -155,7 +184,8 @@ def parse_block(text):
             for name in re.findall(r"\.[\w:]+", m.group(1)):
                 chains[name] = "." + vals[0]
         for name in re.findall(r"\.[\w:]+", m.group(1)):
-            defs.append((m.start(), name, [v for v in vals if re.match(r"^[\w:]+$", v)]))
+            # a value may be a chain (`.async.global` of fence's .proxykind): one element takes its parts
+            defs.append((m.start(), name, [v for v in vals if re.match(r"^[\w:]+(\.[\w:]+)*$", v)]))
             if inner:
                 nested[(m.start(), name)] = inner
     # a sub-qualifier set, `::op = { ::fill, ::use, ::lastuse, ::discard* }`: the part ::op of a value
@@ -174,7 +204,11 @@ def parse_block(text):
             continue
         for _ in range(4):
             line = re.sub(r"\.[\w:]+", lambda g: chains.get(g.group(0), g.group(0)), line)
-        m = re.match(r"^\s*([a-z][a-z0-9_]*((?:\{?\.[\w:]+\}?)*))\s", line + " ")
+        m = re.match(r"^\s*([a-z][a-z0-9_]*((?:\{?\.[\w:]+\}?)*))[\s;]", line + " ")
+        whole = re.match(r"^\s*([a-z][a-z0-9_]*[.{][^\s;]*)", line)
+        if whole and (not m or m.group(1) != whole.group(1)) and not line.strip().startswith("cache_policy{"):
+            # a template this reading cannot take apart: said, not dropped without a word
+            print("synqual: template not read: %s" % line.strip(), file=sys.stderr)
         if not m or m.group(1) in ("where", "if", "for", "else", "and", "or"):
             continue
         chain = m.group(1)
@@ -251,7 +285,8 @@ def resolve(templates, defs):
 # ------------------------------------------------------------------------------------------------ matching
 def assign(parts, elems):
     """an assignment of the qualifier parts to element indices (each element at most once), every required element
-    used; parts may be split at a dot when a value spans two (".L2::cache_hint" is one part, ".b1024.b64" two)"""
+    used; parts may be split at a dot when a value spans two (".L2::cache_hint" is one part, ".b1024.b64" two), and
+    an element whose value is a chain (`async.global`) takes that many consecutive parts"""
     n = len(elems)
     best = None
 
@@ -264,16 +299,17 @@ def assign(parts, elems):
             if all(used[k] or elems[k][1] or "none" in elems[k][2] for k in range(n)):
                 best = list(acc)
             return
-        p = parts[i]
-        for k in range(n):
-            if not used[k] and p in elems[k][2]:
-                used[k] = True
-                acc.append((k, p))
-                rec(i + 1, used, acc)
-                acc.pop()
-                used[k] = False
-                if best is not None:
-                    return
+        for j in range(i + 1, min(i + 4, len(parts) + 1)):
+            p = ".".join(parts[i:j])
+            for k in range(n):
+                if not used[k] and p in elems[k][2]:
+                    used[k] = True
+                    acc.append((k, p))
+                    rec(j, used, acc)
+                    acc.pop()
+                    used[k] = False
+                    if best is not None:
+                        return
 
     rec(0, [False] * n, [])
     return best

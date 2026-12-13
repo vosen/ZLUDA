@@ -23,8 +23,8 @@ import ptxconf  # noqa: E402
 # (chapter, [instruction patterns]); a pattern is an opcode with optional required qualifiers, matched against
 # each instruction's dotted name: "add.cc" needs both "add" and the ".cc" qualifier
 ISA = [
-    ("9.7.1 Integer Arithmetic", ["add", "sub", "mul", "mad", "mul24", "mad24", "sad", "div", "rem", "abs", "neg",
-                                  "min", "max", "popc", "clz", "bfind", "fns", "brev", "bfe", "bfi", "szext",
+    ("9.7.1 Integer Arithmetic", ["add", "sub", "mul", "mad", "clmad", "mul24", "mad24", "sad", "div", "rem", "abs",
+                                  "neg", "min", "max", "popc", "clz", "bfind", "fns", "brev", "bfe", "bfi", "szext",
                                   "bmsk", "dp4a", "dp2a"]),
     ("9.7.2 Extended-Precision Integer Arithmetic", ["add.cc", "addc", "sub.cc", "subc", "mad.cc", "madc"]),
     ("9.7.3 Floating-Point", ["testp", "copysign", "add.f32", "sub.f32", "mul.f32", "fma.f32", "mad.f32",
@@ -36,37 +36,54 @@ ISA = [
                                              "min.f16", "max.f16", "add.f16x2", "fma.f16x2", "min.f16x2",
                                              "add.bf16", "fma.bf16", "min.bf16", "add.bf16x2", "fma.bf16x2",
                                              "tanh.f16", "ex2.f16"]),
-    ("9.7.5 Mixed Precision Floating-Point", ["add.f32.f16", "sub.f32.f16", "fma.f32.f16", "add.f32.bf16"]),
-    ("9.7.6 Comparison and Selection", ["set", "setp", "selp", "slct"]),
-    ("9.7.7 Half Precision Comparison", ["set.f16x2", "setp.f16x2", "setp.f16", "setp.bf16"]),
-    ("9.7.8 Logic and Shift", ["and", "or", "xor", "not", "cnot", "lop3", "shf", "shl", "shr"]),
-    ("9.7.9 Data Movement and Conversion", ["mov", "shfl", "prmt", "ld", "ld.global.nc", "ldu", "st", "st.async",
-                                             "prefetch", "prefetchu", "applypriority", "discard", "createpolicy",
-                                             "isspacep", "cvta", "cvt", "cvt.pack", "mapa", "getctarank",
-                                             "cp.async", "cp.async.commit_group", "cp.async.wait_group",
-                                             "cp.async.bulk", "cp.reduce.async.bulk", "cp.async.bulk.tensor",
-                                             "tensormap.replace", "multimem.ld_reduce", "multimem.st",
-                                             "multimem.red"]),
-    ("9.7.10 Texture", ["tex", "tld4", "txq", "istypep"]),
-    ("9.7.11 Surface", ["suld", "sust", "sured", "suq"]),
-    ("9.7.12 Control Flow", ["bra", "brx.idx", "call", "ret", "exit"]),
-    ("9.7.13 Parallel Synchronization and Communication", [
+    ("9.7.5 Mixed Precision Floating-Point", ["add.f32.f16", "sub.f32.f16", "fma.f32.f16",
+                                              "mul.f32x2||mul.bf16x2.f16x2",
+                                              "add.f32.bf16"]),
+    # packed narrow floating point: .cdtype .e5m2x4 / .e4m3x4 (an alternative is written a|b)
+    ("9.7.6 Alternate Floating-Point", ["add.e5m2x4|e4m3x4", "sub.e5m2x4|e4m3x4", "mul.e5m2x4|e4m3x4",
+                                        "fma.e5m2x4|e4m3x4"]),
+    ("9.7.7 Comparison and Selection", ["set", "setp", "selp", "slct"]),
+    ("9.7.8 Half Precision Comparison", ["set.f16x2", "setp.f16x2", "setp.f16", "setp.bf16"]),
+    ("9.7.9 Logic and Shift", ["and", "or", "xor", "not", "cnot", "lop3", "shf", "shl", "shr"]),
+    ("9.7.10 Data Movement and Conversion", ["mov", "shfl", "shfl.sync", "prmt", "ld", "ld.global.nc", "ldu", "st",
+                                              "st.async", "multimem.st.async", "st.bulk", "multimem.ld_reduce",
+                                              "multimem.st", "multimem.red", "prefetch", "prefetchu", "applypriority",
+                                              "applypriority.async.bulk", "applypriority.async.bulk.tensor",
+                                              "discard", "createpolicy", "isspacep", "cvta", "cvt", "cvt.pack",
+                                              "mapa", "getctarank", "cp.async", "cp.async.commit_group",
+                                              "cp.async.wait_group", "cp.async.wait_all", "cp.async.bulk",
+                                              "cp.reduce.async.bulk", "cp.async.bulk.prefetch",
+                                              "multimem.cp.async.bulk", "multimem.cp.reduce.async.bulk",
+                                              "cp.async.bulk.tensor", "cp.reduce.async.bulk.tensor",
+                                              "cp.async.bulk.prefetch.tensor", "cp.async.bulk.commit_group",
+                                              "cp.async.bulk.wait_group", "tensormap.replace", "tensormap.query",
+                                              "spcompress", "spdecompress"]),
+    ("9.7.11 Fabric", ["fabric.try_get", "fabric.try_put", "fabric.try_red", "fabric.try_pullred", "fabric.submit",
+                       "fabric.wait", "fabric.try_get.tensor", "fabric.try_put.tensor", "fabric.try_red.tensor",
+                       "fabric.try_atom"]),
+    ("9.7.12 Texture", ["tex", "tld4", "txq", "istypep"]),
+    ("9.7.13 Surface", ["suld", "sust", "sured", "suq"]),
+    ("9.7.14 Control Flow", ["bra", "brx.idx", "call", "ret", "exit"]),
+    ("9.7.15 Parallel Synchronization and Communication", [
         "bar.sync", "bar.arrive", "bar.red", "barrier.sync", "bar.warp.sync", "barrier.cluster", "membar", "fence",
-        "atom", "red", "red.async", "vote", "match", "activemask", "redux", "griddepcontrol", "elect",
-        "mbarrier.init", "mbarrier.arrive", "mbarrier.arrive_drop", "mbarrier.test_wait", "mbarrier.try_wait",
-        "mbarrier.expect_tx", "mbarrier.complete_tx", "mbarrier.pending_count", "mbarrier.inval",
-        "cp.async.mbarrier.arrive", "tensormap.cp_fenceproxy", "clusterlaunchcontrol"]),
-    ("9.7.14 Warp Level Matrix Multiply-Accumulate", ["wmma.load", "wmma.store", "wmma.mma", "mma", "mma.sp",
-                                                      "ldmatrix", "stmatrix", "movmatrix"]),
-    ("9.7.15 Asynchronous Warpgroup Level Matrix", ["wgmma.mma_async", "wgmma.fence", "wgmma.commit_group",
-                                                    "wgmma.wait_group"]),
-    ("9.7.16 TensorCore 5th Generation", ["tcgen05.alloc", "tcgen05.mma", "tcgen05.ld", "tcgen05.st",
-                                          "tcgen05.cp", "tcgen05.shift", "tcgen05.commit", "tcgen05.wait"]),
-    ("9.7.17 Stack Manipulation", ["stacksave", "stackrestore", "alloca"]),
-    ("9.7.18 Video", ["vadd", "vsub", "vabsdiff", "vmin", "vmax", "vshl", "vshr", "vmad", "vset", "vadd2", "vsub2",
+        "atom", "red", "red.async", "multimem.red.async", "vote", "vote.sync", "match", "activemask", "redux",
+        "griddepcontrol", "elect", "mbarrier.init", "mbarrier.inval", "mbarrier.expect_tx", "mbarrier.complete_tx",
+        "mbarrier.arrive", "mbarrier.arrive_drop", "cp.async.mbarrier.arrive", "mbarrier.test_wait",
+        "mbarrier.try_wait", "mbarrier.pending_count", "mbarrier.check_layout", "tensormap.cp_fenceproxy",
+        "clusterlaunchcontrol.try_cancel", "clusterlaunchcontrol.query_cancel"]),
+    ("9.7.16 Warp Level Matrix Multiply-Accumulate", ["wmma.load", "wmma.store", "wmma.mma", "mma", "ldmatrix",
+                                                      "stmatrix", "movmatrix", "mma.sp", "mma.sp::ordered_metadata"]),
+    ("9.7.17 Asynchronous Warpgroup Level Matrix", ["wgmma.mma_async", "wgmma.mma_async.sp", "wgmma.fence",
+                                                    "wgmma.commit_group", "wgmma.wait_group"]),
+    ("9.7.18 TensorCore 5th Generation", ["tcgen05.alloc", "tcgen05.dealloc", "tcgen05.relinquish_alloc_permit",
+                                          "tcgen05.ld", "tcgen05.st", "tcgen05.wait", "tcgen05.cp", "tcgen05.shift",
+                                          "tcgen05.mma", "tcgen05.mma.sp", "tcgen05.mma.ws", "tcgen05.mma.ws.sp",
+                                          "tcgen05.fence", "tcgen05.commit"]),
+    ("9.7.19 Stack Manipulation", ["stacksave", "stackrestore", "alloca"]),
+    ("9.7.20 Video", ["vadd", "vsub", "vabsdiff", "vmin", "vmax", "vshl", "vshr", "vmad", "vset", "vadd2", "vsub2",
                       "vavrg2", "vabsdiff2", "vmin2", "vmax2", "vset2", "vadd4", "vsub4", "vavrg4", "vabsdiff4",
                       "vmin4", "vmax4", "vset4"]),
-    ("9.7.19 Miscellaneous", ["brkpt", "nanosleep", "pmevent", "trap", "setmaxnreg"]),
+    ("9.7.21 Miscellaneous", ["brkpt", "nanosleep", "pmevent", "trap", "setmaxnreg", "trace.mark"]),
 ]
 # instructions the Metal route cannot have (reason shown in the report)
 OUTSIDE = {}
@@ -132,13 +149,16 @@ def names_in(module):
 
 
 def matches(pattern, name):
+    # alternatives: a || b (whole patterns), a|b (one qualifier)
+    if "||" in pattern:
+        return any(matches(x, name) for x in pattern.split("||"))
     p = pattern.split(".")
     n = name.split(".")
     if n[0] != p[0]:
         return False
     # a component with a qualifier counts as itself: wait::ld is wait (tcgen05.wait::ld)
     rest = set(n[1:]) | {x.split("::")[0] for x in n[1:]}
-    return all(q in rest for q in p[1:])
+    return all(any(alt in rest for alt in q.split("|")) for q in p[1:])
 
 
 def main():

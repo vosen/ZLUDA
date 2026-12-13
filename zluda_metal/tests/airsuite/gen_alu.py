@@ -297,6 +297,10 @@ def build(G, rng):
       lambda a, b: clamp(R.to_signed(a, 32) + R.to_signed(b, 32), 32, True) & 0xFFFFFFFF, spec_i + ", add")
     c("alu_int", "sub_sat_s32_2", "sub.sat.s32", "sub.sat.s32 {d0}, {a}, {b};", ["s32", "s32"], ["s32"], two32,
       lambda a, b: clamp(R.to_signed(a, 32) - R.to_signed(b, 32), 32, True) & 0xFFFFFFFF, spec_i + ", sub")
+    # min / max{.relu}.s32 (9.7.1.13 / 14, .type2): .relu clamps a negative result to 0
+    for op, f in (("min", min), ("max", max)):
+        c("alu_int", "%s_relu_s32" % op, "%s.relu.s32" % op, "%s.relu.s32 {d0}, {a}, {b};" % op, ["s32", "s32"],
+          ["s32"], two32, lambda a, b, f=f: max(f(R.to_signed(a, 32), R.to_signed(b, 32)), 0), spec_i + ", " + op)
 
     def mad_hi_sat(a, b, x):
         p = R.to_signed(a, 32) * R.to_signed(b, 32)
@@ -353,6 +357,30 @@ def build(G, rng):
         c("alu_int", "subc_chain_%s" % t, "sub.cc / subc.cc / subc .%s (borrow out of each step)" % t,
           "sub.cc.%s {d0}, {a}, {b}; subc.cc.%s {d1}, {a}, {c}; subc.%s {d2}, {b}, {c};" % (t, t, t),
           [t] * 3, [t] * 3, vec, subchain, spec_x + ", sub.cc / subc")
+
+        # mad{.hi,.lo}.cc / madc{.hi,.lo}{.cc}: the 2w-bit product (signed for .s32 / .s64), its high or low half plus
+        # c (plus CC.CF for madc), the carry out of that w-bit addition into CC.CF; every form once in one chain
+        def madchain(a, b, x, m=m, w=w, signed=t.startswith("s")):
+            sx = lambda v: v - (1 << w) if signed and v >> (w - 1) else v
+
+            def half(p, q, hi):
+                pr = (sx(p) * sx(q)) & ((1 << (2 * w)) - 1)
+                return pr >> w if hi else pr & m
+            out, cf = [], 0
+            for hi, p, q, y, cin, cout in ((False, a, b, x, False, True), (True, a, b, x, True, True),
+                                           (False, b, x, a, True, True), (True, b, x, a, True, False),
+                                           (True, a, x, b, False, True), (False, a, x, b, True, False)):
+                s_ = half(p, q, hi) + y + (cf if cin else 0)
+                out.append(s_ & m)
+                if cout:
+                    cf = s_ >> w
+            return tuple(out)
+        c("alu_int", "madc_chain_%s" % t,
+          "mad.lo.cc / madc.hi.cc / madc.lo.cc / madc.hi / mad.hi.cc / madc.lo .%s (carry out of each .cc step)" % t,
+          "mad.lo.cc.{t} {{d0}}, {{a}}, {{b}}, {{c}}; madc.hi.cc.{t} {{d1}}, {{a}}, {{b}}, {{c}}; "
+          "madc.lo.cc.{t} {{d2}}, {{b}}, {{c}}, {{a}}; madc.hi.{t} {{d3}}, {{b}}, {{c}}, {{a}}; "
+          "mad.hi.cc.{t} {{d4}}, {{a}}, {{c}}, {{b}}; madc.lo.{t} {{d5}}, {{a}}, {{c}}, {{b}};".format(t=t),
+          [t] * 3, [t] * 6, vec, madchain, spec_x + ", mad.cc / madc")
 
     # ---------------------------------------------------------------- f32x2 (9.7.3.3 - 9.7.3.6)
     t = "f32"

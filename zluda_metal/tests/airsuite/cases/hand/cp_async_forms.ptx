@@ -1,0 +1,275 @@
+// cp.async (PTX ISA 9.7.10.28.3.1) in every qualifier combination, one per lane: lane l copies cp-size bytes of
+// SRC[16 l ..] to shared [16 l ..] (the rest of the 16 bytes keep 0xEE). A src-size below cp-size zero-fills the
+// rest; an ignore-src predicate that is true copies zeros. Completion: lanes 0-15 through
+// cp.async.mbarrier.arrive.noinc (the mbarrier counts their 16 arrivals), lanes 16-31 through cp.async.mbarrier.arrive
+// (its own pending count, the thread's mbarrier.arrive completes the phase); then every lane reads shared memory back.
+// Written by hand.
+// spec: PTX ISA 9.7.10.28.3.1 cp.async; 9.7.15.16.18 cp.async.mbarrier.arrive; 9.7.10.21 createpolicy
+.version 8.6
+.target sm_90
+.address_size 64
+
+.visible .entry t(.param .u64 p_src, .param .u64 p_out)
+{
+    .shared .align 16 .b8 sm[512];
+    .shared .align 8 .b64 mb0;
+    .shared .align 8 .b64 mb1;
+    .reg .pred %p, %ign, %lo, %done;
+    .reg .u32 %l, %ss, %sd, %v, %k, %mb;
+    .reg .u64 %src, %out, %gs, %go, %off, %pol;
+    ld.param.u64 %src, [p_src];
+    cvta.to.global.u64 %src, %src;
+    ld.param.u64 %out, [p_out];
+    cvta.to.global.u64 %out, %out;
+    mov.u32 %l, %tid.x;
+    mul.wide.u32 %off, %l, 16;
+    add.u64 %gs, %src, %off;
+    add.u64 %go, %out, %off;
+    mov.u32 %sd, sm;
+    mad.lo.u32 %sd, %l, 16, %sd;
+    mov.u32 %v, 0xEEEEEEEE;
+    st.shared.v4.u32 [%sd], {%v, %v, %v, %v};
+    setp.lt.u32 %lo, %l, 16;
+    setp.eq.u32 %p, %l, 0;
+    @%p mbarrier.init.shared::cta.b64 [mb0], 16;
+    @%p mbarrier.init.shared::cta.b64 [mb1], 16;
+    createpolicy.fractional.L2::evict_last.b64 %pol, 1.0;
+    bar.sync 0;
+    setp.eq.u32 %p, %l, 0;
+    @%p bra L0;
+    setp.eq.u32 %p, %l, 1;
+    @%p bra L1;
+    setp.eq.u32 %p, %l, 2;
+    @%p bra L2;
+    setp.eq.u32 %p, %l, 3;
+    @%p bra L3;
+    setp.eq.u32 %p, %l, 4;
+    @%p bra L4;
+    setp.eq.u32 %p, %l, 5;
+    @%p bra L5;
+    setp.eq.u32 %p, %l, 6;
+    @%p bra L6;
+    setp.eq.u32 %p, %l, 7;
+    @%p bra L7;
+    setp.eq.u32 %p, %l, 8;
+    @%p bra L8;
+    setp.eq.u32 %p, %l, 9;
+    @%p bra L9;
+    setp.eq.u32 %p, %l, 10;
+    @%p bra L10;
+    setp.eq.u32 %p, %l, 11;
+    @%p bra L11;
+    setp.eq.u32 %p, %l, 12;
+    @%p bra L12;
+    setp.eq.u32 %p, %l, 13;
+    @%p bra L13;
+    setp.eq.u32 %p, %l, 14;
+    @%p bra L14;
+    setp.eq.u32 %p, %l, 15;
+    @%p bra L15;
+    setp.eq.u32 %p, %l, 16;
+    @%p bra L16;
+    setp.eq.u32 %p, %l, 17;
+    @%p bra L17;
+    setp.eq.u32 %p, %l, 18;
+    @%p bra L18;
+    setp.eq.u32 %p, %l, 19;
+    @%p bra L19;
+    setp.eq.u32 %p, %l, 20;
+    @%p bra L20;
+    setp.eq.u32 %p, %l, 21;
+    @%p bra L21;
+    setp.eq.u32 %p, %l, 22;
+    @%p bra L22;
+    setp.eq.u32 %p, %l, 23;
+    @%p bra L23;
+    setp.eq.u32 %p, %l, 24;
+    @%p bra L24;
+    setp.eq.u32 %p, %l, 25;
+    @%p bra L25;
+    setp.eq.u32 %p, %l, 26;
+    @%p bra L26;
+    setp.eq.u32 %p, %l, 27;
+    @%p bra L27;
+    setp.eq.u32 %p, %l, 28;
+    @%p bra L28;
+    setp.eq.u32 %p, %l, 29;
+    @%p bra L29;
+    setp.eq.u32 %p, %l, 30;
+    @%p bra L30;
+    setp.eq.u32 %p, %l, 31;
+    @%p bra L31;
+L0:
+    mov.u32 %ss, 3;
+    cp.async.ca.shared.global [%sd], [%gs], 4, %ss;
+    bra JOIN;
+L1:
+    mov.u32 %ss, 1;
+    cp.async.ca.shared.global.L2::64B [%sd], [%gs], 8, 1;
+    bra JOIN;
+L2:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.ca.shared.global.L2::128B [%sd], [%gs], 16, %ign;
+    bra JOIN;
+L3:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.ca.shared.global.L2::256B [%sd], [%gs], 4, %ign;
+    bra JOIN;
+L4:
+    cp.async.ca.shared.global.L2::cache_hint [%sd], [%gs], 8, %pol;
+    bra JOIN;
+L5:
+    cp.async.ca.shared.global.L2::cache_hint.L2::64B [%sd], [%gs], 16, %pol;
+    bra JOIN;
+L6:
+    mov.u32 %ss, 2;
+    cp.async.ca.shared.global.L2::cache_hint.L2::128B [%sd], [%gs], 4, 2, %pol;
+    bra JOIN;
+L7:
+    mov.u32 %ss, 5;
+    cp.async.ca.shared.global.L2::cache_hint.L2::256B [%sd], [%gs], 8, 5, %pol;
+    bra JOIN;
+L8:
+    setp.eq.u32 %ign, %l, 8;
+    cp.async.ca.shared::cta.global [%sd], [%gs], 16, %ign;
+    bra JOIN;
+L9:
+    setp.eq.u32 %ign, %l, 9;
+    cp.async.ca.shared::cta.global.L2::64B [%sd], [%gs], 4, %ign;
+    bra JOIN;
+L10:
+    cp.async.ca.shared::cta.global.L2::128B [%sd], [%gs], 8;
+    bra JOIN;
+L11:
+    cp.async.ca.shared::cta.global.L2::256B [%sd], [%gs], 16;
+    bra JOIN;
+L12:
+    mov.u32 %ss, 3;
+    cp.async.ca.shared::cta.global.L2::cache_hint [%sd], [%gs], 4, %ss, %pol;
+    bra JOIN;
+L13:
+    mov.u32 %ss, 4;
+    cp.async.ca.shared::cta.global.L2::cache_hint.L2::64B [%sd], [%gs], 8, 4, %pol;
+    bra JOIN;
+L14:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.ca.shared::cta.global.L2::cache_hint.L2::128B [%sd], [%gs], 16, %ign, %pol;
+    bra JOIN;
+L15:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.ca.shared::cta.global.L2::cache_hint.L2::256B [%sd], [%gs], 4, %ign, %pol;
+    bra JOIN;
+L16:
+    cp.async.cg.shared.global [%sd], [%gs], 16;
+    bra JOIN;
+L17:
+    cp.async.cg.shared.global.L2::64B [%sd], [%gs], 16;
+    bra JOIN;
+L18:
+    mov.u32 %ss, 5;
+    cp.async.cg.shared.global.L2::128B [%sd], [%gs], 16, 5;
+    bra JOIN;
+L19:
+    mov.u32 %ss, 1;
+    cp.async.cg.shared.global.L2::256B [%sd], [%gs], 16, 1;
+    bra JOIN;
+L20:
+    setp.eq.u32 %ign, %l, 20;
+    cp.async.cg.shared.global.L2::cache_hint [%sd], [%gs], 16, %ign, %pol;
+    bra JOIN;
+L21:
+    setp.eq.u32 %ign, %l, 21;
+    cp.async.cg.shared.global.L2::cache_hint.L2::64B [%sd], [%gs], 16, %ign, %pol;
+    bra JOIN;
+L22:
+    cp.async.cg.shared.global.L2::cache_hint.L2::128B [%sd], [%gs], 16, %pol;
+    bra JOIN;
+L23:
+    cp.async.cg.shared.global.L2::cache_hint.L2::256B [%sd], [%gs], 16, %pol;
+    bra JOIN;
+L24:
+    mov.u32 %ss, 12;
+    cp.async.cg.shared::cta.global [%sd], [%gs], 16, %ss;
+    bra JOIN;
+L25:
+    mov.u32 %ss, 2;
+    cp.async.cg.shared::cta.global.L2::64B [%sd], [%gs], 16, 2;
+    bra JOIN;
+L26:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.cg.shared::cta.global.L2::128B [%sd], [%gs], 16, %ign;
+    bra JOIN;
+L27:
+    setp.eq.u32 %ign, %l, 99;
+    cp.async.cg.shared::cta.global.L2::256B [%sd], [%gs], 16, %ign;
+    bra JOIN;
+L28:
+    cp.async.cg.shared::cta.global.L2::cache_hint [%sd], [%gs], 16, %pol;
+    bra JOIN;
+L29:
+    cp.async.cg.shared::cta.global.L2::cache_hint.L2::64B [%sd], [%gs], 16, %pol;
+    bra JOIN;
+L30:
+    mov.u32 %ss, 1;
+    cp.async.cg.shared::cta.global.L2::cache_hint.L2::128B [%sd], [%gs], 16, 1, %pol;
+    bra JOIN;
+L31:
+    mov.u32 %ss, 12;
+    cp.async.cg.shared::cta.global.L2::cache_hint.L2::256B [%sd], [%gs], 16, 12, %pol;
+    bra JOIN;
+JOIN:
+    @%lo cp.async.mbarrier.arrive.noinc.shared::cta.b64 [mb0];
+    @!%lo cp.async.mbarrier.arrive.shared::cta.b64 [mb1];
+    @!%lo mbarrier.arrive.shared::cta.b64 _, [mb1];
+    mov.u32 %mb, mb0;
+    @!%lo mov.u32 %mb, mb1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %done, [%mb], 0;
+    @!%done bra WAIT;
+    bar.sync 0;
+    ld.shared.v4.u32 {%v, %k, %ss, %sd}, [%sd];
+    mov.u32 %sd, sm;
+    mad.lo.u32 %sd, %l, 16, %sd;
+    ld.shared.v4.u32 {%v, %k, %ss, %mb}, [%sd];
+    st.global.v4.u32 [%go], {%v, %k, %ss, %mb};
+    ret;
+}
+
+.buffer SRC .u32 = {
+    0x484DF945, 0x28E2E619, 0x7CF2A5B0, 0xA59D8AA3, 0x211503C9, 0x3B76BE5D, 0xEA7EDABD, 0x954B60D1,
+    0x8C6E8219, 0xA86E7DC7, 0x4F55DB44, 0xCB171893, 0xC48FAAEC, 0x2DA7BCB8, 0xA0605710, 0x24EA20EE,
+    0xE7969ED2, 0xEB1A013D, 0x1D421A03, 0xFF6C6829, 0x42C4C59C, 0x8582EBB2, 0xE1C4A7F7, 0x22590988,
+    0xB2443F5A, 0x72676BFC, 0x3532CAA9, 0xBFD6D75A, 0x5CF01514, 0x46FD41F0, 0x44D47C47, 0x5EF775D2,
+    0xB0FF7339, 0x8C21D92D, 0x84821651, 0xE2AEDF80, 0xD4FF56B2, 0xA87C5235, 0xCC626354, 0x820C9C3E,
+    0x21A8364F, 0xB0BBB8BF, 0x9B38AD3C, 0xCDB6C37D, 0x443E9445, 0x50EDB84D, 0x6ABA4907, 0x5EA83E5B,
+    0xE889D5CF, 0x427FF0AF, 0xD34AEF00, 0x3E973FD9, 0xEF09F299, 0x2F38B594, 0x5DD59A06, 0x378C864F,
+    0x166F3B53, 0x9ACC438A, 0xE85D63FB, 0x40533628, 0x354A8A37, 0xDD7AB0E8, 0xED338165, 0x48D2D376,
+    0x529A7BFC, 0xDE857ED5, 0xF20ACD60, 0xBDAAC66D, 0xC6DD2676, 0x2CD3D29C, 0x67DC3EA5, 0xA8DA9EF5,
+    0x1F3BD6F6, 0x526DC015, 0xC15E551A, 0x0E2A76E7, 0xCAD7A7FB, 0xC1A27A8D, 0xDA771911, 0xFA5E4E84,
+    0x97050FDB, 0x4CA2ACA0, 0x5808BAE8, 0x429B0524, 0x4D843F46, 0xBC927D96, 0x96E1396F, 0x27F64003,
+    0x070CAD3F, 0x8E60FEC7, 0x0E5CCAAC, 0xB4F34488, 0xCE2EB92B, 0x87644776, 0x3C4D8DE4, 0x013247CC,
+    0x1F7723ED, 0x9A8E250F, 0x66233053, 0x0EADB5BC, 0xD0DC53BE, 0xA3406613, 0x04D41A87, 0x9C669AEE,
+    0x6477784A, 0x63761251, 0x2DCDC456, 0x0D790EC2, 0xDBEA87CE, 0x14CC1C72, 0xDD557BA0, 0xAE84B14E,
+    0xC00E53EC, 0x9761C7BC, 0xE9457C45, 0x06001E7F, 0xB1474047, 0xA5C6A499, 0x89B8707C, 0x8FC0B48B,
+    0xA9649231, 0x1AD40144, 0x50C88F39, 0x9C09E8C1, 0x30CAE639, 0xE6D470D4, 0x3893CB69, 0x61F106E9
+};
+.buffer OUT .u32 [128];
+.launch t <<<1, 32>>> (SRC, OUT);
+.expect OUT .u32 = {
+    0x004DF945, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE, 0x000000C9, 0x00000000, 0xEEEEEEEE, 0xEEEEEEEE,
+    0x8C6E8219, 0xA86E7DC7, 0x4F55DB44, 0xCB171893, 0xC48FAAEC, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE,
+    0xE7969ED2, 0xEB1A013D, 0xEEEEEEEE, 0xEEEEEEEE, 0x42C4C59C, 0x8582EBB2, 0xE1C4A7F7, 0x22590988,
+    0x00003F5A, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE, 0x5CF01514, 0x000000F0, 0xEEEEEEEE, 0xEEEEEEEE,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE,
+    0x21A8364F, 0xB0BBB8BF, 0xEEEEEEEE, 0xEEEEEEEE, 0x443E9445, 0x50EDB84D, 0x6ABA4907, 0x5EA83E5B,
+    0x0089D5CF, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE, 0xEF09F299, 0x00000000, 0xEEEEEEEE, 0xEEEEEEEE,
+    0x166F3B53, 0x9ACC438A, 0xE85D63FB, 0x40533628, 0x354A8A37, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE,
+    0x529A7BFC, 0xDE857ED5, 0xF20ACD60, 0xBDAAC66D, 0xC6DD2676, 0x2CD3D29C, 0x67DC3EA5, 0xA8DA9EF5,
+    0x1F3BD6F6, 0x00000015, 0x00000000, 0x00000000, 0x000000FB, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x070CAD3F, 0x8E60FEC7, 0x0E5CCAAC, 0xB4F34488, 0xCE2EB92B, 0x87644776, 0x3C4D8DE4, 0x013247CC,
+    0x1F7723ED, 0x9A8E250F, 0x66233053, 0x00000000, 0x000053BE, 0x00000000, 0x00000000, 0x00000000,
+    0x6477784A, 0x63761251, 0x2DCDC456, 0x0D790EC2, 0xDBEA87CE, 0x14CC1C72, 0xDD557BA0, 0xAE84B14E,
+    0xC00E53EC, 0x9761C7BC, 0xE9457C45, 0x06001E7F, 0xB1474047, 0xA5C6A499, 0x89B8707C, 0x8FC0B48B,
+    0x00000031, 0x00000000, 0x00000000, 0x00000000, 0x30CAE639, 0xE6D470D4, 0x3893CB69, 0x00000000
+};

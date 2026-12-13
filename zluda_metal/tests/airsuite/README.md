@@ -50,7 +50,8 @@ any other result fails the run. `--update-expected` records the current results.
 * More generators fill `cases/gen/` with whole programs per instruction form. They are called from `gen.build()`,
   and each one's docstring states its model of the ISA text and what it leaves out:
   - `gen_alu.py`, `gen_cvt.py`: qualifier combinations of the integer, floating-point and conversion sections
-    (`alu_*`, `cvt_fmt`).
+    (`alu_*`, `cvt_fmt`), with the extended-precision chains of 9.7.2 (`add.cc` / `addc`, `sub.cc` / `subc`, and
+    every `mad{.hi,.lo}.cc` / `madc{.hi,.lo}{.cc}` form of each type, signed products for `.s32` / `.s64`).
   - `gen_mem.py`: `ld` / `st` / `ldu` / `mov` in every state space, with every `.sem` / `.scope` / cache / eviction
     qualifier; `cvta` and `isspacep` in every space, also with 32-bit generic addresses (`.address_size 32`);
     `mapa` / `getctarank`; `prefetch`, `createpolicy`, `discard`, `applypriority` (`mem_*`).
@@ -159,7 +160,9 @@ any other result fails the run. `--update-expected` records the current results.
     (one buffer: unicast; several: the member devices of a multicast endpoint). Checked: the data, the complete-tx
     counts (bytes, or 16-byte units: one `arrive.expect_tx` of their sum, also for several kinds of operation on one
     mbarrier), the counters, and a report left unchanged by operations that succeed (predicate and value zero, the
-    conditional phase advanced).
+    conditional phase advanced). The fabric-proxy fences of 9.7.15.4 (`fence.proxy.fabric::generic` /
+    `generic::fabric` / `fabric::fabric` `.alias.acquire` / `.release.sys`) each sit between an access through the
+    fabric proxy and one through the other proxy to the same bytes (the endpoint buffer's own address).
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
@@ -180,7 +183,11 @@ any other result fails the run. `--update-expected` records the current results.
   (`UNSPECIFIED`, empty now) would stay counted as not covered and be listed with the reason; where the text leaves
   part of a form open, the cases choose operands that make that part moot instead (the `.cta_group::2` split of A
   and B, the bit order of `.decompress::lut::b`'s indices). A set named by a chain of qualifiers (`.sem.sco =
-  { .relaxed.sys }`) is one set. A set of
+  { .relaxed.sys }`) is one set; a value may itself be a chain (`.async.global` of fence's `.proxykind`), and a
+  template need not have operands (`fence{.sem}.scope;`). Optional sub-qualifiers (`.shared{::cta}`) and optional
+  alternatives (`madc{.hi,.lo}`) are sets of their own, three misprints of the syntax blocks are read as meant
+  (`{.abs.}`, `.oob.{relu}`, `. vec_16_bit`), and a template line still not read is reported, never dropped
+  silently. A set of
   sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
   each of its values. `python3 synqual.py --list` prints what no case uses.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
@@ -223,8 +230,21 @@ any other result fails the run. `--update-expected` records the current results.
   - a module for the debug platform (batch 14, `dbg_build_shape`): `.target sm_80, debug`, `.file` / `.loc` with
     `function_name` and `inlined_at`, the DWARF `.section` forms, and an unoptimized build's shape (a `.local` stack
     frame, generic loads and stores through it, a `.func` called inside a `{ .param ... }` block), run and checked.
+  - the forms of `membar` / `fence` (batch 15): one lane per bi-directional proxy fence (`fence.proxy.proxykind`,
+    `.proxykind.sem.scope`, `membar.proxy.proxykind`) between a generic write and an access through the async proxy
+    or an aliased address (`proxy_fence_forms`); and the patterns of the ISA's examples between two warps
+    (`sync_restrict_fences`): `fence.release.sync_restrict::shared::cta` / `fence.acquire.sync_restrict::shared::cluster`
+    with relaxed `.cluster` mbarrier arrives and waits, the same with `fence.proxy.async::generic` and a bulk copy,
+    the read-only releases (`.sync_restrict::shared::cluster::read`, `fence.alias.sync_restrict::read`) before data is
+    overwritten, message passing with the `.sem` / `.scope` fences and `membar.sys`, `barrier.cluster.arrive.relaxed`
+    and `ret.uni`.
+  - forms whose templates `synqual.py` had not been reading (batch 16): `cp.async` in all 32 qualifier combinations
+    (src-size, ignore-src, `cp.async.mbarrier.arrive{.noinc}.shared::cta`); `redux.sync.min` / `max{.abs}{.NaN}.f32`
+    (signed zeros, NaN inputs, partial masks); `fma.rn.oob{.relu}` in its four types on operands from a tensor load
+    with OOB-NaN fill (the OOB NaN's encoding is not needed); `get_first_ctaid::x` / `::y` / `::z` in a 3-D
+    work-stealing grid; the `.unified` / `.managed` attributes with `ld ... [a].unified`.
 
-`coverage.py` lists the instructions of the PTX ISA chapter by chapter (9.7.1 to 9.7.19), the special registers of
+`coverage.py` lists the instructions of the PTX ISA chapter by chapter (9.7.1 to 9.7.21), the special registers of
 chapter 10 and the directives of chapter 11, and reports which ones no case uses. At present every one is used,
 except `@@DWARF`: PTX ISA 2.0 deprecated it, and it is kept only for legacy 1.x code.
 
