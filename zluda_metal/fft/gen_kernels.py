@@ -362,6 +362,85 @@ def smem(p, t):
     return k.text()
 
 
+def smem_grouped(p, t):
+    """{p}fft_smemg: {p}fft_smem for strided axes, g = 2^lg neighbouring transforms per workgroup (g n <=
+    SMEM_MAX; g divides inner), so that each row's g elements are read and written together: element or butterfly
+    e of the workgroup belongs to transform e % g, whose buffer starts at its index times n; transforms t g .. t g +
+    g - 1 for block t of the grid, then t + grid ... (A separate kernel: the extra indexing costs the contiguous
+    case about 5%.)"""
+    nmax = SMEM_MAX[p]
+    k = Kernel("%sfft_smemg" % p, [
+        ("n", "i32"), ("inner", "i32"), ("ntr", "i32"), ("lg", "i32"), ("sgn", t), ("npass", "i32"), ("rad0", "i32"),
+        ("rad1", "i32"), ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))],
+        workgroup=[("sm", "memref<%dx%s, 3>" % (4 * nmax, t))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    bdim = k.from_index(k.bdim)
+    bid = k.from_index(k.bid)
+    gdim = k.from_index(k.gdim)
+    half = 2 * nmax
+    g = k.shl(k.const(1, "i32"), "lg")
+    gmask = k.sub(g, 1)
+    gn = k.shl("n", "lg")
+
+    def where(tr0, e):
+        """element e of the group's g transforms (gg = e % g fastest): its buffer index and its global index"""
+        gg = k.band(e, gmask)
+        i = k.shru(e, "lg")
+        tr = k.add(tr0, gg)
+        base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
+        return k.add(k.mul(gg, "n"), i), k.add(base, k.mul(i, "inner"))
+
+    with k.for_(k.shl(bid, "lg"), "ntr", k.shl(gdim, "lg")) as tr0:
+        with k.for_(tid, gn, bdim) as e:
+            si, gi = where(tr0, e)
+            c = load_cx(k, "x", gi)
+            store_cx(k, Cx(c.re, sg(k, c.im)), "sm", si)
+        k.barrier()
+        zero = k.const(0, "i32")
+        with k.for_(0, "npass", 1, [k.const(1, "i32"), zero, k.const(half, "i32")]) as (q, (ns, so, do)):
+            word = k.select(k.cmpi("ult", q, 6), "rad0", "rad1")
+            sh = k.mul(k.remu(q, 6), 5)
+            R = k.band(k.shru(word, sh), 31)
+            nr = k.divu("n", R)
+            nsr = k.mul(ns, R)
+            step = k.divu("n", nsr)
+            with k.for_(tid, k.shl(nr, "lg"), bdim) as jg:
+                j = k.shru(jg, "lg")
+                off = k.mul(k.band(jg, gmask), "n")
+                kk = k.remu(j, ns)
+                dst0 = k.add(k.add(k.mul(k.divu(j, ns), nsr), kk), off)
+                src0 = k.add(j, off)
+                for Rc in RADICES:
+                    with k.if_(k.cmpi("eq", R, Rc)):
+                        v = []
+                        for r in range(Rc):
+                            src_i = k.add(src0, k.mul(nr, r)) if r else src0
+                            x = Cx(k.load("sm", k.add(so, k.mul(src_i, 2))),
+                                   k.load("sm", k.add(so, k.add(k.mul(src_i, 2), 1))))
+                            if r:
+                                w_ = load_cx(k, "tw", k.mul(k.mul(kk, step), r))
+                                x = cmul(k, x, w_)
+                            v.append(x)
+                        out = dft(k, v, Rc, t)
+                        for s_ in range(Rc):
+                            di = k.add(dst0, k.mul(ns, s_)) if s_ else dst0
+                            k.store(out[s_].re, "sm", k.add(do, k.mul(di, 2)))
+                            k.store(out[s_].im, "sm", k.add(do, k.add(k.mul(di, 2), 1)))
+                        k.yield_()
+            k.barrier()
+            k.yield_(nsr, do, so)
+        fin = k._last_for.results[1]
+        with k.for_(tid, gn, bdim) as e:
+            si, gi = where(tr0, e)
+            re = k.load("sm", k.add(fin, k.mul(si, 2)))
+            im = k.load("sm", k.add(fin, k.add(k.mul(si, 2), 1)))
+            store_cx(k, Cx(re, sg(k, im)), "y", gi)
+        # the buffer is reused by the next transforms of this workgroup
+        k.barrier()
+    return k.text()
+
+
 def smem_ip(p, t):
     """{p}fft_smem_ip: whole transforms of length n <= SMEM_IP_MAX in threadgroup memory (one buffer of n), one
     workgroup per transform (block t of the grid, then t + grid ...). In-place mixed-radix decimation in frequency
@@ -472,7 +551,7 @@ def main():
     for p, t in TYPES.items():
         for R in RADICES:
             funcs.append(radix_pass(p, t, R))
-        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, rpost, rpre):
+        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem, smem_grouped, rpost, rpre):
             funcs.append(f(p, t))
         if p in SMEM_IP_MAX:
             funcs.append(smem_ip(p, t))

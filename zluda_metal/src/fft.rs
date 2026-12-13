@@ -438,11 +438,15 @@ impl Plan {
                 continue;
             }
             let inner: u32 = dims[a + 1..].iter().product();
+            let strided_smem = |c: &Chain| {
+                let ntr = (total / c.n as u64) as u32;
+                ntr <= 128 || self.group(c, inner, ntr) >= 4
+            };
             match ax {
-                // contiguous axes, and strided ones of up to 128 transforms (neighbouring workgroups read
-                // neighbouring transforms; simulated 2D 128 x 128: 38.4 us with passes on the strided axis, 33.6 us
-                // in threadgroup memory; with 256 transforms the passes are as fast)
-                Axis::Chain(c) if (inner == 1 || total / c.n as u64 <= 128) && self.smem_ok(c) => {
+                // contiguous axes; strided ones of up to 128 transforms or of 4 or more neighbours per workgroup
+                // (simulated 2D 128 x 128, the strided axis: about 20 us in passes, 18.6 us a transform per
+                // workgroup, 12.5 us four)
+                Axis::Chain(c) if (inner == 1 || strided_smem(c)) && self.smem_ok(c) => {
                     out.push(Stage::Smem { axis: ai, inner, ntr: (total / c.n as u64) as u32 })
                 }
                 Axis::Chain(c) => {
@@ -467,25 +471,48 @@ impl Plan {
             && std::env::var_os("ZLUDA_FFT_NO_SMEM").is_none()
     }
 
-    /// every pass of `c` over `ntr` transforms of x into y, one workgroup per transform
+    /// how many neighbouring transforms of a strided axis {p}fft_smemg takes per workgroup: a power of two dividing
+    /// inner, within threadgroup memory, leaving at least 32 workgroups (simulated 2D 128 x 128, the strided axis:
+    /// 18.6 us one transform per workgroup, 12.5 with 2 or 4, 14.9 with 8, 19.2 with 16); 1 for contiguous axes and
+    /// in place. ZLUDA_FFT_SMEM_G caps it.
+    fn group(&self, c: &Chain, inner: u32, ntr: u32) -> u32 {
+        if inner <= 1 || c.rev.is_some() {
+            return 1;
+        }
+        let cap = std::env::var("ZLUDA_FFT_SMEM_G").ok().and_then(|v| v.parse().ok()).unwrap_or(16u32);
+        let mut g = 1;
+        while 2 * g <= cap && 2 * g * c.n <= SMEM_MAX[self.double as usize] && inner % (2 * g) == 0
+            && ntr / (2 * g) >= 32
+        {
+            g *= 2;
+        }
+        g
+    }
+
+    /// every pass of `c` over `ntr` transforms of x into y, `group` transforms per workgroup
     fn smem(&self, c: &Chain, inner: u32, ntr: u32, sgn: f64, x: u64, y: u64) -> R {
         let mut rad = [0i32; 2];
         for (q, &r) in c.radices.iter().enumerate() {
             rad[q / 6] |= (r as i32) << (5 * (q % 6));
         }
         // threads: the butterflies of the pass with the most (the smallest radix), in SIMD groups, at most 256
+        let g = self.group(c, inner, ntr);
         let minr = *c.radices.iter().min().unwrap_or(&2);
-        let threads = (c.n / minr).clamp(32, 256).div_ceil(32) * 32;
-        let grid = ntr.clamp(1, 65535);
-        let mut args = vec![
-            i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), i32a(c.radices.len() as i32),
-            i32a(rad[0]), i32a(rad[1]), ptr(x), ptr(y), ptr(c.tw.0),
-        ];
+        let threads = (g * c.n / minr).clamp(32, 256).div_ceil(32) * 32;
+        let grid = (ntr / g).clamp(1, 65535);
+        let mut args = vec![i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32)];
+        if g > 1 {
+            args.push(i32a(g.trailing_zeros() as i32));
+        }
+        args.extend([
+            self.real(sgn), i32a(c.radices.len() as i32), i32a(rad[0]), i32a(rad[1]), ptr(x), ptr(y), ptr(c.tw.0),
+        ]);
         let name = match &c.rev {
             Some(rev) => {
                 args.push(ptr(rev.0));
                 format!("{}fft_smem_ip", self.p())
             }
+            None if g > 1 => format!("{}fft_smemg", self.p()),
             None => format!("{}fft_smem", self.p()),
         };
         match LIB.launch(&name, [grid, 1, 1], [threads, 1, 1], &args) {
