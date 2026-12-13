@@ -209,6 +209,7 @@ def cases():
     for fn in ("getrf", "potrf", "geqrf"):
         solver(fn, 64)
         solver(fn, 192)
+    solver("syevd", 40)
     solver("syevd", 48)
     solver("syevd", 160)
     solver("gesvd", 48)
