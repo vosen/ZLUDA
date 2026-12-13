@@ -437,9 +437,54 @@ def eig_svd_hard(s):
 
 
 @case
+def jacobi_row_ranges(s):
+    """syevd and gesvd at the sizes of each Jacobi variant's register path: columns of 33 to 64 rows in threadgroup
+    memory (jsmall2), 129 to 256 rows by column blocks (jblock8), and around the edges (32, 64, 128, 256 rows); f64
+    (emulated, slow to simulate) at fewer sizes. gesvd factors A = QR first for m >= 2n, except with U over A (job O),
+    which the matrices of more than 128 rows take to keep their rows"""
+    for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
+        r = np.random.default_rng(23)
+        for n in ((33, 40, 64, 129, 150) if p == "S" else (40, 130)):
+            a = r.standard_normal((n, n))
+            a = (a + a.T).astype(dt)
+            ref = np.linalg.eigvalsh(a.astype(np.float64))
+            scale = max(1.0, float(np.max(np.abs(ref))))
+            pa = s.put(np.tril(a))
+            w, inf = s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+            s.ok(s.f("cusolverDn%ssyevd" % p)(s.h, 1, LOWER, n, c_void_p(pa), n, c_void_p(w), None, 0,
+                                              c_void_p(inf)), "syevd")
+            what = "%ssyevd n %d" % (p, n)
+            ev = s.get(w, (n,), dt).astype(np.float64)
+            close(ev, ref, tol * n * scale, what + " values")
+            v = s.get(pa, (n, n), dt).astype(np.float64)
+            close(v.T @ v, np.eye(n), tol * n, what + " orthonormal")
+            close(a.astype(np.float64) @ v, v * ev, tol * n * scale, what + " A V = V L")
+            assert s.read_info(inf) == 0
+        isz = np.dtype(dt).itemsize
+        for m, n in (((32, 32), (48, 20), (64, 40), (128, 40), (200, 30), (256, 16)) if p == "S" else
+                     ((48, 20), (200, 30))):
+            a = r.standard_normal((m, n)).astype(dt)
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            pa = s.put(a)
+            ju = b"O" if m > 128 else b"S"
+            ps, pu, pvt, inf = (s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(m * n * isz)),
+                                s.cu.alloc(bytes(n * n * isz)), s.info())
+            s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, ju, b"S", m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
+                 "gesvd")
+            what = "%sgesvd %d x %d %s" % (p, m, n, ju.decode())
+            sv = s.get(ps, (n,), dt).astype(np.float64)
+            close(sv, ref, tol * m * ref[0], what + " values")
+            u = s.get(pa if ju == b"O" else pu, (m, n), dt).astype(np.float64)
+            vt = s.get(pvt, (n, n), dt).astype(np.float64)
+            close(u.T @ u, np.eye(n), tol * m, what + " U orthonormal")
+            close(vt @ vt.T, np.eye(n), tol * m, what + " VT orthogonal")
+            close(u @ np.diag(sv) @ vt, a.astype(np.float64), tol * m * ref[0], what + " U S VT = A")
+
+
+@case
 def gesvd_tall(s):
-    """gesvd of 4100 x 6 (B of 4096 rows or more: a workgroup per column pair) and of the same with a zero column (U
-    completed on the host)"""
+    """gesvd of 4100 x 6 and of the same with a zero column (U completed on the host): A = QR first, then 6 x 6 R's
+    columns rotated; with U over A (job O) A's own (B of 4096 rows or more: a workgroup per column pair)"""
     for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
         r = np.random.default_rng(5)
         m, n = 4100, 6
@@ -449,7 +494,7 @@ def gesvd_tall(s):
         for k, a in enumerate((a0, a1)):
             a = a.astype(dt)
             ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
-            for ju, jv in ((b"S", b"S"), (b"N", b"N")):
+            for ju, jv in ((b"S", b"S"), (b"N", b"N"), (b"O", b"S")):
                 pa = s.put(a)
                 ps, pu, pvt, inf = (s.cu.alloc(bytes(n * a.itemsize)), s.cu.alloc(bytes(m * n * a.itemsize)),
                                     s.cu.alloc(bytes(n * n * a.itemsize)), s.info())
@@ -458,8 +503,8 @@ def gesvd_tall(s):
                 what = "%sgesvd tall %d %s%s" % (p, k, ju.decode(), jv.decode())
                 sv = s.get(ps, (n,), dt).astype(np.float64)
                 close(sv, ref, tol * 64, what + " values")
-                if ju == b"S":
-                    u = s.get(pu, (m, n), dt).astype(np.float64)
+                if ju != b"N":
+                    u = s.get(pa if ju == b"O" else pu, (m, n), dt).astype(np.float64)
                     vt = s.get(pvt, (n, n), dt).astype(np.float64)
                     close(u.T @ u, np.eye(n), tol * 64, what + " U orthonormal")
                     close(vt @ vt.T, np.eye(n), tol * 64, what + " VT orthogonal")
@@ -647,6 +692,35 @@ def getrf_matches_lapack(s):
             assert np.array_equal(mine, piv[:min(m, n)] + 1), "%s %dx%d: pivots %s vs LAPACK %s" % (
                 p, m, n, mine[:8], piv[:8] + 1)
             close(got[:m].astype(np.float64), lu.astype(np.float64), tol, "%s LU factors %dx%d" % (p, m, n))
+
+
+@case
+def getrf_pivot_ties(s):
+    """entries in {-1, 0, 1}: every column has many equal |values|, and LAPACK takes the first in the current
+    row order (the register kernel keeps rows in place and breaks ties by their position after the swaps, across
+    SIMD groups too). The pivots equal scipy's (LAPACK) and P L U reproduces A"""
+    import scipy.linalg
+    r = np.random.default_rng(17)
+    for p, dt, tol in TYPES:
+        for (m, n) in ((32, 32), (40, 40), (70, 50), (130, 64), (33, 90)):
+            a = r.integers(-1, 2, (m, n)).astype(dt)
+            pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(4 * min(m, n))), s.info()
+            s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, m, n, c_void_p(pa), m, None, c_void_p(ipiv), c_void_p(inf)),
+                 "getrf")
+            got = s.get(pa, (m, n), dt).astype(np.float64)
+            mine = s.get(ipiv, (min(m, n),), np.int32)
+            _, piv = scipy.linalg.lu_factor(a.astype(np.float64), check_finite=False)
+            # in f32 later columns round differently from f64 LAPACK; the first panel's pivots are exact ties
+            k = min(m, n) if dt == np.float64 else 1
+            assert np.array_equal(mine[:k], piv[:k] + 1), "%s %dx%d: pivots %s vs LAPACK %s" % (
+                p, m, n, mine[:12], piv[:12] + 1)
+            kk = min(m, n)
+            L = np.tril(got[:, :kk], -1) + np.eye(m, kk)
+            U = np.triu(got[:kk])
+            pa_ = a.astype(np.float64).copy()
+            for i, q in enumerate(mine):
+                pa_[[i, q - 1]] = pa_[[q - 1, i]]
+            close(L @ U, pa_, tol * max(m, n), "%s P L U %dx%d" % (p, m, n))
 
 
 @case

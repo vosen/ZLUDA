@@ -228,16 +228,17 @@ checked-in `blas/zluda_blas.agx.o`.
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
 * level 1: S / D `axpy scal copy swap dot nrm2 asum amax amin rot rotg rotm rotmg`; C / Z `axpy scal
-  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`
-* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 trmv tbmv tpmv trsv tbsv
-  tpsv`; C / Z `gemv`
+  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`, C / Z `rot rotg` (complex sine), `I(c/z)amax I(c/z)amin` (|re| + |im|)
+* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 spr spr2 trmv tbmv tpmv trsv tbsv
+  tpsv`; C / Z `gemv gemvStridedBatched gemvBatched gbmv hemv symv hbmv hpmv geru gerc her her2 hpr hpr2 syr syr2 trmv tbmv
+  tpmv trsv tbsv tpsv`
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
-  `gemm gemm3m gemmStridedBatched gemmBatched`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
+  `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
+  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): the complex level 2 / 3 routines other than gemv / gemm (hemv, herk, ...), `Icamax`,
-  `Crot` with a complex sine, packed rank updates (`spr`, `spr2`), `gelsBatched` and the complex batched LU / QR;
+* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
   matrices beyond 2^31 elements
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
@@ -264,13 +265,25 @@ onto the kernels:
   finish (an atomic count) combines them in block order (deterministic).
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
-  tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
-* trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
-  owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory). Systems of at
-  most 32 unknowns (the blocked factorizations' trsm) are solved in registers: lane l loads its unknown and its
-  row of the triangle at once, then 32 unrolled steps. trsm is blocked: the diagonal blocks of 32 are solved that
-  way, and after each a GEMM updates the rest of B (simulated: 512 x 512 251 us, was 906 us one system per column).
-* complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation.
+  tbmv, tpmv, symm, trmm; packed rank updates (spr, spr2, hpr, hpr2) update a dense copy and write the triangle
+  back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
+* trsv / tbsv / tpsv / trsm: systems of at most 32 unknowns (the blocked factorizations' trsm) are solved in
+  registers, a SIMD group per right-hand side (trsm: B's columns, or rows on the right): lane l loads its unknown
+  and its row of the triangle at once, then 32 unrolled steps, each solved unknown broadcast by a shuffle. Longer
+  systems take a workgroup per right-hand side (`trsvb`): blocks of 32 solved that way by the SIMD group owning
+  them, into threadgroup memory, while the other threads load their rows of the block; then each thread updates
+  its unknowns after the block (one barrier a block). Both are blocked on the host: diagonal blocks by `trsvb`, the
+  rest updated by a gemv (trsv) or GEMM (trsm) after each, so the triangle is read by every core, not one
+  workgroup's (blocks of 256; trsm with 32 or more right-hand sides 128 up to 256 unknowns, else 64). Simulated:
+  strsv 1000 138 us (was 6130 us, a SIMD group stepping through every unknown), strsm 256 x 256 80 us (was 108,
+  blocks of 32), 512 x 512 205 us (was 261).
+* complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation. The
+  complex level 2 / 3 routines are built as the real ones on a complex form of the elementwise kernel (`cgeam`:
+  also Hermitian expansion, the mirrored triangle conjugated and the diagonal taken as real, and herk's real
+  diagonal), the complex GEMM / GEMV and, for trsv / trsm, a solve kernel for diagonal blocks of 32 (`ctrsv`: as
+  trsv32, a SIMD group per right-hand side, rows in registers, unknowns broadcast by shuffles) with GEMM / GEMV
+  updates of the rest. Hermitian rank updates write the diagonal's
+  imaginary part as 0 (reference BLAS).
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):
 
@@ -324,7 +337,12 @@ capture; handle, plan and descriptor calls still work.
   transforms, or of more as 2 to 16 neighbouring transforms per workgroup (each row read and written as one run,
   at least 32 workgroups; `ZLUDA_FFT_SMEM_G` caps the count); f64 up to 2048 points in place there
   (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
-  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Contiguous C2C data is read and written
+  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Longer axes (n = n1
+  n2, both within threadgroup memory) of plans of at most 16384 elements run as four steps: the n1-point transforms
+  with stride n2, a twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in
+  natural order (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; c2c 4096 32.5 -> 25.3 us,
+  16384 42.9 -> 28.1 us; z2z 4096 x 4, at the limit, 136.2 -> 115.6 us). With more transforms the passes fill the GPU and win (c2c 4096 x 16: 31.5 against 42.6
+  us). `ZLUDA_FFT_FOUR=0` / `1` turns it off / on for every length that splits. Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
   transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the
@@ -358,7 +376,12 @@ capture; handle, plan and descriptor calls still work.
   the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
   cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
   row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
-  reduction (31 shuffles) and builds T as it goes (f32). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+  reduction (31 shuffles) and builds T as it goes (f32). The LU kernel never moves a row: each thread keeps its
+  row and its position after the swaps and stores the row there at the end; a panel of one SIMD group takes the
+  pivot row by shuffles, a taller one with one barrier per column (each group's candidate row into threadgroup
+  memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel has no branch and no masks
+  per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
+  block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
   orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
@@ -366,12 +389,23 @@ capture; handle, plan and descriptor calls still work.
   host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
   on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
   A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
-  round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
-  width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
+  round-robin rounds of 8-column blocks (16 beyond 256 columns), a workgroup per block pair (`ZLUDA_SOLVER_JB` sets
+  the block width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a
+  rotation in registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`; syevd 160: a
+  sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
+  452 us). The wider variants are used where their registers still allow a SIMD group per pair
+  (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62 registers
+  and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). Tried and dropped: 4 rows per lane for 65 to 128
+  rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685). In f32 a rotation's divisions and square roots are the hardware's
+  reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
+  syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
+  initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
   eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
-  on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
-  64-bit `Xgesvd`.
+  on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
+  factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
+  residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
+  implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
 * **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
   memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
   (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`.
@@ -379,7 +413,16 @@ capture; handle, plan and descriptor calls still work.
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
 --lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
 NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_AGX_STATS`) and names the
-slowest kernels; each case runs in its own process.
+slowest kernels; each case runs in its own process. What the simulator charges a small launch (`AGX_DEBUG_TIME=1`
+prints it): ~3 us fixed (2.3 us launch, 0.7 us when it stores), about 104 ns per distinct 64-byte line of code
+executed, and the core time; compute is max(core, fetch) + 0.3 min(core, fetch), so unrolled straight-line code
+costs where the cores are idle (trsv32 had core 2.1 us, fetch 4.1 us; with its row scaled at load time, branch-free
+loads and a shuffle and an fma a step, a launch went 7.7 -> 5.9 us). `AGX_ISSUE_PROFILE=1
+AGX_ISSUE_PROFILE_SKIP=1` lists one SIMD group's issue time by instruction. A panel of one SIMD group runs its own
+kernels (`getf2r1`, `geqr2r1`: no threadgroup memory, no barriers; geqrf 32 39.4 -> 27.4 us, getrf 32 21.3 -> 20.0
+us): the same path as a branch on the group count inside the shared kernel, a branch yielding 32 or more values
+in a loop that already carries 64, made the QR panel slower (39 -> 74 us). Tried and dropped: Cholesky's trsm in the diagonal block's launch (every workgroup
+factoring the block, 8 rows solved at once: 25.5 us against 14.7 + 7.7 for the two launches).
 
 ### Device runtime (`src/device_rt.rs`, `ptx/lib/metal_impl/devrt.inc`)
 

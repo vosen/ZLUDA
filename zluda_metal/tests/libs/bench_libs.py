@@ -92,6 +92,8 @@ def cases():
     fft(1000)
     fft(1009)
     fft(4096, kind="z2z")
+    fft(4096, batch=4, kind="z2z")
+    fft(4096, batch=32, kind="z2z")
     fft(4096, kind="r2c")
     fft(0, dims=[256, 256])
     fft(256, batch=16)
@@ -201,8 +203,10 @@ def cases():
         out.append(("solver %s %d" % (fn, n), run))
 
     for fn in ("getrf", "potrf", "geqrf"):
+        solver(fn, 32)
         solver(fn, 64)
         solver(fn, 192)
+    solver("syevd", 40)
     solver("syevd", 48)
     solver("syevd", 160)
     solver("gesvd", 48)

@@ -157,15 +157,19 @@ unsafe fn getrf_panels<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut 
         let rows = (m - jj) as u32;
         // a thread per row with the row in registers (getf2r) up to the rows its registers allow; taller panels in
         // device memory (getf2)
-        let (kname, threads) = if rows <= LIB.max_block(&format!("{p}getf2r")) {
+        // (getf2r1: one SIMD group, its own kernel: no threadgroup memory, no barriers per column)
+        let reg = rows <= LIB.max_block(&format!("{p}getf2r"));
+        let (kname, threads) = if reg && rows <= 32 && std::env::var("ZLUDA_SOLVER_LU1").map(|v| v != "0").unwrap_or(true) {
+            (format!("{p}getf2r1"), 32)
+        } else if reg {
             (format!("{p}getf2r"), rows.div_ceil(32).max(1) * 32)
         } else {
             (format!("{p}getf2"), 256)
         };
         // getf2r also swaps the rows of the other columns when they are few for its threads (else laswp)
-        let fused = kname.ends_with('r') && n <= 1024;
+        let fused = reg && n <= 1024;
         let mut args = vec![i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(pv.0), ptr(inf.0)];
-        if kname.ends_with('r') {
+        if reg {
             args.push(i32a(if fused { n } else { 0 }));
         }
         klaunch(&kname, 1, threads, &args)?;
@@ -398,7 +402,13 @@ unsafe fn geqrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda:
             jj += jb;
             continue;
         };
-        klaunch(&format!("{p}geqr2r"), 1, (rows as u32).div_ceil(32) * 32, &[
+        // one SIMD group: geqr2r1 (no threadgroup memory, no barriers)
+        let kname = if rows <= 32 && std::env::var("ZLUDA_SOLVER_QR1").map(|v| v != "0").unwrap_or(true) {
+            format!("{p}geqr2r1")
+        } else {
+            format!("{p}geqr2r")
+        };
+        klaunch(&kname, 1, (rows as u32).div_ceil(32) * 32, &[
             i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(tau as u64), ptr(v.0), ptr(tt.0),
         ])?;
         let nt = n - jj - jb;
@@ -615,8 +625,9 @@ unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -
 /// One-sided Jacobi on the device (solver/gen_kernels.py): B (m x n, ld m) := B V with orthogonal columns,
 /// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of rotations on disjoint column pairs until a sweep rotates
 /// nothing. B and V in threadgroup memory if they fit ({p}jsmall: every sweep in one launch); else round-robin
-/// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 128 columns, 16 beyond,
-/// `ZLUDA_SOLVER_JB` overrides); very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
+/// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 256 columns, 16 beyond,
+/// `ZLUDA_SOLVER_JB` overrides; syevd 160, a sweep: 908 us with nb = 16, 808 with 8, 593 with 8 and jblock8);
+/// very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
 unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R {
     if n < 2 {
         return Ok(());
@@ -631,13 +642,13 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let cap = if T::P == "s" { 7936 } else { 3968 };
     let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
     if small && m * n + if withv { n * n } else { 0 } <= cap {
-        let name = format!("{}jsmall", T::P);
+        let name = variant(&format!("{}jsmall", T::P), "2", m.max(n), 64, nn / 2);
         return klaunch(&name, 1, groups(&name, nn / 2), &[
             i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(60), ptr(flag.0),
         ]);
     }
     let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok())
-        .unwrap_or(if n <= 128 { 8 } else { 16 });
+        .unwrap_or(if n <= 256 { 8 } else { 16 });
     let tall = m >= 4096;
     let nblk = (n + jb - 1) / jb;
     let nblk = (nblk + (nblk & 1)).max(2);
@@ -651,7 +662,7 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
                 ])?;
             }
         } else {
-            let name = format!("{}jblock", T::P);
+            let name = variant(&format!("{}jblock", T::P), "8", m.max(n), 256, jb);
             for rnd in 0..nblk - 1 {
                 klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
                     i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
@@ -666,26 +677,44 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     Ok(())
 }
 
+/// A Jacobi kernel's variant with more rows per lane (suffix), which keeps a rotation's columns of up to `max`
+/// rows in registers (B's m and V's n: it has no path for longer columns), for columns of more rows than the base
+/// kernel's register path (max / 2) and at most `max`, if its registers still allow a SIMD group for each of the
+/// `pairs` pairs it rotates at a time (syevd 48: jsmall2 with a loop path too had 78 registers, 640 threads for 24
+/// pairs and lost to jsmall, 775 against 698 us; without it 62 registers, 768 threads, 445 us against jsmall's 581).
+/// `ZLUDA_SOLVER_JRU=0` keeps the base kernels.
+fn variant(base: &str, suffix: &str, rows: c_int, max: c_int, pairs: c_int) -> String {
+    let off = std::env::var("ZLUDA_SOLVER_JRU").map(|v| v == "0").unwrap_or(false);
+    let name = format!("{base}{suffix}");
+    if !off && rows > max / 2 && rows <= max && LIB.max_block(&name) >= pairs.clamp(1, 32) as u32 * 32 {
+        name
+    } else {
+        base.to_string()
+    }
+}
+
 /// Threads for `want` SIMD groups (1 to 32) of a kernel that loops over its groups: as many as its registers allow
 fn groups(name: &str, want: c_int) -> u32 {
     (want.clamp(1, 32) as u32 * 32).min(LIB.max_block(name))
 }
 
-/// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle; V = I (n x n); the
-/// column sums of |B|
-unsafe fn jinit<T: Elem>(m: c_int, n: c_int, mode: c_int, a: *const T, lda: c_int, b: u64, v: u64) -> R<Vec<f64>> {
+/// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle, and a copy in b2 if given;
+/// V = I (n x n); the column sums of |B|
+unsafe fn jinit<T: Elem>(m: c_int, n: c_int, mode: c_int, a: *const T, lda: c_int, b: u64, b2: Option<u64>, v: u64)
+                         -> R<Vec<f64>> {
     let cs = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
-    klaunch(&format!("{}jinit", T::P), grid1(n as u64, 64), 64, &[
-        i32a(m), i32a(n), i32a(mode), ptr(a as u64), i32a(lda), ptr(b), ptr(v), ptr(cs.0),
+    klaunch(&format!("{}jinit", T::P), grid1(n as u64 * 32, 256), 256, &[
+        i32a(m), i32a(n), i32a(mode), ptr(a as u64), i32a(lda), ptr(b), ptr(b2.unwrap_or(b)), i32a(b2.is_some() as i32),
+        ptr(v), ptr(cs.0),
     ])?;
     let sums: Vec<T> = read_slice(cs.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
     Ok(sums.iter().map(|x| x.to_f64()).collect())
 }
 
-/// x_j . y_j for the n columns (m rows)
+/// x_j . y_j for the n columns (m rows); jinit and coldot take a SIMD group a column (syevd 40: jinit 19.7 -> 4.7 us)
 unsafe fn coldot<T: Elem>(m: c_int, n: c_int, x: u64, ldx: c_int, y: u64, ldy: c_int) -> R<Vec<f64>> {
     let o = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
-    klaunch(&format!("{}coldot", T::P), grid1(n as u64, 64), 64, &[
+    klaunch(&format!("{}coldot", T::P), grid1(n as u64 * 32, 256), 256, &[
         i32a(m), i32a(n), ptr(x), i32a(ldx), ptr(y), i32a(ldy), ptr(o.0),
     ])?;
     let r: Vec<T> = read_slice(o.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
@@ -726,11 +755,10 @@ unsafe fn syevd<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int,
     }
     let bytes = (n * n) as u64 * std::mem::size_of::<T>() as u64;
     let (f, b, v) = (tmp(bytes)?, tmp(bytes)?, tmp(bytes)?);
-    let sums = jinit::<T>(n, n, if uplo == LOWER { 1 } else { 2 }, a, lda, f.0, v.0)?;
+    let sums = jinit::<T>(n, n, if uplo == LOWER { 1 } else { 2 }, a, lda, f.0, Some(b.0), v.0)?;
     let shift = sums.iter().cloned().fold(0.0, f64::max);
     let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
     let (fp, bp, vp) = (f.0 as *mut T, b.0 as *mut T, v.0 as *mut T);
-    bl(blas::geam::<T>(bh, OP_N, OP_N, n, n, &one, fp, n, &zero, fp, n, bp, n))?;
     klaunch(&format!("{}diagadd", T::P), grid1(n as u64, 256), 256, &[
         i32a(n), ptr(b.0), i32a(n), crate::agx::Arg::Value(T::from_f64(shift).bytes()),
     ])?;
@@ -785,8 +813,8 @@ fn complete_basis(u: &mut Vec<f64>, m: usize, from: usize, cols: usize, given: &
     }
 }
 
-unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int, s: *mut T, u: *mut T,
-                         ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
+unsafe fn gesvd<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int,
+                         s: *mut T, u: *mut T, ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
     let (ju, jv) = (jobu as u8, jobvt as u8);
     if !b"ASON".contains(&ju) || !b"ASON".contains(&jv) || (ju == b'O' && jv == b'O') || m < n || n < 0
         || lda < m.max(1)
@@ -801,11 +829,20 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
         return Ok(());
     }
     let sz = std::mem::size_of::<T>() as u64;
-    let (b, v) = (tmp((m * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
-    jinit::<T>(m, n, 0, a, lda, b.0, v.0)?;
-    jacobi::<T>(m, n, b.0, v.0, jv != b'N')?;
+    // a tall A is factored A = QR first and R's columns rotated: rotations over n rows instead of m, and U = Q U_R
+    // (A is destroyed either way; not for U in A's place, which holds Q)
+    let qr = m >= 2 * n && n >= 2 && ju != b'O'
+        && std::env::var("ZLUDA_SOLVER_GESVD_QR").map(|v| v != "0").unwrap_or(true);
+    let tau = tmp(n as u64 * sz)?;
+    let rows = if qr { n } else { m };
+    if qr {
+        geqrf::<T>(h.bh(), m, n, a, lda, tau.0 as *mut T)?;
+    }
+    let (b, v) = (tmp((rows * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
+    jinit::<T>(rows, n, if qr { 3 } else { 0 }, a, lda, b.0, None, v.0)?;
+    jacobi::<T>(rows, n, b.0, v.0, jv != b'N')?;
     // the singular values are the column norms, U's columns the normalized columns
-    let sv: Vec<f64> = coldot::<T>(m, n, b.0, m, b.0, m)?.iter().map(|x| x.max(0.0).sqrt()).collect();
+    let sv: Vec<f64> = coldot::<T>(rows, n, b.0, rows, b.0, rows)?.iter().map(|x| x.max(0.0).sqrt()).collect();
     let idx = order(&sv, true);
     let svt: Vec<T> = idx.iter().map(|&i| T::from_f64(sv[i as usize])).collect();
     write_slice(s as u64, &svt).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
@@ -820,7 +857,11 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
             .collect();
         let st = Tmp::with(&scl).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
         let (dst, ldd) = if ju == b'O' { (a, lda) } else { (u, ldu) };
-        permcols::<T>(m, n, b.0, m, &it, Some(&st), dst as u64, ldd, false)?;
+        permcols::<T>(rows, n, b.0, rows, &it, Some(&st), dst as u64, ldd, false)?;
+        if qr {
+            store::<T>(&vec![0.0; ((m - n) * n) as usize], at(dst, ldd, n, 0), ldd, m - n, n)?;
+            ormqr::<T>(h, LEFT, OP_N, m, n, n, a, lda, tau.0 as *const T, dst, ldd, false)?;
+        }
         let cols = if ju == b'A' { m } else { n };
         if cols > n || given.iter().any(|g| !g) {
             let mut uu = load(dst, ldd, m, n)?;
@@ -999,8 +1040,7 @@ unsafe fn orgqr_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_i
 unsafe fn gesvd_entry<T: Elem>(h: cusolverDnHandle_t, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut c_void,
                                lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, vt: *mut c_void, ldvt: c_int,
                                inf: *mut c_int) -> R {
-    hd(h)?;
-    gesvd::<T>(jobu, jobvt, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, vt as *mut T, ldvt)?;
+    gesvd::<T>(hd(h)?, jobu, jobvt, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, vt as *mut T, ldvt)?;
     info(inf, 0)
 }
 
