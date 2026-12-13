@@ -233,6 +233,17 @@ def epilogue_batches_types(s):
 
 
 @case
+def long_k(s):
+    """few tiles of D and a long k (the GEMM split along k, then summed: src/blas.rs split_k) under every epilogue
+    kind, transposes and row-major orders, beta 0 and not, f32 and f16 / bf16 inputs with an f32 D"""
+    matmul(s, 20, 24, 512, epi="gelu_bias", beta=0.0)
+    matmul(s, 37, 18, 1000, ta=1, epi="relu_bias")
+    matmul(s, 16, 16, 1024, R16F, R32F, epi="bias", orders=(True, False, True, True))
+    matmul(s, 30, 45, 768, R16BF, R32F, tb=1, epi="gelu", beta=0.0)
+    matmul(s, 50, 40, 264, alpha=-0.5, beta=1.0)
+
+
+@case
 def attributes_and_errors(s):
     l = s.l
     desc = c_void_p()
