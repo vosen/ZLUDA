@@ -409,7 +409,8 @@ NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_
 slowest kernels; each case runs in its own process. What the simulator charges a small launch (`AGX_DEBUG_TIME=1`
 prints it): ~3 us fixed (2.3 us launch, 0.7 us when it stores), about 104 ns per distinct 64-byte line of code
 executed, and the core time; compute is max(core, fetch) + 0.3 min(core, fetch), so unrolled straight-line code
-costs where the cores are idle (trsv32: core 2.1 us, fetch 4.1 us). `AGX_ISSUE_PROFILE=1
+costs where the cores are idle (trsv32 had core 2.1 us, fetch 4.1 us; with its row scaled at load time, branch-free
+loads and a shuffle and an fma a step, a launch went 7.7 -> 5.9 us). `AGX_ISSUE_PROFILE=1
 AGX_ISSUE_PROFILE_SKIP=1` lists one SIMD group's issue time by instruction. Tried and dropped: the QR panel without
 barriers for one SIMD group (39 -> 74 us), and Cholesky's trsm in the diagonal block's launch (every workgroup
 factoring the block, 8 rows solved at once: 25.5 us against 14.7 + 7.7 for the two launches).

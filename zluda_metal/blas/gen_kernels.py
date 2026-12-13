@@ -1049,8 +1049,9 @@ def trsv(p, t):
 
 def trsv32(p, t):
     """trsv for n <= 32 in registers: lane l holds unknown e(l) (e(l) = l lower, n - 1 - l upper, so the system is
-    lower triangular in lane order) and row e(l) of the matrix, loaded at once; 32 unrolled steps, each a
-    division by the owner and a broadcast (a shuffle). Same arguments and grid as trsv."""
+    lower triangular in lane order) and row e(l) of the matrix, loaded at once (clamped addresses, no branches) and
+    scaled by 1 / A(e(l), e(l)) (zero from the diagonal on), so that each of the 32 unrolled steps is a broadcast
+    (a shuffle) and an fma: little code, which the launch fetches. Same arguments and grid as trsv."""
     import os
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
@@ -1066,36 +1067,29 @@ def trsv32(p, t):
     nm1 = k.sub("n", 1)
     act = k.cmpi("slt", l, "n")
     zero, one = k.const(0.0, t), k.const(1.0, t)
-
-    def e(q):
-        return k.select(lw, q, k.sub(nm1, q))
-
-    el = e(l)
+    lc = k.mins(l, nm1)  # inactive lanes read row n - 1 (in range) and store nothing
+    el = k.select(lw, lc, k.sub(nm1, lc))
     xa = k.add(base, k.mul(el, "xi"))
-    with k.if_(act, [t, t]) as f:
-        b = k.load("x", xa)
-        d = k.load("a", k.add("ao", k.mul(el, k.add("ars", "acs"))))
-        k.yield_(k.mul("alpha", b), k.select(k.cmpi("ne", "unit", 0), one, k.divf(one, d)))
-        f.else_()
-        k.yield_(zero, one)
-    x, dinv = f.results
     row = k.add("ao", k.mul(el, "ars"))
+    d = k.load("a", k.add(row, k.mul(el, "acs")))
+    dinv = k.select(k.cmpi("ne", "unit", 0), one, k.divf(one, d))
+    x = k.select(act, k.mul(k.mul("alpha", k.load("x", xa)), dinv), zero)  # inactive lanes: 0 throughout
+    # column e(s) of row e(l): row + e(s) acs = c0 + s step (s clamped to l: the diagonal, in range)
+    step = k.select(lw, "acs", k.sub(k.const(0, "i32"), "acs"))
+    c0 = k.add(row, k.select(lw, k.const(0, "i32"), k.mul(nm1, "acs")))
+    ndinv = k.neg(dinv)
     arow = []
     for s_ in range(32):
         cs = k.const(s_, "i32")
-        with k.if_(k.band(act, k.band(k.cmpi("slt", cs, l), k.cmpi("slt", cs, "n"))), [t]) as f:
-            k.yield_(k.load("a", k.add(row, k.mul(e(cs), "acs"))))
-            f.else_()
-            k.yield_(zero)
-        arow.append(f.results[0])
+        v = k.load("a", k.add(c0, k.mul(k.mins(cs, lc), step)))
+        arow.append(k.select(k.band(act, k.cmpi("slt", cs, l)), k.mul(v, ndinv), zero))
     c32 = k.const(32, "i32")
     for s_ in range(32):
         cs = k.const(s_, "i32")
-        x = k.select(k.cmpi("eq", l, cs), k.mul(x, dinv), x)
         r = k.fresh("xs")
         k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, cs, c32, t))
         k.types[r] = t
-        x = k.select(k.cmpi("sgt", l, cs), k.sub(x, k.mul(arow[s_], r)), x)
+        x = k.fma(arow[s_], r, x)
     with k.if_(act):
         k.store(x, "x", xa)
         k.yield_()
