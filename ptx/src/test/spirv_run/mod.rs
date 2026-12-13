@@ -126,6 +126,242 @@ macro_rules! test_ptx_warp {
     };
 }
 
+test_ptx_with_32!(
+    legacy_typed_globals,
+    [0u32],
+    [0x3fc00000u32, 0, 0x40200000, 0xc0600000]
+);
+test_ptx_with_32!(legacy_sreg16, [0u32], [0u32, 1, 0, 1, 0, 1, 0, 1]);
+
+test_ptx!(legacy_f64_cvt);
+
+test_ptx!(legacy_slct);
+
+#[test]
+fn legacy_tex2d_coords_v4_llvm() {
+    let source = read_test_file!("legacy_tex2d_coords_v4.ptx");
+    let control = source.replace("{%x, %y, %pad_z, %pad_w}", "{%x, %y}");
+    let golden = read_test_file!("../ll/legacy_tex2d_coords_v4.ll");
+    compare_tex_coordinate_ir("legacy_tex2d_coords_v4", &source, &control, &golden);
+}
+
+#[test]
+fn legacy_tex2d_coords_v4_32_llvm() {
+    let source = read_test_file!("32/legacy_tex2d_coords_v4.ptx");
+    let control = read_test_file!("32/legacy_tex2d_coords_v2_control.ptx")
+        .replace("legacy_tex2d_coords_v2_control", "legacy_tex2d_coords_v4");
+    let golden = read_test_file!("../ll/legacy_tex2d_coords_v4_32.ll");
+    compare_tex_coordinate_ir("legacy_tex2d_coords_v4_32", &source, &control, &golden);
+}
+
+#[test]
+fn legacy_tex1d_coords_v4_llvm() {
+    let source = read_test_file!("legacy_tex1d_coords_v4.ptx");
+    let control = read_test_file!("legacy_tex1d_coords_v1_control.ptx");
+    let golden = read_test_file!("../ll/legacy_tex1d_coords_v4.ll");
+    compare_tex_coordinate_ir("legacy_tex1d_coords_v4", &source, &control, &golden);
+}
+
+#[test]
+fn legacy_tex1d_coords_v4_32_llvm() {
+    let source = read_test_file!("32/legacy_tex1d_coords_v4.ptx");
+    let control = read_test_file!("32/legacy_tex1d_coords_v1_control.ptx");
+    let golden = read_test_file!("../ll/legacy_tex1d_coords_v4_32.ll");
+    compare_tex_coordinate_ir("legacy_tex1d_coords_v4_32", &source, &control, &golden);
+}
+
+fn compare_tex_coordinate_ir(name: &str, source: &str, control: &str, golden: &str) {
+    let translate = |source| {
+        let ast = ptx_parser::parse_module_checked(source).unwrap();
+        pass::to_llvm_module(
+            ast,
+            pass::Attributes {
+                clock_rate: 2124000,
+            },
+            |_| {},
+        )
+        .unwrap()
+    };
+    let module = translate(source);
+    let control = translate(control);
+    let actual = module.llvm_ir.print_module_to_string();
+    let expected = control.llvm_ir.print_module_to_string();
+    assert_eq!(actual.to_str().trim(), expected.to_str().trim());
+    compare_llvm(name, actual.to_str().trim(), golden.trim());
+}
+
+#[test]
+fn legacy_typed_globals32_metadata() {
+    let source = read_test_file!("32/legacy_typed_globals.ptx");
+    let module = translate_legacy32(&source);
+    let globals = &module.metadata32.as_ref().unwrap().globals;
+    let expected: [(&str, u32, &[u8]); 3] = [
+        ("initialized", 16, &[0, 0, 192, 63]),
+        ("zero", 4, &[0, 0, 0, 0]),
+        ("values", 4, &[0, 0, 32, 64, 0, 0, 96, 192]),
+    ];
+    assert_eq!(globals.len(), expected.len());
+    for (actual, (name, align, bytes)) in globals.iter().zip(expected) {
+        assert_eq!(actual.name, name);
+        assert_eq!(actual.align, align);
+        assert_eq!(actual.initializer, bytes);
+    }
+    let ir = module.llvm_ir.print_module_to_string();
+    compare_llvm(
+        "legacy_typed_globals32",
+        ir.to_str().trim(),
+        read_test_file!("../ll/legacy_typed_globals32.ll").trim(),
+    );
+}
+
+#[test]
+fn legacy_global_size_overflow32() {
+    // Keep the outer dimension small: the parser pads the initializer to that length.
+    for declaration in [".u32 large[1][1073741824]", ".u8 large[1][65536][65536]"] {
+        let source =
+            format!(".version 1.4\n.target sm_10\n.global {declaration};\n.entry k() {{ ret; }}");
+        let ast = ptx_parser::parse_module_checked(&source).unwrap();
+        assert_eq!(ast.address_size, 32);
+        let result = pass::to_llvm_module(
+            ast,
+            pass::Attributes {
+                clock_rate: 2124000,
+            },
+            |_| {},
+        );
+        assert!(
+            matches!(result, Err(crate::TranslateError::Todo(message)) if message == "Global variable exceeds the 32-bit size limit")
+        );
+    }
+}
+
+#[test]
+fn legacy_global_initializers32() {
+    let source = ".version 1.4\n.target sm_10\n.global .f64 scalar = 0d8000000000000000;\n.global .s16 values[3] = {-1, 2};\n.const .align 16 .u32 constants[2] = {0xdeadbeef, 0xabcdef01};\n.global .b128 wide;\n.global .f64 zero;\n.global .f32 nan = 0f7fc01234;\n.entry k() { ret; }";
+    let module = translate_legacy32(source);
+    let globals = &module.metadata32.as_ref().unwrap().globals;
+    assert_eq!(globals.len(), 6);
+    assert_eq!(globals[0].initializer, (-0.0f64).to_le_bytes());
+    assert_eq!(globals[1].initializer, [255, 255, 2, 0, 0, 0]);
+    assert_eq!(
+        globals[2].initializer,
+        [239, 190, 173, 222, 1, 239, 205, 171]
+    );
+    assert_eq!(globals[2].align, 16);
+    assert_eq!(globals[3].initializer, [0; 16]);
+    assert_eq!(globals[4].initializer, [0; 8]);
+    assert_eq!(globals[5].initializer, [52, 18, 192, 127]);
+    for literal in ["1", "-1"] {
+        let source = format!(
+            ".version 1.4\n.target sm_10\n.global .f32 value = {literal};\n.entry k() {{ ret; }}"
+        );
+        let ast = ptx_parser::parse_module_checked(&source).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pass::to_llvm_module(
+                ast,
+                pass::Attributes {
+                    clock_rate: 2124000,
+                },
+                |_| {},
+            )
+        }));
+        match outcome {
+            Ok(Err(crate::TranslateError::Todo(_))) => {}
+            Err(payload) if cfg!(debug_assertions) => {
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"internal error: entered unreachable code")
+                );
+            }
+            _ => panic!("integer initializer accepted for a float global"),
+        }
+    }
+}
+
+#[test]
+fn legacy_sreg16_32_truncates_helpers() {
+    let source = read_test_file!("32/legacy_sreg16.ptx");
+    let module = translate_legacy32(&source);
+    let ir = module.llvm_ir.print_module_to_string();
+    let ir = ir.to_str();
+    assert_eq!(
+        ir.lines()
+            .filter(|line| line.contains("trunc i32") && line.contains("to i16"))
+            .count(),
+        8,
+        "{ir}"
+    );
+    compare_llvm(
+        "legacy_sreg16_32",
+        ir.trim(),
+        read_test_file!("../ll/legacy_sreg16_32.ll").trim(),
+    );
+}
+
+#[test]
+fn ordinary_mov_u16_rejects_u32_register() {
+    let source = ".version 1.4\n.target sm_10\n.entry k() { .reg .u32 wide; .reg .u16 narrow; mov.u16 narrow, wide; ret; }";
+    let mut last_pass = None;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ast = ptx_parser::parse_module_checked(source).unwrap();
+        pass::to_llvm_module(
+            ast,
+            pass::Attributes {
+                clock_rate: 2124000,
+            },
+            |name| {
+                last_pass = Some(name.to_owned());
+            },
+        )
+    }));
+    assert_eq!(last_pass.as_deref(), Some("convert_32bit_to_64bit"));
+    match outcome {
+        Ok(Err(crate::TranslateError::MismatchedType)) => {}
+        Err(payload) if cfg!(debug_assertions) => {
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"Mismatched type"));
+        }
+        _ => panic!("ordinary mov.u16 accepted a u32 source"),
+    }
+}
+
+fn translate_legacy32(source: &str) -> pass::Module {
+    let ast = ptx_parser::parse_module_checked(source).unwrap();
+    assert_eq!(ast.address_size, 32);
+    pass::to_llvm_module(
+        ast,
+        pass::Attributes {
+            clock_rate: 2124000,
+        },
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn legacy_slct_scalar_types() {
+    for typ in [
+        "b16", "b32", "b64", "u16", "u32", "u64", "s16", "s32", "s64", "f32", "f64",
+    ] {
+        let source = format!(".version 2.3\n.target sm_10, map_f64_to_f32\n.address_size 64\n.entry k(.param .{typ} x, .param .{typ} y, .param .s32 z, .param .u64 out) {{ .reg .{typ} a,b,d; .reg .s32 c; .reg .u64 p; ld.param.{typ} a,[x]; ld.param.{typ} b,[y]; ld.param.s32 c,[z]; ld.param.u64 p,[out]; slct.{typ}.s32 d,a,b,c; st.global.{typ} [p],d; ret; }}");
+        let ast = ptx_parser::parse_module_checked(&source).unwrap();
+        let module = pass::to_llvm_module(
+            ast,
+            pass::Attributes {
+                clock_rate: 1000000,
+            },
+            |_| {},
+        )
+        .unwrap();
+        let ir = module
+            .llvm_ir
+            .print_module_to_string()
+            .to_str()
+            .into_owned();
+        assert!(ir.contains("icmp sge i32"), "{typ}: {ir}");
+        assert!(ir.contains("select i1"), "{typ}: {ir}");
+    }
+}
+
 test_ptx!(ld_st, [1u64], [1u64]);
 test_ptx!(ld_st_implicit, [0.5f32, 0.25f32], [0.5f32]);
 test_ptx!(mov, [1u64], [1u64]);
@@ -1428,7 +1664,40 @@ fn test_llvm_assert(
     Ok(())
 }
 
+// New fixtures can describe the Windows-only scalar-cache prelude explicitly.
+// Render only their expected text; compare the actual compiler IR exactly.
+fn render_llvm_golden(expected: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    const PREFIX: &str = "; Windows-only:";
+    if !expected.split('\n').any(|line| line.starts_with(PREFIX)) {
+        return std::borrow::Cow::Borrowed(expected);
+    }
+    let rendered = expected
+        .split('\n')
+        .filter_map(|line| match line.strip_prefix(PREFIX) {
+            Some(line) => windows.then(|| line.strip_prefix(' ').unwrap_or(line)),
+            None => Some(line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::borrow::Cow::Owned(rendered)
+}
+
+#[test]
+fn windows_only_golden_lines() {
+    let expected = "kernel:\n; Windows-only:   call void @llvm.amdgcn.s.dcache.inv()\n  ret void\n; Windows-only:\n; Windows-only: declare void @llvm.amdgcn.s.dcache.inv() #1";
+    assert_eq!(render_llvm_golden(expected, false), "kernel:\n  ret void");
+    assert_eq!(
+        render_llvm_golden(expected, true),
+        "kernel:\n  call void @llvm.amdgcn.s.dcache.inv()\n  ret void\n\ndeclare void @llvm.amdgcn.s.dcache.inv() #1"
+    );
+    let ordinary = "kernel:\n  ret void";
+    assert_eq!(render_llvm_golden(ordinary, true), ordinary);
+    assert_eq!(render_llvm_golden(ordinary, false), ordinary);
+}
+
 fn compare_llvm(name: &str, actual_ll: &str, expected_ll: &str) {
+    let expected = render_llvm_golden(expected_ll, cfg!(windows));
+    let expected_ll = expected.as_ref();
     if actual_ll != expected_ll {
         let output_dir = env::var("TEST_PTX_LLVM_FAIL_DIR");
         if let Ok(output_dir) = output_dir {
@@ -1840,6 +2109,7 @@ pub fn verify_symbols(test_name: &str, ctx: &llvm_zluda::utils::Context, elf_mod
         "cp_async",
         "global_array",
         "global_array_f32",
+        "legacy_typed_globals",
         "ldmatrix",
         "ldmatrix_trans",
     ]
