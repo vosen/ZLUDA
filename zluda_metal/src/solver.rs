@@ -454,37 +454,30 @@ unsafe fn geqr_column<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T
     wr(tau.add(j as usize), T::from_f64(t))
 }
 
-/// The compact WY form of reflectors j0 .. j0 + jb of a QR factorization in A (LAPACK's dlarft):
-/// H_j0 ... H_(j0+jb-1) = I - V T V^T, V (rows x jb, from row j0) unit lower trapezoidal, T upper triangular.
-/// T from the Gram matrix V^T V (a GEMM, read back) on the host: T(i, i) = tau_i,
-/// T(0:i, i) = -tau_i T(0:i, 0:i) (V^T V)(0:i, i)
-unsafe fn wy<T: Elem>(bh: cublasHandle_t, a: *const T, lda: c_int, j0: c_int, jb: c_int, rows: c_int, taus: &[T])
-                      -> R<(Tmp, Tmp)> {
-    let sz = std::mem::size_of::<T>() as u64;
-    let v = tmp((rows * jb) as u64 * sz)?;
-    bl(blas::unit_lower::<T>(rows, jb, at(a as *mut T, lda, j0, j0) as u64, lda, v.0))?;
-    let g = tmp((jb * jb) as u64 * sz)?;
-    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
-    let vp = v.0 as *const T;
-    bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, jb, rows, &one, vp, rows, 0, vp, rows, 0, &zero, g.0 as *mut T, jb, 0, 1))?;
-    let gm: Vec<T> = read_slice(g.0, (jb * jb) as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
-    let n = jb as usize;
-    let mut t = vec![0.0f64; n * n];
-    for i in 0..n {
+/// T of LAPACK's dlarft (forward, columnwise; jb x jb upper triangular, column-major) from G = V^T V (ld 32)
+fn larft<T: Elem>(gm: &[T], jb: usize, taus: &[T]) -> Vec<f64> {
+    let mut t = vec![0.0f64; jb * jb];
+    for i in 0..jb {
         let ti = taus[i].to_f64();
         for r in 0..i {
-            let s: f64 = (r..i).map(|l| t[r + l * n] * gm[l + i * n].to_f64()).sum();
-            t[r + i * n] = -ti * s;
+            let s: f64 = (r..i).map(|l| t[r + l * jb] * gm[l + i * NB as usize].to_f64()).sum();
+            t[r + i * jb] = -ti * s;
         }
-        t[i + i * n] = ti;
+        t[i + i * jb] = ti;
     }
-    let tt: Vec<T> = t.iter().map(|&x| T::from_f64(x)).collect();
-    Ok((v, Tmp::with(&tt).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?))
+    t
 }
 
+/// Blocks of reflectors prepared together (8 x 32 columns)
+const GROUP: c_int = 8;
+
 /// ormqr: C = op(Q) C (left) or C op(Q) (right), Q = H_0 ... H_{k-1} from geqrf; 32 reflectors at a time as
-/// I - V T V^T (LAPACK's dormqr / dlarfb): three GEMMs each. `ident` (orgqr: left, N, C the first columns of I):
-/// block j0 changes only C(j0:, j0:), the columns before j0 are still unit vectors above row j0 (LAPACK's dorgqr)
+/// I - V T V^T (LAPACK's dormqr / dlarfb). Up to GROUP blocks are prepared together: their V (unit lower, from
+/// the group's first diagonal entry down: the rows above a block's diagonal are zero) in one launch, every block's
+/// V^T V in one batched GEMM (T on the host from it, as dlarft), and Y = V op(T) (left) or V op(T)^T (right) in
+/// another; then each block is two GEMMs: left C -= Y (V^T C), right C -= (C V) Y^T. `ident` (orgqr: left, N, C
+/// the first columns of I): block j0 changes only C(j0:, j0:), the columns before j0 are still unit vectors above
+/// row j0 (LAPACK's dorgqr)
 unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: *const T, lda: c_int,
                          tau: *const T, c: *mut T, ldc: c_int, ident: bool) -> R {
     let nq = if side == LEFT { m } else { n };
@@ -502,37 +495,76 @@ unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n:
     let tr = trans != OP_N;
     // left N and right T apply the last block first
     let backward = left != tr;
-    let mut blocks: Vec<c_int> = (0..k).step_by(NB as usize).collect();
+    // Y's factor: op(T) on the left, op(T)^T on the right
+    let transpose_t = left == tr;
+    let mut groups: Vec<c_int> = (0..k).step_by((NB * GROUP) as usize).collect();
     if backward {
-        blocks.reverse();
+        groups.reverse();
     }
     let sz = std::mem::size_of::<T>() as u64;
     let (one, zero, mone) = (T::from_f64(1.0), T::from_f64(0.0), T::from_f64(-1.0));
-    // block B = I - V T V^T: left C = B C or B^T C, right C B or C B^T (op(T) = T or T^T)
-    let opt = if tr { OP_T } else { OP_N };
-    for j0 in blocks {
-        let jb = NB.min(k - j0);
-        let rows = nq - j0;
-        let (v, t) = wy(bh, a, lda, j0, jb, rows, &taus[j0 as usize..])?;
-        let (vp, tp) = (v.0 as *const T, t.0 as *const T);
-        // the first column of C the block changes (left)
-        let c0 = if ident { j0 } else { 0 };
-        let other = if left { n - c0 } else { m };
-        let w1 = tmp((jb * other) as u64 * sz)?;
-        let w2 = tmp((jb * other) as u64 * sz)?;
-        let (w1p, w2p) = (w1.0 as *mut T, w2.0 as *mut T);
-        if left {
-            // W1 = V^T C, W2 = op(T) W1, C -= V W2 (rows j0..)
-            let cs = at(c, ldc, j0, c0);
-            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, other, rows, &one, vp, rows, 0, cs, ldc, 0, &zero, w1p, jb, 0, 1))?;
-            bl(blas::gemm::<T>(bh, opt, OP_N, jb, other, jb, &one, tp, jb, 0, w1p, jb, 0, &zero, w2p, jb, 0, 1))?;
-            bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, other, jb, &mone, vp, rows, 0, w2p, jb, 0, &one, cs, ldc, 0, 1))?;
+    for g0 in groups {
+        let kg = (NB * GROUP).min(k - g0);
+        let nblk = (kg + NB - 1) / NB;
+        let wide = nblk * NB;
+        let rg = nq - g0;
+        // V of the group (rg x wide, ld rg); padding columns of a last partial block are zeros (they meet T's
+        // zero rows in Y)
+        let v = if wide > kg {
+            Tmp::with(&vec![zero; (rg * wide) as usize]).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?
         } else {
-            // W1 = C V, W2 = W1 op(T), C -= W2 V^T (columns j0..)
-            let cs = at(c, ldc, 0, j0);
-            bl(blas::gemm::<T>(bh, OP_N, OP_N, m, jb, rows, &one, cs, ldc, 0, vp, rows, 0, &zero, w1p, m, 0, 1))?;
-            bl(blas::gemm::<T>(bh, OP_N, opt, m, jb, jb, &one, w1p, m, 0, tp, jb, 0, &zero, w2p, m, 0, 1))?;
-            bl(blas::gemm::<T>(bh, OP_N, OP_T, m, rows, jb, &mone, w2p, m, 0, vp, rows, 0, &one, cs, ldc, 0, 1))?;
+            tmp((rg * wide) as u64 * sz)?
+        };
+        bl(blas::unit_lower::<T>(rg, kg, at(a as *mut T, lda, g0, g0) as u64, lda, v.0))?;
+        let vp = v.0 as *const T;
+        let bs = (rg * NB) as i64;
+        let g = tmp((NB * NB * nblk) as u64 * sz)?;
+        bl(blas::gemm::<T>(bh, OP_T, OP_N, NB, NB, rg, &one, vp, rg, bs, vp, rg, bs, &zero, g.0 as *mut T, NB,
+                           (NB * NB) as i64, nblk))?;
+        let gm: Vec<T> = read_slice(g.0, (NB * NB * nblk) as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+        let mut tall = vec![zero; (NB * NB * nblk) as usize];
+        for b in 0..nblk as usize {
+            let j0 = g0 as usize + b * NB as usize;
+            let jb = (NB as usize).min(k as usize - j0);
+            let t = larft(&gm[b * (NB * NB) as usize..], jb, &taus[j0..]);
+            let dst = &mut tall[b * (NB * NB) as usize..];
+            for cc in 0..jb {
+                for r in 0..jb {
+                    let x = if transpose_t { t[cc + r * jb] } else { t[r + cc * jb] };
+                    dst[r + cc * NB as usize] = T::from_f64(x);
+                }
+            }
+        }
+        let tg = Tmp::with(&tall).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+        let y = tmp((rg * wide) as u64 * sz)?;
+        bl(blas::gemm::<T>(bh, OP_N, OP_N, rg, NB, NB, &one, vp, rg, bs, tg.0 as *const T, NB, (NB * NB) as i64,
+                           &zero, y.0 as *mut T, rg, bs, nblk))?;
+        let mut blocks: Vec<c_int> = (0..nblk).collect();
+        if backward {
+            blocks.reverse();
+        }
+        for b in blocks {
+            let cb = b * NB;
+            let j0 = g0 + cb;
+            let jb = NB.min(k - j0);
+            let rows = nq - j0;
+            let (vb, yb) = (at(vp as *mut T, rg, cb, cb) as *const T, at(y.0 as *mut T, rg, cb, cb) as *const T);
+            // the first column of C the block changes (left)
+            let c0 = if ident { j0 } else { 0 };
+            let other = if left { n - c0 } else { m };
+            let w = tmp((jb * other) as u64 * sz)?;
+            let wp = w.0 as *mut T;
+            if left {
+                // W = V^T C, C -= Y W (rows j0..)
+                let cs = at(c, ldc, j0, c0);
+                bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, other, rows, &one, vb, rg, 0, cs, ldc, 0, &zero, wp, jb, 0, 1))?;
+                bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, other, jb, &mone, yb, rg, 0, wp, jb, 0, &one, cs, ldc, 0, 1))?;
+            } else {
+                // W = C V, C -= W Y^T (columns j0..)
+                let cs = at(c, ldc, 0, j0);
+                bl(blas::gemm::<T>(bh, OP_N, OP_N, m, jb, rows, &one, cs, ldc, 0, vb, rg, 0, &zero, wp, m, 0, 1))?;
+                bl(blas::gemm::<T>(bh, OP_N, OP_T, m, rows, jb, &mone, wp, m, 0, yb, rg, 0, &one, cs, ldc, 0, 1))?;
+            }
         }
     }
     Ok(())

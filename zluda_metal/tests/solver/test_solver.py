@@ -228,12 +228,13 @@ def geqrf_orgqr_ormqr(s):
 @case
 def ormqr_orgqr_match_lapack(s):
     """ormqr (both sides, both transposes, rectangular C, padded leading dimensions) and orgqr (k <= n) on
-    LAPACK's own geqrf output against LAPACK's ormqr / orgqr; k below and above the 32-reflector blocks"""
+    LAPACK's own geqrf output against LAPACK's ormqr / orgqr; k below and above the 32-reflector blocks and above
+    a group of 8 blocks (prepared together), with a partial last block"""
     import scipy.linalg.lapack as la
     r = np.random.default_rng(9)
     for p, dt, tol in TYPES:
         geqrf, ormqr, orgqr = la.get_lapack_funcs(("geqrf", "ormqr", "orgqr"), dtype=dt)
-        for (nq, k, nc) in ((7, 3, 5), (40, 33, 9), (100, 70, 31), (65, 64, 1), (33, 1, 40)):
+        for (nq, k, nc) in ((7, 3, 5), (40, 33, 9), (100, 70, 31), (65, 64, 1), (33, 1, 40), (300, 290, 3)):
             qr, tau, _, _ = geqrf(r.standard_normal((nq, k)).astype(dt))
             lda = nq + 2
             st = np.zeros((lda, k), dt)

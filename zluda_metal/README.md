@@ -322,8 +322,9 @@ capture; handle, plan and descriptor calls still work.
   reduction (31 shuffles) and builds T as it goes (f32). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
-  orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr: T from VᵀV on the host,
-  three gemms per block; orgqr applies them to the identity). syevd and gesvd (m >= n) run one-sided Jacobi
+  orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
+  identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
+  host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
   on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
   A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
   round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
