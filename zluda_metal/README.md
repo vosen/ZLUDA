@@ -401,14 +401,24 @@ memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel h
 per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
 block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
 (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
-cuBLAS's level-1/2 kernels instead.
+cuBLAS's level-1/2 kernels instead. A panel of one SIMD group runs its own kernels (`getf2r1`, `geqr2r1`: no
+threadgroup memory, no barriers, the norm and alpha by a subgroup sum and a shuffle); a branch on the group count
+inside the shared kernel ran much slower in the simulator (`ZLUDA_SOLVER_LU1=0` / `ZLUDA_SOLVER_QR1=0` use the
+shared kernels).
 orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
 identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
 host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
 on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
 A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
 round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
-width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
+width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a rotation in
+registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`); in threadgroup memory 1 row
+per lane, or 2 for 33 to 64 rows (`jsmall2`). The wider variants are used where their registers still allow a SIMD
+group per pair (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62
+registers and a SIMD group for each of syevd 48's 24 pairs. In f32 a rotation's divisions and square roots are the
+hardware's reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder; the
+initialization and the column dot products take a SIMD group a column (from the dreamy-clarke line, which measured
+syevd 40 452 -> 326 us, syevd 48 604 -> 468 us, errors no larger at n = 40 to 100). syevd
 works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
 eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
 on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
