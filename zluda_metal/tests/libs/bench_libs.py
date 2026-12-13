@@ -40,7 +40,8 @@ class B:
                                     c_int]
         for f, extra in (("curandGenerateUniform", []), ("curandGenerateNormal", [ctypes.c_float, ctypes.c_float]),
                          ("curandGeneratePoisson", [ctypes.c_double]), ("curandGenerate", [])):
-            getattr(l, f).argtypes = [c_void_p, u64, c_size_t] + extra
+            if hasattr(l, f):  # (a library without the entry point: its cases fail alone)
+                getattr(l, f).argtypes = [c_void_p, u64, c_size_t] + extra
         l.curandSetQuasiRandomGeneratorDimensions.argtypes = [c_void_p, ctypes.c_uint]
         l.cusparseCreateCsr.argtypes = [c_void_p, c_int64, c_int64, c_int64, u64, u64, u64, c_int, c_int, c_int, c_int]
         l.cusparseCreateDnVec.argtypes = [c_void_p, c_int64, u64, c_int]
