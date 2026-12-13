@@ -1383,7 +1383,7 @@
     // the tma helpers of every form (memory.rs tensor_operands): a holds the coordinates, then the im2colInfo values
     // (with .override_attribute: the lower strides); b the sizes, the upper strides, the ctaMask, ctrl. ctrl: bits
     // 0-7 as tma_load / tma_store, 8 .cta_group::2, 9 .multicast, 10 .override_attribute, 11
-    // .override::global_address, 12-14 the rank
+    // .override::global_address, 12-14 the rank, 15 .override::global_dim without strides
     static inline void tm_override(Tm *t, uint64_t ga, I32x8 a, I32x8 b, uint32_t ctrl, I32x8 *cs)
     {
         if ((ctrl >> 11) & 1)
@@ -1395,6 +1395,9 @@
             uint32_t n = (ctrl >> 12) & 7, up = (uint32_t)b[5];
             _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++) if (i < n)
                 t->w[4 + i] = (uint32_t)b[i] & 255u;
+            // bit 15, .override::global_dim alone: the sizes only; the strides and coordinates stay
+            if ((ctrl >> 15) & 1)
+                return;
             _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 4; i++) if (i + 1 < n)
                 t->w[9 + i] = ((uint64_t)(uint32_t)a[i] + ((uint64_t)((up >> (4 * i)) & 15u) << 32)) << 4;
             I32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};
