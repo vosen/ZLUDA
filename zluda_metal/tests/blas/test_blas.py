@@ -1336,6 +1336,207 @@ def host_copies_and_handle_settings(b):
     return (0.0 if ok else 1.0), 0.5
 
 
+# ---- random sweep of the real level 2 / level 3 routines ----------------------------------------------------------
+
+L2L3 = ("gemv", "ger", "symv", "syr", "syr2", "trmv", "trsv", "gemm", "symm", "syrk", "syr2k", "trmm", "trsm",
+        "geam", "dgmm")
+
+
+def _store(st, M):
+    """the expected column-major storage: st with its leading rows x cols block replaced by M"""
+    w = st.astype(np.float64).copy()
+    w[:M.shape[1], :M.shape[0]] = M.T
+    return w
+
+
+for seed in range(300):
+    @case
+    def l2l3_random_sweep(b, seed=seed):
+        """one level 2 or 3 routine per seed with random sizes (some 0 or 1), operations, leading dimensions,
+        increments of either sign, alpha / beta (0, 1 or random; beta 0 with NaN in the output, which must not be
+        read) and the 32- or 64-bit entry point. The whole output storage is compared, so writes outside the
+        operand (padding, the other triangle, skipped vector elements) fail too."""
+        r = np.random.default_rng(5000 + seed)
+        nm = L2L3[seed % len(L2L3)]
+        dt = (np.float32, np.float64)[seed // len(L2L3) % 2]
+        w64 = seed // (2 * len(L2L3)) % 2 == 1
+        I = (lambda v: c_int64(v)) if w64 else (lambda v: v)
+        fn = "cublas%s%s%s" % (P(dt), nm, "" if nm in ("geam", "dgmm") else "_v2") + ("_64" if w64 else "")
+        sz = lambda: int(r.choice([0, 1, int(r.integers(2, 40)), int(r.integers(40, 200))], p=[.03, .07, .45, .45]))
+        pad = lambda: int(r.choice([0, 0, 1, 3, 17]))
+        inc = lambda: int(r.choice([1, 1, 2, -1, -3]))
+        scal = lambda: float(r.choice([0.0, 1.0, round(float(r.uniform(-2, 2)), 3)], p=[.1, .15, .75]))
+        al, be = scal(), scal()
+        A_ = lambda v: ptr(v, ctype(dt))[0]
+        uplo, trans, diag, side = (int(r.integers(2)) for _ in range(4))
+        ta, tb = int(r.integers(2)), int(r.integers(2))
+        tolk = 1
+
+        def mat(rows, cols, ld=None, nan=False):
+            ld = max(1, rows + pad()) if ld is None else ld
+            st, M = colmajor(rows, cols, ld, dt)
+            if nan:
+                st[:cols, :rows] = np.nan
+                M = np.zeros_like(M)
+            p, s0 = b.dev(st)
+            return p, s0, M, ld
+
+        def vect(n, nan=False):
+            i = inc()
+            x, ix, xv = vec(n, i, dt)
+            if nan:
+                x[ix] = np.nan
+                xv = np.zeros_like(xv)
+            p, x0 = b.dev(x)
+            return p, x0, ix, xv, i
+
+        def vwant(x0, ix, v):
+            w = x0.astype(np.float64).copy()
+            w[ix] = v
+            w[~np.isin(np.arange(len(w)), ix)] = x0[~np.isin(np.arange(len(w)), ix)]
+            return w
+
+        def wellcond(n, ld):
+            p, s0, M, ld = mat(n, n, ld)
+            st = s0.copy()
+            st[:n, :n] *= dt(2.0 / max(n, 1))
+            st[np.arange(n), np.arange(n)] += 1
+            p, s0 = b.dev(st)
+            return p, s0, st.astype(np.float64)[:n, :n].T, ld
+
+        if nm in ("gemv", "ger"):
+            m, n = sz(), sz()
+            pa, a0, Am, lda = mat(m, n, nan=False)
+            lx, ly = (n, m) if (nm == "ger" or trans == N) else (m, n)
+            if nm == "ger":
+                lx, ly = m, n
+            px, x0, ix, xv, ix_ = vect(lx)
+            py, y0, iy, yv, iy_ = vect(ly, nan=(nm == "gemv" and be == 0.0))
+            if nm == "gemv":
+                b.call(fn, b.h, trans, I(m), I(n), A_(al), c_void_p(pa), I(lda), c_void_p(px), I(ix_), A_(be),
+                       c_void_p(py), I(iy_))
+                op = Am if trans == N else Am.T
+                got, want, tolk = b.get(py, y0), vwant(y0, iy, al * (op @ xv) + be * yv if len(iy) else yv), m + n
+            else:
+                b.call(fn, b.h, I(m), I(n), A_(al), c_void_p(px), I(ix_), c_void_p(py), I(iy_), c_void_p(pa), I(lda))
+                got, want = b.get(pa, a0), _store(a0, Am + al * np.outer(xv, yv))
+        elif nm in ("symv", "syr", "syr2"):
+            n = sz()
+            pa, a0, Am, lda = mat(n, n)
+            mask = (np.triu if uplo == UPPER else np.tril)(np.ones((n, n), bool))
+            px, x0, ix, xv, ix_ = vect(n)
+            py, y0, iy, yv, iy_ = vect(n, nan=(nm == "symv" and be == 0.0))
+            tolk = n
+            if nm == "symv":
+                b.call(fn, b.h, uplo, I(n), A_(al), c_void_p(pa), I(lda), c_void_p(px), I(ix_), A_(be), c_void_p(py),
+                       I(iy_))
+                got, want = b.get(py, y0), vwant(y0, iy, al * (sym_of(Am, uplo) @ xv) + be * yv)
+            elif nm == "syr":
+                b.call(fn, b.h, uplo, I(n), A_(al), c_void_p(px), I(ix_), c_void_p(pa), I(lda))
+                got, want = b.get(pa, a0), _store(a0, np.where(mask, Am + al * np.outer(xv, xv), Am))
+            else:
+                b.call(fn, b.h, uplo, I(n), A_(al), c_void_p(px), I(ix_), c_void_p(py), I(iy_), c_void_p(pa), I(lda))
+                upd = al * (np.outer(xv, yv) + np.outer(yv, xv))
+                got, want = b.get(pa, a0), _store(a0, np.where(mask, Am + upd, Am))
+        elif nm in ("trmv", "trsv"):
+            n = sz()
+            pa, a0, Am, lda = wellcond(n, max(1, n + pad()))
+            op = tri_of(Am, uplo, diag)
+            op = op if trans == N else op.T
+            px, x0, ix, xv, ix_ = vect(n)
+            b.call(fn, b.h, uplo, trans, diag, I(n), c_void_p(pa), I(lda), c_void_p(px), I(ix_))
+            got = b.get(px, x0)
+            want = vwant(x0, ix, op @ xv if nm == "trmv" else (np.linalg.solve(op, xv) if n else xv))
+            tolk = 4 * max(n, 1) ** 2 if nm == "trsv" else n
+        elif nm == "gemm":
+            m, n, k = sz(), sz(), sz()
+            pa, _, Am, lda = mat(*((m, k) if ta == N else (k, m)))
+            pb, _, Bm, ldb = mat(*((k, n) if tb == N else (n, k)))
+            pc, c0, Cm, ldc = mat(m, n, nan=(be == 0.0))
+            b.call(fn, b.h, ta, tb, I(m), I(n), I(k), A_(al), c_void_p(pa), I(lda), c_void_p(pb), I(ldb), A_(be),
+                   c_void_p(pc), I(ldc))
+            opA, opB = (Am if ta == N else Am.T), (Bm if tb == N else Bm.T)
+            got, want, tolk = b.get(pc, c0), _store(c0, al * (opA @ opB) + be * Cm), k
+            if be == 0.0:
+                want[:n, :m] = (al * (opA @ opB)).T
+        elif nm == "symm":
+            m, n = sz(), sz()
+            ka = m if side == LEFT else n
+            pa, _, Am, lda = mat(ka, ka)
+            pb, _, Bm, ldb = mat(m, n)
+            pc, c0, Cm, ldc = mat(m, n, nan=(be == 0.0))
+            b.call(fn, b.h, side, uplo, I(m), I(n), A_(al), c_void_p(pa), I(lda), c_void_p(pb), I(ldb), A_(be),
+                   c_void_p(pc), I(ldc))
+            S = sym_of(Am, uplo)
+            prod = S @ Bm if side == LEFT else Bm @ S
+            got, want, tolk = b.get(pc, c0), _store(c0, al * prod + be * Cm), ka
+            if be == 0.0:
+                want[:n, :m] = (al * prod).T
+        elif nm in ("syrk", "syr2k"):
+            n, k = sz(), sz()
+            rr, cc = (n, k) if trans == N else (k, n)
+            pa, _, Am, lda = mat(rr, cc)
+            pb, _, Bm, ldb = mat(rr, cc)
+            mask = (np.triu if uplo == UPPER else np.tril)(np.ones((n, n), bool))
+            ldc = max(1, n + pad())
+            C, Cm = colmajor(n, n, max(ldc, 1), dt)
+            if be == 0.0:  # NaN in the triangle that is written (the other one must stay as it is)
+                C[:n, :n][mask.T] = np.nan
+                Cm = np.nan_to_num(Cm)
+            pc, c0 = b.dev(C)
+            opA, opB = (Am, Bm) if trans == N else (Am.T, Bm.T)
+            if nm == "syrk":
+                b.call(fn, b.h, uplo, trans, I(n), I(k), A_(al), c_void_p(pa), I(lda), A_(be), c_void_p(pc), I(ldc))
+                upd = opA @ opA.T
+            else:
+                b.call(fn, b.h, uplo, trans, I(n), I(k), A_(al), c_void_p(pa), I(lda), c_void_p(pb), I(ldb), A_(be),
+                       c_void_p(pc), I(ldc))
+                upd = opA @ opB.T + opB @ opA.T
+            got = b.get(pc, c0)
+            want = _store(c0, np.where(mask, al * upd + be * Cm, c0.astype(np.float64)[:n, :n].T))
+            tolk = k
+            assert np.array_equal(np.isnan(got), np.isnan(want)), "%s: NaN pattern (beta 0 read C?)" % fn
+            return rel(np.nan_to_num(got), np.nan_to_num(want)), tol(dt, tolk) * 4
+        elif nm in ("trmm", "trsm"):
+            m, n = sz(), sz()
+            ka = m if side == LEFT else n
+            pa, _, Am, lda = wellcond(ka, max(1, ka + pad()))
+            op = tri_of(Am, uplo, diag)
+            op = op if trans == N else op.T
+            pb, b0, Bm, ldb = mat(m, n)
+            if nm == "trmm":
+                pc, c0, _, ldc = mat(m, n)
+                b.call(fn, b.h, side, uplo, trans, diag, I(m), I(n), A_(al), c_void_p(pa), I(lda), c_void_p(pb),
+                       I(ldb), c_void_p(pc), I(ldc))
+                got, want, tolk = b.get(pc, c0), _store(c0, al * (op @ Bm if side == LEFT else Bm @ op)), ka
+            else:
+                b.call(fn, b.h, side, uplo, trans, diag, I(m), I(n), A_(al), c_void_p(pa), I(lda), c_void_p(pb), I(ldb))
+                if ka == 0 or m == 0 or n == 0:
+                    X = Bm * al
+                else:
+                    X = al * (np.linalg.solve(op, Bm) if side == LEFT else np.linalg.solve(op.T, Bm.T).T)
+                got, want, tolk = b.get(pb, b0), _store(b0, X), 4 * max(ka, 1) ** 2
+        elif nm == "geam":
+            m, n = sz(), sz()
+            pa, _, Am, lda = mat(*((m, n) if ta == N else (n, m)))
+            pb, _, Bm, ldb = mat(*((m, n) if tb == N else (n, m)), nan=(be == 0.0))
+            pc, c0, _, ldc = mat(m, n)
+            b.call(fn, b.h, ta, tb, I(m), I(n), A_(al), c_void_p(pa), I(lda), A_(be), c_void_p(pb), I(ldb),
+                   c_void_p(pc), I(ldc))
+            got = b.get(pc, c0)
+            want = _store(c0, al * (Am if ta == N else Am.T) + be * (Bm if tb == N else Bm.T))
+        else:  # dgmm
+            m, n = sz(), sz()
+            pa, _, Am, lda = mat(m, n)
+            px, _, ix, xv, ix_ = vect(m if side == LEFT else n)
+            pc, c0, _, ldc = mat(m, n)
+            b.call(fn, b.h, side, I(m), I(n), c_void_p(pa), I(lda), c_void_p(px), I(ix_), c_void_p(pc), I(ldc))
+            got = b.get(pc, c0)
+            want = _store(c0, (xv[:, None] * Am) if side == LEFT else (Am * xv[None, :]))
+        assert not np.isnan(got).any(), "%s: NaN in the output (beta 0 read the output?)" % fn
+        return rel(got, want), tol(dt, tolk) * 4
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
