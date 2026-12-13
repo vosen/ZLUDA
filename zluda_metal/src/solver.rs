@@ -157,15 +157,19 @@ unsafe fn getrf_panels<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut 
         let rows = (m - jj) as u32;
         // a thread per row with the row in registers (getf2r) up to the rows its registers allow; taller panels in
         // device memory (getf2)
-        let (kname, threads) = if rows <= LIB.max_block(&format!("{p}getf2r")) {
+        // (getf2r1: one SIMD group, its own kernel: no threadgroup memory, no barriers per column)
+        let reg = rows <= LIB.max_block(&format!("{p}getf2r"));
+        let (kname, threads) = if reg && rows <= 32 && std::env::var("ZLUDA_SOLVER_LU1").map(|v| v != "0").unwrap_or(true) {
+            (format!("{p}getf2r1"), 32)
+        } else if reg {
             (format!("{p}getf2r"), rows.div_ceil(32).max(1) * 32)
         } else {
             (format!("{p}getf2"), 256)
         };
         // getf2r also swaps the rows of the other columns when they are few for its threads (else laswp)
-        let fused = kname.ends_with('r') && n <= 1024;
+        let fused = reg && n <= 1024;
         let mut args = vec![i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(pv.0), ptr(inf.0)];
-        if kname.ends_with('r') {
+        if reg {
             args.push(i32a(if fused { n } else { 0 }));
         }
         klaunch(&kname, 1, threads, &args)?;
@@ -398,7 +402,13 @@ unsafe fn geqrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda:
             jj += jb;
             continue;
         };
-        klaunch(&format!("{p}geqr2r"), 1, (rows as u32).div_ceil(32) * 32, &[
+        // one SIMD group: geqr2r1 (no threadgroup memory, no barriers)
+        let kname = if rows <= 32 && std::env::var("ZLUDA_SOLVER_QR1").map(|v| v != "0").unwrap_or(true) {
+            format!("{p}geqr2r1")
+        } else {
+            format!("{p}geqr2r")
+        };
+        klaunch(&kname, 1, (rows as u32).div_ceil(32) * 32, &[
             i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(tau as u64), ptr(v.0), ptr(tt.0),
         ])?;
         let nt = n - jj - jb;

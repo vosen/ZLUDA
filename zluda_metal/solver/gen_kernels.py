@@ -236,7 +236,7 @@ def potf2(p, t):
         k.yield_()
     return k.text()
 
-def getf2r(p, t):
+def getf2r(p, t, single=False):
     """{p}getf2r: getf2 with the panel's rows in registers, a thread per row (T >= m - j0 threads, up to 1024): the
     row's 32 values are carried through the column loop (rotating, so that column jj is the first: the loop stays
     small enough for the instruction cache). Rows are not moved: each thread keeps its row and its logical position
@@ -248,10 +248,10 @@ def getf2r(p, t):
     the pivot row are zeroed, so the update is an fma per column. Then (laswp) the panel's row swaps on columns
     [0, nsw) outside the panel: each moved row gathers its new contents."""
     INT_MAX = 0x7FFFFFFF
-    k = Kernel("%sgetf2r" % p, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
+    k = Kernel("%sgetf2r%s" % (p, "1" if single else ""), [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
                                 ("piv", buf("i32")), ("info", buf("i32")), ("nsw", "i32")],
-               workgroup=[("sv", "memref<64x%s, 3>" % t), ("si", "memref<64xi32, 3>"),
-                          ("prow", "memref<%dx%s, 3>" % (2 * 32 * NB, t))])
+               workgroup=[] if single else [("sv", "memref<64x%s, 3>" % t), ("si", "memref<64xi32, 3>"),
+                                         ("prow", "memref<%dx%s, 3>" % (2 * 32 * NB, t))])
     k.ids()
     tid = k.from_index(k.tid)
     T = k.from_index(k.bdim)
@@ -292,11 +292,11 @@ def getf2r(p, t):
         ci = k.op("gpu.subgroup_reduce minsi %%%s : (i32) -> i32" % k.select(
             k.band(cand, k.cmpf("oeq", av, mx)), key, k.const(INT_MAX, "i32")), "i32")
         src = k.band(ci, k.const(31, "i32"))
-        with k.if_(k.cmpi("eq", ngrp, k.const(1, "i32")), [t] * NB + ["i32"]) as f:
+        if single:
             # one SIMD group: the pivot row by shuffles (finished columns zeroed)
             P = [bcast(v[c], src) for c in range(NB)]
-            k.yield_(*([P[0]] + [k.select(k.cmpi("slt", C[c], lim), P[c], zero) for c in range(1, NB)] + [ci]))
-            f.else_()
+            P, gx = [P[0]] + [k.select(k.cmpi("slt", C[c], lim), P[c], zero) for c in range(1, NB)], ci
+        else:
             # each group's candidate into buffer jj % 2, then the best of the groups'
             base = k.mul(k.band(jj, k.const(1, "i32")), k.const(32, "i32"))
             with k.if_(k.cmpi("eq", lane, k.const(0, "i32"))):
@@ -315,8 +315,7 @@ def getf2r(p, t):
             wg = k.divu(k.band(gx, k.const(1023, "i32")), k.const(32, "i32"))
             pl = k.load("prow", k.add(k.mul(k.add(base, wg), k.const(NB, "i32")), lane))
             pl = k.select(k.cmpi("slt", lane, lim), pl, zero)
-            k.yield_(*([bcast(pl, C[c]) for c in range(NB)] + [gx]))
-        P, gx = f.results[:NB], f.results[NB]
+            P = [bcast(pl, C[c]) for c in range(NB)]
         pos = k.shru(gx, k.const(10, "i32"))  # the pivot's logical position
         is_p = k.cmpi("eq", tid, k.band(gx, k.const(1023, "i32")))
         pivot = P[0]
@@ -412,7 +411,7 @@ def transpose_sum(k, vals, lane, t):
     return vals[0]
 
 
-def geqr2r(p, t):
+def geqr2r(p, t, single=False):
     """{p}geqr2r: a thread per row (as many rows as its registers allow a workgroup) holding the row in registers.
     Per column: the norm (a block reduction, also carrying alpha), then w_c = v^T A(:, c) (c > jj) and z_c = v^T V(:, c)
     (c < jj, the Gram matrix's column jj) in one reduction (a transposing SIMD-group sum, a store per lane, the
@@ -420,10 +419,11 @@ def geqr2r(p, t):
     z: in f32 every lane r carries T's row r through the loop; in f64 (registers) one SIMD group builds T at the
     end from the Gram matrix."""
     t_in_loop = t == "f32"
-    wg = [("sv", "memref<32x%s, 3>" % t), ("al", "memref<1x%s, 3>" % t), ("part", "memref<%dx%s, 3>" % (32 * NB, t))]
+    wg = [] if single else [("sv", "memref<32x%s, 3>" % t), ("al", "memref<1x%s, 3>" % t),
+                         ("part", "memref<%dx%s, 3>" % (32 * NB, t))]
     if not t_in_loop:
         wg += [("gm", "memref<%dx%s, 3>" % (NB * NB, t)), ("tv", "memref<%dx%s, 3>" % (NB, t))]
-    k = Kernel("%sgeqr2r" % p, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
+    k = Kernel("%sgeqr2r%s" % (p, "1" if single else ""), [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
                                 ("tau", buf(t)), ("v", buf(t)), ("tt", buf(t))], workgroup=wg)
     k.ids()
     tid = k.from_index(k.tid)
@@ -458,15 +458,19 @@ def geqr2r(p, t):
         below = k.band(act, k.cmpi("sgt", tid, jj))
         # |x|^2 below the diagonal and alpha = A(jj, jj)
         s1 = ssum(k.select(below, k.mul(x, x), zero))
-        with k.if_(k.cmpi("eq", lane, 0)):
-            k.store(s1, "sv", grp)
-            k.yield_()
-        with k.if_(is_j):
-            k.store(x, "al", k.const(0, "i32"))
-            k.yield_()
-        k.barrier()
-        xn2 = ssum(k.select(live, k.load("sv", lane), zero))
-        alpha = k.load("al", k.const(0, "i32"))
+        if single:
+            # one SIMD group (geqr2r1): its sum and a shuffle, no threadgroup memory
+            xn2, alpha = s1, bcast(k, x, jj, t)
+        else:
+            with k.if_(k.cmpi("eq", lane, 0)):
+                k.store(s1, "sv", grp)
+                k.yield_()
+            with k.if_(is_j):
+                k.store(x, "al", k.const(0, "i32"))
+                k.yield_()
+            k.barrier()
+            xn2 = ssum(k.select(live, k.load("sv", lane), zero))
+            alpha = k.load("al", k.const(0, "i32"))
         h = k.math("sqrt", k.fma(alpha, alpha, xn2))
         beta = k.select(k.cmpf("oge", alpha, zero), k.neg(h), h)
         nz = k.cmpf("une", xn2, zero)
@@ -478,11 +482,14 @@ def geqr2r(p, t):
         # products with the columns: A(i, c) right of jj, V(i, c) left of it. vi is 0 above row jj, where
         # V(:, c < jj) would need masking, so the registers serve as they are; column jj's own sum is unused
         mine = transpose_sum(k, [k.mul(vi, v[c]) for c in range(NB)], lane, t)
-        k.store(mine, "part", k.add(k.mul(grp, 32), lane))
-        k.barrier()
-        with k.for_(0, ngrp, 1, [zero]) as (g, (acc,)):
-            k.yield_(k.add(acc, k.load("part", k.add(k.mul(g, 32), lane))))
-        tot = k._last_for.results[0]
+        if single:
+            tot = mine
+        else:
+            k.store(mine, "part", k.add(k.mul(grp, 32), lane))
+            k.barrier()
+            with k.for_(0, ngrp, 1, [zero]) as (g, (acc,)):
+                k.yield_(k.add(acc, k.load("part", k.add(k.mul(g, 32), lane))))
+            tot = k._last_for.results[0]
         W = [bcast(k, tot, C[c], t) for c in range(NB)]
         with k.if_(k.cmpi("eq", tid, 0)):
             k.store(tau, "tau", k.add("j0", jj))
@@ -890,7 +897,7 @@ def permcols(p, t):
 def main():
     funcs = []
     for p, t in TYPES.items():
-        funcs += [getf2(p, t), getf2r(p, t), laswp(p, t), potf2(p, t), geqr2r(p, t), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
+        funcs += [getf2(p, t), getf2r(p, t), getf2r(p, t, single=True), laswp(p, t), potf2(p, t), geqr2r(p, t), geqr2r(p, t, single=True), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
                   diagadd(p, t), coldot(p, t), permcols(p, t)]
     print(module("zluda_solver", funcs))
 
