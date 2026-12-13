@@ -395,7 +395,8 @@ capture; handle, plan and descriptor calls still work.
   sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
   452 us). The wider variants are used where their registers still allow a SIMD group per pair
   (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62 registers
-  and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). In f32 a rotation's divisions and square roots are the hardware's
+  and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). Tried and dropped: 4 rows per lane for 65 to 128
+  rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685). In f32 a rotation's divisions and square roots are the hardware's
   reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
   syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
   initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
