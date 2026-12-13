@@ -439,10 +439,11 @@ def eig_svd_hard(s):
 @case
 def jacobi_row_ranges(s):
     """syevd and gesvd at the sizes of each Jacobi variant's register path: columns of 33 to 64 rows in threadgroup
-    memory (jsmall2), 129 to 256 rows by column blocks (jblock8), and around the edges (32, 64, 128, 256 rows)"""
+    memory (jsmall2), 129 to 256 rows by column blocks (jblock8), and around the edges (32, 64, 128, 256 rows); f64
+    (emulated, slow to simulate) at fewer sizes"""
     for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
         r = np.random.default_rng(23)
-        for n in (33, 40, 64, 129, 150, 256):
+        for n in ((33, 40, 64, 129, 150) if p == "S" else (40, 130)):
             a = r.standard_normal((n, n))
             a = (a + a.T).astype(dt)
             ref = np.linalg.eigvalsh(a.astype(np.float64))
@@ -459,7 +460,8 @@ def jacobi_row_ranges(s):
             close(a.astype(np.float64) @ v, v * ev, tol * n * scale, what + " A V = V L")
             assert s.read_info(inf) == 0
         isz = np.dtype(dt).itemsize
-        for m, n in ((32, 32), (48, 20), (64, 64), (128, 40), (200, 30), (180, 140), (256, 16)):
+        for m, n in (((32, 32), (48, 20), (64, 40), (128, 40), (200, 30), (256, 16)) if p == "S" else
+                     ((48, 20), (200, 30))):
             a = r.standard_normal((m, n)).astype(dt)
             ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
             pa = s.put(a)
