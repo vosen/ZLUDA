@@ -17,7 +17,7 @@ Install the latest [NVIDIA PhysX System Software](https://www.nvidia.com/en-us/d
 
 * Using the launcher directly
 
-  Open a command prompt and launch the game with the 32-bit `zluda-gui.exe`:
+  Open a command prompt and launch the game with the launcher `zluda-gui.exe`:
 
   `<PATH_TO_ZLUDA>\zluda-gui.exe -- <PATH_TO_GAME_EXE>`
 
@@ -53,8 +53,8 @@ If your game does not work, try collecting a trace.
   <i class="fa-solid fa-triangle-exclamation"></i>
 
   * Copy `nvapi.dll` and `nvcuda.dll` from `32\trace` to `C:\Windows\SysWOW64`
-  * Set the `ZLUDA_NVAPI_LIB` environment variable to the full path of `32\nvapi.dll`
-  * Set the `ZLUDA_CUDA_LIB` environment variable to the full path of `32\nvcuda.dll`
+  * Set the `ZLUDA_NVAPI32_LIB` environment variable to the full path of `32\nvapi.dll`
+  * Set the `ZLUDA_CUDA32_LIB` environment variable to the full path of `32\nvcuda.dll`
 
 Read more about traces [here](troubleshooting.md).
 

@@ -62,7 +62,7 @@ pub const NVCUDA: LibraryInfo = LibraryInfo {
 };
 
 pub const NVCUDA32: LibraryInfo = LibraryInfo {
-    short_name: "nvcuda",
+    short_name: "nvcuda32",
     name: u16str!("nvcuda.dll"),
     name_kind: LibraryNameKind::Exact,
     detour: Some(LibraryDetourInfo {
