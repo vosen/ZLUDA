@@ -459,8 +459,10 @@ The cuSOLVER kernels (`solver/gen_kernels.py`, `solver/zluda_solver.agx.o`) are 
   452 us). The wider variants are used where their registers still allow a SIMD group per pair
   (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62 registers
   and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). Tried and dropped: 4 rows per lane for 65 to 128
-  rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685). In f32 a rotation's divisions and square roots are the hardware's
-  reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
+  rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685); the column norms kept in
+  threadgroup memory and updated by the rotations (LAPACK gesvj's a - t g, b + t g; a reduction a pair instead of
+  three, the same sweeps), whose loads, stores and registers cost more than the reductions (syevd 40: 326 -> 390 us).
+  In f32 a rotation's divisions and square roots are the hardware's reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
   syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
   initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
