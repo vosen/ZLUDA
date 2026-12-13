@@ -142,7 +142,8 @@ fn cuda_api_vadd() {
     unsafe {
         assert_eq!(cuInit(0), CUDA_SUCCESS);
         let mut ctx = std::ptr::null_mut();
-        assert_eq!(cuCtxCreate_v2(&mut ctx, 0, 0), CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUDA_SUCCESS);
         let mut module = std::ptr::null_mut();
         assert_eq!(
             cuModuleLoadData(&mut module, ptx.as_ptr().cast()),
@@ -198,6 +199,6 @@ fn cuda_api_vadd() {
             assert_eq!(cuMemFree_v2(p), CUDA_SUCCESS);
         }
         assert_eq!(cuModuleUnload(module), CUDA_SUCCESS);
-        assert_eq!(cuCtxDestroy_v2(ctx), CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(0), CUDA_SUCCESS);
     }
 }

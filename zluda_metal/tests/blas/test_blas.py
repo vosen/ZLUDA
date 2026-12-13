@@ -454,6 +454,36 @@ for dt in (np.float32, np.float64):
                             e = max(e, rel(b.get(px, x0), want))
                     return e, tol(dt, n)
 
+                @case
+                def trsv_trsm_small(b, dt=dt, uplo=uplo, trans=trans, diag=diag):
+                    """systems of at most 32 unknowns (solved in registers): trsv with both increment signs,
+                    trsm from the left"""
+                    e, worst = 0.0, 1
+                    for n in (1, 5, 31, 32):
+                        lda = n + 2
+                        A, Am = colmajor(n, n, lda, dt)
+                        A *= dt(2.0 / n)
+                        for i in range(n):
+                            A[i, i] += 1
+                        Am = A.astype(np.float64)[:n, :n].T
+                        op = tri_of(Am, uplo, diag)
+                        op = op if trans == N else op.T
+                        pa, _ = b.dev(A)
+                        for inc in (1, -2):
+                            x, ix, xv = vec(n, inc, dt)
+                            px, x0 = b.dev(x)
+                            b.call("cublas%strsv_v2" % P(dt), b.h, uplo, trans, diag, n, c_void_p(pa), lda, c_void_p(px), inc)
+                            want = x0.astype(np.float64).copy()
+                            want[ix] = np.linalg.solve(op, xv)
+                            e = max(e, rel(b.get(px, x0), want))
+                        B, Bm = colmajor(n, 9, n + 1, dt)
+                        pb, b0 = b.dev(B)
+                        b.call("cublas%strsm_v2" % P(dt), b.h, LEFT, uplo, trans, diag, n, 9, ptr(0.5, ctype(dt))[0],
+                               c_void_p(pa), lda, c_void_p(pb), n + 1)
+                        e = max(e, rel(b.get(pb, b0).astype(np.float64)[:9, :n].T, np.linalg.solve(op, 0.5 * Bm)))
+                        worst = max(worst, n)
+                    return e, tol(dt, worst) * 4
+
     for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2)):
         @case
         def gbmv(b, dt=dt, trans=trans, m=m, n=n, kl=kl, ku=ku):
@@ -574,6 +604,32 @@ for dt in (np.float32, np.float64):
                     want[:n, :n] = np.where(mask, 0.75 * upd + beta * Cm, Cm).T
                     e = max(e, rel(b.get(pc, c0), want))
                 return e, tol(dt, k)
+
+    @case
+    def syrk_edge_scalars(b, dt=dt):
+        """beta 0 does not read C (NaN there stays out), alpha 0 or k 0 only scale the triangle, the other
+        triangle is never written"""
+        n, k = 37, 5
+        A, Am = colmajor(n, k, n, dt)
+        pa, _ = b.dev(A)
+        e = 0.0
+        for uplo in (LOWER, UPPER):
+            mask = np.triu(np.ones((n, n), bool)) if uplo == UPPER else np.tril(np.ones((n, n), bool))
+            for alpha, beta, kk in ((1.5, 0.0, k), (0.0, 2.0, k), (1.0, -0.5, 0), (0.0, 0.0, k)):
+                C, Cm = colmajor(n, n, n, dt)
+                if beta == 0.0:
+                    C[mask.T] = np.nan  # column-major storage: the triangle as stored
+                pc, c0 = b.dev(C)
+                b.call("cublas%ssyrk_v2" % P(dt), b.h, uplo, N, n, kk, ptr(alpha, ctype(dt))[0], c_void_p(pa), n,
+                       ptr(beta, ctype(dt))[0], c_void_p(pc), n)
+                upd = Am @ Am.T if kk else np.zeros((n, n))
+                cm = np.nan_to_num(Cm) if beta == 0.0 else Cm
+                want = np.where(mask, alpha * upd + beta * cm, Cm).T
+                got = b.get(pc, c0)
+                assert np.array_equal(np.isnan(got), np.isnan(want)), "NaN pattern (alpha %g beta %g k %d)" % (
+                    alpha, beta, kk)
+                e = max(e, rel(np.nan_to_num(got), np.nan_to_num(want)))
+        return e, tol(dt, k)
 
     for ta, tb in ((N, N), (T, N), (N, T), (T, T)):
         @case
@@ -882,6 +938,152 @@ for ta, tb in ((N, N), (T, T)):
         return e, tol(np.float32, k)
 
 
+for dt in (np.float32, np.float64):
+    for side in (LEFT, RIGHT):
+        for uplo in (LOWER, UPPER):
+            @case
+            def trsm_blocked(b, dt=dt, side=side, uplo=uplo):
+                """trsm over several diagonal blocks (each solved by the triangular kernel, the rest of B updated by a
+                GEMM), both transposes and diagonals, alpha != 1, leading dimensions beyond the matrices"""
+                e = 0.0
+                for trans in (N, T):
+                    for diag in (0, 1):
+                        m, n = (75, 40) if side == LEFT else (40, 75)
+                        k = m if side == LEFT else n
+                        A, Am = colmajor(k, k, k + 2, dt)
+                        A *= dt(0.5 / np.sqrt(k))
+                        for i in range(k):
+                            A[i, i] += 1
+                        Am = A.astype(np.float64)[:k, :k].T
+                        op = tri_of(Am, uplo, diag)
+                        op = op if trans == N else op.T
+                        B, Bm = colmajor(m, n, m + 3, dt)
+                        pa, _ = b.dev(A)
+                        pb, b0 = b.dev(B)
+                        b.call("cublas%strsm_v2" % P(dt), b.h, side, uplo, trans, diag, m, n, ptr(0.75, ctype(dt))[0],
+                               c_void_p(pa), k + 2, c_void_p(pb), m + 3)
+                        want = np.linalg.solve(op, 0.75 * Bm) if side == LEFT else np.linalg.solve(op.T, 0.75 * Bm.T).T
+                        got = b.get(pb, b0).astype(np.float64)
+                        e = max(e, rel(got[:n, :m].T, want))
+                        # the rows beyond m (leading dimension) are untouched
+                        assert np.array_equal(got[:n, m:], b0.astype(np.float64)[:n, m:])
+                return e, tol(dt, k) * 4
+
+
+for dt in (np.float32, np.float64):
+    @case
+    def alpha_zero(b, dt=dt):
+        """alpha = 0 (as the reference BLAS): A, B and x are not read (NaN there stays out of the result), C = beta C;
+        with beta = 0 as well C is not read either: gemm (aligned and not, batched), gemv both ways, symm, trmm
+        and trsm (X = 0)"""
+        nan = lambda *sh: np.full(sh, np.nan, dt)
+        z, two = ptr(0.0, ctype(dt)), ptr(2.0, ctype(dt))
+        for n in (8, 40, 64):
+            pa, pb = b.dev(nan(n * n))[0], b.dev(nan(n * n))[0]
+            C = rng.standard_normal(2 * n * n).astype(dt)
+            for beta, want in ((two, 2 * C), (z, np.zeros_like(C))):
+                pc, c0 = b.dev(C if beta is two else nan(2 * n * n))
+                b.call("cublas%sgemmStridedBatched" % P(dt), b.h, N, T, n, n, n, z[0], c_void_p(pa), n, c_int64(0),
+                       c_void_p(pb), n, c_int64(0), beta[0], c_void_p(pc), n, c_int64(n * n), 2)
+                assert np.array_equal(b.get(pc, c0), want), ("gemm", n)
+                pc, c0 = b.dev(C if beta is two else nan(2 * n * n))
+                b.call("cublas%ssymm_v2" % P(dt), b.h, LEFT, LOWER, n, n, z[0], c_void_p(pa), n, c_void_p(pb), n,
+                       beta[0], c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0)[:n * n], want[:n * n]), ("symm", n)
+                for t in (N, T):
+                    pc, c0 = b.dev(C[:n] if beta is two else nan(n))
+                    b.call("cublas%sgemv_v2" % P(dt), b.h, t, n, n, z[0], c_void_p(pa), n, c_void_p(pb), 1, beta[0],
+                           c_void_p(pc), 1)
+                    assert np.array_equal(b.get(pc, c0), want[:n]), ("gemv", n, t)
+            for side in (LEFT, RIGHT):
+                pc, c0 = b.dev(nan(n * n))
+                b.call("cublas%strsm_v2" % P(dt), b.h, side, UPPER, N, 0, n, n, z[0], c_void_p(pa), n, c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0), np.zeros_like(c0)), ("trsm", n, side)
+                pc, c0 = b.dev(nan(n * n))
+                b.call("cublas%strmm_v2" % P(dt), b.h, side, UPPER, N, 0, n, n, z[0], c_void_p(pa), n, c_void_p(pb), n,
+                       c_void_p(pc), n)
+                assert np.array_equal(b.get(pc, c0), np.zeros_like(c0)), ("trmm", n, side)
+        return 0.0, 1.0
+
+
+for seed in range(12):
+    @case
+    def gemm_mma_edges(b, seed=seed):
+        """random shapes (most not multiples of the tile or of 8 in k), transposes, leading dimensions and beta on
+        the SIMD-group matrix kernel's epilogue form: S, GemmEx f16 / bf16 with an f16 / bf16 or f32 C. Matrices are
+        allocated exactly (a read beyond them faults), C's rows beyond m must stay as they were, and with beta = 0
+        C holds NaN (it must not be read)."""
+        r = np.random.default_rng(1000 + seed)
+        m, n, k = (int(x) for x in r.integers(16, 90, 3))
+        k = int(r.integers(8, 70))
+        ta, tb = int(r.integers(0, 2)), int(r.integers(0, 2))
+        kind = ["S", "f16", "bf16", "f16f32"][seed % 4]
+        beta = [0.0, 0.75][seed // 4 % 2]
+        return mma_check(b, r, m, n, k, ta, tb, kind, beta)
+
+
+def mma_check(b, r, m, n, k, ta, tb, kind, beta):
+    """gemm_mma_edges' check: S or GemmEx (f16 / bf16 inputs, kind f16 / bf16: that C, f16f32 / bf16f32: f32 C),
+    alpha 1.25, exact allocations, padded leading dimensions, NaN in C for beta = 0"""
+    ra, ca = (m, k) if ta == N else (k, m)
+    rb, cb = (k, n) if tb == N else (n, k)
+    lda, ldb, ldc = ra + int(r.integers(0, 3)), rb + int(r.integers(0, 3)), m + int(r.integers(0, 3))
+    Af = r.standard_normal((ca, lda)).astype(np.float32)
+    Bf = r.standard_normal((cb, ldb)).astype(np.float32)
+    Cf = r.standard_normal((n, ldc)).astype(np.float32)
+    if beta == 0.0:
+        Cf[:, :m] = np.nan  # beta = 0: C is not read
+    if kind == "S":
+        A, B, C = Af, Bf, Cf
+        val = cval = lambda x: x.astype(np.float64)
+    else:
+        bfl = kind.startswith("bf16")
+        conv = f16 if not bfl else bf16_bits
+        val = (lambda x: x.astype(np.float64)) if not bfl else bf16_val
+        A, B = conv(Af), conv(Bf)
+        c32 = kind.endswith("f32")
+        C = Cf if c32 else conv(Cf)
+        cval = (lambda x: x.astype(np.float64)) if c32 else val
+    pa, _ = b.dev(A)
+    pb, _ = b.dev(B)
+    pc, c0 = b.dev(C)
+    al, _k1 = ptr(1.25, ctypes.c_float)
+    be, _k2 = ptr(beta, ctypes.c_float)
+    if kind == "S":
+        b.call("cublasSgemm_v2", b.h, ta, tb, m, n, k, al, c_void_p(pa), lda, c_void_p(pb), ldb, be, c_void_p(pc),
+               ldc)
+    else:
+        codes = {"f16": 2, "bf16": 14}
+        at = codes["bf16" if bfl else "f16"]
+        ct = 0 if c32 else at
+        b.call("cublasGemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), at, lda, c_void_p(pb), at, ldb, be,
+               c_void_p(pc), ct, ldc, 68, 0)
+    Am, Bm = val(A)[:, :ra].T, val(B)[:, :rb].T
+    want = cval(c0).copy()
+    prod = 1.25 * (Am if ta == N else Am.T) @ (Bm if tb == N else Bm.T)
+    want[:, :m] = (prod + beta * want[:, :m].T).T if beta else prod.T
+    got = cval(b.get(pc, c0))
+    assert np.array_equal(got[:, m:], cval(c0)[:, m:]), "C beyond m changed"
+    t = {"S": tol(np.float32, k), "f16": 2e-3, "bf16": 1.6e-2, "f16f32": 2e-5 * np.sqrt(k),
+         "bf16f32": 2e-5 * np.sqrt(k)}[kind]
+    return rel(got, want), t
+
+
+for seed in range(8):
+    @case
+    def gemm_split_k(b, seed=seed):
+        """few tiles of C and a long k (a multiple of 8: 24 to 120 steps): the GEMM split along k and summed
+        (src/blas.rs split_k), f32 C (S, GemmEx f16 / bf16 inputs), transposes, padded leading dimensions, beta 0 (C
+        holds NaN) and not; a half C (not split) for comparison"""
+        r = np.random.default_rng(2000 + seed)
+        m, n = int(r.integers(16, 100)), int(r.integers(16, 60))
+        k = 8 * int(r.integers(24, 121))
+        ta, tb = int(r.integers(0, 2)), int(r.integers(0, 2))
+        kind = ["S", "f16f32", "bf16f32", "S", "f16", "S", "f16f32", "S"][seed]
+        beta = [0.0, 0.75][seed % 2]
+        return mma_check(b, r, m, n, k, ta, tb, kind, beta)
+
+
 for name, dt, m, n, k in (("S", np.float32, 32, 48, 16), ("S", np.float32, 13, 7, 5), ("S", np.float32, 70, 50, 60),
                           ("D", np.float64, 20, 9, 11), ("Ex", np.float16, 64, 32, 40), ("Ex", np.float16, 33, 40, 100)):
     @case
@@ -938,6 +1140,157 @@ def set_get_matrix(b):
     out = np.zeros((cols, 7), np.float32)
     b.call("cublasGetMatrix", rows, cols, 4, p, 8, out.ctypes.data_as(c_void_p), 7)
     return rel(out[:, :rows], a[:, :rows]), 1e-30
+
+
+@case
+def entry_points_64(b):
+    """the _64 forms (int64 dimensions) against numpy: level 1 with results (host and device pointer mode, the
+    index as an int64), gemv, gemm, gemmStridedBatched; a dimension beyond 2^31 is NOT_SUPPORTED"""
+    L = ctypes.c_int64
+    errs = []
+    for dt in (np.float32, np.float64):
+        p, ct = P(dt), ctype(dt)
+        n = 37
+        x = rng.standard_normal(n).astype(dt)
+        y = rng.standard_normal(n).astype(dt)
+        px, _ = b.dev(x)
+        py, _ = b.dev(y)
+        r = ct()
+        b.call("cublas%sdot_v2_64" % p, b.h, L(n), c_void_p(px), L(1), c_void_p(py), L(1), ctypes.byref(r))
+        errs.append(abs(r.value - float(np.dot(x.astype(np.float64), y))) / np.sum(np.abs(x * y)))
+        b.call("cublas%snrm2_v2_64" % p, b.h, L(n), c_void_p(px), L(1), ctypes.byref(r))
+        errs.append(abs(r.value - float(np.linalg.norm(x.astype(np.float64)))) / np.linalg.norm(x))
+        idx = L(-1)
+        b.call("cublasI%samax_v2_64" % p.lower(), b.h, L(n), c_void_p(px), L(1), ctypes.byref(idx))
+        errs.append(float(idx.value != int(np.argmax(np.abs(x))) + 1))
+        # device pointer mode: an int64 index in device memory, the bytes after it untouched
+        pr = b.cu.alloc(b"\xab" * 16)
+        b.set_pointer_mode(1)
+        try:
+            b.call("cublasI%samin_v2_64" % p.lower(), b.h, L(n), c_void_p(px), L(1), c_void_p(pr))
+        finally:
+            b.set_pointer_mode(0)
+        raw = b.cu.read(pr, 16)
+        errs.append(float(np.frombuffer(raw[:8], np.int64)[0] != int(np.argmin(np.abs(x))) + 1))
+        errs.append(float(raw[8:] != b"\xab" * 8))
+        al, _ = ptr(0.5, ct)
+        b.call("cublas%saxpy_v2_64" % p, b.h, L(n), al, c_void_p(px), L(1), c_void_p(py), L(1))
+        errs.append(rel(b.get(py, y), 0.5 * x.astype(np.float64) + y))
+        m, k, nn = 9, 7, 5
+        A = rng.standard_normal((k, m)).astype(dt)  # column-major m x k, lda m
+        B = rng.standard_normal((nn, k)).astype(dt)
+        C = rng.standard_normal((nn, m)).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        pc, _ = b.dev(C)
+        be, _ = ptr(-1.0, ct)
+        b.call("cublas%sgemm_v2_64" % p, b.h, 0, 0, L(m), L(nn), L(k), al, c_void_p(pa), L(m), c_void_p(pb), L(k), be,
+               c_void_p(pc), L(m))
+        want = 0.5 * (A.T.astype(np.float64) @ B.T) - C.T
+        errs.append(rel(b.get(pc, C).T, want) / tol(dt, k) * tol(np.float32))
+        xv = rng.standard_normal(k).astype(dt)
+        pxv, _ = b.dev(xv)
+        yv = np.zeros(m, dt)
+        pyv, _ = b.dev(yv)
+        b.call("cublas%sgemv_v2_64" % p, b.h, 0, L(m), L(k), al, c_void_p(pa), L(m), c_void_p(pxv), L(1), be,
+               c_void_p(pyv), L(1))
+        errs.append(rel(b.get(pyv, yv), 0.5 * (A.T.astype(np.float64) @ xv)) / tol(dt, k) * tol(np.float32))
+        batch = 3
+        As = rng.standard_normal((batch, k, m)).astype(dt)
+        Bs = rng.standard_normal((batch, nn, k)).astype(dt)
+        Cs = np.zeros((batch, nn, m), dt)
+        pas, _ = b.dev(As)
+        pbs, _ = b.dev(Bs)
+        pcs, _ = b.dev(Cs)
+        zero, _ = ptr(0.0, ct)
+        b.call("cublas%sgemmStridedBatched_64" % p, b.h, 0, 0, L(m), L(nn), L(k), al, c_void_p(pas), L(m), L(m * k),
+               c_void_p(pbs), L(k), L(k * nn), zero, c_void_p(pcs), L(m), L(m * nn), L(batch))
+        got = b.get(pcs, Cs)
+        for i in range(batch):
+            errs.append(rel(got[i].T, 0.5 * (As[i].T.astype(np.float64) @ Bs[i].T)) / tol(dt, k) * tol(np.float32))
+        st = getattr(b.l, "cublas%sscal_v2_64" % p)(b.h, L(1 << 33), al, c_void_p(px), L(1))
+        errs.append(float(st != 15))  # CUBLAS_STATUS_NOT_SUPPORTED
+    return max(errs), tol(np.float32, 64)
+
+
+@case
+def strided_batched_ex_and_trsm_batched(b):
+    """GemmStridedBatchedEx (f32, and f16 inputs into an f32 C; A transposed, padded leading dimensions, strides
+    beyond the matrices) and {S,D}trsmBatched (pointer arrays, left lower and right upper)"""
+    e, batch = 0.0, 3
+    for at, ct, dt in ((0, 0, np.float32), (2, 0, np.float16)):
+        m, n, k = 21, 17, 40
+        lda, ldb, ldc = k + 3, k + 1, m + 2
+        sa, sb, sc = lda * m + 5, ldb * n + 7, ldc * n + 3
+        A = rng.standard_normal(sa * batch).astype(dt)
+        B = rng.standard_normal(sb * batch).astype(dt)
+        C = rng.standard_normal(sc * batch).astype(np.float32)
+        pa, pb = b.dev(A)[0], b.dev(B)[0]
+        pc, c0 = b.dev(C)
+        al, be = ptr(0.75, ctypes.c_float), ptr(-0.5, ctypes.c_float)
+        b.call("cublasGemmStridedBatchedEx", b.h, T, N, m, n, k, al[0], c_void_p(pa), at, lda, c_int64(sa),
+               c_void_p(pb), at, ldb, c_int64(sb), be[0], c_void_p(pc), ct, ldc, c_int64(sc), batch, 68, 0)
+        got = b.get(pc, c0).astype(np.float64)
+        want = C.astype(np.float64)
+        for q in range(batch):
+            Aq = A[q * sa:q * sa + lda * m].reshape(m, lda)[:, :k].astype(np.float64)  # op(A) = A^T: m x k
+            Bq = B[q * sb:q * sb + ldb * n].reshape(n, ldb)[:, :k].astype(np.float64).T
+            Cq = want[q * sc:q * sc + ldc * n].reshape(n, ldc)
+            Cq[:, :m] = (0.75 * (Aq @ Bq) - 0.5 * Cq[:, :m].T).T
+        e = max(e, rel(got, want) / (1e2 if dt == np.float16 else 1))
+    for name, dt in (("S", np.float32), ("D", np.float64)):
+        for side, uplo, m, n in ((LEFT, LOWER, 20, 5), (RIGHT, UPPER, 6, 18)):
+            na = m if side == LEFT else n
+            mats = []
+            for _ in range(batch):
+                Am = np.tril(rng.standard_normal((na, na))) if uplo == LOWER else np.triu(rng.standard_normal((na, na)))
+                Am += np.eye(na) * (na + 2)
+                mats.append((Am.astype(dt), rng.standard_normal((m, n)).astype(dt)))
+            devs = [(b.dev(np.asfortranarray(Am).T.copy())[0], b.dev(np.asfortranarray(Bm).T.copy())) for Am, Bm in mats]
+            pa = b.dev(np.array([d[0] for d in devs], np.uint64))[0]
+            pb = b.dev(np.array([d[1][0] for d in devs], np.uint64))[0]
+            al = ptr(2.0, ctype(dt))
+            b.call("cublas%strsmBatched" % name, b.h, side, uplo, N, 0, m, n, al[0], c_void_p(pa), na, c_void_p(pb), m,
+                   batch)
+            for (Am, Bm), d in zip(mats, devs):
+                X = b.get(d[1][0], d[1][1]).T.astype(np.float64)
+                A64 = Am.astype(np.float64)
+                back = A64 @ X if side == LEFT else X @ A64
+                e = max(e, rel(back, 2.0 * Bm.astype(np.float64)))
+    return e, 1e-4
+
+
+@case
+def host_copies_and_handle_settings(b):
+    """Set/GetMatrixAsync and Set/GetVectorAsync (strided, padded), SetWorkspace, Set/GetMathMode and the status
+    strings"""
+    rows, cols, lda, ldb = 7, 5, 9, 8
+    host = rng.standard_normal((cols, lda)).astype(np.float64)
+    dev, d0 = b.dev(np.zeros((cols, ldb), np.float64))
+    b.call("cublasSetMatrixAsync", rows, cols, 8, c_void_p(host.ctypes.data), lda, c_void_p(dev), ldb, None)
+    got = b.get(dev, d0)
+    ok = np.array_equal(got[:, :rows], host[:, :rows]) and np.all(got[:, rows:] == 0)
+    back = np.zeros((cols, lda), np.float64)
+    b.call("cublasGetMatrixAsync", rows, cols, 8, c_void_p(dev), ldb, c_void_p(back.ctypes.data), lda, None)
+    ok = ok and np.array_equal(back[:, :rows], host[:, :rows]) and np.all(back[:, rows:] == 0)
+    x = rng.standard_normal(12).astype(np.float32)
+    dv, v0 = b.dev(np.zeros(18, np.float32))
+    b.call("cublasSetVectorAsync", 6, 4, c_void_p(x.ctypes.data), 2, c_void_p(dv), 3, None)
+    ok = ok and np.array_equal(b.get(dv, v0)[::3], x[::2])
+    y = np.zeros(6, np.float32)
+    b.call("cublasGetVectorAsync", 6, 4, c_void_p(dv), 3, c_void_p(y.ctypes.data), 1, None)
+    ok = ok and np.array_equal(y, x[::2])
+    ws, _ = b.dev(np.zeros(1024, np.uint8))
+    b.call("cublasSetWorkspace_v2", b.h, c_void_p(ws), ctypes.c_size_t(1024))
+    mode = c_int(-1)
+    b.call("cublasSetMathMode", b.h, 1)
+    b.call("cublasGetMathMode", b.h, ctypes.byref(mode))
+    ok = ok and mode.value == 1
+    b.call("cublasSetMathMode", b.h, 0)
+    b.l.cublasGetStatusString.restype = ctypes.c_char_p
+    b.l.cublasGetStatusName.restype = ctypes.c_char_p
+    ok = ok and b.l.cublasGetStatusName(7) == b"CUBLAS_STATUS_INVALID_VALUE" and b.l.cublasGetStatusString(0)
+    return (0.0 if ok else 1.0), 0.5
 
 
 def main():

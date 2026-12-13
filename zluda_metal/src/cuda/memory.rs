@@ -112,7 +112,7 @@ pub(crate) unsafe fn free_context(ctx: usize) {
 /// pinned allocations of destroyed contexts (still the application's memory)
 static LEAKED_PINNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-fn device_used() -> u64 {
+pub(crate) fn device_used() -> u64 {
     allocs().values().filter(|a| matches!(a.kind, Kind::Device | Kind::Managed)).map(|a| a.size).sum()
 }
 

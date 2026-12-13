@@ -113,34 +113,65 @@ fn main() {
         exec.compile("zluda_metal_swexec");
     }
 
-    // 3. cuBLAS's device code (src/blas.rs): blas/gen_kernels.py's MLIR, compiled by the LLVM fork's MLIR (GPU ->
-    //    AIR -> AGX object). Without mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in
-    //    object blas/zluda_blas.agx.o (blas/build.sh writes it) is used.
-    build_blas(&out);
+    // 3. The CUDA libraries' device code (src/mlirlib.rs): each library's generator (LIB/gen_kernels.py) writes MLIR
+    //    in the GPU dialect, compiled by the LLVM fork's MLIR (GPU -> AIR -> AGX object, mlir/build.sh). Without
+    //    mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in LIB/zluda_LIB.agx.o is used.
+    for lib in ["blas", "fft", "rand", "sparse", "solver"] {
+        build_mlir_lib(&out, lib);
+    }
 }
 
-fn build_blas(out: &std::path::Path) {
+fn build_mlir_lib(out: &std::path::Path, lib: &str) {
     println!("cargo:rerun-if-env-changed=ZLUDA_MLIR_OPT");
-    println!("cargo:rerun-if-changed=blas/gen_kernels.py");
-    println!("cargo:rerun-if-changed=blas/build.sh");
-    println!("cargo:rerun-if-changed=blas/zluda_blas.agx.o");
-    let dst = out.join("zluda_blas.agx.o");
+    println!("cargo:rerun-if-changed={lib}/gen_kernels.py");
+    println!("cargo:rerun-if-changed={lib}/zluda_{lib}.agx.o");
+    println!("cargo:rerun-if-changed=mlir");
+    let dst = out.join(format!("zluda_{lib}.agx.o"));
+    let checked_in = format!("{lib}/zluda_{lib}.agx.o");
     let mlir_opt = env::var("ZLUDA_MLIR_OPT").ok().map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from("../../llvm-project/build/bin/mlir-opt")
     });
     if mlir_opt.exists() {
+        // the generated MLIR and mlir-opt's identity: an unchanged library is not compiled again
+        let key = Command::new("python3")
+            .arg(format!("{lib}/gen_kernels.py"))
+            .env("PYTHONPATH", "mlir")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let meta = std::fs::metadata(&mlir_opt).ok();
+                let stamp = meta.map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
+                let mut k = format!("{} {stamp}\n", mlir_opt.display()).into_bytes();
+                k.extend(o.stdout);
+                k
+            });
+        let key_file = out.join(format!("zluda_{lib}.key"));
+        if let Some(k) = &key {
+            if dst.exists() && std::fs::read(&key_file).ok().as_ref() == Some(k) {
+                return;
+            }
+        }
         let status = Command::new("sh")
-            .arg("blas/build.sh")
+            .arg("mlir/build.sh")
+            .arg(format!("{lib}/gen_kernels.py"))
             .arg(&dst)
             .env("MLIR_OPT", &mlir_opt)
             .status()
-            .expect("failed to run blas/build.sh");
+            .expect("failed to run mlir/build.sh");
         if status.success() {
+            if let Some(k) = key {
+                let _ = std::fs::write(&key_file, k);
+            }
             return;
         }
-        println!("cargo:warning=blas/build.sh failed: using the checked-in blas/zluda_blas.agx.o");
+        println!("cargo:warning=mlir/build.sh failed for {lib}: using the checked-in {checked_in}");
     }
-    std::fs::copy("blas/zluda_blas.agx.o", &dst).expect("blas/zluda_blas.agx.o");
+    if std::fs::copy(&checked_in, &dst).is_err() {
+        // the library then fails to load at run time, with this message
+        println!("cargo:warning=no mlir-opt and no {checked_in}: the {lib} kernels are missing (build them with mlir/build.sh)");
+        std::fs::write(&dst, b"").unwrap();
+    }
 }
 
 fn find_metal_cpp() -> PathBuf {

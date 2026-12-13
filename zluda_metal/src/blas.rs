@@ -18,9 +18,7 @@
 #![allow(non_snake_case, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
-use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::{Mutex, OnceLock};
 
 pub type cublasStatus_t = c_int;
 pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
@@ -43,6 +41,11 @@ const CUDA_R_32F: c_int = 0;
 const CUDA_R_64F: c_int = 1;
 const CUDA_R_16F: c_int = 2;
 const CUDA_R_16BF: c_int = 14;
+
+/// A handle for the other libraries' use of the BLAS routines (cuSOLVER): host pointer mode
+pub(crate) fn internal_handle() -> Handle {
+    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0 }
+}
 
 pub struct Handle {
     stream: *mut c_void,
@@ -69,38 +72,25 @@ fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
     st
 }
 
-/// The kernels (blas/zluda_blas.agx.o), loaded once
-fn library() -> Result<&'static agx::Library, cublasStatus_t> {
-    static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
-    LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o"))))
-        .as_ref()
-        .map_err(|e| fail(format!("cannot load the BLAS kernels: {e}"), CUBLAS_STATUS_NOT_INITIALIZED))
-}
+/// The kernels (blas/zluda_blas.agx.o)
+pub(crate) static LIB: crate::mlirlib::DevLib =
+    crate::mlirlib::DevLib::new("cuBLAS", include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o")));
 
-fn kernel(name: &str) -> Result<agx::Kernel, cublasStatus_t> {
-    static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
-    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(k) = c.lock().unwrap().get(name) {
-        return Ok(k.clone());
-    }
-    let k = library()?.kernel(name).map_err(|e| fail(e, CUBLAS_STATUS_INTERNAL_ERROR))?;
-    c.lock().unwrap().insert(name.to_string(), k.clone());
-    Ok(k)
+fn library() -> Result<&'static agx::Library, cublasStatus_t> {
+    LIB.load().map_err(|e| fail(e, CUBLAS_STATUS_NOT_INITIALIZED))
 }
 
 fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
         return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
     }
-    // a context a kernel faulted in (src/cuda.rs, sticky errors) runs nothing more
-    if crate::cuda::current_sticky() != 0 {
-        return Err(CUBLAS_STATUS_EXECUTION_FAILED);
-    }
-    // a fault of the kernel is the context's sticky error, reported by the next CUDA call (as an asynchronous
-    // cuBLAS launch); an error of the launch itself fails this call
-    match crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUBLAS_STATUS_EXECUTION_FAILED)),
+    // a context a kernel faulted in (src/cuda.rs, sticky errors) runs nothing more; a fault of the kernel is the
+    // context's sticky error, reported by the next CUDA call (as an asynchronous cuBLAS launch); an error of the
+    // launch itself fails this call
+    match LIB.launch(name, grid, block, args) {
+        Ok(()) => Ok(()),
+        Err(crate::mlirlib::Fault::Sticky) => Err(CUBLAS_STATUS_EXECUTION_FAILED),
+        Err(crate::mlirlib::Fault::Launch(e)) => Err(fail(e, CUBLAS_STATUS_EXECUTION_FAILED)),
     }
 }
 
@@ -163,7 +153,7 @@ unsafe fn result<T: Copy>(h: cublasHandle_t, p: *mut T, v: T) -> R {
     }
 }
 
-fn check(h: cublasHandle_t) -> R {
+pub(crate) fn check(h: cublasHandle_t) -> R {
     if h.is_null() {
         Err(CUBLAS_STATUS_NOT_INITIALIZED)
     } else {
@@ -185,7 +175,7 @@ fn grid1(n: i32, block: u32) -> u32 {
 }
 
 /// Element types of the S / D routines
-trait Elem: Copy + Default + 'static {
+pub(crate) trait Elem: Copy + Default + 'static {
     const P: &'static str;
     fn bytes(self) -> Vec<u8>;
     fn to_f64(self) -> f64;
@@ -231,7 +221,7 @@ unsafe fn axpy<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *const 
     ])
 }
 
-unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
+pub(crate) unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
     check(h)?;
     let a = scalar(h, alpha)?;
     if n <= 0 || incx <= 0 {
@@ -242,7 +232,7 @@ unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T,
     ])
 }
 
-unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
+pub(crate) unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
     check(h)?;
     if n <= 0 {
         return Ok(());
@@ -276,13 +266,13 @@ fn reduce_blocks() -> u32 {
     std::env::var("ZLUDA_BLAS_REDUCE_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(128)
 }
 
-unsafe fn dot<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, y: *const T, incy: c_int, r: *mut T) -> R {
+pub(crate) unsafe fn dot<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, y: *const T, incy: c_int, r: *mut T) -> R {
     check(h)?;
     let v = if n <= 0 { T::default() } else { reduce::<T>(n, 0, x as u64, incx, y as u64, incy)? };
     result(h, r, v)
 }
 
-unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
+pub(crate) unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
     check(h)?;
     let v = if n <= 0 || incx <= 0 {
         T::default()
@@ -299,7 +289,7 @@ unsafe fn asum<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r
 }
 
 /// the 1-based index of the first element of largest (min false) / smallest |x|, in one launch
-unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
+pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
     check(h)?;
     if n <= 0 || incx <= 0 {
         return result(h, r, 0);
@@ -331,7 +321,7 @@ fn strides(op: c_int, ld: c_int) -> (i32, i32) {
     }
 }
 
-unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         x: *const T, incx: c_int, beta: *const T, y: *mut T, incy: c_int) -> R {
     gemv_sb(h, trans, m, n, alpha, a, lda, 0, x, incx, 0, beta, y, incy, 0, 1)
 }
@@ -347,8 +337,7 @@ unsafe fn gemm_launch(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c
 }
 
 /// gemm_launch, or with `parr` (device arrays of the A, B and C pointers of each batch: cublas<t>gemmBatched) the
-/// kernels read the batch's matrices from them: aligned shapes on the SIMD-group matrix kernel, small ones on the
-/// register-tiled kernel, one launch either way (large unaligned ones as one GEMM per batch)
+/// kernels read the batch's matrices from them (one launch)
 unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: Vec<u8>, a: u64,
                         lda: c_int, sa: i64, b: u64, ldb: c_int, sb: i64, beta: Vec<u8>, c: u64, ldc: c_int, sc: i64,
                         batch: c_int, parr: Option<[u64; 3]>) -> R {
@@ -360,35 +349,25 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if m == 0 || n == 0 || batch == 0 {
         return Ok(());
     }
+    // alpha = 0: C = beta C, A and B not read (as the reference BLAS): a GEMM with no k
+    let k = if zero_scalar(&alpha, if alpha.len() == 4 || name.starts_with('c') { 4 } else { 8 }) { 0 } else { k };
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
     let g = Gemm { ta, tb, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, parr };
-    // the SIMD-group matrix kernel: (kernel, operand type, f16 / bf16 C through f32)
+    // the SIMD-group matrix kernel: (operand type, f16 / bf16 C)
     let mma = match name {
-        "sgemm" => Some(("gemm_mma_f32", "f32", None)),
-        "gemm_f16_f32" => Some(("gemm_mma_f16", "f16", None)),
-        "gemm_bf16_f32" => Some(("gemm_mma_bf16", "bf16", None)),
-        "gemm_f16_f16" => Some(("gemm_mma_f16", "f16", Some("f16"))),
-        "gemm_bf16_bf16" => Some(("gemm_mma_bf16", "bf16", Some("bf16"))),
+        "sgemm" => Some(("f32", None)),
+        "gemm_f16_f32" => Some(("f16", None)),
+        "gemm_bf16_f32" => Some(("bf16", None)),
+        "gemm_f16_f16" => Some(("f16", Some("f16"))),
+        "gemm_bf16_bf16" => Some(("bf16", Some("bf16"))),
         _ => None,
     };
-    let aligned = m % 16 == 0 && n % 16 == 0 && k % 8 == 0;
-    // padded copies (and f32 staging of a half C) pay for themselves beyond small sizes
-    let worth = (aligned && mma.is_some_and(|x| x.2.is_none())) || m as i64 * n as i64 * k as i64 >= 1 << 17;
-    let use_mma = m >= 16 && n >= 16 && k >= 8 && worth && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none();
-    if let (Some(arr), Some(_)) = (parr, mma.filter(|x| use_mma && !(aligned && x.2.is_none()))) {
-        // padded copies per batch
-        for i in 0..batch {
-            let p = |q: u64| dev_read::<u64>(q + 8 * i as u64);
-            gemm_launch_p(name, ta, tb, m, n, k, alpha.clone(), p(arr[0])?, lda, 0, p(arr[1])?, ldb, 0, beta.clone(),
-                          p(arr[2])?, ldc, 0, 1, None)?;
-        }
-        return Ok(());
-    }
-    if let Some((mk, at, half)) = mma.filter(|_| use_mma) {
-        return gemm_mma(mk, at, half, &g, m, n, k, &alpha, &beta);
+    let use_mma = m >= 16 && n >= 16 && k >= 8 && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none();
+    if let Some((at, half)) = mma.filter(|_| use_mma) {
+        return gemm_mma(at, half, &g, m, n, k, &alpha, &beta);
     }
     gemm_generic(name, &g, m, n, k, &alpha, &beta, 0, 0, 0)
 }
@@ -425,11 +404,15 @@ fn round_up(v: i32, t: i32) -> i32 {
     (v + t - 1) / t * t
 }
 
-/// The SIMD-group matrix kernel (air.simdgroup_matrix_*: one SIMD group per 16 x 16 or 32 x 32 tile of an f32 C,
-/// k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes it does not tile run on copies padded
-/// with zeros (op(A) to mp x kp, op(B) to kp x np, C to mp x np in f32, also the f32 copy of an f16 / bf16 C).
-unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
+/// The SIMD-group matrix kernel (air.simdgroup_matrix_*: one SIMD group per 16 x 16 or 32 x 32 tile of C, k in
+/// steps of 8; alpha and beta as products with alpha I / beta I). Its epilogue form takes any shape and an f16 /
+/// bf16 C: 8 x 8 chunks of op(A) and op(B) across the matrices' edges are gathered with bounds checks (zeros
+/// beyond), and the tile goes through threadgroup memory to C (bounds checked, converted).
+unsafe fn gemm_mma(at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
+    if let Some(s) = split_k(half, g, m, n, k) {
+        return gemm_split_k(at, g, m, n, k, s, alpha, beta);
+    }
     // 32 x 32 tiles (twice the reuse of each loaded block) where they still give at least 256 SIMD groups
     // (simulated M2 Max: 256^3 17.3 us with 16 x 16 tiles, 22.3 us with 32 x 32; 512^3 60.1 us / 46.4 us), else
     // 16 x 16; ZLUDA_BLAS_MMA_TILE=16 / 32 overrides
@@ -440,46 +423,13 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         Err(_) if t32 => 32,
         Err(_) => 16,
     };
-    // pointer arrays: no padded copies
-    let tile = if g.parr.is_some() && (m % tile != 0 || n % tile != 0) { 16 } else { tile };
     let (mp, np, kp) = (round_up(m, tile), round_up(n, tile), round_up(k, 8));
-    let esz = if at == "f32" { 4 } else { 2 };
     let (ars, acs) = strides(g.ta, g.lda);
     let (brs, bcs) = strides(g.tb, g.ldb);
-    // op(A), op(B): as they are, or padded copies (column-major, batch after batch)
-    let operand = |p: u64, rows: i32, cols: i32, rp: i32, cp: i32, rs: i32, cs: i32, st: i64| -> Result<(u64, i32, i32, i64, Option<Tmp>), cublasStatus_t> {
-        if rows == rp && cols == cp {
-            return Ok((p, rs, cs, st, None));
-        }
-        let per = elems(rp, cp)?;
-        elems(per, batch)?;
-        let t = Tmp::new(per as u64 * batch as u64 * esz)?;
-        pad_launch(&format!("pad_{at}"), rp, cp, rows, cols, p, rs, cs, st as i32, t.0, rp, per, batch)?;
-        Ok((t.0, 1, rp, per as i64, Some(t)))
-    };
-    let (pa, pars, pacs, psa, _ka) = operand(g.a, m, k, mp, kp, ars, acs, g.sa)?;
-    let (pb, pbrs, pbcs, psb, _kb) = operand(g.b, k, n, kp, np, brs, bcs, g.sb)?;
     let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
-    // C: in place, or an f32 copy (mp x np; its padding is never read back)
-    let staged = half.is_some() || mp != m || np != n;
-    let ct = if staged {
-        let per = elems(mp, np)?;
-        elems(per, batch)?;
-        let t = Tmp::new(per as u64 * batch as u64 * 4)?;
-        if be != 0.0 {
-            match half {
-                Some(h) => cvt_launch(&format!("cvt_{h}_f32"), m, n, g.c, g.ldc, g.sc as i32, t.0, mp, per, batch)?,
-                None => pad_launch("pad_f32", m, n, m, n, g.c, 1, g.ldc, g.sc as i32, t.0, mp, per, batch)?,
-            }
-        }
-        Some((t, per))
-    } else {
-        None
-    };
-    let (pc, pldc, psc) = match &ct {
-        Some((t, per)) => (t.0, mp, *per as i64),
-        None => (g.c, g.ldc, g.sc),
-    };
+    // shapes that are not a multiple of the tile, and a half C, run on the kernel's epilogue form: bounds-checked
+    // chunks of A and B at the edges, C written element by element (converted)
+    let epilogue = half.is_some() || mp != m || np != n || kp != k;
     let mut diag = [0f32; 128];
     for i in 0..8 {
         diag[i * 9] = al;
@@ -488,40 +438,77 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     let d = Tmp::new(512)?;
     let (p, _) = agx::host_pointer(d.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
     std::ptr::copy_nonoverlapping(diag.as_ptr() as *const u8, p, 512);
-    let mk = if tile == 32 { mk.replace("gemm_mma_", "gemm_mma32_") } else { mk.to_string() };
+    let t32 = if tile == 32 { "32" } else { "" };
+    let mk = match epilogue {
+        true => format!("gemm_mmae{t32}_{at}_{}", half.unwrap_or("f32")),
+        false => format!("gemm_mma{t32}_{at}"),
+    };
     let [x0, x1, x2, x3] = g.parr_args();
-    let pa_ = (x0, x1, x2, x3);
-    launch(&mk, [(mp / tile) as u32, (np / tile) as u32, batch as u32], [32, 1, 1], &[
-        i32v(mp), i32v(np), i32v(kp), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
-        Arg::Addr(pb), i32v(0), i32v(pbrs), i32v(pbcs), i32v(psb as i32), i32v((be != 0.0) as i32), Arg::Addr(pc),
-        i32v(0), i32v(pldc), i32v(psc as i32), pa_.0, pa_.1, pa_.2, pa_.3,
-    ])?;
-    if let Some((t, per)) = &ct {
-        match half {
-            Some(h) => cvt_launch(&format!("cvt_f32_{h}"), m, n, t.0, mp, *per, g.c, g.ldc, g.sc as i32, batch)?,
-            None => pad_launch("pad_f32", m, n, m, n, t.0, 1, mp, *per, g.c, g.ldc, g.sc as i32, batch)?,
-        }
+    let mut args = vec![
+        i32v(mp), i32v(np), i32v(kp), Arg::Addr(d.0), Arg::Addr(g.a), i32v(0), i32v(ars), i32v(acs), i32v(g.sa as i32),
+        Arg::Addr(g.b), i32v(0), i32v(brs), i32v(bcs), i32v(g.sb as i32), i32v((be != 0.0) as i32), Arg::Addr(g.c),
+        i32v(0), i32v(g.ldc), i32v(g.sc as i32), x0, x1, x2, x3,
+    ];
+    if epilogue {
+        args.extend([i32v(m), i32v(n), i32v(k)]);
     }
-    Ok(())
+    launch(&mk, [(mp / tile) as u32, (np / tile) as u32, batch as u32], [32, 1, 1], &args)
 }
 
-fn grid2(m: i32, n: i32, batch: i32) -> [u32; 3] {
-    [(m as u32).div_ceil(64), ((n as u32).div_ceil(4)).clamp(1, 1024), batch as u32]
+/// The parts k is split into for a GEMM of few tiles and a long k (one f32 C, not batched, k a multiple of 8): its
+/// SIMD groups each walk k in steps of 8, one memory wait a step, so few groups (C under 64 tiles of 16 x 16) take
+/// k / 8 waits in a row; s parts of k run s times as many groups, then a reduction (ksum_f32) adds them up
+/// (simulated M2 Max, 32 x 192 x 192: 13.7 us in one launch, 5.7 + the reduction in 8 parts).
+/// `ZLUDA_BLAS_SPLIT_K=0` turns it off.
+fn split_k(half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32) -> Option<i32> {
+    if half.is_some() || g.batch != 1 || g.parr.is_some() || k % 8 != 0
+        || std::env::var("ZLUDA_BLAS_SPLIT_K").is_ok_and(|v| v == "0")
+    {
+        return None;
+    }
+    let tiles = ((m + 15) / 16) as i64 * ((n + 15) / 16) as i64;
+    let steps = k / 8;
+    if tiles >= 64 || steps < 24 {
+        return None;
+    }
+    // the most parts up to 16 (about 256 groups at most) with an even number of steps each, at least 4 (the kernel
+    // takes them two at a time), else with at least 3
+    let most = (256 / tiles).clamp(1, 16) as i32;
+    let s = (2..=most)
+        .rev()
+        .find(|&s| steps % s == 0 && steps / s >= 4 && steps / s % 2 == 0)
+        .or_else(|| (2..=most).rev().find(|&s| steps % s == 0 && steps / s >= 3))?;
+    // the partial products and the parts' strides must stay 32-bit
+    let kc = (k / s) as i64;
+    let (_, acs) = strides(g.ta, g.lda);
+    let (brs, _) = strides(g.tb, g.ldb);
+    let fits = |v: i64| v <= i32::MAX as i64;
+    (fits(s as i64 * m as i64 * n as i64) && fits(kc * acs as i64) && fits(kc * brs as i64)).then_some(s)
 }
 
-/// dst (mp x np, leading dimension dld) = src (m x n, strides srs / scs) and zeros beyond it, per batch
-unsafe fn pad_launch(name: &str, mp: i32, np: i32, m: i32, n: i32, src: u64, srs: i32, scs: i32, ss: i32, dst: u64, dld: i32,
-                     ds: i32, batch: i32) -> R {
-    launch(name, grid2(mp, np, batch), [64, 4, 1], &[
-        i32v(mp), i32v(np), i32v(m), i32v(n), Arg::Addr(src), i32v(0), i32v(srs), i32v(scs), i32v(ss), Arg::Addr(dst),
-        i32v(0), i32v(dld), i32v(ds),
-    ])
-}
-
-/// f16 / bf16 <-> f32 copy of an m x n matrix, per batch
-unsafe fn cvt_launch(name: &str, m: i32, n: i32, src: u64, sld: i32, ss: i32, dst: u64, dld: i32, ds: i32, batch: i32) -> R {
-    launch(name, grid2(m, n, batch), [64, 4, 1], &[
-        i32v(m), i32v(n), Arg::Addr(src), i32v(0), i32v(sld), i32v(ss), Arg::Addr(dst), i32v(0), i32v(dld), i32v(ds),
+/// C = alpha op(A) op(B) + beta C as s GEMMs over parts of k (one batched launch into a scratch buffer) and their
+/// sum (ksum_f32)
+unsafe fn gemm_split_k(at: &str, g: &Gemm, m: i32, n: i32, k: i32, s: i32, alpha: &[u8], beta: &[u8]) -> R {
+    let kc = k / s;
+    let mn = m as i64 * n as i64;
+    let w = Tmp::new((mn * s as i64 * 4) as u64)?;
+    let (_, acs) = strides(g.ta, g.lda);
+    let (brs, _) = strides(g.tb, g.ldb);
+    let part = Gemm {
+        sa: kc as i64 * acs as i64,
+        sb: kc as i64 * brs as i64,
+        c: w.0,
+        ldc: m,
+        sc: mn,
+        batch: s,
+        ..*g
+    };
+    let (one, zero) = (1f32.to_le_bytes(), 0f32.to_le_bytes());
+    gemm_mma(at, None, &part, m, n, kc, &one, &zero)?;
+    let be = f32::from_le_bytes(beta[..4].try_into().unwrap());
+    launch("ksum_f32", [(mn as u64).div_ceil(256).min(65535) as u32, 1, 1], [256, 1, 1], &[
+        i32v(mn as i32), i32v(m), i32v(s), Arg::Addr(w.0), Arg::Value(alpha[..4].to_vec()),
+        Arg::Value(beta[..4].to_vec()), i32v((be != 0.0) as i32), Arg::Addr(g.c), i32v(0), i32v(g.ldc),
     ])
 }
 
@@ -544,7 +531,7 @@ unsafe fn gemm_generic(name: &str, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8
 }
 
 
-unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
+pub(crate) unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
                         a: *const T, lda: c_int, sa: i64, b: *const T, ldb: c_int, sb: i64, beta: *const T, c: *mut T,
                         ldc: c_int, sc: i64, batch: c_int) -> R {
     check(h)?;
@@ -569,7 +556,7 @@ unsafe fn ptrs(p: *const *const c_void, i: c_int) -> Result<u64, cublasStatus_t>
 
 // ------------------------------------------------------------------------------------------------- mixed precision
 
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) as u32) << 31;
     let e = ((h >> 10) & 31) as i32;
     let m = (h & 1023) as u32;
@@ -670,6 +657,30 @@ unsafe fn geam_launch<T: Elem>(m: i32, n: i32, mode: i32, alpha: T, a: u64, ao: 
     ])
 }
 
+/// cublasLtMatmul's work on D (lt_epi_<ty>, `ty` f32 / f16 / bf16 / f64): m x n column-major storage per batch;
+/// mode bit 3 copies C into D, bit 2 adds the bias (by row, or by column with bit 4), bit 0 ReLU, bit 1 GELU
+pub(crate) unsafe fn lt_epi_launch(ty: &str, m: i32, n: i32, mode: i32, c: u64, cld: i32, cs: i32, d: u64, dld: i32, ds: i32,
+                                   bias: u64, bs: i32, batch: i32) -> Result<(), cublasStatus_t> {
+    if m <= 0 || n <= 0 || batch <= 0 {
+        return Ok(());
+    }
+    let gy = ((n as u32).div_ceil(4)).clamp(1, 1024);
+    launch(&format!("lt_epi_{ty}"), [(m as u32).div_ceil(64), gy, batch as u32], [64, 4, 1], &[
+        i32v(m), i32v(n), i32v(mode), Arg::Addr(c), i32v(cld), i32v(cs), Arg::Addr(d), i32v(dld), i32v(ds),
+        Arg::Addr(bias), i32v(bs),
+    ])
+}
+
+/// Whether a scalar (the bytes of an f32 / f64, or of a complex pair of them: `w` bytes per part) is +-0
+fn zero_scalar(bytes: &[u8], w: usize) -> bool {
+    bytes.chunks(w).all(|c| {
+        let mut c = c.to_vec();
+        let last = c.len() - 1;
+        c[last] &= 0x7f; // the sign bit
+        c.iter().all(|&b| b == 0)
+    })
+}
+
 fn elems(rows: i32, cols: i32) -> Result<i32, cublasStatus_t> {
     let v = rows as i64 * cols as i64;
     if v > i32::MAX as i64 {
@@ -684,6 +695,13 @@ unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl:
     let t = Tmp::new(elems(rows, cols)? as u64 * std::mem::size_of::<T>() as u64)?;
     geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, kl, ku, T::default(), a, 0, 0, 0, t.0, 0, 1, rows)?;
     Ok(t)
+}
+
+/// Into dst, a rows x cols copy (leading dimension rows) of the unit lower trapezoid of `a` (ones on the diagonal, zeros
+/// above it): the reflectors V of a QR factorization
+pub(crate) unsafe fn unit_lower<T: Elem>(rows: i32, cols: i32, a: u64, lda: i32, dst: u64) -> R {
+    let mode = G_FULL | smode(false, FILL_LOWER, DIAG_UNIT);
+    geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, 0, 0, T::default(), a, 0, 0, 0, dst, 0, 1, rows)
 }
 
 /// A contiguous copy of a vector
@@ -883,7 +901,7 @@ unsafe fn ger_launch<T: Elem>(m: i32, n: i32, mask: i32, alpha: T, x: u64, incx:
     ])
 }
 
-unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int) -> R {
     check(h)?;
     if m < 0 || n < 0 || incx == 0 || incy == 0 || lda < m.max(1) {
@@ -894,7 +912,7 @@ unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x
     ger_launch(m, n, 0, al, x as u64, incx, y as u64, incy, a as u64, lda)
 }
 
-unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int, two: bool) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || (two && incy == 0) || lda < n.max(1) {
@@ -921,6 +939,8 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     if big(sa) || big(sx) || big(sy) || big(sa * batch as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
+    // alpha = 0: y = beta y, A and x not read
+    let cols = if zero_scalar(&al.bytes(), if T::P == "s" || T::P == "c" { 4 } else { 8 }) { 0 } else { cols };
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
     // a SIMD group per row where rows are contiguous or few, else 32 rows (lanes) by 8 column groups per block
@@ -1014,14 +1034,16 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     if n <= 0 || nvec <= 0 {
         return Ok(());
     }
-    launch(&format!("{}trsv", T::P), [nvec as u32, 1, 1], [32, 1, 1], &[
+    // n <= 32: the system in registers (trsv32), the same arguments
+    let name = if n <= 32 { format!("{}trsv32", T::P) } else { format!("{}trsv", T::P) };
+    launch(&name, [nvec as u32, 1, 1], [32, 1, 1], &[
         i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
         Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb),
     ])
 }
 
 /// trsv / tbsv / tpsv: solves op(A) x = b
-unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int, diag: c_int, n: c_int, k: c_int,
+pub(crate) unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int, diag: c_int, n: c_int, k: c_int,
                         a: *const T, lda: c_int, x: *mut T, incx: c_int) -> R {
     check(h)?;
     let ldmin = match kind {
@@ -1047,8 +1069,9 @@ unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
     trsv_launch(n, t.0, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1)
 }
 
-/// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
-unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
+/// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B; blocked: triangular solves of the
+/// diagonal blocks, GEMM updates of the rest
+pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
                         alpha: *const T, a: *const T, lda: c_int, b: *mut T, ldb: c_int) -> R {
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
@@ -1061,16 +1084,56 @@ unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
     }
     elems(lda, k)?;
     elems(ldb, n)?;
-    let unit = diag == DIAG_UNIT;
-    if side == SIDE_LEFT {
-        // each column of B: op(A) x = alpha b
-        let (rs, cs) = strides(trans, lda);
-        trsv_launch(m, a as u64, rs, cs, (uplo == FILL_LOWER) != (trans != OP_N), unit, al, b as u64, 0, 1, ldb, n)
-    } else {
-        // each row of B: op(A)^T x = alpha b
-        let (rs, cs) = strides(if trans == OP_N { OP_T } else { OP_N }, lda);
-        trsv_launch(n, a as u64, rs, cs, (uplo == FILL_LOWER) != (trans == OP_N), unit, al, b as u64, 0, ldb, 1, m)
+    if zero_scalar(&al.bytes(), if T::P == "s" || T::P == "c" { 4 } else { 8 }) {
+        // alpha = 0: X = 0, A and B not read
+        return geam_launch::<T>(m, n, 0, T::default(), b as u64, 0, 1, ldb, 0, 0, T::default(), b as u64, 0, 1, ldb,
+                                b as u64, 0, 1, ldb);
     }
+    let unit = diag == DIAG_UNIT;
+    let (rs, cs) = strides(trans, lda);
+    let lower = (uplo == FILL_LOWER) != (trans != OP_N);
+    let esz = std::mem::size_of::<T>() as u64;
+    let (a, b) = (a as u64, b as u64);
+    // diagonal blocks of NB (one triangular solve kernel each, a SIMD group per vector), the rest of B updated by
+    // a GEMM after each; the first block solved also scales by alpha, and its update scales the rest of B (beta)
+    const NB: i32 = 32;
+    let nblk = (k + NB - 1) / NB;
+    // left, lower op(A) / right, upper op(A): blocks forward
+    let forward = (side == SIDE_LEFT) == lower;
+    let gemm_name = format!("{}gemm", T::P);
+    for step in 0..nblk {
+        let blk = if forward { step } else { nblk - 1 - step };
+        let p = blk * NB;
+        let s = NB.min(k - p);
+        let al = if step == 0 { al } else { T::from_f64(1.0) };
+        let ad = a + (p as i64 * (rs + cs) as i64) as u64 * esz;
+        if side == SIDE_LEFT {
+            // op(A) X = B: each column of rows p .. p + s
+            trsv_launch(s, ad, rs, cs, lower, unit, al, b + p as u64 * esz, 0, 1, ldb, n)?;
+        } else {
+            // X op(A) = B: each row of columns p .. p + s, op(A)^T x = b
+            trsv_launch(s, ad, cs, rs, !lower, unit, al, b + (p as i64 * ldb as i64) as u64 * esz, 0, ldb, 1, m)?;
+        }
+        // the blocks still to solve: after (forward) or before this one
+        let (r0, rn) = if forward { (p + s, k - p - s) } else { (0, p) };
+        if rn == 0 {
+            continue;
+        }
+        let beta = if step == 0 { al } else { T::from_f64(1.0) };
+        let neg = T::from_f64(-1.0).bytes();
+        if side == SIDE_LEFT {
+            // B[r0.., :] = beta B[r0.., :] - op(A)[r0.., p..p+s] X[p..p+s, :]
+            let asub = a + (r0 as i64 * rs as i64 + p as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, trans, OP_N, rn, n, s, neg, asub, lda, 0, b + p as u64 * esz, ldb, 0, beta.bytes(),
+                        b + r0 as u64 * esz, ldb, 0, 1)?;
+        } else {
+            // B[:, r0..] = beta B[:, r0..] - X[:, p..p+s] op(A)[p..p+s, r0..]
+            let asub = a + (p as i64 * rs as i64 + r0 as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, OP_N, trans, m, rn, s, neg, b + (p as i64 * ldb as i64) as u64 * esz, ldb, 0, asub, lda,
+                        0, beta.bytes(), b + (r0 as i64 * ldb as i64) as u64 * esz, ldb, 0, 1)?;
+        }
+    }
+    Ok(())
 }
 
 /// symm: C = alpha A B + beta C (left) or alpha B A + beta C (right), A symmetric: a dense copy and a GEMM
@@ -1095,8 +1158,8 @@ unsafe fn symm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n
 }
 
 /// syrk / syr2k / syrkx: the triangle uplo of C = alpha op(A) op(B)^T [+ alpha op(B) op(A)^T] + beta C, by GEMMs
-/// into a copy of C and a copy of its triangle back
-unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
+/// into a workspace W and the triangle of W + beta C written back in place (C is not read where beta is 0)
+pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
                         lda: c_int, b: *const T, ldb: c_int, beta: *const T, c: *mut T, ldc: c_int, two: bool) -> R {
     check(h)?;
     let rows = if trans == OP_N { n } else { k };
@@ -1108,19 +1171,20 @@ unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, 
         return Ok(());
     }
     elems(ldc, n)?;
-    let w = Tmp::new(elems(n, n)? as u64 * std::mem::size_of::<T>() as u64)?;
-    let zero = be.to_f64() == 0.0;
-    if !zero {
-        geam_launch::<T>(n, n, 0, T::from_f64(1.0), c as u64, 0, 1, ldc, 0, 0, T::default(), c as u64, 0, 0, 0, w.0, 0, 1, n)?;
+    let mask = if uplo == FILL_UPPER { G_WRITE_UPPER } else { G_WRITE_LOWER };
+    if k == 0 || al.to_f64() == 0.0 {
+        return geam_launch::<T>(n, n, mask, T::default(), c as u64, 0, 1, ldc, 0, 0, be, c as u64, 0, 1, ldc, c as u64, 0, 1,
+                                ldc);
     }
+    let w = Tmp::new(elems(n, n)? as u64 * std::mem::size_of::<T>() as u64)?;
     let (ta, tb) = if trans == OP_N { (OP_N, OP_T) } else { (OP_T, OP_N) };
     let name = format!("{}gemm", T::P);
-    gemm_launch(&name, ta, tb, n, n, k, al.bytes(), a as u64, lda, 0, b as u64, ldb, 0, be.bytes(), w.0, n, 0, 1)?;
+    gemm_launch(&name, ta, tb, n, n, k, al.bytes(), a as u64, lda, 0, b as u64, ldb, 0, T::default().bytes(), w.0, n, 0, 1)?;
     if two {
         gemm_launch(&name, ta, tb, n, n, k, al.bytes(), b as u64, ldb, 0, a as u64, lda, 0, T::from_f64(1.0).bytes(), w.0, n, 0, 1)?;
     }
-    let mask = if uplo == FILL_UPPER { G_WRITE_UPPER } else { G_WRITE_LOWER };
-    geam_launch::<T>(n, n, mask, T::from_f64(1.0), w.0, 0, 1, n, 0, 0, T::default(), w.0, 0, 0, 0, c as u64, 0, 1, ldc)
+    // each element reads its own C before writing it: in place is safe
+    geam_launch::<T>(n, n, mask, T::from_f64(1.0), w.0, 0, 1, n, 0, 0, be, c as u64, 0, 1, ldc, c as u64, 0, 1, ldc)
 }
 
 /// trmm: C = alpha op(A) B (left) or alpha B op(A) (right), A triangular
@@ -1157,7 +1221,7 @@ unsafe fn trmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
 }
 
 /// geam: C = alpha op(A) + beta op(B)
-unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         beta: *const T, b: *const T, ldb: c_int, c: *mut T, ldc: c_int) -> R {
     check(h)?;
     let need = |t: c_int| if t == OP_N { m } else { n };
@@ -1339,6 +1403,9 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cublasStatus_t {
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};
