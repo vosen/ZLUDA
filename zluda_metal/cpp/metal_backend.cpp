@@ -142,6 +142,37 @@ extern "C" int zmtl_mem_free(uint64_t gpu_address)
     return 0;
 }
 
+extern "C" int zmtl_register_host(void *host, uint64_t size, uint64_t *gpu_address, char **error)
+{
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const uint64_t page = 16384; // Apple silicon's page size (a multiple of 4 KiB elsewhere)
+    uint64_t h = (uint64_t)host, start = h & ~(page - 1), end = (h + (size ? size : 1) + page - 1) & ~(page - 1);
+    MTL::Buffer *b = s.device->newBuffer((const void *)start, end - start, MTL::ResourceStorageModeShared, nullptr);
+    if (!b)
+        return setError(error, "cannot map host memory for the device");
+    uint64_t addr = b->gpuAddress();
+    s.buffers[addr] = b;
+    *gpu_address = addr + (h - start);
+    return 0;
+}
+
+extern "C" int zmtl_unregister_host(uint64_t gpu_address)
+{
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    auto it = s.buffers.upper_bound(gpu_address);
+    if (it == s.buffers.begin())
+        return 1;
+    --it;
+    if (gpu_address >= it->first + it->second->length())
+        return 1;
+    waitAll(s, nullptr);
+    it->second->release();
+    s.buffers.erase(it);
+    return 0;
+}
+
 extern "C" void *zmtl_host_pointer(uint64_t gpu_address, uint64_t *bytes_left)
 {
     State &s = state();

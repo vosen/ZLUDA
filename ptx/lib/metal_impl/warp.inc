@@ -154,8 +154,10 @@
             air_wg_barrier(3, 1);
             return r;
         }
+        // (the generation is read before the SIMD-group barrier: the leader may complete the barrier and advance
+        // it as soon as every lane has passed the barrier, and a lane reading it later would wait for the next one)
+        uint32_t g = __atomic_load_n((SHARED_SPACE uint32_t *)&s[1], __ATOMIC_SEQ_CST);
         air_simdgroup_barrier(2, 1);
-        uint32_t g = s[1];
         if (leader)
         {
             __atomic_fetch_add((SHARED_SPACE uint32_t *)&s[2 + (g & 1)], mine, __ATOMIC_SEQ_CST);

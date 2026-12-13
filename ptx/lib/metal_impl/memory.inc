@@ -3,27 +3,48 @@
 // Memory family: mbarrier objects, cp.async / cp.async.bulk / TMA (completed at issue: a legal schedule of the
 // asynchronous proxy), isspacep, st.bulk, ... Semantics: PTX-formalization sail/ptx/ptx_async.sail, ptx_tma.sail.
 //
-// Execution model: a CTA is one threadgroup; its SIMD groups run until they reach a barrier (the AGX simulator
-// runs them one after the other, a legal schedule). Read-modify-write sequences on the helpers' shared tables
-// are serialised over the active lanes of a SIMD group (mem_serial). Blocking waits (mbarrier.try_wait) yield
-// with threadgroup barriers until the phase completes, and time out (return False, as the model does when no
+// Execution model: a CTA is one threadgroup; its SIMD groups run concurrently (the AGX simulator in time
+// slices). Read-modify-write sequences on
+// the helpers' shared tables take a threadgroup lock (MEM_SERIAL). Blocking waits (mbarrier.try_wait) poll
+// (with a memory fence) until the phase completes, and time out (return False, as the model does when no
 // thread can make progress) after MB_TIMEOUT_ROUNDS rounds without any mbarrier state change.
 
     // ---------------------------------------------------------------- lane serialisation
-    static inline uint32_t mem_lane() { return __zluda_metal_thread_index_in_simdgroup(); }
-    static inline uint32_t mem_active() { return (uint32_t)air_simd_ballot(true); }
-#define MEM_SERIAL(...)                                     \
-    {                                                       \
-        uint32_t mem_m_ = mem_active();                     \
-        uint32_t mem_me_ = mem_lane();                      \
-        while (mem_m_)                                      \
-        {                                                   \
-            if ((uint32_t)__builtin_ctz(mem_m_) == mem_me_) \
-            {                                               \
-                __VA_ARGS__                                 \
-            }                                               \
-            mem_m_ &= mem_m_ - 1;                           \
-        }                                                   \
+// One lane at a time over the helpers' shared tables, across all the SIMD-groups of the CTA (they run
+// concurrently on a GPU): a threadgroup lock holding the owner's thread index + 1, taken by the lanes of a SIMD-group one
+// after another, so that no lane spins on a lock held by its own (lockstep) SIMD-group. Reentrant: helpers that hold it call others that take it (bulk copies
+// complete_tx their mbarrier). Named __zluda_cluster_*: one lock for the cluster, like the mbarrier table it guards.
+    static SHARED_SPACE uint32_t __zluda_cluster_mem_lock;
+    static inline uint32_t mem_owner_id()
+    {
+        return 1u + __zluda_metal_thread_position_in_threadgroup(0) +
+               __zluda_metal_threads_per_threadgroup(0) *
+                   (__zluda_metal_thread_position_in_threadgroup(1) +
+                    __zluda_metal_threads_per_threadgroup(1) * __zluda_metal_thread_position_in_threadgroup(2));
+    }
+#define MEM_SERIAL(...)                                                                                          \
+    {                                                                                                            \
+        uint32_t mem_me_ = mem_owner_id();                                                                       \
+        bool mem_own_ = __atomic_load_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, __ATOMIC_RELAXED) == mem_me_; \
+        /* the SIMD-group's lanes one after another (a loop uniform across the group, with no cross-lane        \
+           operation: callers may be divergent): only one of its lanes ever waits for the lock, which another   \
+           SIMD-group holds, so no code motion of the compiler can make a lane spin on a lock its own (lockstep) \
+           SIMD-group holds */                                                                                   \
+        for (uint32_t mem_lane_ = 0; mem_lane_ < 32; mem_lane_++)                                               \
+        {                                                                                                        \
+            if (mem_lane_ == __zluda_ptx_impl_sreg_laneid())                                                     \
+            {                                                                                                    \
+                if (!mem_own_)                                                                                   \
+                    for (uint32_t mem_free_ = 0;                                                                 \
+                         !__atomic_compare_exchange_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, &mem_free_, \
+                                                      mem_me_, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);      \
+                         mem_free_ = 0)                                                                          \
+                        ;                                                                                        \
+                __VA_ARGS__                                                                                      \
+                if (!mem_own_)                                                                                   \
+                    __atomic_store_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, 0u, __ATOMIC_RELEASE);  \
+            }                                                                                                    \
+        }                                                                                                        \
     }
 
     // ---------------------------------------------------------------- mbarrier objects
@@ -32,7 +53,7 @@
     // helpers keep them in a table in threadgroup memory keyed by the object's threadgroup address (+1, 0 = free),
     // assumed zero at launch.
 #define MB_SLOTS 32
-#define MB_TIMEOUT_ROUNDS 24
+#define MB_TIMEOUT_ROUNDS 4096 // rounds without progress before try_wait gives up (each round re-reads the table: bounded, never a hang)
     struct MbSlot
     {
         uint32_t key;
@@ -180,9 +201,9 @@
         uint32_t limit = (ctrl & 2) ? MB_TIMEOUT_ROUNDS : 1;
         while ((uint32_t)air_simd_ballot(!done) != 0 && rounds < limit)
         {
-            // (a SIMD-group barrier with a threadgroup and device memory fence: the waiting SIMD-groups alone run
-            // this loop, and a threadgroup barrier that the others never reach is undefined on Metal and deadlocks)
-            air_simdgroup_barrier(3, 1);
+            // (a memory fence, not a barrier: the waiting threads alone run this loop, often one lane of a
+            // SIMD-group, and a barrier the other lanes never reach deadlocks)
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (!done)
                 done = mb_done(a, v, ctrl, &rp);
             uint32_t e = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch;

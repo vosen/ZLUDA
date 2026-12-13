@@ -30,11 +30,14 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/ReplaceConstant.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -42,6 +45,8 @@
 #include <map>
 #include <mutex>
 #include <thread>
+
+#include <sys/mman.h>
 
 using namespace llvm;
 
@@ -62,6 +67,7 @@ struct DynBarrier
     unsigned expected = 0;
     unsigned arrived = 0;
     uint64_t generation = 0;
+    std::function<void()> onRelease;
 
     void reset(unsigned n)
     {
@@ -71,6 +77,8 @@ struct DynBarrier
     }
     void releaseLocked()
     {
+        if (onRelease)
+            onRelease();
         arrived = 0;
         generation++;
         cv.notify_all();
@@ -97,13 +105,118 @@ struct DynBarrier
 
 constexpr unsigned SIMD_WIDTH = 32;
 
+// One SIMD-group's lanes, each a host thread. A SIMD-group operation (barrier, shuffle, ballot) completes once
+// no lane of the group is running: the lanes waiting at the call site of the lowest waiting lane take part, the
+// others (at another call site, at the threadgroup barrier, or exited) are inactive for it - what a divergent
+// SIMD-group does on a GPU. Requiring every lane deadlocked as soon as one branch of a divergent `if` used one.
 struct SimdGroup
 {
-    DynBarrier barrier;
-    uint32_t values[SIMD_WIDTH];
-    uint32_t predicates[SIMD_WIDTH];
+    enum State : uint8_t
+    {
+        Running,
+        AtOp,
+        Blocked,
+        Exited
+    };
+    enum Op : uint8_t
+    {
+        OpBarrier,
+        OpShuffle,
+        OpBallot
+    };
+    std::mutex m;
+    std::condition_variable cv;
+    State state[SIMD_WIDTH];
+    Op op[SIMD_WIDTH];
+    const void *site[SIMD_WIDTH];
+    uint32_t value[SIMD_WIDTH];
+    uint32_t arg[SIMD_WIDTH];
+    uint64_t result[SIMD_WIDTH];
+    bool done[SIMD_WIDTH];
     bool active[SIMD_WIDTH];
     unsigned size = 0;
+
+    void reset()
+    {
+        std::lock_guard<std::mutex> l(m);
+        for (unsigned i = 0; i < SIMD_WIDTH; i++)
+        {
+            state[i] = Running;
+            done[i] = false;
+            active[i] = i < size;
+        }
+    }
+    // (with m held)
+    void resolveLocked()
+    {
+        int first = -1;
+        for (unsigned i = 0; i < size; i++)
+        {
+            if (state[i] == Running)
+                return;
+            if (state[i] == AtOp && first < 0)
+                first = int(i);
+        }
+        if (first < 0)
+            return;
+        const void *at = site[first];
+        uint64_t part = 0, ballot = 0;
+        for (unsigned i = 0; i < size; i++)
+            if (state[i] == AtOp && site[i] == at)
+            {
+                part |= uint64_t(1) << i;
+                if (value[i])
+                    ballot |= uint64_t(1) << i;
+            }
+        for (unsigned i = 0; i < size; i++)
+            if ((part >> i) & 1)
+            {
+                switch (op[i])
+                {
+                case OpBallot:
+                    result[i] = ballot;
+                    break;
+                case OpShuffle:
+                    result[i] = (arg[i] < size && ((part >> arg[i]) & 1)) ? value[arg[i]] : value[i];
+                    break;
+                default:
+                    result[i] = 0;
+                }
+                done[i] = true;
+                state[i] = Running;
+            }
+        cv.notify_all();
+    }
+    uint64_t operate(unsigned lane, Op o, const void *at, uint32_t v, uint32_t a)
+    {
+        std::unique_lock<std::mutex> l(m);
+        state[lane] = AtOp;
+        op[lane] = o;
+        site[lane] = at;
+        value[lane] = v;
+        arg[lane] = a;
+        done[lane] = false;
+        resolveLocked();
+        cv.wait(l, [&] { return done[lane]; });
+        done[lane] = false;
+        return result[lane];
+    }
+    void unblockAll()
+    {
+        std::lock_guard<std::mutex> l(m);
+        for (unsigned i = 0; i < size; i++)
+            if (state[i] == Blocked)
+                state[i] = Running;
+    }
+    void setState(unsigned lane, State st)
+    {
+        std::lock_guard<std::mutex> l(m);
+        state[lane] = st;
+        if (st == Exited)
+            active[lane] = false;
+        if (st != Running)
+            resolveLocked();
+    }
 };
 
 struct GroupState
@@ -129,28 +242,48 @@ using namespace zsw;
 // Host functions the JIT-compiled AIR calls into
 extern "C"
 {
-    void zsw_tg_barrier() { t_ctx.group->tgBarrier.arriveAndWait(); }
-    void zsw_simd_barrier() { t_ctx.simd->barrier.arriveAndWait(); }
-    uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    // (the call site tells divergent SIMD-group operations apart)
+    // (the barrier's release marks its lanes running again before any of them can reach a SIMD-group operation)
+    __attribute__((noinline)) void zsw_tg_barrier()
     {
-        SimdGroup *s = t_ctx.simd;
-        s->values[t_ctx.lane] = value;
-        s->barrier.arriveAndWait();
-        uint32_t r = (srcLane < s->size && s->active[srcLane]) ? s->values[srcLane] : value;
-        s->barrier.arriveAndWait();
-        return r;
+        t_ctx.simd->setState(t_ctx.lane, SimdGroup::Blocked);
+        t_ctx.group->tgBarrier.arriveAndWait();
     }
-    uint64_t zsw_simd_ballot(uint32_t predicate)
+    __attribute__((noinline)) void zsw_simd_barrier()
     {
-        SimdGroup *s = t_ctx.simd;
-        s->predicates[t_ctx.lane] = predicate;
-        s->barrier.arriveAndWait();
-        uint64_t mask = 0;
-        for (unsigned i = 0; i < s->size; i++)
-            if (s->active[i] && s->predicates[i])
-                mask |= uint64_t(1) << i;
-        s->barrier.arriveAndWait();
-        return mask;
+        t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBarrier, __builtin_return_address(0), 0, 0);
+    }
+    __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    {
+        return uint32_t(t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpShuffle, __builtin_return_address(0), value, srcLane));
+    }
+    // the host's rounding mode around a directed-rounding operation (directedRoundings): 0 nearest, 1 down,
+    // 2 up, 3 toward zero
+    __attribute__((noinline)) void zsw_setround(uint32_t mode)
+    {
+        static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+        fesetround(modes[mode & 3]);
+    }
+    __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
+    {
+        return t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBallot, __builtin_return_address(0), predicate != 0, 0);
+    }
+    // air.atomic.global.{add,sub}.f32: the GPU's float atomic on device memory flushes subnormal inputs and results to
+    // sign-preserving zero (PTX's atom / red .global.add.f32 without .noftz, which ZLUDA maps to it); returns the old
+    // value as stored
+    __attribute__((noinline)) float zsw_atomic_fadd_ftz(float *p, float v, uint32_t sub)
+    {
+        auto ftz = [](float x) { return std::fabs(x) < FLT_MIN ? std::copysign(0.0f, x) : x; };
+        uint32_t *w = (uint32_t *)p;
+        uint32_t old = __atomic_load_n(w, __ATOMIC_RELAXED);
+        for (;;)
+        {
+            float a = ftz(__builtin_bit_cast(float, old)), c = ftz(v);
+            float r = ftz(sub ? a - c : a + c);
+            if (__atomic_compare_exchange_n(w, &old, __builtin_bit_cast(uint32_t, r), false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED))
+                return __builtin_bit_cast(float, old);
+        }
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
@@ -332,7 +465,17 @@ void defineAirFunction(Function &f)
     Type *rt = f.getReturnType();
     auto arg = [&](unsigned i) -> Value * { return f.getArg(i); };
     auto host = [&](const char *fname, Type *ret, ArrayRef<Type *> params) {
-        return m.getOrInsertFunction(fname, FunctionType::get(ret, params, false));
+        FunctionCallee fc = m.getOrInsertFunction(fname, FunctionType::get(ret, params, false));
+        // SIMD-group and threadgroup operations find their partners by call site (SimdGroup::operate): the
+        // optimizer must not merge two of them (divergent paths' activemask / ballot sunk into their join) or
+        // move them across control flow
+        if (StringRef(fname).starts_with("zsw_simd_") || StringRef(fname).starts_with("zsw_tg_"))
+            if (auto *hf = dyn_cast<Function>(fc.getCallee()))
+            {
+                hf->addFnAttr(Attribute::NoMerge);
+                hf->addFnAttr(Attribute::Convergent);
+            }
+        return fc;
     };
     auto ret = [&](Value *v) {
         if (rt->isVoidTy())
@@ -413,6 +556,16 @@ void defineAirFunction(Function &f)
         }
         AtomicRMWInst::BinOp bop;
         bool fp = rt->isFloatingPointTy();
+        if (fp && rt->isFloatTy() && parts[2] == "global" && (op == "add" || op == "sub"))
+        {
+            LLVMContext &c = b.getContext();
+            Module *m = b.GetInsertBlock()->getModule();
+            FunctionCallee f = m->getOrInsertFunction(
+                "zsw_atomic_fadd_ftz",
+                FunctionType::get(rt, {PointerType::get(c, 0), rt, Type::getInt32Ty(c)}, false));
+            Value *p0 = ptr->getType()->getPointerAddressSpace() ? b.CreateAddrSpaceCast(ptr, PointerType::get(c, 0)) : ptr;
+            return ret(b.CreateCall(f, {p0, arg(1), b.getInt32(op == "sub")}));
+        }
         if (op == "add")
             bop = fp ? AtomicRMWInst::FAdd : AtomicRMWInst::Add;
         else if (op == "sub")
@@ -536,6 +689,104 @@ struct ArgBinding
 // The host's code generator may not select bfloat arithmetic (AArch64 without +bf16): every bfloat operation is done
 // in float, with the conversions on the bits (round to nearest even, NaN kept quiet). Rounding a binary32 result of a
 // bfloat addition, multiplication or division again to bfloat is exact (binary32 has more than 2p + 2 bits).
+// Directed roundings (PTX .rz / .rm / .rp, kept by air_lower.cpp as constrained intrinsics with a static rounding
+// for the AIR writer's soft-f64): the host computes each between switches of its own rounding mode, the intrinsic
+// marked dynamic so that the host compiler neither folds nor moves it across the switches
+void directedRoundings(Module &m)
+{
+    LLVMContext &c = m.getContext();
+    FunctionCallee setround =
+        m.getOrInsertFunction("zsw_setround", FunctionType::get(Type::getVoidTy(c), {Type::getInt32Ty(c)}, false));
+    std::vector<ConstrainedFPIntrinsic *> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *cfp = dyn_cast<ConstrainedFPIntrinsic>(&i))
+                if (auto rm = cfp->getRoundingMode(); rm && *rm != RoundingMode::NearestTiesToEven && *rm != RoundingMode::Dynamic)
+                    calls.push_back(cfp);
+    for (ConstrainedFPIntrinsic *cfp : calls)
+    {
+        RoundingMode rm = *cfp->getRoundingMode();
+        unsigned mode = rm == RoundingMode::TowardNegative ? 1 : rm == RoundingMode::TowardPositive ? 2
+                      : rm == RoundingMode::TowardZero      ? 3 : 0;
+        IRBuilder<> b(cfp);
+        b.CreateCall(setround, {b.getInt32(mode)});
+        b.SetInsertPoint(cfp->getNextNode());
+        b.CreateCall(setround, {b.getInt32(0)});
+        unsigned idx = cfp->arg_size() - 2; // (rounding, then exception behaviour, last)
+        cfp->setArgOperand(idx, MetadataAsValue::get(c, MDString::get(c, "round.dynamic")));
+        cfp->addFnAttr(Attribute::StrictFP);
+        cfp->getFunction()->addFnAttr(Attribute::StrictFP);
+    }
+}
+
+// NaN results as PTX defines them (the GPU's arithmetic gives them; the host's passes payloads through in its own
+// order): binary32 arithmetic gives the canonical NaN, 0x7fffffff, whatever the inputs; binary64 keeps payloads
+// (9.7.3): the first NaN operand, quietened, or the canonical 0x7fffffffffffffff for an invalid operation. Applied
+// to arithmetic instructions and math calls; calls that only move bits (shuffles, broadcasts, abs, copysign,
+// atomics, loads) keep theirs.
+// calls whose float result is an operand's bits (not arithmetic)
+static bool movesBits(StringRef n)
+{
+    for (const char *k : {"simd", "quad", "shuffle", "broadcast", "fabs", "copysign", "atomic", "load", "read",
+                          "sample", "select", "zsw_", "ssa.copy", "bitcast", "as_type", "neg"})
+        if (n.contains(k))
+            return true;
+    return false;
+}
+
+void canonicalNaNs(Module &m)
+{
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            Type *st = i.getType()->getScalarType();
+            if (!st->isFloatTy() && !st->isDoubleTy())
+                continue;
+            // (fsub -0.0, x is a negation: a sign flip)
+            if (PatternMatch::match(&i, PatternMatch::m_FNeg(PatternMatch::m_Value())))
+                continue;
+            // (binary16 arithmetic computed in binary32: its NaN is the 16-bit operation's)
+            if (st->isFloatTy() && !i.use_empty() && all_of(i.users(), [](User *u) {
+                    auto *t = dyn_cast<FPTruncInst>(u);
+                    return t && t->getType()->getScalarType()->getPrimitiveSizeInBits() == 16;
+                }))
+                continue;
+            if (isa<BinaryOperator>(i) || (st->isFloatTy() && isa<FPTruncInst>(i)))
+                work.push_back(&i);
+            else if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction(); callee && !movesBits(callee->getName()))
+                    work.push_back(&i);
+        }
+    for (Instruction *i : work)
+    {
+        IRBuilder<> b(i->getNextNode());
+        Type *t = i->getType();
+        bool wide = t->getScalarType()->isDoubleTy();
+        Constant *canon = wide ? ConstantFP::get(t, APFloat(APFloat::IEEEdouble(), APInt::getSignedMaxValue(64)))
+                               : ConstantFP::get(t, APFloat(APFloat::IEEEsingle(), APInt(32, 0x7fffffff)));
+        std::vector<Use *> uses;
+        for (Use &u : i->uses())
+            uses.push_back(&u);
+        Value *nan = canon;
+        if (wide && !t->isVectorTy())
+        {
+            unsigned n = isa<CallInst>(i) ? cast<CallInst>(i)->arg_size() : i->getNumOperands();
+            for (int k = int(n) - 1; k >= 0; k--)
+            {
+                Value *o = i->getOperand(k);
+                if (o->getType() != t)
+                    continue;
+                Value *q = b.CreateBitCast(b.CreateOr(b.CreateBitCast(o, b.getInt64Ty()), b.getInt64(1ull << 51)), t);
+                nan = b.CreateSelect(b.CreateFCmpUNO(o, o), q, nan);
+            }
+        }
+        Value *r = b.CreateSelect(b.CreateFCmpUNO(i, i), nan, i);
+        for (Use *u : uses)
+            u->set(r);
+    }
+}
+
 void promoteBFloat(Module &m)
 {
     LLVMContext &c = m.getContext();
@@ -636,11 +887,42 @@ struct CompiledKernel
 {
     std::string name;
     void (*entry)(void **bindings, const uint32_t *builtins) = nullptr;
-    // ZLUDA_SW_POISON_TG=1: fills the static threadgroup memory with 0xA5 before each threadgroup (Metal leaves it
-    // undefined), so that a kernel relying on zeroed threadgroup memory fails here instead of hanging a GPU
-    void (*poison)() = nullptr;
     uint64_t staticThreadgroup = 0;
+    // the kernel's threadgroup window: its static threadgroup variables, then the dynamic threadgroup buffers of a
+    // dispatch (see tgWindow)
+    uint8_t *tgStatic = nullptr;
+    ~CompiledKernel();
 };
+
+namespace
+{
+// Threadgroup memory: one window per kernel, its static variables at the start and the dynamic threadgroup buffers
+// of a dispatch after them. An integer threadgroup address is the offset in the window, as on a GPU (PTX takes
+// 32-bit .shared addresses with mov.u32 %r, var, and the first variable is at 0): the kernel's ptrtoint / inttoptr
+// of threadgroup pointers subtract / add the window's host address. (Host addresses truncated to 32 bits pointed
+// elsewhere: TMA copies through them wrote over the heap.)
+constexpr uint64_t TG_DYNAMIC_RESERVE = 64 * 1024; // (Metal: 32 KiB of threadgroup memory in all)
+uint8_t *tgAlloc(uint64_t size)
+{
+    size = (size + 0xFFFF) & ~uint64_t(0xFFFF);
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : (uint8_t *)p;
+}
+void tgFree(uint8_t *p, uint64_t size)
+{
+    if (p)
+        munmap(p, (size + 0xFFFF) & ~uint64_t(0xFFFF));
+}
+uint64_t tgDynamicStart(uint64_t staticBytes) { return (staticBytes + 255) & ~uint64_t(255); }
+// ZLUDA_SW_POISON_TG=1: threadgroup memory starts filled with 0xA5 in every threadgroup (Metal leaves it
+// undefined), so a kernel relying on zeroed threadgroup memory fails here instead of hanging a GPU
+bool poisonThreadgroupMemory()
+{
+    static const bool on = getenv("ZLUDA_SW_POISON_TG") && *getenv("ZLUDA_SW_POISON_TG") == '1';
+    return on;
+}
+} // namespace
+CompiledKernel::~CompiledKernel() { tgFree(tgStatic, tgDynamicStart(staticThreadgroup) + TG_DYNAMIC_RESERVE); }
 
 namespace
 {
@@ -742,17 +1024,49 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
 
         auto result = std::make_shared<CompiledKernel>();
         result->name = fn.name;
-        const bool poisonTG = getenv("ZLUDA_SW_POISON_TG") && *getenv("ZLUDA_SW_POISON_TG") == '1';
-        std::vector<std::string> tgGlobals;
+        // the static threadgroup variables' offsets in the low region
+        std::vector<std::pair<std::string, uint64_t>> tgGlobals;
         for (GlobalVariable &gv : m->globals())
             if (gv.getAddressSpace() == 3)
             {
-                result->staticThreadgroup += m->getDataLayout().getTypeAllocSize(gv.getValueType());
-                if (!gv.hasInitializer() || isa<UndefValue>(gv.getInitializer()))
-                    gv.setInitializer(Constant::getNullValue(gv.getValueType()));
-                tgGlobals.push_back(gv.getName().str());
+                uint64_t al = gv.getAlign() ? gv.getAlign()->value() : 16;
+                uint64_t at = (result->staticThreadgroup + al - 1) / al * al;
+                tgGlobals.push_back({gv.getName().str(), at});
+                result->staticThreadgroup = at + m->getDataLayout().getTypeAllocSize(gv.getValueType());
             }
-        std::string poisonName;
+        result->tgStatic = tgAlloc(tgDynamicStart(result->staticThreadgroup) + TG_DYNAMIC_RESERVE);
+        if (!result->tgStatic)
+            fail("cannot allocate threadgroup memory");
+        {
+            // integer threadgroup addresses are window offsets
+            Constant *base = ConstantInt::get(Type::getInt64Ty(c), (uint64_t)(uintptr_t)result->tgStatic);
+            for (GlobalVariable &gv : m->globals())
+                if (gv.getAddressSpace() == 3)
+                    convertUsersOfConstantsToInstructions({&gv});
+            std::vector<Instruction *> casts;
+            for (Function &f : *m)
+                for (Instruction &i : instructions(f))
+                    if ((isa<PtrToIntInst>(i) && i.getOperand(0)->getType()->getPointerAddressSpace() == 3) ||
+                        (isa<IntToPtrInst>(i) && i.getType()->getPointerAddressSpace() == 3))
+                        casts.push_back(&i);
+            for (Instruction *i : casts)
+            {
+                IRBuilder<> cb(i);
+                if (isa<PtrToIntInst>(i))
+                {
+                    Value *full = cb.CreatePtrToInt(i->getOperand(0), cb.getInt64Ty());
+                    Value *off = cb.CreateZExtOrTrunc(cb.CreateSub(full, base), i->getType());
+                    i->replaceAllUsesWith(off);
+                }
+                else
+                {
+                    Value *x = cb.CreateZExtOrTrunc(i->getOperand(0), cb.getInt64Ty());
+                    Value *p = cb.CreateIntToPtr(cb.CreateAdd(x, base), i->getType());
+                    i->replaceAllUsesWith(p);
+                }
+                i->eraseFromParent();
+            }
+        }
 
         // Host retargeting
         auto jtmb = orc::JITTargetMachineBuilder::detectHost();
@@ -772,22 +1086,20 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         for (Function *f : airDecls)
             defineAirFunction(*f);
         promoteBFloat(*m);
+        directedRoundings(*m);
+        canonicalNaNs(*m);
         for (Function &f : *m)
             if (f.isDeclaration() && !f.isIntrinsic() && !f.use_empty() && !f.getName().starts_with("zsw_"))
                 fail("AIR module references unknown external function " + f.getName());
-        if (poisonTG && !tgGlobals.empty())
-        {
-            // (after the address spaces are the host's)
-            poisonName = "zsw_tg_poison_" + std::to_string(g_kernelCounter);
-            Function *pf = Function::Create(FunctionType::get(Type::getVoidTy(c), false), GlobalValue::ExternalLinkage,
-                                            poisonName, m.get());
-            IRBuilder<> pb(BasicBlock::Create(c, "entry", pf));
-            for (const std::string &n : tgGlobals)
-                if (GlobalVariable *gv = m->getNamedGlobal(n))
-                    pb.CreateMemSet(gv, pb.getInt8(0xA5), m->getDataLayout().getTypeAllocSize(gv->getValueType()),
-                                    MaybeAlign(1), /*volatile*/ true);
-            pb.CreateRetVoid();
-        }
+        // (after the address spaces are the host's) the threadgroup variables become their addresses in the region
+        for (auto &[n, at] : tgGlobals)
+            if (GlobalVariable *gv = m->getNamedGlobal(n))
+            {
+                Constant *addr = ConstantExpr::getIntToPtr(
+                    ConstantInt::get(Type::getInt64Ty(c), (uint64_t)(uintptr_t)result->tgStatic + at), gv->getType());
+                gv->replaceAllUsesWith(addr);
+                gv->eraseFromParent();
+            }
 
         // Entry trampoline: void entry(void **bindings, const uint32_t *builtins)
         unsigned id = g_kernelCounter++;
@@ -856,6 +1168,8 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_simd_barrier", (void *)&zsw_simd_barrier);
         def("zsw_simd_shuffle", (void *)&zsw_simd_shuffle);
         def("zsw_simd_ballot", (void *)&zsw_simd_ballot);
+        def("zsw_setround", (void *)&zsw_setround);
+        def("zsw_atomic_fadd_ftz", (void *)&zsw_atomic_fadd_ftz);
         def("zsw_tanhf", (void *)&zsw_tanhf);
         def("zsw_tanh", (void *)&zsw_tanh);
         if (auto e = jd.define(orc::absoluteSymbols(std::move(host))))
@@ -870,13 +1184,6 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         if (!sym)
             fail(toString(sym.takeError()));
         result->entry = sym->toPtr<void (*)(void **, const uint32_t *)>();
-        if (!poisonName.empty())
-        {
-            auto ps = J.lookup(jd, poisonName);
-            if (!ps)
-                fail(toString(ps.takeError()));
-            result->poison = ps->toPtr<void (*)()>();
-        }
         return result;
     }
     catch (const std::exception &e)
@@ -902,15 +1209,30 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
     if (groups == 0)
         return true;
     // threadgroup memory buffers (shared by the threads of the group in flight)
-    std::vector<std::vector<uint8_t>> tgMemory(MAX_BUFFERS);
+    struct Region
+    {
+        uint8_t *p = nullptr;
+        uint64_t size = 0;
+    };
+    std::vector<Region> tgMemory(MAX_BUFFERS);
+    uint64_t dynamicUsed = 0;
     void *bindings[2 * MAX_BUFFERS] = {};
     for (unsigned i = 0; i < MAX_BUFFERS; i++)
     {
         bindings[i] = args.buffers[i];
         if (args.threadgroupLength[i])
         {
-            tgMemory[i].assign(args.threadgroupLength[i], 0);
-            bindings[MAX_BUFFERS + i] = tgMemory[i].data();
+            // (in the kernel's window, after its static variables)
+            uint64_t at = (dynamicUsed + 15) & ~uint64_t(15);
+            if (at + args.threadgroupLength[i] > TG_DYNAMIC_RESERVE)
+            {
+                error = "threadgroup memory too large";
+                return false;
+            }
+            tgMemory[i].p = k.tgStatic + tgDynamicStart(k.staticThreadgroup) + at;
+            tgMemory[i].size = args.threadgroupLength[i];
+            dynamicUsed = at + tgMemory[i].size;
+            bindings[MAX_BUFFERS + i] = tgMemory[i].p;
         }
     }
     unsigned simdCount = unsigned((threads + SIMD_WIDTH - 1) / SIMD_WIDTH);
@@ -927,17 +1249,21 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
     unsigned endArrived = 0;
     uint64_t endGeneration = 0;
     auto rearm = [&]() {
-        if (k.poison)
-            k.poison();
+        const int fill = poisonThreadgroupMemory() ? 0xA5 : 0;
+        if (k.tgStatic && k.staticThreadgroup)
+            memset(k.tgStatic, fill, k.staticThreadgroup);
         for (auto &m : tgMemory)
-            std::fill(m.begin(), m.end(), k.poison ? 0xA5 : 0);
+            if (m.p)
+                memset(m.p, fill, m.size);
         state.tgBarrier.reset(unsigned(threads));
         for (auto &sg : state.simds)
         {
-            sg->barrier.reset(sg->size);
-            for (unsigned l = 0; l < sg->size; l++)
-                sg->active[l] = true;
+            sg->reset();
         }
+    };
+    state.tgBarrier.onRelease = [&state] {
+        for (auto &sg : state.simds)
+            sg->unblockAll();
     };
     rearm();
 
@@ -968,8 +1294,7 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
                 b[GID + d] = b[CTAID + d] * tg[d] + b[TID + d];
             k.entry(bindings, b);
             // leave this group's barriers
-            sg->active[t_ctx.lane] = false;
-            sg->barrier.drop();
+            sg->setState(t_ctx.lane, SimdGroup::Exited);
             state.tgBarrier.drop();
             std::unique_lock<std::mutex> l(endMutex);
             uint64_t gen = endGeneration;

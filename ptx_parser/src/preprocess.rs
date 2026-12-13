@@ -32,6 +32,7 @@ fn rewrite_all(text: &str) -> String {
     let s = per_cta_memory(&s);
     let s = bytes32_globals(&s);
     let s = red_to_atom(&s);
+    let s = sm1x_float(&s);
     if super::preprocess_calls::needs_work(&s) {
         super::preprocess_calls::rewrite(&s)
     } else {
@@ -54,6 +55,7 @@ fn needs_work(text: &str) -> bool {
         || text.contains(".address_size 32")
         || text.contains("0b")
         || text.contains("red.")
+        || text.contains("sm_1")
         || text.contains('[')
         || b.iter().any(|c| matches!(c, b'*' | b'/' | b'%' | b'&' | b'^' | b'~' | b'?' | b'<' | b'>' | b'(' | b'+' | b'-'))
 }
@@ -1572,6 +1574,116 @@ fn isspacep32(st: &str) -> String {
 /// takes (integer and binary32 / binary64 add, min, max, inc, dec and bitwise operations): the device's own atomic
 /// instead of the helper library's lane-serialised read-modify-write. The other forms (vectors, half precision,
 /// .noftz, .async, cache hints) stay for the fallback parser.
+/// Each statement (the text before a `;` outside opaque ranges) that `f` rewrites, given its index among those
+/// rewritten so far, is replaced by `f`'s text (which carries its own `;`)
+fn rewrite_statements(t: &str, mut f: impl FnMut(&str, usize) -> Option<String>) -> String {
+    let op = opaque_ranges(t);
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let (mut last, mut i, mut n) = (0, 0, 0usize);
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && !matches!(b[i], b';' | b'{' | b'}') {
+            if let Some(&(_, e)) = op.iter().find(|&&(a, _)| a == i) {
+                i = e;
+            } else {
+                i += 1;
+            }
+        }
+        let end = i;
+        if i < b.len() {
+            i += 1;
+        }
+        let start = op.iter().filter(|&&(a, e)| a >= start && e <= end).map(|&(_, e)| e).max().unwrap_or(start);
+        if end >= b.len() || b[end] != b';' {
+            continue;
+        }
+        if let Some(repl) = f(&t[start..end], n) {
+            n += 1;
+            out.push_str(&t[last..start]);
+            out.push_str(&repl);
+            last = end + 1;
+        }
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
+/// `.target sm_10` .. `sm_13` (9.7.3): single precision instructions flush subnormal inputs and results whether or
+/// not they say `.ftz` (each with an .ftz form gets it), and `mad.f32` without a rounding modifier is not fused: the product is truncated
+/// to single precision (round toward zero) before `c` is added (rounded to nearest)
+fn sm1x_float(t: &str) -> String {
+    let op = opaque_ranges(t);
+    let mut from = 0;
+    let mut sm1x = false;
+    while let Some(p) = find_directive(t, &op, ".target", from) {
+        let e = t[p..].find('\n').map_or(t.len(), |e| p + e);
+        sm1x |= t[p + ".target".len()..e]
+            .split(',')
+            .any(|w| matches!(w.trim(), "sm_10" | "sm_11" | "sm_12" | "sm_13"));
+        from = e;
+    }
+    if !sm1x {
+        return t.to_string();
+    }
+    rewrite_statements(t, |stmt, n| {
+        let s = stmt.trim_start();
+        let lead = &stmt[..stmt.len() - s.len()];
+        let (guard, rest) = if s.starts_with('@') {
+            let g = s.find(char::is_whitespace)?;
+            (&s[..g], s[g..].trim_start())
+        } else {
+            ("", s)
+        };
+        let sp = rest.find(char::is_whitespace)?;
+        let (opcode, operands) = (&rest[..sp], rest[sp..].trim());
+        let m: Vec<&str> = opcode.split('.').collect();
+        if m.len() < 2 || *m.last()? != "f32" || m.contains(&"ftz") {
+            return None;
+        }
+        // the other single precision instructions with an .ftz form: it goes before the type(s)
+        if matches!(
+            m[0],
+            "setp" | "set" | "min" | "max" | "abs" | "neg" | "div" | "rcp" | "sqrt" | "rsqrt" | "sin" | "cos" | "lg2" | "ex2"
+        ) {
+            let types = ["f32", "u32", "s32", "b32", "f16"];
+            let k = m.iter().rposition(|x| !types.contains(x))? + 1;
+            let mut mods: Vec<&str> = m[..k].to_vec();
+            mods.push("ftz");
+            mods.extend_from_slice(&m[k..]);
+            return Some(format!("{lead}{guard} {} {operands};", mods.join(".")));
+        }
+        if !matches!(m[0], "add" | "sub" | "mul" | "mad") {
+            return None;
+        }
+        let rounding = m.iter().any(|x| matches!(*x, "rn" | "rz" | "rm" | "rp"));
+        let sat = m.contains(&"sat");
+        if m[1..m.len() - 1].iter().any(|x| !matches!(*x, "rn" | "rz" | "rm" | "rp" | "ftz" | "sat")) {
+            return None;
+        }
+        if m[0] == "mad" && !rounding {
+            let o: Vec<&str> = operands.split(',').map(str::trim).collect();
+            if o.len() != 4 {
+                return None;
+            }
+            let (sat, g) = (if sat { ".sat" } else { "" }, guard);
+            return Some(format!(
+                "{lead}{{ .reg .f32 %__zl_sm1x{n}; {g} mul.rz.ftz.f32 %__zl_sm1x{n}, {}, {}; \
+                 {g} add.rn.ftz{sat}.f32 {}, %__zl_sm1x{n}, {}; }}",
+                o[1], o[2], o[0], o[3]
+            ));
+        }
+        // add{.rnd}.ftz{.sat}.f32
+        let mut mods: Vec<&str> = m[..m.len() - 1].iter().copied().filter(|x| *x != "sat").collect();
+        mods.push("ftz");
+        if sat {
+            mods.push("sat");
+        }
+        mods.push("f32");
+        Some(format!("{lead}{guard} {} {operands};", mods.join(".")))
+    })
+}
+
 fn red_to_atom(t: &str) -> String {
     if !t.contains("red.") {
         return t.to_string();

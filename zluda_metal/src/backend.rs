@@ -27,6 +27,8 @@ extern "C" {
     fn zmtl_free_string(s: *mut c_char);
     fn zmtl_mem_alloc(size: u64, gpu_address: *mut u64, error: *mut *mut c_char) -> c_int;
     fn zmtl_mem_free(gpu_address: u64) -> c_int;
+    fn zmtl_register_host(host: *mut c_void, size: u64, gpu_address: *mut u64, error: *mut *mut c_char) -> c_int;
+    fn zmtl_unregister_host(gpu_address: u64) -> c_int;
     fn zmtl_host_pointer(gpu_address: u64, bytes_left: *mut u64) -> *mut c_void;
     fn zmtl_mem_range(gpu_address: u64, base: *mut u64, size: *mut u64) -> c_int;
     fn zmtl_synchronize(error: *mut *mut c_char) -> c_int;
@@ -135,19 +137,29 @@ pub fn range(addr: u64) -> Option<(u64, u64)> {
     }
     if use_agx() { crate::agx::range(addr) } else { metal_range(addr) }
 }
-/// Host memory the device sees at its own address (AGX backend only: Metal buffers would need
-/// `newBufferWithBytesNoCopy` and their own GPU addresses)
+/// Host memory the device reaches: its device address. The AGX simulator and the AIR service see it at the host
+/// address; Metal through a no-copy buffer over its pages, at that buffer's GPU address.
 pub fn register_host(p: *mut u8, len: u64) -> Result<u64, String> {
     if use_remote() {
         return crate::remote::register_host(p, len);
     }
-    if use_agx() { crate::agx::register_host(p, len) } else { Err("host memory registration needs ZLUDA_METAL_BACKEND=agx".into()) }
-}
-pub fn unregister_host(addr: u64) -> bool {
-    if use_remote() {
-        return crate::remote::unregister_host(addr);
+    if use_agx() {
+        return crate::agx::register_host(p, len);
     }
-    use_agx() && crate::agx::unregister_host(addr)
+    let mut addr = 0;
+    let mut e = ptr::null_mut();
+    check(unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, &mut e) }, e)?;
+    Ok(addr)
+}
+/// `host` / `dev`: the registered range's host and device address
+pub fn unregister_host(host: u64, dev: u64) -> bool {
+    if use_remote() {
+        return crate::remote::unregister_host(host);
+    }
+    if use_agx() {
+        return crate::agx::unregister_host(host);
+    }
+    unsafe { zmtl_unregister_host(dev) == 0 }
 }
 pub fn synchronize() -> Result<(), String> {
     if use_agx() || use_remote() { Ok(()) } else { metal_synchronize() }

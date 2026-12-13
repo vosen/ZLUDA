@@ -48,17 +48,20 @@
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LowerAtomic.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -103,6 +106,10 @@ std::string toString(const Value *v)
     return s;
 }
 
+// Shared memory in device memory (ZludaAirInput.spill_shared, a kernel whose .shared exceeds the threadgroup
+// memory): the bytes of dynamic shared memory of the launch, or UINT64_MAX (shared memory is threadgroup memory)
+static uint64_t g_spillShared = UINT64_MAX;
+
 unsigned mapAddressSpace(unsigned as)
 {
     switch (as)
@@ -116,7 +123,7 @@ unsigned mapAddressSpace(unsigned as)
     case amd::Constant32:
         return air::Constant;
     case amd::Shared:
-        return air::Threadgroup;
+        return g_spillShared != UINT64_MAX ? air::Device : air::Threadgroup;
     default:
         return air::Device;
     }
@@ -319,6 +326,9 @@ static void clusterDimsOf(Function &f, unsigned d[3], bool *expl)
     *expl = true;
 }
 
+// the PTX program's own .shared variables (the others are the helper library's)
+static std::set<std::string> g_ptxShared;
+
 static void resolveCluster(Module &m)
 {
     LLVMContext &c = m.getContext();
@@ -375,6 +385,17 @@ static void resolveCluster(Module &m)
         block->setAlignment(Align(maxAlign));
         block->setMetadata("zluda.cluster", MDNode::get(c, {ConstantAsMetadata::get(ConstantInt::get(i32, stride)),
                                                            ConstantAsMetadata::get(ConstantInt::get(i32, C))}));
+        // the helper library's per-CTA variables in each copy (offset, bytes): zeroed at kernel entry
+        SmallVector<Metadata *, 8> helper;
+        for (size_t k = 0; k < vars.size(); k++)
+            if (!g_ptxShared.count(vars[k]->getName().str()))
+            {
+                helper.push_back(ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(c), offs[k])));
+                helper.push_back(ConstantAsMetadata::get(
+                    ConstantInt::get(Type::getInt64Ty(c), dl.getTypeAllocSize(vars[k]->getValueType()))));
+            }
+        if (!helper.empty())
+            block->setMetadata("zluda.helper", MDNode::get(c, helper));
         FunctionCallee tpos = m.getOrInsertFunction("__zluda_metal_thread_position_in_threadgroup", i32, i32);
         FunctionCallee tptg = m.getOrInsertFunction("__zluda_metal_threads_per_threadgroup", i32, i32);
         std::map<Function *, Value *> rankOf;
@@ -464,6 +485,137 @@ static void resolveCluster(Module &m)
 // (0x7fc00000) instead. NaN constants of the program (bit patterns of the PTX source, the helper library) are hidden
 // behind opaque calls during the cleanups; afterwards every default NaN constant comes from folding and is replaced by
 // the canonical NaN, and the program's constants are restored. (f64 keeps NaN payloads in PTX, as LLVM's folding does.)
+// floating point mode fast (ZLUDA_FP_MODE, compile.rs FpMode): the hardware's operations, within a few ulp
+static bool g_fp_fast = false;
+// and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
+static bool g_fp_ftz = false;
+
+// .ftz identities: in a region that flushes binary32 subnormals (the function's denormal-fp-math-f32 entry mode,
+// then ZLUDA's llvm.amdgcn.s.setreg writes of the denormal field), x * 1.0, x / 1.0, x + -0.0 and x - +0.0 flush x,
+// which PTX code uses as an idiom; LLVM's simplification (InstCombine) takes them for x, its IR treating flushing as
+// optional. Before it runs they become an explicit flush of x (x * -1.0 of -x), integer operations it keeps.
+static void explicitFtzIdentities(Module &m)
+{
+    for (Function &f : m)
+    {
+        if (f.isDeclaration())
+            continue;
+        bool entryIeee = true;
+        if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
+            entryIeee = a.getValueAsString().starts_with("ieee");
+        bool anySetreg = false;
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getCalledFunction() &&
+                                                   ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
+                anySetreg = true;
+        // a function switching modes: LLVM folds constants by one mode for the function, so until each operation
+        // has its own (resolveFPModes, which restores the entry mode) it folds no subnormal ones
+        if (anySetreg)
+        {
+            Attribute a = f.getFnAttribute("denormal-fp-math-f32");
+            f.addFnAttr("zluda-denormal-entry-f32", a.isValid() ? a.getValueAsString() : "ieee,ieee");
+            f.addFnAttr("denormal-fp-math-f32", "dynamic,dynamic");
+        }
+        if (entryIeee && !anySetreg && !g_fp_ftz)
+            continue;
+        // the registers' constants: SSA values
+        {
+            FunctionAnalysisManager fam;
+            PassBuilder pb;
+            pb.registerFunctionAnalyses(fam);
+            PromotePass().run(f, fam);
+        }
+        std::map<BasicBlock *, bool> in;
+        std::vector<BasicBlock *> work{&f.getEntryBlock()};
+        in[&f.getEntryBlock()] = entryIeee;
+        std::set<BasicBlock *> done;
+        // (the operation, its x or -x, and whether a zero result is +0: x + +0.0, where -0 + +0 is +0)
+        std::vector<std::tuple<Instruction *, Value *, bool>> flushes;
+        while (!work.empty())
+        {
+            BasicBlock *bb = work.back();
+            work.pop_back();
+            if (!done.insert(bb).second)
+                continue;
+            bool ieee = in[bb];
+            for (Instruction &i : *bb)
+            {
+                auto *ci = dyn_cast<CallInst>(&i);
+                if (ci && ci->getCalledFunction() && ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
+                {
+                    auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+                    auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
+                    if (hw && v && hw->getZExtValue() == 6401)
+                        ieee = (v->getZExtValue() & 3) != 0;
+                    continue;
+                }
+                if (!i.getType()->isFloatTy() || (ieee && !g_fp_ftz))
+                    continue;
+                unsigned op = 0;
+                if (auto *bo = dyn_cast<BinaryOperator>(&i))
+                    op = bo->getOpcode();
+                else if (auto *cfp = dyn_cast<ConstrainedFPIntrinsic>(&i))
+                    switch (cfp->getIntrinsicID())
+                    {
+                    case Intrinsic::experimental_constrained_fmul: op = Instruction::FMul; break;
+                    case Intrinsic::experimental_constrained_fdiv: op = Instruction::FDiv; break;
+                    case Intrinsic::experimental_constrained_fadd: op = Instruction::FAdd; break;
+                    case Intrinsic::experimental_constrained_fsub: op = Instruction::FSub; break;
+                    default: break;
+                    }
+                if (!op)
+                    continue;
+                Value *a = i.getOperand(0), *b = i.getOperand(1);
+                auto is = [](Value *v, double d) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->getValueAPF().bitwiseIsEqual(APFloat((float)d));
+                };
+                auto isNegZero = [](Value *v) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->isNegativeZeroValue();
+                };
+                auto isPosZero = [](Value *v) {
+                    auto *c = dyn_cast<ConstantFP>(v);
+                    return c && c->isZero() && !c->isNegative();
+                };
+                IRBuilder<> ib(&i);
+                if (op == Instruction::FMul && (is(b, 1.0) || is(a, 1.0)))
+                    flushes.push_back({&i, is(b, 1.0) ? a : b, false});
+                else if (op == Instruction::FMul && (is(b, -1.0) || is(a, -1.0)))
+                    flushes.push_back({&i, ib.CreateFNeg(is(b, -1.0) ? a : b), false});
+                else if (op == Instruction::FDiv && is(b, 1.0))
+                    flushes.push_back({&i, a, false});
+                else if (op == Instruction::FAdd && (isNegZero(b) || isNegZero(a)))
+                    flushes.push_back({&i, isNegZero(b) ? a : b, false});
+                else if (op == Instruction::FSub && isPosZero(b))
+                    flushes.push_back({&i, a, false});
+                else if (op == Instruction::FAdd && (isPosZero(b) || isPosZero(a)))
+                    flushes.push_back({&i, isPosZero(b) ? a : b, true});
+                else if (op == Instruction::FSub && isNegZero(b))
+                    flushes.push_back({&i, a, true});
+            }
+            for (BasicBlock *s : successors(bb))
+                if (!in.count(s))
+                {
+                    in[s] = ieee;
+                    work.push_back(s);
+                }
+        }
+        for (auto &[i, x, posZero] : flushes)
+        {
+            IRBuilder<> ib(i);
+            Value *bits = ib.CreateBitCast(x, ib.getInt32Ty());
+            Value *sub = ib.CreateICmpEQ(ib.CreateAnd(bits, 0x7f800000), ib.getInt32(0));
+            Value *zero = posZero ? (Value *)ib.getInt32(0) : ib.CreateAnd(bits, 0x80000000);
+            Value *r = ib.CreateBitCast(ib.CreateSelect(sub, zero, bits), i->getType());
+            // (a NaN x: the operation's NaN, as the GPU gives it)
+            r = ib.CreateSelect(ib.CreateFCmpUNO(x, x), ib.CreateFAdd(x, x), r);
+            i->replaceAllUsesWith(r);
+            i->eraseFromParent();
+        }
+    }
+}
+
 static void hideSourceNaNs(Module &m)
 {
     std::vector<std::pair<Instruction *, unsigned>> work;
@@ -695,7 +847,12 @@ static void resolveGenericWindows(Module &m)
             if (!sh && !loBase)
                 loBase = obj;
             IRBuilder<> b(asc);
-            Value *off = b.CreateZExt(b.CreatePtrToInt(src, i32), i64);
+            // a shared address is its 32-bit offset; a local one its distance from the function's first escaping
+            // private object (biased to the window's middle): private addresses need not fit 32 bits (the Linux
+            // software backend's are host stack addresses)
+            Value *off = sh ? b.CreateZExt(b.CreatePtrToInt(src, i32), i64)
+                            : b.CreateAdd(b.CreateSub(b.CreatePtrToInt(src, i64), b.CreatePtrToInt(loBase, i64)),
+                                          ConstantInt::get(i64, GW_SIZE / 2));
             Value *g = b.CreateIntToPtr(b.CreateAdd(off, ConstantInt::get(i64, sh ? GW_SHARED : GW_LOCAL)), asc->getType());
             asc->replaceAllUsesWith(g);
             asc->eraseFromParent();
@@ -747,8 +904,9 @@ static void resolveGenericWindows(Module &m)
                 Value *rel = tb.CreateSub(x, ConstantInt::get(i64, wb));
                 tb.CreateCondBr(tb.CreateICmpULT(rel, ConstantInt::get(i64, GW_SIZE)), hit, next);
                 IRBuilder<> hb(hit);
-                Value *boff = hb.CreateSub(hb.CreateTrunc(rel, i32), hb.CreatePtrToInt(base, i32));
-                Value *q = hb.CreateGEP(i8, base, hb.CreateSExt(boff, i64));
+                Value *boff = w == 0 ? hb.CreateSub(rel, ConstantInt::get(i64, GW_SIZE / 2))
+                                     : hb.CreateSExt(hb.CreateSub(hb.CreateTrunc(rel, i32), hb.CreatePtrToInt(base, i32)), i64);
+                Value *q = hb.CreateGEP(i8, base, boff);
                 if (q->getType()->getPointerAddressSpace() != as)
                     q = hb.CreateAddrSpaceCast(q, PointerType::get(c, as));
                 Instruction *cl = i->clone();
@@ -1036,6 +1194,10 @@ private:
     Function &f;
     const DataLayout &dl;
     std::map<Value *, Value *> memo;
+    // values whose recovery is under way (a loop: p = phi(start, p + step) reached from p + step), and the phi
+    // operands that wait for them
+    std::set<Value *> inProgress;
+    std::map<Value *, std::vector<std::pair<PHINode *, unsigned>>> pendingPhi;
 
     // the pointer under addrspacecasts (cvta: the generic address of a shared or local object keeps the
     // provenance of that object)
@@ -1175,6 +1337,7 @@ private:
         if (it != memo.end())
             return it->second;
         memo[v] = nullptr; // cycle guard for non-phi values
+        inProgress.insert(v);
         Value *result = nullptr;
         if (auto *pti = dyn_cast<PtrToIntInst>(v))
         {
@@ -1238,9 +1401,24 @@ private:
             memo[v] = np;
             for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
             {
-                Value *in = recover(phi->getIncomingValue(i));
+                Value *iv = phi->getIncomingValue(i);
+                Value *in = recover(iv);
+                if (!in && inProgress.count(iv))
+                {
+                    np->addIncoming(PoisonValue::get(np->getType()), phi->getIncomingBlock(i));
+                    pendingPhi[iv].push_back({np, i});
+                    continue;
+                }
                 if (!in || in->getType() != np->getType())
+                {
+                    if (getenv("ZLUDA_AIR_DEBUG_PHI"))
+                    {
+                        errs() << "incoming " << i << ": " << *phi->getIncomingValue(i) << " -> " << (in ? toString(in) : "null")
+                               << " want as " << as << "\n";
+                        f.print(errs());
+                    }
                     fail("inconsistent pointer provenance through phi: " + toString(phi));
+                }
                 np->addIncoming(in, phi->getIncomingBlock(i));
             }
             result = np;
@@ -1256,6 +1434,17 @@ private:
             }
         }
         memo[v] = result;
+        inProgress.erase(v);
+        if (auto pit = pendingPhi.find(v); pit != pendingPhi.end())
+        {
+            for (auto &[np, i] : pit->second)
+            {
+                if (!result || result->getType() != np->getType())
+                    fail("inconsistent pointer provenance through phi: " + toString(np));
+                np->setIncomingValue(i, result);
+            }
+            pendingPhi.erase(pit);
+        }
         return result;
     }
 };
@@ -1276,7 +1465,134 @@ Constant *remapConstant(Constant *c)
         return UndefValue::get(nt);
     if (c->isNullValue())
         return Constant::getNullValue(nt);
+    // an integer address (a comparison folded through an offset: p - 768 == 0 is p == inttoptr -768)
+    if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr)
+        return ConstantExpr::getIntToPtr(ce->getOperand(0), nt);
     fail("cannot remap address space of constant: " + toString(c));
+}
+
+// Spilled shared memory (g_spillShared): every .shared variable (the program's, the helper library's, a cluster's
+// __zluda_cta_shared) becomes a slice of the executing CTA's region of per-CTA device memory,
+// __zluda_metal_spill_memory(bytes) (resolved with the kernel's entry point, after the tensor family's per-CTA
+// memory), the dynamic shared memory last (every extern .shared array at its start). A shared address stays its
+// offset in the region: before the address spaces are remapped (shared becoming device) the conversions between
+// shared pointers and integers are recorded, after it they become base-relative (fixSpilledShared).
+static std::vector<std::pair<Instruction *, Value *>> g_spillConversions; // (ptrtoint / inttoptr, the region's base)
+static uint64_t g_spillBytes = 0;
+static void spillShared(Module &m)
+{
+    g_spillConversions.clear();
+    g_spillBytes = 0;
+    if (g_spillShared == UINT64_MAX)
+        return;
+    LLVMContext &c = m.getContext();
+    const DataLayout &dl = m.getDataLayout();
+    std::vector<std::pair<GlobalVariable *, uint64_t>> vars; // (variable, offset)
+    std::vector<GlobalVariable *> dyn;
+    uint64_t off = 0;
+    for (GlobalVariable &gv : m.globals())
+    {
+        if (gv.getAddressSpace() != amd::Shared || gv.use_empty())
+            continue;
+        if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+        {
+            dyn.push_back(&gv);
+            continue;
+        }
+        uint64_t al = std::max<uint64_t>(gv.getAlign() ? gv.getAlign()->value() : 1,
+                                         dl.getABITypeAlign(gv.getValueType()).value());
+        off = alignTo(off, std::max<uint64_t>(al, 4));
+        vars.push_back({&gv, off});
+        off += dl.getTypeAllocSize(gv.getValueType());
+    }
+    uint64_t dynOff = alignTo(off, 16);
+    for (GlobalVariable *gv : dyn)
+        vars.push_back({gv, dynOff});
+    g_spillBytes = alignTo(std::max<uint64_t>(dynOff + g_spillShared, 16), 16);
+    {
+        SmallVector<Constant *, 16> cs;
+        for (auto &[gv, o] : vars)
+            cs.push_back(gv);
+        convertUsersOfConstantsToInstructions(cs);
+    }
+    Type *i8 = Type::getInt8Ty(c);
+    PointerType *gp = PointerType::get(c, amd::Global), *sp = PointerType::get(c, amd::Shared);
+    std::map<Function *, Value *> bases;
+    auto baseOf = [&](Function *f) -> Value * {
+        auto it = bases.find(f);
+        if (it != bases.end())
+            return it->second;
+        IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+        FunctionCallee hook = m.getOrInsertFunction("__zluda_metal_spill_memory",
+                                                    FunctionType::get(b.getInt64Ty(), {b.getInt32Ty()}, false));
+        Value *v = b.CreateIntToPtr(b.CreateCall(hook, {b.getInt32((uint32_t)g_spillBytes)}), gp, "zluda.spill");
+        return bases[f] = v;
+    };
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            if (auto *p2i = dyn_cast<PtrToIntInst>(&i); p2i && p2i->getPointerAddressSpace() == amd::Shared)
+                g_spillConversions.push_back({&i, baseOf(&f)});
+            else if (auto *i2p = dyn_cast<IntToPtrInst>(&i); i2p && i2p->getAddressSpace() == amd::Shared)
+                g_spillConversions.push_back({&i, baseOf(&f)});
+            else if (auto *asc = dyn_cast<AddrSpaceCastInst>(&i);
+                     asc && (asc->getSrcAddressSpace() == amd::Shared) != (asc->getDestAddressSpace() == amd::Shared))
+                fail("shared memory beyond the threadgroup memory: a generic shared pointer remains in " + f.getName());
+        }
+    for (auto &[gv, o] : vars)
+    {
+        std::map<Function *, Value *> at;
+        SmallVector<Use *, 16> uses;
+        for (Use &u : gv->uses())
+            uses.push_back(&u);
+        for (Use *u : uses)
+        {
+            auto *ui = dyn_cast<Instruction>(u->getUser());
+            if (!ui)
+                fail("shared memory beyond the threadgroup memory: a constant use of " + gv->getName());
+            Function *f = ui->getFunction();
+            Value *&v = at[f];
+            if (!v)
+            {
+                auto *base = cast<Instruction>(baseOf(f));
+                IRBuilder<> b(base->getNextNode());
+                // (shared again until the address spaces are remapped: then a no-op cast, removed)
+                v = b.CreateAddrSpaceCast(b.CreateConstInBoundsGEP1_64(i8, base, o), sp);
+            }
+            u->set(v);
+        }
+        gv->eraseFromParent();
+    }
+}
+
+static void fixSpilledShared(Module &m)
+{
+    for (auto &[i, base] : g_spillConversions)
+    {
+        IRBuilder<> b(i);
+        Type *i64 = b.getInt64Ty();
+        Value *r;
+        if (auto *p2i = dyn_cast<PtrToIntInst>(i))
+            r = b.CreateZExtOrTrunc(b.CreateSub(b.CreatePtrToInt(p2i->getPointerOperand(), i64), b.CreatePtrToInt(base, i64)),
+                                    p2i->getType());
+        else
+            r = b.CreateGEP(b.getInt8Ty(), base, b.CreateZExtOrTrunc(i->getOperand(0), i64));
+        i->replaceAllUsesWith(r);
+        i->eraseFromParent();
+    }
+    g_spillConversions.clear();
+    if (g_spillShared == UINT64_MAX)
+        return;
+    // the barriers order device memory too
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction();
+                    callee && (callee->getName() == "air.wg.barrier" || callee->getName() == "air.simdgroup.barrier"))
+                {
+                    IRBuilder<> b(ci);
+                    ci->setArgOperand(0, b.CreateOr(ci->getArgOperand(0), b.getInt32(1)));
+                }
 }
 
 void remapAddressSpaces(Module &m)
@@ -1562,6 +1878,60 @@ Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *
     return b.CreateBitCast(old, valTy);
 }
 
+// Portable AIR for llvm-air2agx: doubles and directed-rounding constrained intrinsics are
+// kept (the AIR target's air-emulate-f64 lowers them), instead of rejected / rounded to nearest.
+static bool g_portable_air = false;
+// Metal AIR keeping doubles: the AIR writer (llc -air-prelowered) emulates them, and with g_keep_directed the
+// directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
+static bool g_keep_f64 = false;
+static bool g_keep_directed = false;
+// Metal through the AIR writer, denormals kept (all modes but fast-ftz): Apple's GPU flushes binary32 denormals,
+// so the operations tagged !agx.keep-denormals become the writer's IEEE emulation (module flag air.ieee-fp32, the
+// functions' f32 mode ieee; the others are marked air.flush.harmless)
+// (strict mode only: fast mode keeps the hardware's operations)
+static bool metalIeeeF32()
+{
+    return g_keep_directed && !g_portable_air && !g_fp_ftz && !g_fp_fast && !getenv("ZLUDA_METAL_FLUSH_F32");
+}
+
+// A binary32 comparison keeping denormals (Metal's compares flush them): the signed integer comparison of the
+// operands' order keys (sign-magnitude as two's complement, both zeros 0), with the ordered / unordered check, which
+// flushing does not change.
+static void ieeeF32Compare(FCmpInst *fc)
+{
+    CmpInst::Predicate p = fc->getPredicate();
+    if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE || p == CmpInst::FCMP_ORD || p == CmpInst::FCMP_UNO)
+        return;
+    IRBuilder<> b(fc);
+    Type *ft = fc->getOperand(0)->getType();
+    Type *it = ft->isVectorTy() ? (Type *)VectorType::get(b.getInt32Ty(), cast<VectorType>(ft)->getElementCount())
+                                : (Type *)b.getInt32Ty();
+    auto key = [&](Value *x) -> Value * {
+        Value *i = b.CreateBitCast(x, it);
+        Value *mag = b.CreateAnd(i, ConstantInt::get(it, 0x7fffffff));
+        Value *k = b.CreateXor(i, b.CreateLShr(b.CreateAShr(i, ConstantInt::get(it, 31)), ConstantInt::get(it, 1)));
+        return b.CreateSelect(b.CreateICmpEQ(mag, ConstantInt::get(it, 0)), ConstantInt::get(it, 0), k);
+    };
+    Value *ka = key(fc->getOperand(0)), *kb = key(fc->getOperand(1));
+    CmpInst::Predicate ip;
+    switch (FCmpInst::getOrderedPredicate(p))
+    {
+    case CmpInst::FCMP_OEQ: ip = CmpInst::ICMP_EQ; break;
+    case CmpInst::FCMP_ONE: ip = CmpInst::ICMP_NE; break;
+    case CmpInst::FCMP_OGT: ip = CmpInst::ICMP_SGT; break;
+    case CmpInst::FCMP_OGE: ip = CmpInst::ICMP_SGE; break;
+    case CmpInst::FCMP_OLT: ip = CmpInst::ICMP_SLT; break;
+    case CmpInst::FCMP_OLE: ip = CmpInst::ICMP_SLE; break;
+    default: return;
+    }
+    Value *ic = b.CreateICmp(ip, ka, kb);
+    Value *ord = b.CreateFCmpORD(fc->getOperand(0), fc->getOperand(1));
+    Value *r = FCmpInst::isOrdered(p) ? b.CreateAnd(ord, ic) : b.CreateOr(b.CreateNot(ord), ic);
+    r->takeName(fc);
+    fc->replaceAllUsesWith(r);
+    fc->eraseFromParent();
+}
+
 void lowerAtomicRMW(AtomicRMWInst *rmw)
 {
     IRBuilder<> b(rmw);
@@ -1630,6 +2000,13 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                          (rmw->getOperation() == AtomicRMWInst::FAdd || rmw->getOperation() == AtomicRMWInst::FSub);
     if (keepDenormals)
         native = false;
+    // Metal's global float atomic add flushes the memory word as PTX's does, but returns the old word flushed too
+    // (measured on the GPU: atom-f32-ftz); where the result is read, a compare-exchange loop with an explicitly
+    // flushing add returns it exactly
+    bool flushLoop = !keepDenormals && t->isFloatTy() && metalIeeeF32() && !rmw->use_empty() &&
+                     (rmw->getOperation() == AtomicRMWInst::FAdd || rmw->getOperation() == AtomicRMWInst::FSub);
+    if (flushLoop)
+        native = false;
     if (native && t->isFloatTy() && rmw->getOperation() == AtomicRMWInst::Xchg)
         native = true;
     if (native)
@@ -1659,7 +2036,14 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
             case AtomicRMWInst::FAdd:
             case AtomicRMWInst::FSub:
             {
-                Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(old, val) : lb.CreateFSub(old, val);
+                auto ftz = [&](Value *x) -> Value * {
+                    Value *tiny = lb.CreateFCmpOLT(lb.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
+                    return lb.CreateSelect(tiny, lb.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
+                };
+                Value *a = flushLoop ? ftz(old) : old, *v = flushLoop ? ftz(val) : val;
+                Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(a, v) : lb.CreateFSub(a, v);
+                if (flushLoop)
+                    return ftz(r);
                 if (keepDenormals)
                     if (auto *ri = dyn_cast<Instruction>(r))
                         ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
@@ -1750,18 +2134,6 @@ void lowerAtomicLoadStore(Instruction *i)
         st->eraseFromParent();
     }
 }
-
-// Portable AIR for llvm-air2agx: doubles and directed-rounding constrained intrinsics are
-// kept (the AIR target's air-emulate-f64 lowers them), instead of rejected / rounded to nearest.
-static bool g_portable_air = false;
-// Metal AIR keeping doubles: the AIR writer (llc -air-prelowered) emulates them, and with g_keep_directed the
-// directed roundings too (constrained intrinsics, computed exactly in soft-f64); the Linux shim runs doubles natively
-static bool g_keep_f64 = false;
-static bool g_keep_directed = false;
-// floating point mode fast (ZLUDA_FP_MODE, compile.rs FpMode): the hardware's operations, within a few ulp
-static bool g_fp_fast = false;
-// and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
-static bool g_fp_ftz = false;
 
 // Maps an LLVM / AMDGPU intrinsic call onto AIR. Returns true when handled.
 bool lowerIntrinsic(CallInst *ci)
@@ -2191,11 +2563,14 @@ struct KernelInfo
     // Metal: the address of the per-CTA global memory in the parameters (perCtaBytes each), or UINT64_MAX
     uint64_t perCtaParamOffset = UINT64_MAX;
     uint64_t perCtaBytes = 0;
+    // spilled shared memory: its offset in each CTA's per-CTA memory, and its bytes (0: none)
+    uint64_t spillOffset = 0, spillBytes = 0;
+    // .reqnctapercluster: the launch runs a cluster of C CTAs as one threadgroup (grid / dims, threadgroup z * C)
+    uint32_t cluster[3] = {1, 1, 1};
 };
 
 // names of the PTX module's .shared variables (before the helper library is linked): the static shared memory of
 // %total_smem_size counts these only
-static std::set<std::string> g_ptxShared;
 
 struct DeviceGlobal
 {
@@ -2399,9 +2774,56 @@ bool isDynamicSharedGlobal(const GlobalVariable &gv)
 
 // `u` uses a pointer of another address space than `p` (a .const variable moved to the device-globals buffer): use
 // `p` instead, rebuilding the address computations above the accesses in p's address space
+// phis and selects of .const pointers being retyped: the new instruction and its operands still to come
+static std::map<Instruction *, std::pair<Instruction *, unsigned>> g_retypeMerge;
+static void retypePointerUse(Use &u, Value *p);
+static void retypeMergeOperand(Instruction *old, unsigned opNo, Value *p)
+{
+    auto it = g_retypeMerge.find(old);
+    if (it != g_retypeMerge.end())
+    {
+        auto &[ni, waiting] = it->second;
+        if (p->getType() != ni->getType())
+            fail("pointers of different address spaces merged: " + toString(old));
+        ni->setOperand(opNo, p);
+        --waiting;
+        return;
+    }
+    // the first retyped operand: the new merge (its other operands poison until they come), and at once the old
+    // merge's uses (a loop's p = phi(start, p + step) gets its step through them)
+    Instruction *ni;
+    unsigned waiting;
+    if (auto *phi = dyn_cast<PHINode>(old))
+    {
+        PHINode *np = PHINode::Create(p->getType(), phi->getNumIncomingValues(), phi->getName() + ".dg", phi);
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
+            np->addIncoming(PoisonValue::get(p->getType()), phi->getIncomingBlock(i));
+        ni = np;
+        waiting = phi->getNumIncomingValues();
+    }
+    else
+    {
+        auto *sel = cast<SelectInst>(old);
+        ni = SelectInst::Create(sel->getCondition(), PoisonValue::get(p->getType()), PoisonValue::get(p->getType()),
+                                sel->getName() + ".dg", sel);
+        waiting = 2;
+    }
+    ni->setOperand(opNo, p);
+    g_retypeMerge.emplace(old, std::make_pair(ni, waiting - 1));
+    SmallVector<Use *, 8> uses;
+    for (Use &ou : old->uses())
+        uses.push_back(&ou);
+    for (Use *ou : uses)
+        retypePointerUse(*ou, ni);
+}
 static void retypePointerUse(Use &u, Value *p)
 {
     auto *user = cast<Instruction>(u.getUser());
+    if (isa<PHINode>(user) || (isa<SelectInst>(user) && u.getOperandNo() > 0))
+    {
+        retypeMergeOperand(user, u.getOperandNo(), p);
+        return;
+    }
     if ((isa<LoadInst>(user) && u.getOperandNo() == 0) || (isa<StoreInst>(user) && u.getOperandNo() == 1) ||
         (isa<AtomicRMWInst>(user) && u.getOperandNo() == 0) || (isa<AtomicCmpXchgInst>(user) && u.getOperandNo() == 0) ||
         isa<PtrToIntInst>(user))
@@ -2430,6 +2852,99 @@ static void retypePointerUse(Use &u, Value *p)
         return;
     }
     fail("unsupported use of a .const variable's address: " + toString(user));
+}
+
+// Integer threadgroup addresses as PTX's: offsets from 0 in the CTA's shared window. Metal's threadgroup pointers
+// convert to its own addresses (static variables from 0x10000, the dynamic threadgroup argument at 0x80000000 and
+// up), which round-trip but are not the offsets PTX programs compute with (alignment tests, %reserved_smem_offset_*,
+// tensor descriptors' addr >> 4). Each variable's range maps to ZLUDA's own layout: the PTX program's .shared
+// variables in order from 0, the dynamic shared memory after them at most 256-aligned (sreg.inc's smem_reserved),
+// the helper library's own variables from 0x40000000 (never addressed by the program); and back.
+static void mapThreadgroupAddresses(Module &m, Function *w, Value *dynArg)
+{
+    const DataLayout &dl = m.getDataLayout();
+    struct Range
+    {
+        Value *ptr;
+        uint64_t size, offset;
+    };
+    SmallVector<GlobalVariable *, 8> ptx, helper;
+    for (GlobalVariable &gv : m.globals())
+    {
+        if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
+            continue;
+        convertUsersOfConstantsToInstructions({&gv});
+        bool used = any_of(gv.users(), [&](User *u) {
+            auto *i = dyn_cast<Instruction>(u);
+            return i && i->getFunction() == w;
+        });
+        if (!used)
+            continue;
+        (gv.getName() == "__zluda_cta_shared" || g_ptxShared.count(gv.getName().str()) ? ptx : helper).push_back(&gv);
+    }
+    std::vector<Instruction *> casts;
+    for (Instruction &i : instructions(w))
+        if ((isa<PtrToIntInst>(i) && i.getOperand(0)->getType()->getPointerAddressSpace() == air::Threadgroup) ||
+            (isa<IntToPtrInst>(i) && i.getType()->getPointerAddressSpace() == air::Threadgroup))
+            casts.push_back(&i);
+    if (casts.empty())
+        return;
+    SmallVector<Range, 8> ranges;
+    uint64_t at = 0;
+    auto place = [&](GlobalVariable *gv) {
+        uint64_t al = gv->getAlign() ? gv->getAlign()->value() : 1;
+        at = alignTo(at, al);
+        uint64_t size = dl.getTypeAllocSize(gv->getValueType());
+        ranges.push_back({gv, size, at});
+        at += size;
+    };
+    for (GlobalVariable *gv : ptx)
+        place(gv);
+    // (the dynamic shared memory: its size is the launch's, any offset past its start belongs to it)
+    uint64_t dynStart = alignTo(at, 256);
+    at = 0x40000000;
+    for (GlobalVariable *gv : helper)
+        place(gv);
+    IRBuilder<> eb(&*w->getEntryBlock().getFirstInsertionPt());
+    Type *i64 = eb.getInt64Ty();
+    std::vector<Value *> addrs;
+    for (Range &r : ranges)
+        addrs.push_back(eb.CreatePtrToInt(r.ptr, i64, "zluda_tg_addr"));
+    Value *dynAddr = dynArg ? eb.CreatePtrToInt(dynArg, i64, "zluda_tg_dyn_addr") : nullptr;
+    // an address outside every range: relative to the first variable (or the dynamic memory)
+    Value *fallbackAddr = !addrs.empty() ? addrs[0] : dynAddr;
+    uint64_t fallbackOff = !ranges.empty() ? ranges[0].offset : dynStart;
+    for (Instruction *i : casts)
+    {
+        IRBuilder<> b(i);
+        if (isa<PtrToIntInst>(i))
+        {
+            Value *p = b.CreatePtrToInt(i->getOperand(0), i64);
+            Value *r = fallbackAddr ? b.CreateAdd(b.CreateSub(p, fallbackAddr), b.getInt64(fallbackOff)) : p;
+            if (dynAddr)
+                r = b.CreateSelect(b.CreateICmpUGE(p, dynAddr), b.CreateAdd(b.CreateSub(p, dynAddr), b.getInt64(dynStart)), r);
+            for (size_t k = 0; k < ranges.size(); k++)
+            {
+                Value *d = b.CreateSub(p, addrs[k]);
+                r = b.CreateSelect(b.CreateICmpULT(d, b.getInt64(ranges[k].size)), b.CreateAdd(d, b.getInt64(ranges[k].offset)), r);
+            }
+            i->replaceAllUsesWith(b.CreateZExtOrTrunc(r, i->getType()));
+        }
+        else
+        {
+            Value *o = b.CreateZExtOrTrunc(i->getOperand(0), i64);
+            Value *r = fallbackAddr ? b.CreateAdd(b.CreateSub(o, b.getInt64(fallbackOff)), fallbackAddr) : o;
+            if (dynAddr)
+                r = b.CreateSelect(b.CreateICmpUGE(o, b.getInt64(dynStart)), b.CreateAdd(b.CreateSub(o, b.getInt64(dynStart)), dynAddr), r);
+            for (size_t k = 0; k < ranges.size(); k++)
+            {
+                Value *d = b.CreateSub(o, b.getInt64(ranges[k].offset));
+                r = b.CreateSelect(b.CreateICmpULT(d, b.getInt64(ranges[k].size)), b.CreateAdd(d, addrs[k]), r);
+            }
+            i->replaceAllUsesWith(b.CreateIntToPtr(r, i->getType()));
+        }
+        i->eraseFromParent();
+    }
 }
 
 KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &globals)
@@ -2496,15 +3011,17 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         offset += 4;
     }
     // Metal: per-CTA global memory, a buffer the launch allocates, its address among the parameters
+    // (and spilled shared memory, in it)
     if (!g_portable_air)
-        if (Function *pf = m.getFunction("__zluda_metal_percta_memory"))
-            for (User *u : pf->users())
-                if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body && info.perCtaParamOffset == UINT64_MAX)
-                {
-                    offset = alignTo(offset, 8);
-                    info.perCtaParamOffset = offset;
-                    offset += 8;
-                }
+        for (const char *hook : {"__zluda_metal_percta_memory", "__zluda_metal_spill_memory"})
+            if (Function *pf = m.getFunction(hook))
+                for (User *u : pf->users())
+                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body && info.perCtaParamOffset == UINT64_MAX)
+                    {
+                        offset = alignTo(offset, 8);
+                        info.perCtaParamOffset = offset;
+                        offset += 8;
+                    }
     // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
     // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
     // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
@@ -2529,6 +3046,34 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     // Per-CTA global memory (llvm-air2agx's hidden argument "perctamemory", AGXUsage.rst extension 8):
     // the helpers call __zluda_metal_percta_memory(bytes) for the base of the executing CTA's region
     // (the tensor family's tensor memory and wgmma scratch); the region is the largest size asked for.
+    // (spilled shared memory: after the tensor family's region)
+    {
+        uint64_t tensorPart = 0;
+        SmallVector<CallInst *, 4> spills;
+        for (Instruction &i : instructions(body))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *f = ci->getCalledFunction())
+                {
+                    if (f->getName() == "__zluda_metal_spill_memory")
+                        spills.push_back(ci);
+                    else if (f->getName() == "__zluda_metal_percta_memory")
+                        if (auto *n = dyn_cast<ConstantInt>(ci->getArgOperand(0)))
+                            tensorPart = std::max<uint64_t>(tensorPart, n->getZExtValue());
+                }
+        tensorPart = alignTo(tensorPart, 1024);
+        for (CallInst *ci : spills)
+        {
+            uint64_t bytes = cast<ConstantInt>(ci->getArgOperand(0))->getZExtValue();
+            IRBuilder<> sb(ci);
+            FunctionCallee hook = m.getOrInsertFunction("__zluda_metal_percta_memory",
+                                                        FunctionType::get(sb.getInt64Ty(), {sb.getInt32Ty()}, false));
+            Value *r = sb.CreateAdd(sb.CreateCall(hook, {sb.getInt32((uint32_t)(tensorPart + bytes))}), sb.getInt64(tensorPart));
+            ci->replaceAllUsesWith(r);
+            ci->eraseFromParent();
+            info.spillOffset = tensorPart;
+            info.spillBytes = bytes;
+        }
+    }
     SmallVector<CallInst *, 4> perCtaCalls;
     uint64_t perCtaBytes = 0;
     for (Instruction &i : instructions(body))
@@ -2561,7 +3106,14 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     w->addFnAttr(Attribute::NoUnwind);
     w->addFnAttr("frame-pointer", "none");
     if (body->hasFnAttribute("zluda-cluster-dims-agx"))
-        w->addFnAttr("agx-cluster-dims", body->getFnAttribute("zluda-cluster-dims-agx").getValueAsString());
+    {
+        StringRef dims = body->getFnAttribute("zluda-cluster-dims-agx").getValueAsString();
+        w->addFnAttr("agx-cluster-dims", dims);
+        SmallVector<StringRef, 3> parts;
+        dims.split(parts, ',');
+        for (unsigned d = 0; d < 3 && d < parts.size(); d++)
+            parts[d].trim().getAsInteger(10, info.cluster[d]);
+    }
     // .maxntid / .reqntid (the translator's "amdgpu-flat-work-group-size"="min,max"): the backend keeps the
     // kernel's registers within what max threads a threadgroup need (llvm/docs/AGXUsage.rst)
     if (body->hasFnAttribute("amdgpu-flat-work-group-size"))
@@ -2592,36 +3144,53 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     // at a barrier every thread reaches. The PTX program's own .shared variables stay undefined, as in CUDA.
     if (!g_portable_air && !getenv("ZLUDA_METAL_NO_TG_ZERO"))
     {
-        SmallVector<GlobalVariable *, 4> state;
+        // (every helper variable the module uses: helpers that are not inlined use state the body does not; in a
+        // cluster, the helper variables of each CTA's copy in __zluda_cta_shared)
+        struct Range
+        {
+            GlobalVariable *gv;
+            uint64_t offset, bytes;
+        };
+        SmallVector<Range, 4> state;
+        const DataLayout &sdl = m.getDataLayout();
         for (GlobalVariable &gv : m.globals())
-            if (gv.getAddressSpace() == air::Threadgroup && !isDynamicSharedGlobal(gv) &&
-                !g_ptxShared.count(gv.getName().str()) && gv.getName() != "__zluda_cta_shared")
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body)
-                    {
-                        state.push_back(&gv);
-                        break;
-                    }
+        {
+            if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv) || gv.use_empty())
+                continue;
+            if (gv.getName() == "__zluda_cta_shared")
+            {
+                MDNode *cl = gv.getMetadata("zluda.cluster"), *hm = gv.getMetadata("zluda.helper");
+                if (!cl || !hm)
+                    continue;
+                uint64_t stride = mdconst::extract<ConstantInt>(cl->getOperand(0))->getZExtValue();
+                uint64_t copies = mdconst::extract<ConstantInt>(cl->getOperand(1))->getZExtValue();
+                for (uint64_t r = 0; r < copies; r++)
+                    for (unsigned k = 0; k + 1 < hm->getNumOperands(); k += 2)
+                        state.push_back({&gv, r * stride + mdconst::extract<ConstantInt>(hm->getOperand(k))->getZExtValue(),
+                                         mdconst::extract<ConstantInt>(hm->getOperand(k + 1))->getZExtValue()});
+            }
+            else if (!g_ptxShared.count(gv.getName().str()))
+                state.push_back({&gv, 0, sdl.getTypeAllocSize(gv.getValueType())});
+        }
         if (!state.empty())
         {
-            const DataLayout &sdl = m.getDataLayout();
             Value *tid = w->getArg(1), *ntid = w->getArg(3);
             auto el = [&](Value *v, unsigned k) { return b.CreateExtractElement(v, (uint64_t)k); };
             Value *flat = b.CreateAdd(el(tid, 0), b.CreateMul(el(ntid, 0), b.CreateAdd(el(tid, 1), b.CreateMul(el(ntid, 1), el(tid, 2)))));
             Value *count = b.CreateMul(el(ntid, 0), b.CreateMul(el(ntid, 1), el(ntid, 2)));
-            for (GlobalVariable *gv : state)
+            for (const Range &rg : state)
             {
-                uint64_t bytes = sdl.getTypeAllocSize(gv->getValueType());
-                bool words = bytes % 4 == 0 && gv->getAlign().valueOrOne().value() >= 4;
+                bool words = rg.bytes % 4 == 0 && rg.offset % 4 == 0;
                 Type *et = words ? b.getInt32Ty() : b.getInt8Ty();
-                uint64_t n = words ? bytes / 4 : bytes;
+                uint64_t n = words ? rg.bytes / 4 : rg.bytes;
+                Value *base = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), rg.gv, rg.offset);
                 BasicBlock *pre = b.GetInsertBlock();
                 BasicBlock *loop = BasicBlock::Create(c, "zero.tg", w), *next = BasicBlock::Create(c, "zero.tg.done", w);
                 b.CreateCondBr(b.CreateICmpULT(flat, b.getInt32((uint32_t)n)), loop, next);
                 b.SetInsertPoint(loop);
                 PHINode *i = b.CreatePHI(b.getInt32Ty(), 2);
                 i->addIncoming(flat, pre);
-                b.CreateStore(ConstantInt::get(et, 0), b.CreateGEP(et, gv, b.CreateZExt(i, b.getInt64Ty())));
+                b.CreateStore(ConstantInt::get(et, 0), b.CreateGEP(et, base, b.CreateZExt(i, b.getInt64Ty())));
                 Value *in = b.CreateAdd(i, count);
                 i->addIncoming(in, loop);
                 b.CreateCondBr(b.CreateICmpULT(in, b.getInt32((uint32_t)n)), loop, next);
@@ -2686,6 +3255,19 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             for (Use *u : uses)
                 u->set(ptr);
         }
+        // the old merges (and the old address computations of a loop, which only they used) go
+        SmallVector<Instruction *, 8> oldMerges;
+        for (auto &[old, nw] : g_retypeMerge)
+        {
+            if (nw.second != 0)
+                fail("a phi or select merges a .const variable's address with another pointer: " + toString(old));
+            oldMerges.push_back(old);
+        }
+        g_retypeMerge.clear();
+        for (Instruction *old : oldMerges)
+            old->replaceAllUsesWith(PoisonValue::get(old->getType()));
+        for (Instruction *old : oldMerges)
+            RecursivelyDeleteTriviallyDeadInstructions(old);
     }
 
     // %dynamic_smem_size / the static .shared bytes of %total_smem_size (ptx/lib/metal_impl/sreg.inc)
@@ -2715,11 +3297,19 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             {
                 if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv))
                     continue;
-                bool used = false;
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == w)
-                        used = true;
-                if (!used)
+                // (through constants too: `mov.u32 %r, sh` is a constant expression, perhaps in a constant vector)
+                std::function<bool(const Value *)> usedIn = [&](const Value *v) {
+                    for (const User *u : v->users())
+                        if (auto *i = dyn_cast<Instruction>(u))
+                        {
+                            if (i->getFunction() == w)
+                                return true;
+                        }
+                        else if (isa<Constant>(u) && !isa<GlobalValue>(u) && usedIn(u))
+                            return true;
+                    return false;
+                };
+                if (!usedIn(&gv))
                     continue;
                 uint64_t size = dl.getTypeAllocSize(gv.getValueType());
                 if (gv.getName() == "__zluda_cta_shared")
@@ -2796,6 +3386,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     }
     if (dynShared)
     {
+        // (its address as a constant expression, e.g. a 32-bit shared address `mov.u32 %r, dyn`: an instruction
+        // first, so that it reads the argument too; Metal cannot link a leftover reference to the global)
+        convertUsersOfConstantsToInstructions({dynShared});
         SmallVector<Use *, 8> uses;
         for (Use &u : dynShared->uses())
             if (auto *i = dyn_cast<Instruction>(u.getUser()))
@@ -2804,6 +3397,8 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         for (Use *u : uses)
             u->set(w->getArg(6));
     }
+    if (!g_portable_air && !getenv("ZLUDA_METAL_RAW_TG_ADDRESSES"))
+        mapThreadgroupAddresses(m, w, dynShared ? w->getArg(6) : nullptr);
 
     // !air.kernel metadata
     std::vector<Metadata *> argMd;
@@ -2854,8 +3449,19 @@ void addModuleMetadata(Module &m)
     m.addModuleFlag(Module::Max, "air.max_textures", 128);
     m.addModuleFlag(Module::Max, "air.max_read_write_textures", 8);
     m.addModuleFlag(Module::Max, "air.max_samplers", 16);
+    if (metalIeeeF32())
+    {
+        // (the AIR writer's IEEE binary32 emulation: the module asks for it, every kernel keeps f32 denormals, the
+        // .ftz operations being flushed explicitly, flushFtzRegions)
+        m.addModuleFlag(Module::Max, "air.ieee-fp32", 1);
+        for (Function &f : m)
+            if (!f.isDeclaration())
+                f.addFnAttr("denormal-fp-math-f32", "ieee,ieee");
+    }
     auto *opts = m.getOrInsertNamedMetadata("air.compile_options");
-    opts->addOperand(MDNode::get(c, {mds(c, "air.compile.denorms_disable")}));
+    // (IEEE binary32 through the AIR writer's emulation, metalIeeeF32: denormals kept; the Metal compiler may treat
+    // a denormal as zero even where the AIR only moves its bits otherwise)
+    opts->addOperand(MDNode::get(c, {mds(c, metalIeeeF32() ? "air.compile.denorms_enable" : "air.compile.denorms_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.fast_math_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.framebuffer_fetch_enable")}));
     m.getOrInsertNamedMetadata("air.version")->addOperand(MDNode::get(c, {mdi(c, 2), mdi(c, 6), mdi(c, 0)}));
@@ -2871,7 +3477,8 @@ void stripTargetAttributes(Module &m)
         AttributeList al = f.getAttributes();
         AttrBuilder ab(m.getContext(), al.getFnAttrs());
         for (const Attribute &a : al.getFnAttrs())
-            if (a.isStringAttribute() && !(g_portable_air && a.getKindAsString().starts_with("denormal-fp-math")) &&
+            if (a.isStringAttribute() &&
+                !((g_portable_air || metalIeeeF32()) && a.getKindAsString().starts_with("denormal-fp-math")) &&
                 a.getKindAsString() != "agx-cluster-dims" && a.getKindAsString() != "agx-max-threads-per-threadgroup")
                 ab.removeAttribute(a.getKindAsString());
         ab.removeAttribute(Attribute::StrictFP);
@@ -3053,6 +3660,41 @@ static bool isF32Op(Instruction &i)
                 return true;
             default:
                 return isa<ConstrainedFPIntrinsic>(ci);
+            }
+        }
+    return false;
+}
+
+// The binary32 arithmetic the hardware flushes in a flush region (flushFtzRegions): add, subtract, multiply, divide,
+// fused multiply-add and square root; not negation, absolute value or the other bit operations.
+static bool flushesArithmetic(Instruction &i)
+{
+    if (!i.getType()->getScalarType()->isFloatTy())
+        return false;
+    if (auto *bo = dyn_cast<BinaryOperator>(&i))
+        return (bo->getOpcode() == Instruction::FAdd || bo->getOpcode() == Instruction::FSub ||
+                bo->getOpcode() == Instruction::FMul || bo->getOpcode() == Instruction::FDiv) &&
+               !PatternMatch::match(bo, PatternMatch::m_FNeg(PatternMatch::m_Value()));
+    if (auto *ci = dyn_cast<CallInst>(&i))
+        if (Function *f = ci->getCalledFunction())
+        {
+            StringRef n = f->getName();
+            if (n.starts_with("air.fma.") || n.starts_with("air.sqrt."))
+                return true;
+            switch (f->getIntrinsicID())
+            {
+            case Intrinsic::fma:
+            case Intrinsic::fmuladd:
+            case Intrinsic::sqrt:
+            case Intrinsic::experimental_constrained_fadd:
+            case Intrinsic::experimental_constrained_fsub:
+            case Intrinsic::experimental_constrained_fmul:
+            case Intrinsic::experimental_constrained_fdiv:
+            case Intrinsic::experimental_constrained_fma:
+            case Intrinsic::experimental_constrained_sqrt:
+                return true;
+            default:
+                return false;
             }
         }
     return false;
@@ -3398,6 +4040,12 @@ static bool resolveFPModes(Function &f)
         return true;
     LLVMContext &c = f.getContext();
     FPMode entry;
+    if (Attribute a = f.getFnAttribute("zluda-denormal-entry-f32"); a.isValid())
+    {
+        // (explicitFtzIdentities: the entry mode, kept while the function folded no subnormals)
+        f.addFnAttr("denormal-fp-math-f32", a.getValueAsString());
+        f.removeFnAttr("zluda-denormal-entry-f32");
+    }
     if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
         entry.ieee32 = a.getValueAsString().starts_with("ieee");
     if (Attribute a = f.getFnAttribute("denormal-fp-math"); a.isValid())
@@ -3462,6 +4110,10 @@ static bool resolveFPModes(Function &f)
             if (m.ieee32 && isF32Op(i) && !g_fp_ftz && !getenv("ZLUDA_AGX_FTZ_ALL") &&
                 !(m.r32 == 0 && !noRange && ranges.subnormalFree(i)) && !i.hasMetadata("zluda.flush.ok"))
                 i.setMetadata("agx.keep-denormals", keep);
+            // (the AIR writer's route, strict: no hardware flush to rely on, flushFtzRegions flushes explicitly)
+            if (!m.ieee32 && g_keep_directed && !g_portable_air && !g_fp_ftz && flushesArithmetic(i) &&
+                !i.hasMetadata("agx.keep-denormals"))
+                i.setMetadata("zluda.ftz", MDNode::get(c, {}));
             i.setMetadata("zluda.flush.ok", nullptr);
             // plain operations in a directed-rounding region (the helper library's) round in it too
             if (auto *bo = dyn_cast<BinaryOperator>(&i))
@@ -3486,6 +4138,8 @@ static bool resolveFPModes(Function &f)
                                                   MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore"))});
                     if (MDNode *md = bo->getMetadata("agx.keep-denormals"))
                         cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    if (MDNode *md = bo->getMetadata("zluda.ftz"))
+                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
                     pendingErase.push_back({bo, nv});
                 }
             }
@@ -3511,6 +4165,8 @@ static bool resolveFPModes(Function &f)
                     Value *nv = b.CreateCall(cf, args);
                     if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
                         cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    if (MDNode *md = ci->getMetadata("zluda.ftz"))
+                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
                     pendingErase.push_back({ci, nv});
                 }
             }
@@ -3700,6 +4356,117 @@ static void fastFPHelpers(Module &m)
     }
 }
 
+// The binary32 operations of flush regions (.ftz, marked zluda.ftz by resolveFPModes on the AIR writer's route): operands and result flushed to sign-preserving zero explicitly, since that route's AIR keeps no
+// denormal tags for a backend to act on.
+static void flushFtzRegions(Module &m)
+{
+    unsigned kind = m.getContext().getMDKindID("zluda.ftz");
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (i.getMetadata(kind))
+                work.push_back(&i);
+    auto isF32 = [](Type *t) { return t->getScalarType()->isFloatTy(); };
+    for (Instruction *i : work)
+    {
+        i->setMetadata(kind, nullptr);
+        IRBuilder<> b(i);
+        auto ftz = [&](Value *x) -> Value * {
+            Type *t = x->getType();
+            Value *tiny = b.CreateFCmpOLT(b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
+            return b.CreateSelect(tiny, b.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
+        };
+        auto *ci = dyn_cast<CallInst>(i);
+        unsigned n = ci ? ci->arg_size() : i->getNumOperands();
+        for (unsigned k = 0; k < n; k++)
+        {
+            Value *x = i->getOperand(k);
+            if (isF32(x->getType()) && !isa<Constant>(x))
+                i->setOperand(k, ftz(x));
+        }
+        if (isF32(i->getType()) && !i->use_empty())
+        {
+            b.SetInsertPoint(i->getNextNode());
+            Value *ph = UndefValue::get(i->getType());
+            Value *r = ftz(ph);
+            i->replaceAllUsesWith(r);
+            // the flush reads i itself (its uses were all moved to r)
+            auto *sel = cast<SelectInst>(r);
+            auto *cs = cast<Instruction>(sel->getTrueValue());  // copysign(0, ph)
+            auto *cmp = cast<Instruction>(sel->getCondition()); // fabs(ph) < min
+            auto *fa = cast<Instruction>(cmp->getOperand(0));
+            for (Instruction *u : {(Instruction *)sel, cs, fa})
+                u->replaceUsesOfWith(ph, i);
+        }
+    }
+}
+
+// Strict mode through the AIR writer: Metal's binary32 NaN results are its own quiet NaN (0x7fc00000), PTX's are the
+// canonical 0x7fffffff (the AGX backend's +canonical-nan, the Linux shim's canonicalNaNs). Every binary32 operation
+// that can produce a NaN gets it, but not the ones that only move bits (negation, fabs, copysign, selects, shuffles,
+// loads) and not binary16 arithmetic computed in binary32 (its NaN is the 16-bit operation's, on truncation).
+static void canonicalNaNsMetal(Module &m)
+{
+    auto movesBits = [](StringRef n) {
+        for (const char *k : {"simd", "quad", "shuffle", "broadcast", "fabs", "copysign", "atomic", "load", "read",
+                              "sample", "select", "ssa.copy", "bitcast", "as_type", "neg", "__zluda"})
+            if (n.contains(k))
+                return true;
+        return false;
+    };
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            Type *st = i.getType()->getScalarType();
+            if (!st->isFloatTy() && !st->isDoubleTy())
+                continue;
+            if (PatternMatch::match(&i, PatternMatch::m_FNeg(PatternMatch::m_Value())))
+                continue;
+            // (a directed rounding's call already gives PTX's NaN, lowerConstrained)
+            if (isa<ConstrainedFPIntrinsic>(i))
+                continue;
+            if (st->isFloatTy() && !i.use_empty() && all_of(i.users(), [](User *u) {
+                    auto *t = dyn_cast<FPTruncInst>(u);
+                    return t && t->getType()->getScalarType()->getPrimitiveSizeInBits() == 16;
+                }))
+                continue;
+            if (isa<BinaryOperator>(i) || (st->isFloatTy() && isa<FPTruncInst>(i)))
+                work.push_back(&i);
+            else if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction(); callee && !movesBits(callee->getName()))
+                    work.push_back(&i);
+        }
+    for (Instruction *i : work)
+    {
+        IRBuilder<> b(i->getNextNode());
+        Type *t = i->getType();
+        bool wide = t->getScalarType()->isDoubleTy();
+        Constant *canon = wide ? ConstantFP::get(t, APFloat(APFloat::IEEEdouble(), APInt::getSignedMaxValue(64)))
+                               : ConstantFP::get(t, APFloat(APFloat::IEEEsingle(), APInt(32, 0x7fffffff)));
+        std::vector<Use *> uses;
+        for (Use &u : i->uses())
+            uses.push_back(&u);
+        // (binary64 keeps a NaN operand's payload, quieted: the first NaN operand's)
+        Value *nan = canon;
+        if (wide && !t->isVectorTy())
+        {
+            unsigned n = isa<CallInst>(i) ? cast<CallInst>(i)->arg_size() : i->getNumOperands();
+            for (int k = int(n) - 1; k >= 0; k--)
+            {
+                Value *o = i->getOperand(k);
+                if (o->getType() != t)
+                    continue;
+                Value *q = b.CreateBitCast(b.CreateOr(b.CreateBitCast(o, b.getInt64Ty()), b.getInt64(1ull << 51)), t);
+                nan = b.CreateSelect(b.CreateFCmpUNO(o, o), q, nan);
+            }
+        }
+        Value *r = b.CreateSelect(b.CreateFCmpUNO(i, i), nan, i);
+        for (Use *u : uses)
+            u->set(r);
+    }
+}
+
 static void portableFPModes(Module &m)
 {
     for (Function &f : m)
@@ -3737,7 +4504,8 @@ static bool usedIn(const Value *v, const Function *f, int depth = 0)
 // it uses (a volatile store of the address), or their stores would be dead.
 static void exposeThreadgroupGlobals(Module &m)
 {
-    GlobalVariable *sink = nullptr;
+    // the sink is a private slot of the kernel: a threadgroup one would take 4 bytes of the 32 KiB a kernel's own
+    // .shared variables may fill
     for (Function &f : m)
     {
         if (f.isDeclaration() || f.getCallingConv() != CallingConv::AMDGPU_KERNEL)
@@ -3749,16 +4517,15 @@ static void exposeThreadgroupGlobals(Module &m)
         if (!unknown)
             continue;
         IRBuilder<> b(&*f.getEntryBlock().getFirstInsertionPt());
+        AllocaInst *sink = nullptr;
         for (GlobalVariable &gv : m.globals())
         {
-            if (gv.getAddressSpace() != amd::Shared || &gv == sink || !usedIn(&gv, &f))
+            if (gv.getAddressSpace() != amd::Shared || !usedIn(&gv, &f))
                 continue;
             if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
                 continue;
             if (!sink)
-                sink = new GlobalVariable(m, b.getInt32Ty(), false, GlobalValue::InternalLinkage,
-                                          UndefValue::get(b.getInt32Ty()), "zluda_tg_expose", nullptr,
-                                          GlobalValue::NotThreadLocal, amd::Shared);
+                sink = b.CreateAlloca(b.getInt32Ty(), amd::Private, nullptr, "zluda_tg_expose");
             b.CreateStore(b.CreatePtrToInt(&gv, b.getInt32Ty()), sink, true);
         }
     }
@@ -3797,7 +4564,8 @@ static void lowerIEEEHelperCalls(Module &m)
             r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
         else
             fail("unknown IEEE helper operation " + n.str());
-        if (g_portable_air && !g_fp_ftz)
+        // (on the AIR writer's route the tag only keeps resolveFPModes from flushing it, and is dropped after)
+        if ((g_portable_air || g_keep_directed) && !g_fp_ftz)
             if (auto *ri = dyn_cast<Instruction>(r))
                 ri->setMetadata("agx.keep-denormals", keep);
         ci->replaceAllUsesWith(r);
@@ -4268,6 +5036,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         gv.setVisibility(GlobalValue::DefaultVisibility);
     }
     hideSourceNaNs(m);
+    explicitFtzIdentities(m);
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
@@ -4330,18 +5099,34 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         // Metal through the AIR writer: the directed roundings as constrained intrinsics, which its air-emulate-f64
         // computes exactly; the denormal tags are the AGX backend's
         unsigned keepKind = m.getContext().getMDKindID("agx.keep-denormals");
+        std::vector<FCmpInst *> compares;
         for (Function &f : m)
         {
             resolveFPModes(f);
             for (Instruction &i : instructions(f))
+            {
+                // (metalIeeeF32: the AIR writer emulates the IEEE operations, the rest keep the hardware's)
+                if (metalIeeeF32() && isF32Op(i) && !i.getMetadata(keepKind))
+                    i.setMetadata("air.flush.harmless", MDNode::get(m.getContext(), {}));
+                if (metalIeeeF32() && isa<FCmpInst>(i) && i.getMetadata(keepKind))
+                    compares.push_back(cast<FCmpInst>(&i));
                 i.setMetadata(keepKind, nullptr);
+            }
+            for (FCmpInst *fc : compares)
+                ieeeF32Compare(fc);
+            compares.clear();
         }
+        flushFtzRegions(m);
+        if (!g_fp_fast && !getenv("ZLUDA_METAL_RAW_NANS"))
+            canonicalNaNsMetal(m);
     }
     lowerNoDenormalHelperCalls(m);
     lap("fp-modes");
 
     // ---- Phase 2: AIR address spaces ----
+    spillShared(m);
     remapAddressSpaces(m);
+    fixSpilledShared(m);
 
     // ---- Phase 3: kernel entry points ----
     std::vector<Function *> bodies;
@@ -4370,6 +5155,28 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             work.push_back(&i);
         for (Instruction *i : work)
         {
+            // atomics on private memory (a thread's own variables, reached through a generic address): no other
+            // thread sees it, so a plain load / operation / store
+            if (auto *rmw = dyn_cast<AtomicRMWInst>(i); rmw && rmw->getPointerAddressSpace() == air::Thread)
+            {
+                lowerAtomicRMWInst(rmw);
+                continue;
+            }
+            if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i); cx && cx->getPointerAddressSpace() == air::Thread)
+            {
+                lowerAtomicCmpXchgInst(cx);
+                continue;
+            }
+            if (auto *ld = dyn_cast<LoadInst>(i); ld && ld->isAtomic() && ld->getPointerAddressSpace() == air::Thread)
+            {
+                ld->setAtomic(AtomicOrdering::NotAtomic);
+                continue;
+            }
+            if (auto *st = dyn_cast<StoreInst>(i); st && st->isAtomic() && st->getPointerAddressSpace() == air::Thread)
+            {
+                st->setAtomic(AtomicOrdering::NotAtomic);
+                continue;
+            }
             if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
                 lowerAtomicRMW(rmw);
             else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
@@ -4529,6 +5336,7 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         g_portable_air = input->portable_air != 0;
         g_keep_f64 = input->keep_f64 != 0;
         g_keep_directed = input->keep_f64 == 2;
+        g_spillShared = input->spill_shared;
         g_fp_fast = input->fp_fast != 0;
         g_fp_ftz = input->fp_ftz != 0;
         std::unique_ptr<Module> main = parse(ctx, input->main_bc, input->main_len, "main");
@@ -4580,16 +5388,45 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         // allocas are in its alloca address space), and the linker gives a module without one the library's: the
         // module's are restored after linking.
         // Fast mode: texture fetches use the library's float sampler (texture.inc: the _fast entry points), within a
-        // few ulp of the strict one's binary64 filtering and a fraction of its size.
+        // few ulp of the strict one's binary64 filtering and a fraction of its size
         if (g_fp_fast)
             for (const char *n : {"tex_v4_32", "tex_v4_16", "tex_v2_f16x2"})
                 if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
                     f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
+        // (and the plain f16 / bf16 mma forms: matrix.inc's mma_m16n8_h_*_fast and upstream's mma_sync_aligned_m16n8k16_*
+        // names, binary32 sums)
+        if (g_fp_fast)
+            for (Function &f : *main)
+                if (f.isDeclaration() &&
+                    (f.getName().starts_with("__zluda_ptx_impl_mma_m16n8_h_") ||
+                     f.getName() == "__zluda_ptx_impl_mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32" ||
+                     f.getName() == "__zluda_ptx_impl_mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32") &&
+                    !f.getName().ends_with("_fast"))
+                    f.setName(f.getName() + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();
         if (Linker::linkModules(*main, std::move(impl), Linker::LinkOnlyNeeded))
             fail("failed to link Metal implementation library");
         main->setDataLayout(mainDL);
         main->setTargetTriple(mainTriple);
+        // the library's floating point mode flag (matrix.inc __zluda_fp_fast): its loads become the mode's constant
+        if (GlobalVariable *ff = main->getNamedGlobal("__zluda_fp_fast"))
+        {
+            convertUsersOfConstantsToInstructions({ff});
+            SmallVector<LoadInst *, 8> loads;
+            for (User *u : ff->users())
+                if (auto *ld = dyn_cast<LoadInst>(u))
+                    loads.push_back(ld);
+                else
+                    fail("__zluda_fp_fast is used other than by loads");
+            for (LoadInst *ld : loads)
+            {
+                if (!ld->getType()->isIntegerTy())
+                    fail("__zluda_fp_fast is loaded as a non-integer");
+                ld->replaceAllUsesWith(ConstantInt::get(ld->getType(), g_fp_fast ? 1 : 0));
+                ld->eraseFromParent();
+            }
+            ff->eraseFromParent();
+        }
         lap("link-impl");
         adaptHelperCalls(*main);
         markConvergent(*main);
@@ -4717,10 +5554,14 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             k.params_size = kernels[i].paramsSize;
             k.dynamic_shared = kernels[i].dynamicShared;
             k.static_shared = kernels[i].staticShared;
+            k.spill_offset = kernels[i].spillOffset;
+            k.spill_bytes = kernels[i].spillBytes;
             k.globals_param_offset = kernels[i].globalsParamOffset;
             k.dyn_smem_param_offset = kernels[i].dynSmemParamOffset;
             k.percta_param_offset = kernels[i].perCtaParamOffset;
             k.percta_bytes = kernels[i].perCtaBytes;
+            for (int d = 0; d < 3; d++)
+                k.cluster[d] = kernels[i].cluster[d];
             const std::string &bc = kernelAir[i];
             k.air_len = bc.size();
             k.air = (uint8_t *)malloc(bc.size());
