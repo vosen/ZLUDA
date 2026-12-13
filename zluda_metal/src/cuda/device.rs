@@ -15,6 +15,11 @@ pub(crate) const REGISTERS_PER_SM: u32 = 1664 * 32;
 /// resident workgroups per core (32-thread workgroups cap at 55 resident SIMD groups)
 pub(crate) const BLOCKS_PER_SM: u32 = 55;
 pub(crate) const MAX_PERSISTING_L2: u64 = 0;
+/// cuDeviceGetUuid's bytes (NVML formats them as GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+pub(crate) const UUID: [u8; 16] = *b"ZLUDA-METAL-0000";
+/// clock rates (kHz) reported by cuDeviceGetAttribute and NVML
+pub(crate) const CLOCK_KHZ: c_int = 1_398_000;
+pub(crate) const MEMORY_CLOCK_KHZ: c_int = 3_200_000;
 /// the last CUdevice_attribute value + 1 (attributes past the ones below report 0)
 const ATTRIBUTE_MAX: c_int = 150;
 
@@ -101,7 +106,7 @@ pub unsafe extern "system" fn cuDeviceGetAttribute(value: *mut c_int, attrib: c_
         10 => g.device.simd_width as c_int,               // WARP_SIZE
         11 => i32::MAX,                                   // MAX_PITCH
         12 => REGISTERS_PER_SM as c_int,                  // MAX_REGISTERS_PER_BLOCK
-        13 => 1_398_000,                                  // CLOCK_RATE (kHz)
+        13 => CLOCK_KHZ,                                  // CLOCK_RATE (kHz)
         14 => 512,                                        // TEXTURE_ALIGNMENT
         15 => 0,                                          // GPU_OVERLAP (copies and kernels do not overlap)
         16 => multiprocessors() as c_int,                 // MULTIPROCESSOR_COUNT
@@ -115,7 +120,7 @@ pub unsafe extern "system" fn cuDeviceGetAttribute(value: *mut c_int, attrib: c_
         32 => 0,                                          // ECC_ENABLED
         33 | 34 => 0,                                     // PCI_BUS_ID, PCI_DEVICE_ID
         35 => 0,                                          // TCC_DRIVER
-        36 => 3_200_000,                                  // MEMORY_CLOCK_RATE (kHz)
+        36 => MEMORY_CLOCK_KHZ,                           // MEMORY_CLOCK_RATE (kHz)
         37 => 512,                                        // GLOBAL_MEMORY_BUS_WIDTH
         38 => 8 << 20,                                    // L2_CACHE_SIZE
         39 => THREADS_PER_SM as c_int,                    // MAX_THREADS_PER_MULTIPROCESSOR
@@ -180,7 +185,7 @@ pub unsafe extern "system" fn cuDeviceGetUuid(uuid: *mut [u8; 16], dev: CUdevice
     if uuid.is_null() {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    *uuid = *b"ZLUDA-METAL-0000";
+    *uuid = UUID;
     CUDA_SUCCESS
 }
 

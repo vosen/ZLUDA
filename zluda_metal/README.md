@@ -345,6 +345,44 @@ numpy (transposes, leading dimensions, negative increments, batches, both pointe
 argument errors). The kernels' object is 376 KB (49 kernels; the f64 ones are most of it: emulated doubles); it
 loads in 0.3 ms (kernels' code is copied out when first used).
 
+### cuSOLVER (`src/solver.rs`)
+
+cuSOLVER's dense API (through a `libcusolver.so.11` link), on cuBLAS's kernels and its own panel kernels (MLIR, `solver/gen_kernels.py` on `mlir/mlirgen.py`, `solver/build.sh`, checked-in `solver/zluda_solver.agx.o`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
+syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
+`bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
+them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
+of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
+holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
+device memory, taller QR panels column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
+the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
+cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
+row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
+reduction (31 shuffles) and builds T as it goes (f32). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+(V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
+cuBLAS's level-1/2 kernels instead.
+orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
+identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
+host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
+on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
+A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
+round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
+width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
+works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
+eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
+on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
+64-bit `Xgesvd`.
+`tests/solver/test_solver.py` (numpy / scipy references).
+
+### NVML (`src/nvml.rs`)
+
+Exported from this library for a `libnvidia-ml.so.1` link, written from the documented NVML API: init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
+memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
+(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
+
+### Stream order of the libraries
+
+The library calls run their kernels at once on the calling thread. Each call that works on device data first waits for the work already submitted to the current context's streams, so it sees it in stream order. During a stream capture by the calling thread (or a global one) such a call is refused with the library's NOT_SUPPORTED status (cuRAND: LAUNCH_FAILURE) and the capture is invalidated; handle, plan and descriptor calls still work (`tests/libs/test_stream_order.py`).
+
 ### Device runtime (`src/device_rt.rs`, `ptx/lib/metal_impl/devrt.inc`)
 
 What CUDA's device runtime provides to kernels, with its host-side semantics. The device side keeps its state in

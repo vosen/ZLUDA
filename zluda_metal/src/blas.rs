@@ -6,7 +6,7 @@
 //! Its kernels take each pointer and each scalar as one argument, in order ([`agx::Arg`]). Vectors are (pointer,
 //! offset, increment) with BLAS's negative increments as an offset; matrices are column-major with explicit row
 //! and column strides, so transposes are strides. Reductions are one launch (the last block combines the
-//! blocks' partials). Launches are synchronous: the stream of a handle is recorded only.
+//! blocks' partials). Launches are synchronous, after the work queued on the context's streams (`cuda::library_sync`).
 //!
 //! Implemented (README, cuBLAS): handle and modes, Set/GetVector / Matrix (and Async); S/D level 1 (with rot,
 //! rotg, rotm, rotmg), gemv (batched), gbmv, symv, sbmv, spmv, ger, syr, syr2, trmv / trsv in full, band and
@@ -43,6 +43,11 @@ const CUDA_R_32F: c_int = 0;
 const CUDA_R_64F: c_int = 1;
 const CUDA_R_16F: c_int = 2;
 const CUDA_R_16BF: c_int = 14;
+
+/// A handle for the libraries built on cuBLAS (cuSOLVER): default stream, host pointer mode
+pub(crate) fn internal_handle() -> Handle {
+    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0 }
+}
 
 pub struct Handle {
     stream: *mut c_void,
@@ -185,7 +190,7 @@ fn grid1(n: i32, block: u32) -> u32 {
 }
 
 /// Element types of the S / D routines
-trait Elem: Copy + Default + 'static {
+pub(crate) trait Elem: Copy + Default + 'static {
     const P: &'static str;
     fn bytes(self) -> Vec<u8>;
     fn to_f64(self) -> f64;
@@ -231,7 +236,7 @@ unsafe fn axpy<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *const 
     ])
 }
 
-unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
+pub(crate) unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
     check(h)?;
     let a = scalar(h, alpha)?;
     if n <= 0 || incx <= 0 {
@@ -242,7 +247,7 @@ unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T,
     ])
 }
 
-unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
+pub(crate) unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
     check(h)?;
     if n <= 0 {
         return Ok(());
@@ -282,7 +287,7 @@ unsafe fn dot<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, y:
     result(h, r, v)
 }
 
-unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
+pub(crate) unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
     check(h)?;
     let v = if n <= 0 || incx <= 0 {
         T::default()
@@ -299,7 +304,7 @@ unsafe fn asum<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r
 }
 
 /// the 1-based index of the first element of largest (min false) / smallest |x|, in one launch
-unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
+pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
     check(h)?;
     if n <= 0 || incx <= 0 {
         return result(h, r, 0);
@@ -331,7 +336,7 @@ fn strides(op: c_int, ld: c_int) -> (i32, i32) {
     }
 }
 
-unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         x: *const T, incx: c_int, beta: *const T, y: *mut T, incy: c_int) -> R {
     gemv_sb(h, trans, m, n, alpha, a, lda, 0, x, incx, 0, beta, y, incy, 0, 1)
 }
@@ -692,7 +697,7 @@ unsafe fn gemm_generic(name: &str, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8
 }
 
 
-unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
+pub(crate) unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
                         a: *const T, lda: c_int, sa: i64, b: *const T, ldb: c_int, sb: i64, beta: *const T, c: *mut T,
                         ldc: c_int, sc: i64, batch: c_int) -> R {
     check(h)?;
@@ -851,6 +856,12 @@ unsafe fn geam_launch<T: Elem>(m: i32, n: i32, mode: i32, alpha: T, a: u64, ao: 
         i32v(ku), Arg::Value(beta.bytes()), Arg::Addr(b), i32v(bo), i32v(brs), i32v(bcs), Arg::Addr(c), i32v(co),
         i32v(crs), i32v(ccs),
     ])
+}
+
+/// dst (rows x cols, leading dimension rows) = the unit lower trapezoid of A (zeros above the diagonal, ones on it)
+pub(crate) unsafe fn unit_lower<T: Elem>(rows: i32, cols: i32, a: u64, lda: i32, dst: u64) -> R {
+    let mode = G_FULL | smode(false, FILL_LOWER, DIAG_UNIT);
+    geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, 0, 0, T::default(), a, 0, 0, 0, dst, 0, 1, rows)
 }
 
 fn elems(rows: i32, cols: i32) -> Result<i32, cublasStatus_t> {
@@ -1084,7 +1095,7 @@ unsafe fn ger_launch_k<T: Elem>(k: &str, m: i32, n: i32, mask: i32, alpha: T, x:
     ])
 }
 
-unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int) -> R {
     check(h)?;
     if m < 0 || n < 0 || incx == 0 || incy == 0 || lda < m.max(1) {
@@ -1095,7 +1106,7 @@ unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x
     ger_launch(m, n, 0, al, x as u64, incx, y as u64, incy, a as u64, lda)
 }
 
-unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int, two: bool) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || (two && incy == 0) || lda < n.max(1) {
@@ -1532,7 +1543,7 @@ unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
 }
 
 /// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
-unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
+pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
                         alpha: *const T, a: *const T, lda: c_int, b: *mut T, ldb: c_int) -> R {
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
@@ -1580,7 +1591,7 @@ unsafe fn symm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n
 
 /// syrk / syr2k / syrkx: the triangle uplo of C = alpha op(A) op(B)^T [+ alpha op(B) op(A)^T] + beta C, by GEMMs
 /// into a scratch and one masked C = w + beta C over the triangle
-unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
+pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
                         lda: c_int, b: *const T, ldb: c_int, beta: *const T, c: *mut T, ldc: c_int, two: bool) -> R {
     check(h)?;
     let rows = if trans == OP_N { n } else { k };
@@ -1638,7 +1649,7 @@ unsafe fn trmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
 }
 
 /// geam: C = alpha op(A) + beta op(B)
-unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         beta: *const T, b: *const T, ldb: c_int, c: *mut T, ldc: c_int) -> R {
     check(h)?;
     let need = |t: c_int| if t == OP_N { m } else { n };
@@ -1961,6 +1972,10 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cublasStatus_t {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUBLAS_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};

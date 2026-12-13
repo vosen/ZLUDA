@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Predicted times of representative cuFFT / cuRAND / cuSPARSE / cuSOLVER / cuBLASLt calls on the AGX Performance
+Simulator (ZLUDA_AGX_STATS: one JSON line per launch). Prints each call's total, its launch count and the kernels
+that took the most time, and the host wall time of the call (which includes the simulation). Results are not
+checked here (the libraries' test_*.py do that).
+
+  bench_libs.py [--lib LIB] [-k SUBSTR]... [-x SUBSTR]... [--json OUT]
+"""
+import argparse
+import collections
+import ctypes
+import json
+import os
+import sys
+import tempfile
+import time
+
+import numpy as np
+import scipy.sparse as sp
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
+import ptxconf  # noqa: E402
+
+c_void_p, c_int, c_int64, c_size_t, u64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_size_t, ctypes.c_uint64
+STATS = os.path.join(tempfile.mkdtemp(prefix="zluda-libs-bench-"), "stats.jsonl")
+os.environ["ZLUDA_AGX_STATS"] = STATS
+rng = np.random.default_rng(7)
+
+
+class B:
+    def __init__(self, lib):
+        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
+        self.cu = ptxconf.Cuda(lib)
+        self.l = l = self.cu.l
+        l.cufftExecC2C.argtypes = [c_int, u64, u64, c_int]
+        l.cufftExecZ2Z.argtypes = [c_int, u64, u64, c_int]
+        l.cufftExecR2C.argtypes = [c_int, u64, u64]
+        l.cufftPlanMany.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_int, c_int, c_void_p, c_int, c_int, c_int,
+                                    c_int]
+        for f, extra in (("curandGenerateUniform", []), ("curandGenerateNormal", [ctypes.c_float, ctypes.c_float]),
+                         ("curandGeneratePoisson", [ctypes.c_double]), ("curandGenerate", [])):
+            getattr(l, f).argtypes = [c_void_p, u64, c_size_t] + extra
+        l.curandSetQuasiRandomGeneratorDimensions.argtypes = [c_void_p, ctypes.c_uint]
+        l.cusparseCreateCsr.argtypes = [c_void_p, c_int64, c_int64, c_int64, u64, u64, u64, c_int, c_int, c_int, c_int]
+        l.cusparseCreateDnVec.argtypes = [c_void_p, c_int64, u64, c_int]
+        l.cusparseCreateDnMat.argtypes = [c_void_p, c_int64, c_int64, c_int64, u64, c_int, c_int]
+        l.cusparseSpMV.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int,
+                                   c_void_p]
+        l.cusparseSpMM.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                   c_int, c_void_p]
+        l.cusparseCsr2cscEx2.argtypes = [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int, c_int,
+                                         c_int, c_int, c_void_p]
+        self.sh = c_void_p()
+        assert l.cusparseCreate(ctypes.byref(self.sh)) == 0
+        self.dn = c_void_p()
+        assert l.cusolverDnCreate(ctypes.byref(self.dn)) == 0
+
+    def dev(self, a):
+        return self.cu.alloc(np.ascontiguousarray(a).tobytes())
+
+
+def cases():
+    out = []
+
+    def fft(n, batch=1, dims=None, kind="c2c"):
+        dims = dims or [n]
+        name = "fft %s %s x%d" % (kind, "x".join(map(str, dims)), batch)
+
+        def run(b):
+            plan = c_int()
+            nd = (c_int * len(dims))(*dims)
+            ty = {"c2c": 0x29, "z2z": 0x69, "r2c": 0x2a}[kind]
+            assert b.l.cufftPlanMany(ctypes.byref(plan), len(dims), nd, None, 1, 0, None, 1, 0, ty, batch) == 0
+            tot = int(np.prod(dims)) * batch
+            if kind == "r2c":
+                x = b.dev(rng.standard_normal(tot).astype(np.float32))
+                y = b.cu.alloc(bytes(16 * tot))
+                return lambda: b.l.cufftExecR2C(plan.value, x, y)
+            dt = np.complex64 if kind == "c2c" else np.complex128
+            x = b.dev((rng.standard_normal(tot) + 1j * rng.standard_normal(tot)).astype(dt))
+            y = b.cu.alloc(bytes(np.dtype(dt).itemsize * tot))
+            f = b.l.cufftExecC2C if kind == "c2c" else b.l.cufftExecZ2Z
+            return lambda: f(plan.value, x, y, -1)
+        out.append((name, run))
+
+    for n in (256, 1024, 4096, 16384):
+        fft(n)
+    fft(4096, batch=16)
+    fft(4096, batch=128)
+    fft(2048, batch=16, kind="z2z")
+    fft(1000)
+    fft(1009)
+    fft(4096, kind="z2z")
+    fft(4096, kind="r2c")
+    fft(0, dims=[256, 256])
+    fft(256, batch=16)
+    fft(256, batch=128)
+    fft(1024, batch=32)
+
+    def rand(fn, n, ty=161, extra=(), dims=None, tag=""):
+        def run(b):
+            g = c_void_p()
+            assert b.l.curandCreateGenerator(ctypes.byref(g), ty) == 0
+            if dims:
+                assert b.l.curandSetQuasiRandomGeneratorDimensions(g, dims) == 0
+            p = b.cu.alloc(bytes(4 * n))
+            return lambda: getattr(b.l, fn)(g, p, n, *extra)
+        out.append(("rand %s %s%s %d" % ({161: "philox", 201: "sobol32"}[ty], fn[14:] or "u32", tag, n), run))
+
+    rand("curandGenerate", 1 << 16)
+    rand("curandGenerateUniform", 1 << 16)
+    rand("curandGenerateNormal", 1 << 16, extra=(ctypes.c_float(0), ctypes.c_float(1)))
+    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(4.0),), tag=" 4")
+    rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(100.0),), tag=" 100")
+    rand("curandGenerateUniform", 1 << 16, ty=201, dims=4)
+    rand("curandGenerateNormal", 1 << 16, ty=201, dims=4, extra=(ctypes.c_float(0), ctypes.c_float(1)))
+
+    def csr(b, m, n, density):
+        a = sp.random(m, n, density=density, format="csr", random_state=rng, dtype=np.float64).astype(np.float32)
+        a.sort_indices()
+        d = c_void_p()
+        p, i, v = b.dev(a.indptr.astype(np.int32)), b.dev(a.indices.astype(np.int32)), b.dev(a.data)
+        assert b.l.cusparseCreateCsr(ctypes.byref(d), m, n, a.nnz, p, i, v, 2, 2, 0, 0) == 0
+        return d, a, (p, i, v)
+
+    def spmv(m, n, density, op=0):
+        def run(b):
+            d, a, _ = csr(b, m, n, density)
+            xs, ys = (n, m) if op == 0 else (m, n)
+            x, y = c_void_p(), c_void_p()
+            assert b.l.cusparseCreateDnVec(ctypes.byref(x), xs, b.dev(rng.standard_normal(xs).astype(np.float32)), 0) == 0
+            assert b.l.cusparseCreateDnVec(ctypes.byref(y), ys, b.cu.alloc(bytes(4 * ys)), 0) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            return lambda: b.l.cusparseSpMV(b.sh, op, ctypes.byref(al), d, x, ctypes.byref(be), y, 0, 0, None)
+        out.append(("spmv %s %dx%d d=%g" % ("NT"[op], m, n, density), run))
+
+    spmv(4000, 4000, 1e-3)
+    spmv(4000, 4000, 1e-3, op=1)
+    spmv(1000, 1000, 2e-2)
+
+    def spmm(m, n, k, density):
+        def run(b):
+            d, a, _ = csr(b, m, k, density)
+            bm, cm = c_void_p(), c_void_p()
+            assert b.l.cusparseCreateDnMat(ctypes.byref(bm), k, n, k, b.dev(rng.standard_normal(k * n).astype(np.float32)),
+                                           0, 1) == 0
+            assert b.l.cusparseCreateDnMat(ctypes.byref(cm), m, n, m, b.cu.alloc(bytes(4 * m * n)), 0, 1) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            return lambda: b.l.cusparseSpMM(b.sh, 0, 0, ctypes.byref(al), d, bm, ctypes.byref(be), cm, 0, 0, None)
+        out.append(("spmm %dx%dx%d d=%g" % (m, n, k, density), run))
+
+    spmm(1000, 16, 1000, 1e-2)
+
+    def csr2csc(m, n, density):
+        def run(b):
+            _, a, (p, i, v) = csr(b, m, n, density)
+            cv, cp, ci = b.cu.alloc(bytes(4 * a.nnz)), b.cu.alloc(bytes(4 * (n + 1))), b.cu.alloc(bytes(4 * a.nnz))
+            return lambda: b.l.cusparseCsr2cscEx2(b.sh, m, n, a.nnz, v, p, i, cv, cp, ci, 0, 1, 0, 1, None)
+        out.append(("csr2csc %dx%d d=%g" % (m, n, density), run))
+
+    csr2csc(4000, 4000, 1e-3)
+
+    def solver(fn, n):
+        def run(b):
+            a = rng.standard_normal((n, n))
+            if fn in ("potrf",):
+                a = a @ a.T + n * np.eye(n)
+            elif fn == "syevd":
+                a = a + a.T
+            else:
+                a += n * 0.25 * np.eye(n)
+            pa = b.dev(np.asfortranarray(a.astype(np.float32)).tobytes(order="F"))
+            inf, piv, tau = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(4 * n)), b.cu.alloc(bytes(4 * n))
+            w = b.cu.alloc(bytes(4 * n))
+            calls = {
+                "getrf": lambda: b.l.cusolverDnSgetrf(b.dn, n, n, c_void_p(pa), n, None, c_void_p(piv), c_void_p(inf)),
+                "potrf": lambda: b.l.cusolverDnSpotrf(b.dn, 0, n, c_void_p(pa), n, None, 0, c_void_p(inf)),
+                "geqrf": lambda: b.l.cusolverDnSgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(tau), None, 0, c_void_p(inf)),
+                "syevd": lambda: b.l.cusolverDnSsyevd(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(w), None, 0,
+                                                      c_void_p(inf)),
+                # Q from geqrf (setup), then Q^T C for an n x n C
+                "orgqr": lambda: b.l.cusolverDnSorgqr(b.dn, n, n, n, c_void_p(pa), n, c_void_p(tau), None, 0,
+                                                      c_void_p(inf)),
+                "ormqr": lambda: b.l.cusolverDnSormqr(b.dn, 0, 1, n, n, n, c_void_p(pa), n, c_void_p(tau),
+                                                      c_void_p(pc), n, None, 0, c_void_p(inf)),
+            }
+            if fn == "gesvd":
+                # a 2n x n matrix, U (2n x n) and VT
+                from ctypes import c_char, c_int as ci
+                b.l.cusolverDnSgesvd.argtypes = [c_void_p, c_char, c_char, ci, ci, c_void_p, ci, c_void_p, c_void_p,
+                                                 ci, c_void_p, ci, c_void_p, ci, c_void_p, c_void_p]
+                pg = b.dev(rng.standard_normal(2 * n * n).astype(np.float32))
+                pu, pvt = b.cu.alloc(bytes(8 * n * n)), b.cu.alloc(bytes(4 * n * n))
+                return lambda: b.l.cusolverDnSgesvd(b.dn, b"S", b"S", 2 * n, n, pg, 2 * n, w, pu, 2 * n, pvt, n, None,
+                                                    0, None, inf)
+            if fn in ("orgqr", "ormqr"):
+                pc = b.dev(rng.standard_normal(n * n).astype(np.float32))
+                calls["geqrf"]()
+            return calls[fn]
+        out.append(("solver %s %d" % (fn, n), run))
+
+    for fn in ("getrf", "potrf", "geqrf"):
+        solver(fn, 64)
+        solver(fn, 192)
+    solver("syevd", 48)
+    solver("syevd", 160)
+    solver("gesvd", 48)
+    solver("orgqr", 192)
+    solver("ormqr", 192)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
+    ap.add_argument("-k", action="append", help="only the cases containing one of these")
+    ap.add_argument("-x", action="append", help="not the cases containing one of these")
+    ap.add_argument("--top", type=int, default=3)
+    ap.add_argument("--json")
+    ap.add_argument("--one", help="run this case only, in this process")
+    a = ap.parse_args()
+    res = {}
+    if a.one is None:
+        # each case in its own process (a launch copies every live allocation, so cases must not accumulate them)
+        import subprocess
+        for name, _ in cases():
+            if (a.k and not any(k in name for k in a.k)) or (a.x and any(x in name for x in a.x)):
+                continue
+            r = subprocess.run([sys.executable, __file__, "--lib", a.lib, "--one", name, "--top", str(a.top)],
+                               capture_output=True, text=True)
+            line = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "%-34s failed: %s" % (
+                name, r.stderr.strip().splitlines()[-1:] or "?")
+            print(line, flush=True)
+            try:
+                res[name] = json.loads(r.stdout.strip().splitlines()[-2])
+            except (IndexError, ValueError):
+                pass
+        if a.json:
+            json.dump(res, open(a.json, "w"), indent=1)
+        return
+    b = B(a.lib)
+    for name, setup in cases():
+        if name != a.one:
+            continue
+        call = setup(b)
+        call()  # first call: kernels loaded, plans and tables built
+        open(STATS, "w").close()
+        t0 = time.time()
+        st = call()
+        wall = time.time() - t0
+        lines = [json.loads(x) for x in open(STATS)]
+        # a launch the timing model refused counts 0: say so
+        untimed = sorted({"%s (%s)" % (x["kernel"], x.get("timing_error") or "?")
+                          for x in lines if x["time_us"] is None})
+        t = sum(x["time_us"] or 0 for x in lines)
+        per = collections.Counter()
+        for x in lines:
+            per[x["kernel"]] += x["time_us"] or 0
+        top = ", ".join("%s %.1f" % kv for kv in per.most_common(a.top))
+        print(json.dumps({"time_us": t, "launches": len(lines), "wall_s": wall}))
+        note = ("" if st == 0 else "  status %d" % st) + ("  UNTIMED: " + "; ".join(untimed) if untimed else "")
+        print("%-34s %10.1f us %5d launches %7.2f s wall  [%s]%s" % (name, t, len(lines), wall, top, note),
+              flush=True)
+
+
+main()

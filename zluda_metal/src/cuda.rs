@@ -32,6 +32,8 @@ mod texture;
 
 pub use context::Context;
 pub use stream::{Event, Stream};
+pub use context::{cuCtxSetCurrent, cuDevicePrimaryCtxRetain};
+pub(crate) use stream::library_sync;
 
 pub type CUresult = c_uint;
 pub type CUdevice = c_int;
@@ -41,6 +43,7 @@ pub use errors::*;
 // (for the integration tests: tests/pipeline.rs drives the driver API in-process)
 pub use context::{cuCtxCreate_v2, cuCtxDestroy_v2};
 pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
+pub(crate) use device::{CLOCK_KHZ, MEMORY_CLOCK_KHZ, UUID};
 
 /// Compute capability reported to applications
 const CC_MAJOR: c_int = 8;
@@ -209,6 +212,18 @@ pub(crate) fn current_context_key() -> usize {
 /// [`ensure_current`] for src/device_rt.rs's entry points
 pub(crate) fn check_current() -> Result<(), CUresult> {
     ensure_current().map(|_| ())
+}
+
+/// What NVML (src/nvml.rs) reports of the device: name, total memory, memory in use, compute capability,
+/// multiprocessors, clock (kHz) and memory clock (kHz); initializes the driver (cuInit) if needed
+pub(crate) fn device_summary() -> Result<(String, u64, u64, (c_int, c_int), u32), CUresult> {
+    let r = unsafe { cuInit(0) };
+    if r != CUDA_SUCCESS {
+        return Err(r);
+    }
+    let g = global()?;
+    Ok((g.device.name.clone(), g.device.total_memory, memory::device_used(), (CC_MAJOR, CC_MINOR),
+        device::multiprocessors()))
 }
 
 /// The current context must exist and be usable (no sticky fault): CUDA_ERROR_INVALID_CONTEXT without one

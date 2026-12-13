@@ -6,8 +6,8 @@
 //! and op N is the user's arrays; every other case (CSR transposed, CSC, COO, 64-bit indices) gets a CSR structure
 //! of op(A) built here from the index arrays (the device's memory is the host's: a counting sort, O(nnz), at each
 //! call, so a descriptor whose arrays change between calls stays right) and reaches the values through a
-//! permutation. Rows are summed in their entries' order: results are deterministic. Launches are synchronous: the
-//! stream of a handle is recorded only.
+//! permutation. Rows are summed in their entries' order: results are deterministic. Launches are synchronous, after
+//! the work queued on the context's streams (`cuda::library_sync`).
 //!
 //! Implemented (README, cuSPARSE): handle, stream, pointer mode, version, error names; CSR / CSC / COO matrix
 //! descriptors (32- and 64-bit indices), dense vector and matrix descriptors (either order) with their getters and
@@ -702,6 +702,10 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cusparseStatus_t {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUSPARSE_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};

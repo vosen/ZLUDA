@@ -17,7 +17,7 @@
 //! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
 //! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
 //! (exp(-2 pi i k / n), computed in f64 on the host) are made once per plan. Results are unnormalized, as
-//! cuFFT's. Launches are synchronous: the stream of a plan is recorded only.
+//! cuFFT's. Launches are synchronous, after the work queued on the context's streams (`cuda::library_sync`).
 //!
 //! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
 //! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
@@ -1371,6 +1371,10 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cufftResult {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return CUFFT_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};

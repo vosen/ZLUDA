@@ -351,6 +351,10 @@ macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> Status {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return crate::blas::CUBLAS_STATUS_NOT_SUPPORTED;
+            }
             status((|| -> R { $body })())
         }
     )*};
