@@ -696,21 +696,23 @@ fn groups(name: &str, want: c_int) -> u32 {
     (want.clamp(1, 32) as u32 * 32).min(LIB.max_block(name))
 }
 
-/// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle; V = I (n x n); the
-/// column sums of |B|
-unsafe fn jinit<T: Elem>(m: c_int, n: c_int, mode: c_int, a: *const T, lda: c_int, b: u64, v: u64) -> R<Vec<f64>> {
+/// B (m x n) = A (mode 0), or the symmetric matrix of A's lower (1) or upper (2) triangle, and a copy in b2 if given;
+/// V = I (n x n); the column sums of |B|
+unsafe fn jinit<T: Elem>(m: c_int, n: c_int, mode: c_int, a: *const T, lda: c_int, b: u64, b2: Option<u64>, v: u64)
+                         -> R<Vec<f64>> {
     let cs = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
-    klaunch(&format!("{}jinit", T::P), grid1(n as u64, 64), 64, &[
-        i32a(m), i32a(n), i32a(mode), ptr(a as u64), i32a(lda), ptr(b), ptr(v), ptr(cs.0),
+    klaunch(&format!("{}jinit", T::P), grid1(n as u64 * 32, 256), 256, &[
+        i32a(m), i32a(n), i32a(mode), ptr(a as u64), i32a(lda), ptr(b), ptr(b2.unwrap_or(b)), i32a(b2.is_some() as i32),
+        ptr(v), ptr(cs.0),
     ])?;
     let sums: Vec<T> = read_slice(cs.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
     Ok(sums.iter().map(|x| x.to_f64()).collect())
 }
 
-/// x_j . y_j for the n columns (m rows)
+/// x_j . y_j for the n columns (m rows); jinit and coldot take a SIMD group a column (syevd 40: jinit 19.7 -> 4.7 us)
 unsafe fn coldot<T: Elem>(m: c_int, n: c_int, x: u64, ldx: c_int, y: u64, ldy: c_int) -> R<Vec<f64>> {
     let o = tmp(n as u64 * std::mem::size_of::<T>() as u64)?;
-    klaunch(&format!("{}coldot", T::P), grid1(n as u64, 64), 64, &[
+    klaunch(&format!("{}coldot", T::P), grid1(n as u64 * 32, 256), 256, &[
         i32a(m), i32a(n), ptr(x), i32a(ldx), ptr(y), i32a(ldy), ptr(o.0),
     ])?;
     let r: Vec<T> = read_slice(o.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
@@ -751,11 +753,10 @@ unsafe fn syevd<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int,
     }
     let bytes = (n * n) as u64 * std::mem::size_of::<T>() as u64;
     let (f, b, v) = (tmp(bytes)?, tmp(bytes)?, tmp(bytes)?);
-    let sums = jinit::<T>(n, n, if uplo == LOWER { 1 } else { 2 }, a, lda, f.0, v.0)?;
+    let sums = jinit::<T>(n, n, if uplo == LOWER { 1 } else { 2 }, a, lda, f.0, Some(b.0), v.0)?;
     let shift = sums.iter().cloned().fold(0.0, f64::max);
     let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
     let (fp, bp, vp) = (f.0 as *mut T, b.0 as *mut T, v.0 as *mut T);
-    bl(blas::geam::<T>(bh, OP_N, OP_N, n, n, &one, fp, n, &zero, fp, n, bp, n))?;
     klaunch(&format!("{}diagadd", T::P), grid1(n as u64, 256), 256, &[
         i32a(n), ptr(b.0), i32a(n), crate::agx::Arg::Value(T::from_f64(shift).bytes()),
     ])?;
@@ -827,7 +828,7 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
     }
     let sz = std::mem::size_of::<T>() as u64;
     let (b, v) = (tmp((m * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
-    jinit::<T>(m, n, 0, a, lda, b.0, v.0)?;
+    jinit::<T>(m, n, 0, a, lda, b.0, None, v.0)?;
     jacobi::<T>(m, n, b.0, v.0, jv != b'N')?;
     // the singular values are the column norms, U's columns the normalized columns
     let sv: Vec<f64> = coldot::<T>(m, n, b.0, m, b.0, m)?.iter().map(|x| x.max(0.0).sqrt()).collect();

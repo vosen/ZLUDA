@@ -394,7 +394,10 @@ capture; handle, plan and descriptor calls still work.
   rotation in registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`; syevd 160: a
   sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
   452 us). The wider variants are used where their registers still allow a SIMD group per pair
-  (`ZLUDA_SOLVER_JRU=0` turns them off). syevd
+  (`ZLUDA_SOLVER_JRU=0` turns them off). In f32 a rotation's divisions and square roots are the hardware's
+  reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
+  syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
+  initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
   eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
   on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the

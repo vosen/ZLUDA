@@ -110,8 +110,13 @@ class Kernel:
     def divs(self, a, b):
         return self.bin("divsi", a, b, self._t(a, b))
 
-    def divf(self, a, b):
-        return self.bin("divf", a, b, self._t(a, b))
+    def divf(self, a, b, fast=False):
+        """a / b; fast: the hardware's reciprocal times a (arcp, afn), within a few ulps, not correctly rounded"""
+        if not fast:
+            return self.bin("divf", a, b, self._t(a, b))
+        t = self._t(a, b)
+        a, b = self.val(a, t), self.val(b, t)
+        return self.op("arith.divf %%%s, %%%s fastmath<arcp,afn> : %s" % (a, b, t), t)
 
     def band(self, a, b, t=None):
         return self.bin("andi", a, b, t or self._t(a, b))
@@ -155,8 +160,10 @@ class Kernel:
     def neg(self, a):
         return self.op("arith.negf %%%s : %s" % (a, self.ty(a)), self.ty(a))
 
-    def math(self, fn, a):
-        return self.op("math.%s %%%s : %s" % (fn, a, self.ty(a)), self.ty(a))
+    def math(self, fn, a, fast=False):
+        """math.fn(a); fast: the hardware's approximation (afn), e.g. sqrt as x rsqrt(x)"""
+        fm = " fastmath<arcp,afn>" if fast else ""
+        return self.op("math.%s %%%s%s : %s" % (fn, a, fm, self.ty(a)), self.ty(a))
 
     def _t(self, *vs):
         for v in vs:
