@@ -642,7 +642,7 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let cap = if T::P == "s" { 7936 } else { 3968 };
     let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
     if small && m * n + if withv { n * n } else { 0 } <= cap {
-        let name = variant(&format!("{}jsmall", T::P), "2", if withv { m.max(n) } else { m }, 64, nn / 2);
+        let name = variant(&format!("{}jsmall", T::P), "2", m.max(n), 64, nn / 2);
         return klaunch(&name, 1, groups(&name, nn / 2), &[
             i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(60), ptr(flag.0),
         ]);
@@ -662,7 +662,7 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
                 ])?;
             }
         } else {
-            let name = variant(&format!("{}jblock", T::P), "8", if withv { m.max(n) } else { m }, 256, jb);
+            let name = variant(&format!("{}jblock", T::P), "8", m.max(n), 256, jb);
             for rnd in 0..nblk - 1 {
                 klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
                     i32a(m), i32a(n), i32a(jb), i32a(nblk), i32a(rnd), ptr(b), i32a(m), ptr(v), i32a(n),
@@ -678,9 +678,11 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
 }
 
 /// A Jacobi kernel's variant with more rows per lane (suffix), which keeps a rotation's columns of up to `max`
-/// rows in registers, for columns of more rows than the base kernel's register path (max / 2) and at most `max`,
-/// if its registers still allow a SIMD group for each of the `pairs` pairs it rotates at a time (syevd 48: jsmall2's
-/// 640 threads for 24 pairs, 775 us, against jsmall's 768, 698 us). `ZLUDA_SOLVER_JRU=0` keeps the base kernels.
+/// rows in registers (B's m and V's n: it has no path for longer columns), for columns of more rows than the base
+/// kernel's register path (max / 2) and at most `max`, if its registers still allow a SIMD group for each of the
+/// `pairs` pairs it rotates at a time (syevd 48: jsmall2 with a loop path too had 78 registers, 640 threads for 24
+/// pairs and lost to jsmall, 775 against 698 us; without it 62 registers, 768 threads, 445 us against jsmall's 581).
+/// `ZLUDA_SOLVER_JRU=0` keeps the base kernels.
 fn variant(base: &str, suffix: &str, rows: c_int, max: c_int, pairs: c_int) -> String {
     let off = std::env::var("ZLUDA_SOLVER_JRU").map(|v| v == "0").unwrap_or(false);
     let name = format!("{base}{suffix}");

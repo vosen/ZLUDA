@@ -629,7 +629,7 @@ def jrot(p, t):
 
 
 def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, vq=None, vrows=None, wv=None,
-                ru=None):
+                ru=None, fit_only=False):
     """one SIMD group: the dot products of columns at bp and bq (rows entries), and the rotation that makes them
     orthogonal if they are not (and valid), applied to them and to V's columns at vp, vq (wv); returns whether it
     rotated. The row loops take ru rows per lane at a time (indices clamped, loads all issued before use) so their
@@ -675,6 +675,22 @@ def rotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem=None, vp=None, v
                 k.store(k.fma(sn, x, k.mul(c, y)), m_, k.add(r, q_))
                 k.yield_()
 
+    if fit_only:
+        # the caller's columns always fit (rows, vrows <= 32 ru): no loop path, fewer registers
+        ok, rc = rows_at(lane, rows)
+        xs, ys = masked(mem, bp, ok, rc), masked(mem, bq, ok, rc)
+        if vmem is not None:
+            vok, vrc = rows_at(lane, vrows)
+            vxs, vys = masked(vmem, vp, vok, vrc), masked(vmem, vq, vok, vrc)
+        big, c, sn = rotation(dots(xs, ys, (zero, zero, zero)))
+        with k.if_(big):
+            put(mem, bp, bq, ok, rc, xs, ys, c, sn)
+            if vmem is not None:
+                with k.if_(wv):
+                    put(vmem, vp, vq, vok, vrc, vxs, vys, c, sn)
+                    k.yield_()
+            k.yield_()
+        return big
     cap = k.const(32 * ru, "i32")
     fits = k.cmpi("sle", rows, cap)
     if vmem is not None:
@@ -766,7 +782,7 @@ def jblock(p, t, ru=None):
             pe = k.select(k.cmpi("slt", pc, "n"), pc, k.const(0, "i32"))
             qe = k.select(valid, qc, pe)
             big = rotate_pair(k, t, "b", k.mul(pe, "ldb"), k.mul(qe, "ldb"), lane, "m", valid, "tol",
-                              "v", k.mul(pe, "ldv"), k.mul(qe, "ldv"), "n", wv, ru=ru)
+                              "v", k.mul(pe, "ldv"), k.mul(qe, "ldv"), "n", wv, ru=ru, fit_only=ru is not None)
             k.yield_(k.select(big, k.const(1, "i32"), rot))
         k.barrier()
         k.yield_(k._last_for.results[0])
@@ -818,7 +834,8 @@ def jsmall(p, t, ru=1):
                     valid = k.cmpi("slt", qc, "n")
                     qe = k.select(valid, qc, pc)
                     big = rotate_pair(k, t, "sh", k.mul(pc, "m"), k.mul(qe, "m"), lane, "m", valid, "tol",
-                                      "sh", k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n")), "n", wv, ru=ru)
+                                      "sh", k.add(mn, k.mul(pc, "n")), k.add(mn, k.mul(qe, "n")), "n", wv, ru=ru,
+                                      fit_only=ru > 1)
                     k.yield_(k.select(big, k.const(1, "i32"), rot))
                 k.barrier()
                 k.yield_(k._last_for.results[0])
