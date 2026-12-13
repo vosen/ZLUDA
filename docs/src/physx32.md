@@ -13,7 +13,7 @@ Install the latest [NVIDIA PhysX System Software](https://www.nvidia.com/en-us/d
 
   `"<PATH_TO_ZLUDA>\zluda-gui.exe" -- %command%`
 
-  ![](steam.jpg)
+  ![](steam.png)
 
 * Using the launcher directly
 
@@ -44,7 +44,7 @@ If your game does not work, try collecting a trace.
   Add the `--zluda-trace` option to `zluda-gui.exe`.
   If you have access to an NVIDIA GPU, you can also collect a trace on NVIDIA with `--nvidia-trace`.
 
-  ![](steam_trace.jpg)
+  ![](steam_trace.png)
 
 * When using a system-wide install
 
