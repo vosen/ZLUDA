@@ -435,6 +435,8 @@ fn mix_split_n2(n: i64, double: bool) -> Option<i64> {
 /// 1024 x 1024 94.6 -> 125.5). A real transform of that length takes the packed path (n / 2 = 1024 points): r2c
 /// 2048 x 512 147.0 -> 75.6 us, c2r 149.1 -> 75.2, r2c 64 x 2048 x 8 184.6 -> 114.7; 4096 points as well (r2c 4096
 /// x 64 35.6 -> 33.2, c2r 36.1 -> 32.8), not 1024 (r2c 1024 x 256 27.8 -> 28.9, 256 x 1024 19.5 -> 26.7).
+/// Double too at 2048 points (d2z 2048 x 64 217.8 -> 123.0 us, z2d 218.2 -> 121.6: dfft_small_m on 1024), its complex axis staying in
+/// dfft_small (z2z 2048 x 64 221.6 us; split 291.5).
 /// ZLUDA_FFT_SMIX_2048=0 disables
 fn smix_pow2(n: i64, double: bool) -> bool {
     !double && n == small_max(double) / 2 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")
@@ -672,7 +674,7 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
             None
         };
         if let (true, Some(((rd, rs), (hd, hs)))) = (a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8)
-            && !(e == 4 && n >= small_max(false) / 2 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")), lay) {
+            && !(n >= 2048 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")), lay) {
             let sg: f64 = if in_mode == 2 { -1.0 } else { 1.0 };
             let sgn: Vec<u8> = if e == 8 { sg.to_le_bytes().to_vec() } else { (sg as f32).to_le_bytes().to_vec() };
             let rows = total / n;
