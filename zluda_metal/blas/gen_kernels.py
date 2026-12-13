@@ -679,7 +679,8 @@ def geam(p, t):
     i >= j. A~(i, j) is A in the storage of mode & 3: 0 general (a[ao + i ars + j acs]); otherwise (lda = acs) the
     structured matrix of bits 2 symmetric, 3 triangular, 4 upper (the stored triangle), 5 unit diagonal, as a
     dense matrix: 1 full storage, 2 banded (kl sub- / ku superdiagonals, LAPACK band storage; kl for symmetric /
-    triangular), 3 packed. A is not read where alpha is 0 (except products), B where beta is 0."""
+    triangular), 3 packed. A is not read where alpha is 0 (except products), B where beta is 0. Bit 13 writes C
+    packed (the triangle of bit 4, from co; with bit 7 / 8 masking the other)."""
     L = lambda s: s.format(t=t)
     return """    gpu.func @{p}geam(%m: i32, %n: i32, %mode: i32, %alpha: {t}, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %kl: i32, %ku: i32, %beta: {t}, %b: memref<?x{t}, 1>, %bo: i32, %brs: i32, %bcs: i32, %c: memref<?x{t}, 1>, %co: i32, %crs: i32, %ccs: i32) kernel {{
 {g2d}      %true = arith.constant true
@@ -828,7 +829,23 @@ def geam(p, t):
             %k1 = arith.muli %j, %ccs : i32
             %k2 = arith.addi %k0, %k1 : i32
             %k3 = arith.addi %co, %k2 : i32
-            %ki = arith.index_cast %k3 : i32 to index
+            // packed output (bit 13): column j of the triangle at j (j + 1) / 2 (upper) or j (2 n - j - 1) / 2
+            %m8192 = arith.constant 8192 : i32
+            %b8192 = arith.andi %mode, %m8192 : i32
+            %pko = arith.cmpi ne, %b8192, %c0 : i32
+            %oj1 = arith.addi %j, %c1 : i32
+            %ou0 = arith.muli %j, %oj1 : i32
+            %ou1 = arith.divsi %ou0, %c2 : i32
+            %ou = arith.addi %i, %ou1 : i32
+            %onj = arith.subi %n2, %j : i32
+            %onj1 = arith.subi %onj, %c1 : i32
+            %ol0 = arith.muli %j, %onj1 : i32
+            %ol1 = arith.divsi %ol0, %c2 : i32
+            %ol = arith.addi %i, %ol1 : i32
+            %opk = arith.select %up, %ou, %ol : i32
+            %opk2 = arith.addi %co, %opk : i32
+            %k4 = arith.select %pko, %opk2, %k3 : i32
+            %ki = arith.index_cast %k4 : i32 to index
             memref.store %res, %c[%ki] : memref<?x{t}, 1>
           }}
         }}
@@ -1842,13 +1859,18 @@ def reduce1(p, t):
 
 
 def amax1(p, t):
-    """single-pass amax (op 0) / amin (op 1): the 1-based index of the first element of largest / smallest |x|. Each
+    """single-pass amax (op bit 0 clear) / amin (set): the 1-based index of the first element of largest / smallest
+    |x|, or of |re x| + |im x| with op bit 1 (complex: xo / xi in real elements, x[i] the real part). Each
     thread's best (|x|, index), the SIMD group's best (then its smallest index), the block's from its 8 SIMD groups
     (threadgroup memory), per block in pv / pi; the last block to finish (cnt) combines them into outi[0]."""
     return """    gpu.func @{p}amax1(%n: i32, %op: i32, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %pv: memref<?x{t}, 1>, %pi: memref<?xi32, 1>, %cnt: memref<?xi32, 1>, %outi: memref<?xi32, 1>) workgroup(%sv: memref<8x{t}, 3>, %si: memref<8xi32, 3>, %last: memref<1xi32, 3>) kernel {{
 {gid}      %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
-      %ismin = arith.cmpi ne, %op, %c0 : i32
+      %opmin = arith.andi %op, %c1 : i32
+      %ismin = arith.cmpi ne, %opmin, %c0 : i32
+      %c2_ = arith.constant 2 : i32
+      %opc = arith.andi %op, %c2_ : i32
+      %cplx = arith.cmpi ne, %opc, %c0 : i32
       %inf = arith.constant 0x7F800000 : i32
       %pinf = arith.bitcast %inf : i32 to f32
       %pinft = {conv_inf}
@@ -1857,7 +1879,17 @@ def amax1(p, t):
       %big = arith.constant 2147483647 : i32
       %r:2 = scf.for %k = %i to %n step %stride iter_args(%bv = %start, %bi = %big) -> ({t}, i32) : i32 {{
 {ix}        %xv = memref.load %x[%ix] : memref<?x{t}, 1>
-        %av = math.absf %xv : {t}
+        %av0 = math.absf %xv : {t}
+        %av = scf.if %cplx -> ({t}) {{
+          %c1x = arith.constant 1 : index
+          %ix1 = arith.addi %ix, %c1x : index
+          %xv1 = memref.load %x[%ix1] : memref<?x{t}, 1>
+          %av1 = math.absf %xv1 : {t}
+          %avs = arith.addf %av0, %av1 : {t}
+          scf.yield %avs : {t}
+        }} else {{
+          scf.yield %av0 : {t}
+        }}
         %k1 = arith.addi %k, %c1 : i32
         %gt = arith.cmpf ogt, %av, %bv : {t}
         %lt = arith.cmpf olt, %av, %bv : {t}
@@ -1909,6 +1941,209 @@ def amax1(p, t):
 """.format(t=t), comb8=comb("cb", "%sv", "%si", "memref<8x{t}, 3>".format(t=t), "memref<8xi32, 3>", "%c8i", t),
            combg=comb("cg", "%pv", "%pi", "memref<?x{t}, 1>".format(t=t), "memref<?xi32, 1>", "%gdim", t))
 
+
+
+def _mlirgen():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
+    import mlirgen
+    return mlirgen
+
+
+def cgeam(p, t):
+    """complex geam: C = alpha A~ + beta op(B) (mode bit 6 clear) or C = alpha A~ * op(B) (bit 6, dgmm: B a vector
+    with a zero stride), m x n, C(i, j) = c[co + i crs + j ccs]; A~ as in the real geam (bits 0-1 the storage:
+    general, full, banded, packed; 2 symmetric, 3 triangular, 4 upper, 5 unit diagonal; bits 7 / 8 write only
+    i <= j / i >= j). Bit 9 Hermitian (with bit 2: the mirrored triangle conjugated, the diagonal's imaginary part
+    taken as 0), 10 conjugates A~, 11 op(B), 12 writes the diagonal's imaginary part as 0 (herk), 13 writes C
+    packed (as the real geam). Offsets and
+    strides in complex elements. A is not read where alpha is 0 (except products), B where beta is 0."""
+    g = _mlirgen()
+    k = g.Kernel("%sgeam" % p, [("m", "i32"), ("n", "i32"), ("mode", "i32"), ("ar", t), ("ai", t), ("a", g.buf(t)),
+                                ("ao", "i32"), ("ars", "i32"), ("acs", "i32"), ("kl", "i32"), ("ku", "i32"),
+                                ("br", t), ("bi", t), ("b", g.buf(t)), ("bo", "i32"), ("brs", "i32"), ("bcs", "i32"),
+                                ("c", g.buf(t)), ("co", "i32"), ("crs", "i32"), ("ccs", "i32")])
+    tx, ty = k.op("gpu.thread_id x", "index"), k.op("gpu.thread_id y", "index")
+    bx, by = k.op("gpu.block_id x", "index"), k.op("gpu.block_id y", "index")
+    dx, dy = k.op("gpu.block_dim x", "index"), k.op("gpu.block_dim y", "index")
+    gy = k.op("gpu.grid_dim y", "index")
+    ix = lambda a, b, c: k.op("arith.%s %%%s, %%%s : index" % (a, b, c), "index")
+    i = k.from_index(ix("addi", ix("muli", bx, dx), tx))
+    j0 = k.from_index(ix("addi", ix("muli", by, dy), ty))
+    js = k.from_index(ix("muli", gy, dy))
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    true = k.op("arith.constant true", "i1")
+    bit = lambda v: k.cmpi("ne", k.band("mode", v), 0)
+    kind = k.band("mode", 3)
+    sym, tri, up, unit, prod = bit(4), bit(8), bit(16), bit(32), bit(64)
+    wu, wl, herm, conja, conjb, realdiag = bit(128), bit(256), bit(512), bit(1024), bit(2048), bit(4096)
+    isgen, isband, ispk = k.cmpi("eq", kind, 0), k.cmpi("eq", kind, 2), k.cmpi("eq", kind, 3)
+    structd = k.bor(sym, tri)
+    not_ = lambda v: k.bxor(v, true)
+    az = k.band(k.cmpf("oeq", "ar", zero), k.cmpf("oeq", "ai", zero))
+    bz = k.band(k.cmpf("oeq", "br", zero), k.cmpf("oeq", "bi", zero))
+    reada, readb = k.bor(not_(az), prod), k.bor(not_(bz), prod)
+    n2 = k.add("n", "n")
+
+    def cload(mem, e):
+        e2 = k.add(e, e)
+        return k.load(mem, e2), k.load(mem, k.add(e2, 1))
+
+    with k.if_(k.cmpi("slt", i, "m")):
+        with k.for_(j0, "n", js) as j:
+            le, ge = k.cmpi("sle", i, j), k.cmpi("sge", i, j)
+            skip = k.bor(k.band(wu, not_(le)), k.band(wl, not_(ge)))
+            with k.if_(not_(skip)):
+                with k.if_(reada, [t, t]) as fa:
+                    with k.if_(isgen, [t, t]) as fg:
+                        k.yield_(*cload("a", k.add("ao", k.add(k.mul(i, "ars"), k.mul(j, "acs")))))
+                        fg.else_()
+                        intri = k.select(up, le, ge)
+                        notin = not_(intri)
+                        swap = k.band(sym, notin)
+                        si, sj = k.select(swap, j, i), k.select(swap, i, j)
+                        zo = k.band(tri, notin)
+                        dg = k.cmpi("eq", i, j)
+                        isone = k.band(k.band(tri, unit), dg)
+                        # banded: the distance from the diagonal and the row in band storage
+                        dup, dlo = k.sub(sj, si), k.sub(si, sj)
+                        d = k.select(up, dup, dlo)
+                        rs = k.select(up, k.sub(k.add("kl", si), sj), dlo)
+                        imj, jmi = k.sub(i, j), k.sub(j, i)
+                        gbv = k.band(k.cmpi("sle", imj, "kl"), k.cmpi("sle", jmi, "ku"))
+                        bv = k.select(structd, k.cmpi("sle", d, "kl"), gbv)
+                        br_ = k.select(structd, rs, k.add("ku", imj))
+                        bc = k.select(structd, sj, j)
+                        bidx = k.add(br_, k.mul(bc, "acs"))
+                        # packed
+                        pu = k.add(si, k.divs(k.mul(sj, k.add(sj, 1)), 2))
+                        pl = k.add(si, k.divs(k.mul(sj, k.sub(k.sub(n2, sj), 1)), 2))
+                        pidx = k.select(up, pu, pl)
+                        fidx = k.add(si, k.mul(sj, "acs"))
+                        x3 = k.add("ao", k.select(isband, bidx, k.select(ispk, pidx, fidx)))
+                        valid = k.band(not_(zo), k.bor(not_(isband), bv))
+                        with k.if_(valid, [t, t]) as fv:
+                            k.yield_(*cload("a", x3))
+                            fv.else_()
+                            k.yield_(zero, zero)
+                        vr = k.select(isone, one, fv.results[0])
+                        vi = k.select(isone, zero, fv.results[1])
+                        # Hermitian: the mirrored element conjugated, the diagonal real
+                        hs = k.band(k.band(herm, sym), swap)
+                        vi = k.select(hs, k.neg(vi), vi)
+                        vi = k.select(k.band(k.band(herm, sym), dg), zero, vi)
+                        k.yield_(vr, vi)
+                    k.yield_(*fg.results)
+                    fa.else_()
+                    k.yield_(zero, zero)
+                avr, avi = fa.results
+                avi = k.select(conja, k.neg(avi), avi)
+                with k.if_(readb, [t, t]) as fb:
+                    k.yield_(*cload("b", k.add("bo", k.add(k.mul(i, "brs"), k.mul(j, "bcs")))))
+                    fb.else_()
+                    k.yield_(zero, zero)
+                bvr, bvi = fb.results
+                bvi = k.select(conjb, k.neg(bvi), bvi)
+                # alpha A~
+                par = k.sub(k.mul("ar", avr), k.mul("ai", avi))
+                pai = k.add(k.mul("ar", avi), k.mul("ai", avr))
+                # products (dgmm): (alpha A~) B
+                prr = k.sub(k.mul(par, bvr), k.mul(pai, bvi))
+                pri = k.add(k.mul(par, bvi), k.mul(pai, bvr))
+                # sums: alpha A~ + beta B (beta 0: B not read)
+                sr = k.add(par, k.sub(k.mul("br", bvr), k.mul("bi", bvi)))
+                si_ = k.add(pai, k.add(k.mul("br", bvi), k.mul("bi", bvr)))
+                sr, si_ = k.select(bz, par, sr), k.select(bz, pai, si_)
+                rr, ri = k.select(prod, prr, sr), k.select(prod, pri, si_)
+                ri = k.select(k.band(realdiag, k.cmpi("eq", i, j)), zero, ri)
+                ce = k.add("co", k.add(k.mul(i, "crs"), k.mul(j, "ccs")))
+                # packed output (bit 13)
+                pku = k.add(i, k.divs(k.mul(j, k.add(j, 1)), 2))
+                pkl = k.add(i, k.divs(k.mul(j, k.sub(k.sub(n2, j), 1)), 2))
+                ce = k.select(bit(8192), k.add("co", k.select(up, pku, pkl)), ce)
+                ce2 = k.add(ce, ce)
+                k.store(rr, "c", ce2)
+                k.store(ri, "c", k.add(ce2, 1))
+            k.yield_()
+        k.yield_()
+    return k.text()
+
+
+def ctrsv(p, t):
+    """complex triangular solves of n <= 32 unknowns, a SIMD group (one block of 32 threads) per vector (block x:
+    vector x at x[xo + v xb + i xi]): M x = alpha b in place (x holds b), M(i, j) = a[ao + i ars + j acs]
+    (conjugated if conj) lower (lower != 0) or upper triangular, unit diagonal (unit != 0) or not. As trsv32: lane l
+    holds unknown e(l) and its row, loaded at once, then 32 unrolled steps, each solved unknown broadcast by a
+    shuffle. The diagonal blocks of the blocked complex trsv / trsm."""
+    g = _mlirgen()
+    k = g.Kernel("%strsv" % p, [("n", "i32"), ("a", g.buf(t)), ("ao", "i32"), ("ars", "i32"), ("acs", "i32"),
+                                ("lower", "i32"), ("unit", "i32"), ("conj", "i32"), ("ar", t), ("ai", t),
+                                ("x", g.buf(t)), ("xo", "i32"), ("xi", "i32"), ("xb", "i32")])
+    k.ids()
+    l = k.from_index(k.tid)
+    v = k.from_index(k.bid)
+    base = k.add("xo", k.mul(v, "xb"))
+    lw = k.cmpi("ne", "lower", 0)
+    cj = k.cmpi("ne", "conj", 0)
+    nm1 = k.sub("n", 1)
+    act = k.cmpi("slt", l, "n")
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    c32 = k.const(32, "i32")
+
+    def e(q):
+        return k.select(lw, q, k.sub(nm1, q))
+
+    def cload(e_):
+        e2 = k.add(e_, e_)
+        re, im = k.load("a", e2), k.load("a", k.add(e2, 1))
+        return re, k.select(cj, k.neg(im), im)
+
+    el = e(l)
+    xa = k.add(base, k.mul(el, "xi"))
+    xa2 = k.add(xa, xa)
+    with k.if_(act, [t, t, t, t]) as f:
+        br, bi = k.load("x", xa2), k.load("x", k.add(xa2, 1))
+        dr, di = cload(k.add("ao", k.mul(el, k.add("ars", "acs"))))
+        # 1 / d = conj(d) / |d|^2 (1 for a unit diagonal)
+        un = k.cmpi("ne", "unit", 0)
+        s_ = k.divf(one, k.fma(dr, dr, k.mul(di, di)))
+        k.yield_(k.sub(k.mul("ar", br), k.mul("ai", bi)), k.add(k.mul("ar", bi), k.mul("ai", br)),
+                 k.select(un, one, k.mul(dr, s_)), k.select(un, zero, k.neg(k.mul(di, s_))))
+        f.else_()
+        k.yield_(zero, zero, one, zero)
+    xr, xi_, qr, qi = f.results
+    row = k.add("ao", k.mul(el, "ars"))
+    arow = []
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        with k.if_(k.band(act, k.cmpi("slt", cs, l)), [t, t]) as f:
+            k.yield_(*cload(k.add(row, k.mul(e(cs), "acs"))))
+            f.else_()
+            k.yield_(zero, zero)
+        arow.append(f.results)
+
+    def shfl(val, cs):
+        r = k.fresh("xs")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, val, cs, c32, t))
+        k.types[r] = t
+        return r
+
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        own = k.cmpi("eq", l, cs)
+        xr, xi_ = (k.select(own, k.sub(k.mul(xr, qr), k.mul(xi_, qi)), xr),
+                   k.select(own, k.add(k.mul(xr, qi), k.mul(xi_, qr)), xi_))
+        sr, si = shfl(xr, cs), shfl(xi_, cs)
+        mr, mi = arow[s_]
+        after = k.cmpi("sgt", l, cs)
+        xr = k.select(after, k.sub(xr, k.sub(k.mul(mr, sr), k.mul(mi, si))), xr)
+        xi_ = k.select(after, k.sub(xi_, k.add(k.mul(mr, si), k.mul(mi, sr))), xi_)
+    with k.if_(act):
+        k.store(xr, "x", xa2)
+        k.store(xi_, "x", k.add(xa2, 1))
+        k.yield_()
+    return k.text()
 
 def comb(name, vm, im, vt, it, count, t):
     """%name:2 = the best (value, index) of count pairs (ties: the smaller index)"""
@@ -2087,7 +2322,7 @@ def main():
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
-        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath, cmscal):
+        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath, cmscal, cgeam, ctrsv):
             out.append(f(p, t))
         out.append(cgemm(p, t, tile))
     # cublasGemmEx / Hgemm: half or bfloat inputs, float accumulation, the output in either

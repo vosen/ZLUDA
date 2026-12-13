@@ -225,16 +225,17 @@ runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/b
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
 * level 1: S / D `axpy scal copy swap dot nrm2 asum amax amin rot rotg rotm rotmg`; C / Z `axpy scal
-  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`
-* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 trmv tbmv tpmv trsv tbsv
-  tpsv`; C / Z `gemv`
+  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`, C / Z `rot rotg` (complex sine), `I(c/z)amax I(c/z)amin` (|re| + |im|)
+* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 spr spr2 trmv tbmv tpmv trsv tbsv
+  tpsv`; C / Z `gemv gemvStridedBatched gemvBatched gbmv hemv symv hbmv hpmv geru gerc her her2 hpr hpr2 syr syr2 trmv tbmv
+  tpmv trsv tbsv tpsv`
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
-  `gemm gemm3m gemmStridedBatched gemmBatched`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
+  `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
+  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
-* not implemented (not exported): the complex level 2 / 3 routines other than gemv / gemm (hemv, herk, ...), `Icamax`,
-  `Crot` with a complex sine, packed rank updates (`spr`, `spr2`), the batched LU / QR / least-squares routines,
-  cublasLt; matrices beyond 2^31 elements
+* not implemented (not exported): the batched LU / QR / least-squares routines, cublasLt; matrices beyond 2^31
+  elements
 
 ### cuFFT (`src/fft.rs`)
 
@@ -322,10 +323,16 @@ onto the kernels:
   finish (an atomic count) combines them in block order (deterministic).
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
-  tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
+  tbmv, tpmv, symm, trmm; packed rank updates (spr, spr2, hpr, hpr2) update a dense copy and write the triangle
+  back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
 * trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
   owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory).
-* complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation.
+* complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation. The
+  complex level 2 / 3 routines are built as the real ones on a complex form of the elementwise kernel (`cgeam`:
+  also Hermitian expansion, the mirrored triangle conjugated and the diagonal taken as real, and herk's real
+  diagonal), the complex GEMM / GEMV and, for trsv / trsm, a solve kernel for diagonal blocks of 32 (`ctrsv`: a
+  SIMD group per right-hand side, rows in registers, unknowns broadcast by shuffles) with GEMM / GEMV updates of
+  the rest. Hermitian rank updates write the diagonal's imaginary part as 0 (reference BLAS).
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):
 
