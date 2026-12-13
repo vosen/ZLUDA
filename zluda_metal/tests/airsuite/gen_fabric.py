@@ -612,7 +612,11 @@ def fence_cases(G, rng):
                     j2 = 512 + 16 * rng.randrange(0, 16)
                     exp[j2:j2 + n] = smem[j:j + n]
                     qg = "fabric.try_get.async.shared::cta" + CM_B + SEM + ".b128"
-                    post_all = fences + [
+                    # bar.sync first: every thread has seen phase 0 complete before thread 0 starts phase 1 (a
+                    # waiter still polling for parity 0 once phase 1 has completed would wait on a phase two back,
+                    # which try_wait.parity does not define: its operand is the parity of the current or the
+                    # immediately preceding phase, 9.7.13.15.16); the threads of a warp need not run in lockstep
+                    post_all = ["bar.sync 0;"] + fences + [
                         "@%%p0 mbarrier.arrive.expect_tx.shared::cta.b64 %%st, [%%mb], %d;" % n,
                         "@%%p0 %s [sb+%d], [%%le, %%do], %d, [%%mb];" % (qg, j2, n), "@%p0 fabric.submit;",
                         "WAIT2:",

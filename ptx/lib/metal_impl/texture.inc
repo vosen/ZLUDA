@@ -367,6 +367,19 @@
         TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
         return TxS2{(uint16_t)r.x, (uint16_t)r.y};
     }
+    typedef uint8_t TxB4 __attribute__((ext_vector_type(4)));
+    typedef uint8_t TxB2 __attribute__((ext_vector_type(2)));
+    TxB4 FUNC(suld_v_8)(uint64_t b, TxU4 c, uint32_t ctrl)
+    {
+        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
+        return TxB4{(uint8_t)r.x, (uint8_t)r.y, (uint8_t)r.z, (uint8_t)r.w};
+    }
+    TxB2 FUNC(suld_v2_8)(uint64_t b, TxU4 c, uint32_t ctrl)
+    {
+        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
+        return TxB2{(uint8_t)r.x, (uint8_t)r.y};
+    }
+    uint8_t FUNC(suld_v1_8)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint8_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
     uint16_t FUNC(suld_v1_16)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint16_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
     uint32_t FUNC(suld_v1_32)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint32_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
     uint64_t FUNC(suld_v1_64)(uint64_t b, TxU4 c, uint32_t ctrl) { return __zluda_ptx_impl_suld(b, c, ctrl).x; }
