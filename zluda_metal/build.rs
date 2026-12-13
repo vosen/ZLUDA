@@ -129,6 +129,7 @@ fn main() {
 
 fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {
     println!("cargo:rerun-if-changed={dir}/gen_kernels.py");
+    println!("cargo:rerun-if-changed={dir}/gen_extra.py");
     println!("cargo:rerun-if-changed={dir}/build.sh");
     println!("cargo:rerun-if-changed={dir}/{obj}");
     let dst = out.join(obj);

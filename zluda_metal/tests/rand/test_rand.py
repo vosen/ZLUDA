@@ -171,7 +171,9 @@ def api(r, name="api"):
     p = r.cu.alloc(bytes(64))
     e = float(r.l.curandGenerateNormal(g, p, 3, 0.0, 1.0) != 105)  # LENGTH_NOT_MULTIPLE
     q = c_void_p()
-    e += float(r.l.curandCreateGenerator(ctypes.byref(q), SOBOL32) != 103)  # TYPE_ERROR
+    r.ok(r.l.curandCreateGenerator(ctypes.byref(q), SOBOL32), "curandCreateGenerator sobol32")
+    e += float(r.l.curandSetPseudoRandomGeneratorSeed(q, 1) != 103)  # TYPE_ERROR: a quasi-random generator
+    r.l.curandDestroyGenerator(q)
     d = c_void_p()
     r.ok(r.l.curandCreateGenerator(ctypes.byref(d), DEFAULT), "curandCreateGenerator default")
     v = ctypes.c_int()

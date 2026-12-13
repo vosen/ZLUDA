@@ -299,18 +299,28 @@ in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorit
 cuRAND's host API (through a `libcurand.so.10` link): MLIR device code (`rand/gen_kernels.py`, `rand/build.sh`,
 checked-in `rand/zluda_rand.agx.o`). Every pseudo-random generator type is Philox4x32-10, the published
 counter-based generator (Salmon et al., SC 2011; checked against Random123's known answer): value v of a stream is
-a word of block v / 4 (v / 2 for doubles) under the seed as key, so any offset is reached directly, and each call
-continues the stream as cuRAND's. The sequences are this library's own (cuRAND's API and distributions, not
-NVIDIA's bit patterns). Host generators run the same algorithm on the CPU with the same results.
-`tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values bit-exact against the host
-generator, moment and Kolmogorov-Smirnov checks of the distributions (21 cases).
+a word of block v / 4 (v / 2 for doubles) under the key, so any offset is reached directly, and each call
+continues the stream as cuRAND's. The key is the seed for PHILOX4_32_10 and the seed with a constant of the type
+mixed in for the others (DEFAULT is XORWOW, as in cuRAND), so the types give different streams. The sequences are
+this library's own (cuRAND's API and distributions, not NVIDIA's bit patterns). Host generators run the same
+algorithm on the CPU with the same results. Poisson values (`rand/gen_extra.py`) draw from their own substreams of
+the key (counter words 2 and 3 nonzero): inversion of a host-tabulated CDF (a binary search) for lambda < 12,
+otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Quasi-random: Sobol 32 / 64
+and their scrambled forms, up to 20000 dimensions, with direction numbers from our own primitive polynomials and
+initial values; normals from Sobol points by the inverse normal CDF (f32: Wichura's AS 241 PPND7; f64: Newton's
+method on erfc); 32-bit points a SIMD group at a time (the group's first point from its Gray code's bits by an XOR
+reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol host generators run the device
+kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
+dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
+bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
+moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets (13 cases).
 
 * `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
-  SetGeneratorOrdering SetStream GenerateSeeds GetVersion GetProperty`
-* `Generate GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble GenerateLogNormal
-  GenerateLogNormalDouble` (uniform values in (0, 1]; normal values in pairs, Box-Muller)
-* not implemented: quasi-random generators (Sobol, scrambled Sobol: `CURAND_STATUS_TYPE_ERROR`),
-  `GeneratePoisson`, `GenerateLongLong`, the device API (curand_kernel.h)
+  SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
+* `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
+  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
+  Box-Muller)
+* not implemented: the device API (curand_kernel.h)
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map

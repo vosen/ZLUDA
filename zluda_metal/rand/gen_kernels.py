@@ -435,7 +435,12 @@ def rand_f64(mode, suf):
 
 
 def main():
-    print(hdr() + rand_u32() + "".join(rand_f32(m, x) + rand_f64(m, x) for m, x in MODES) + ftr())
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gen_extra  # Poisson and Sobol
+    print(hdr() + rand_u32() + "".join(rand_f32(m, x) + rand_f64(m, x) for m, x in MODES) + "".join(gen_extra.kernels())
+          + ftr())
 
 
 main()
