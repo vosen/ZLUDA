@@ -467,15 +467,23 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
     }
     // a cluster of lanes per row (1: one thread per row) from the average row length: rows under 8 entries the power
     // of two above it, longer ones half the one below it, at most 32 (simulated: ~3 entries 4 lanes, ~8 4 or 8,
-    // ~32 16, ~128 32); ZLUDA_SPMV_LANES overrides
-    let lanes_of = |avg: i64| std::env::var("ZLUDA_SPMV_LANES").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(match avg {
-        0 | 1 => 1,
-        2..=7 => (avg as u64).next_power_of_two() as i64,
-        _ => ((1i64 << (63 - avg.leading_zeros())) / 2).min(32),
+    // ~32 16, ~128 32); then doubled while the grid has under 32768 threads and the cluster under 2 avg lanes, so
+    // that few rows still fill the cores (1000 x 1000, 20 / row: 8 lanes 5.3 us, 32 4.5; 4000 x 4000, 4 / row: 4
+    // lanes 5.0, 8 4.7); ZLUDA_SPMV_LANES overrides
+    let lanes_of = |avg: i64, rows: i64| std::env::var("ZLUDA_SPMV_LANES").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or_else(|| {
+        let mut l = match avg {
+            0 | 1 => 1,
+            2..=7 => (avg as u64).next_power_of_two() as i64,
+            _ => ((1i64 << (63 - avg.leading_zeros())) / 2).min(32),
+        };
+        while l < 32 && l < 2 * avg && rows * l < 32768 {
+            l *= 2;
+        }
+        l
     });
     let csrmv = |rows: i64, avg: i64, al: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
                  xv: u64, yv: u64| {
-        let lanes = lanes_of(avg);
+        let lanes = lanes_of(avg, rows);
         let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
         launch(&name, (rows * lanes) as u64, &[
             i32v(rows), Arg::Value(al.to_vec()), Arg::Value(be.clone()), Arg::Addr(rowptr), Arg::Addr(colind),
@@ -503,7 +511,7 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
         let pbuf = Tmp::new(np as u64 * e)?;
         let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
         // the slices: alpha A x, beta 0
-        let lanes = lanes_of(avg / s_);
+        let lanes = lanes_of(avg / s_, np);
         let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
         launch(&name, (np * lanes) as u64, &[
             i32v(np), Arg::Value(al.clone()), Arg::Value(zero), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
@@ -531,7 +539,7 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
         let sp = sum_plan(&srp);
         let pbuf = Tmp::new(sp.slots as u64 * e)?;
         let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
-        let lanes = lanes_of(a.nnz / np.max(1));
+        let lanes = lanes_of(a.nnz / np.max(1), np);
         let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
         launch(&name, (np * lanes) as u64, &[
             i32v(np), Arg::Value(al.clone()), Arg::Value(zero.clone()), Arg::Addr(vrp.0), Arg::Addr(v.colind), Arg::Addr(avals),
@@ -541,7 +549,7 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
         let ones = Tmp::from_i32(&ones_i32(sp.slots, e))?;
         for (rp, ci, first) in &sp.levels {
             let n2 = rp.len() as i64 - 1;
-            let lanes = lanes_of(ci.len() as i64 / n2.max(1));
+            let lanes = lanes_of(ci.len() as i64 / n2.max(1), n2);
             let (rp, ci) = (Tmp::from_i32(rp)?, Tmp::from_i32(ci)?);
             let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
             launch(&name, (n2 * lanes) as u64, &[
