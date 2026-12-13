@@ -10,7 +10,7 @@
         uint64_t h, s; // texture and sampler handles (s == 0: none)
         uint64_t hw[16];
         int64_t mip, minLod, maxLod, filter, addr, norm;
-        // the texel format, decoded once a fetch (texC reads up to 32 channels): bytes a channel, channels read
+        // the texel format, decoded once a fetch (a fetch reads up to 32 channels): bytes a channel, channels read
         // (0-4), how a channel converts (0 f16, 1 f32, 2 the integer, 3 the integer normalized), signed, the
         // shift sign-extending it, and the normalizing divisor
         int eb, chn, kind;
@@ -119,11 +119,51 @@
         TXR r = x / t.cmax;
         return r >= -TXR(1.0) ? r : -TXR(1.0);
     }
-    static inline TXR texC(TxD t, uint64_t a, int c)
+    struct V4
     {
-        if (c < t.chn)
-            return convF(t, (uint32_t)tx_rd124(a + (uint64_t)c * t.eb, t.eb));
-        return c == 3 ? TXR(1.0) : TXR(0.0);
+        TXR v[4];
+    };
+    // the texel at a: its four channels (convF of each), with one branch on the channel width and one on the format
+    // for the four (both the same for every texel of a fetch); a missing channel reads the last one's bytes again
+    // (a texel's own) and gives way to its default
+    static inline V4 texelAt(TxD t, uint64_t a)
+    {
+        uint32_t v[4] = {0, 0, 0, 0};
+        int last = t.chn - 1;
+        if (t.chn > 0)
+        {
+            if (t.eb == 1)
+                for (int c = 0; c < 4; c++)
+                    v[c] = (uint32_t)tx_rd124(a + (uint64_t)(c < last ? c : last), 1);
+            else if (t.eb == 2)
+                for (int c = 0; c < 4; c++)
+                    v[c] = (uint32_t)tx_rd124(a + 2 * (uint64_t)(c < last ? c : last), 2);
+            else
+                for (int c = 0; c < 4; c++)
+                    v[c] = (uint32_t)tx_rd124(a + 4 * (uint64_t)(c < last ? c : last), 4);
+        }
+        V4 r;
+        if (t.kind == 0)
+            for (int c = 0; c < 4; c++)
+                r.v[c] = tx_dec(v[c], 11, 5);
+        else if (t.kind == 1)
+            for (int c = 0; c < 4; c++)
+                r.v[c] = f32d(v[c]);
+        else
+            for (int c = 0; c < 4; c++)
+            {
+                TXR x = t.sgn ? (TXR)((int32_t)(v[c] << t.sx) >> t.sx) : (TXR)v[c];
+                if (t.kind == 3)
+                {
+                    x = x / t.cmax;
+                    x = x >= -TXR(1.0) ? x : -TXR(1.0);
+                }
+                r.v[c] = x;
+            }
+        for (int c = 0; c < 4; c++)
+            if (c >= t.chn)
+                r.v[c] = c == 3 ? TXR(1.0) : TXR(0.0);
+        return r;
     }
     // Q: level, offsets x y z, depth compare, reference bits, sample, and the level's first texel lvOff(lv) (set by
     // sample, once for its texels: a loop over the levels)
@@ -133,10 +173,6 @@
         bool dc;
         uint32_t ref;
         int64_t smp, off;
-    };
-    struct V4
-    {
-        TXR v[4];
     };
     static inline V4 texel(TxD t, TxQ q, int64_t i, int64_t j, int64_t k, int64_t l)
     {
@@ -150,8 +186,7 @@
             // half of word 13, one level, one layer, one sample
             if (int64_t pitch = (int64_t)(t.hw[13] >> 32))
                 a = t.hw[1] + (uint64_t)((k * lvD(t, q.lv, 1) + j) * pitch + i * txCh(t) * eb);
-            for (int c = 0; c < 4; c++)
-                r.v[c] = texC(t, a, c);
+            r = texelAt(t, a);
         }
         if (!q.dc)
             return r;
