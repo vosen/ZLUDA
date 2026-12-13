@@ -10,6 +10,13 @@
         uint64_t h, s; // texture and sampler handles (s == 0: none)
         uint64_t hw[16];
         int64_t mip, minLod, maxLod, filter, addr, norm;
+        // the texel format, decoded once a fetch (texC reads up to 32 channels): bytes a channel, channels read
+        // (0-4), how a channel converts (0 f16, 1 f32, 2 the integer, 3 the integer normalized), signed, the
+        // shift sign-extending it, and the normalizing divisor
+        int eb, chn, kind;
+        bool sgn;
+        uint32_t sx;
+        TXR cmax;
     };
     static inline TxD txD(uint64_t h, uint64_t s)
     {
@@ -35,6 +42,17 @@
             t.addr = (int64_t)t.hw[5];
             t.norm = (int64_t)t.hw[6];
         }
+        // (a code past 32 bits is none of the known ones, as before)
+        uint32_t code = t.hw[2] > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)t.hw[2];
+        int bits = (code == 0 || code == 20) ? 8 : (code == 1 || code == 21) ? 16 : 32;
+        t.eb = (code == 0 || code == 20) ? 1 : (code == 1 || code == 21 || code == 6) ? 2 : 4;
+        int64_t ch = (int64_t)t.hw[3];
+        t.chn = ch < 0 ? 0 : ch > 4 ? 4 : (int)ch;
+        t.kind = code == 6 ? 0 : code == 7 ? 1 : t.hw[7] == 0 ? 2 : 3;
+        t.sgn = code == 20 || code == 21 || code == 3 || code == 5;
+        t.sx = (uint32_t)(32 - bits);
+        bool umax = code == 0 || code == 1 || code == 2 || code == 4;
+        t.cmax = (TXR)(umax ? (int64_t)((1ull << bits) - 1) : (int64_t)((1ull << (bits - 1)) - 1));
         return t;
     }
     static inline int64_t txCh(TxD t) { return (int64_t)t.hw[3]; }
@@ -59,14 +77,27 @@
     static inline int64_t effAddr(TxD t) { return t.addr; }
     static inline int64_t effNorm(TxD t) { return t.norm; }
 
+    // i mod n in [0, n) (n > 0): an index already in range as it is, 32-bit operands with a 32-bit remainder (the
+    // 64-bit one is a long software division), anything else in 64 bits
+    static inline int64_t tx_mod(int64_t i, int64_t n)
+    {
+        if ((uint64_t)i < (uint64_t)n)
+            return i;
+        if (n <= 0x7FFFFFFF && i >= -0x7FFFFFFF && i <= 0x7FFFFFFF)
+        {
+            int32_t r = (int32_t)i % (int32_t)n;
+            return r < 0 ? r + n : r;
+        }
+        return ((i % n) + n) % n;
+    }
     static inline int64_t adIdx(int64_t md, int64_t i, int64_t n)
     {
         switch (md)
         {
-        case 0: return ((i % n) + n) % n;
+        case 0: return tx_mod(i, n);
         case 3:
         {
-            int64_t m = ((i % (2 * n)) + 2 * n) % (2 * n);
+            int64_t m = tx_mod(i, 2 * n);
             return m < n ? m : 2 * n - m - 1;
         }
         case 2: return (i >= 0 && i < n) ? i : -1;
@@ -74,36 +105,24 @@
         }
     }
     static inline int64_t amEff(int64_t am, int64_t nm) { return (nm != 1 && (am == 0 || am == 3)) ? 1 : am; }
-    static inline int codeBits(uint64_t c) { return (c == 0 || c == 20) ? 8 : (c == 1 || c == 21) ? 16 : 32; }
-    static inline int64_t codeVal(uint64_t c, uint64_t v)
+    // a channel's bits v (eb bytes) as a value: f16, f32, the integer (sign-extended from its width when signed)
+    // or that over the format's largest value, at least -1
+    static inline TXR convF(TxD t, uint32_t v)
     {
-        int b = codeBits(c);
-        if (c == 20 || c == 21 || c == 3 || c == 5)
-            return (int64_t)(v << (64 - b)) >> (64 - b);
-        return (int64_t)v;
-    }
-    static inline int64_t codeMax(uint64_t c)
-    {
-        int b = codeBits(c);
-        return (c == 0 || c == 1 || c == 2 || c == 4) ? (int64_t)((1ull << b) - 1) : (int64_t)((1ull << (b - 1)) - 1);
-    }
-    static inline TXR convF(uint64_t c, uint64_t v, uint64_t n)
-    {
-        if (c == 6)
+        if (t.kind == 0)
             return tx_dec(v, 11, 5);
-        if (c == 7)
-            return f32d((uint32_t)v);
-        if (n == 0)
-            return (TXR)codeVal(c, v);
-        TXR r = (TXR)codeVal(c, v) / (TXR)codeMax(c);
+        if (t.kind == 1)
+            return f32d(v);
+        TXR x = t.sgn ? (TXR)((int32_t)(v << t.sx) >> t.sx) : (TXR)v;
+        if (t.kind == 2)
+            return x;
+        TXR r = x / t.cmax;
         return r >= -TXR(1.0) ? r : -TXR(1.0);
     }
     static inline TXR texC(TxD t, uint64_t a, int c)
     {
-        uint64_t code = t.hw[2];
-        int eb = txEbOf(code);
-        if (c < txCh(t))
-            return convF(code, tx_rd124(a + (uint64_t)c * eb, eb), t.hw[7]);
+        if (c < t.chn)
+            return convF(t, (uint32_t)tx_rd124(a + (uint64_t)c * t.eb, t.eb));
         return c == 3 ? TXR(1.0) : TXR(0.0);
     }
     // Q: level, offsets x y z, depth compare, reference bits, sample, and the level's first texel lvOff(lv) (set by
@@ -125,7 +144,7 @@
         if (!(i < 0 || j < 0 || k < 0))
         {
             int64_t ti = q.off + ((l * lvD(t, q.lv, 2) + k) * lvD(t, q.lv, 1) + j) * lvD(t, q.lv, 0) + i;
-            int eb = txEbOf(t.hw[2]);
+            int eb = t.eb;
             uint64_t a = t.hw[1] + (uint64_t)((ti * tx_max64(1, txSamples(t)) + q.smp) * txCh(t) * eb);
             // pitched linear memory (cuTexObjectCreate, CU_RESOURCE_TYPE_PITCH2D): row pitch in bytes in the high
             // half of word 13, one level, one layer, one sample
