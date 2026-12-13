@@ -1883,6 +1883,125 @@ for seed in range(4 * len(CL2L3) * 2):
         return crel(got, want), ctol(dt, tolk) * 4
 
 
+# ---- packed rank updates, complex rot / rotg ------------------------------------------------------------------------
+
+for seed in range(24):
+    @case
+    def packed_rank_updates(b, seed=seed):
+        """spr / spr2 (real) and hpr / hpr2 (complex) on random sizes, both triangles, increments of either sign:
+        the packed triangle updated (hpr: its diagonal real), nothing written past it"""
+        r = np.random.default_rng(12000 + seed)
+        dt = (np.float32, np.float64, np.complex64, np.complex128)[seed % 4]
+        cplx = seed % 4 >= 2
+        two = seed // 4 % 2 == 1
+        uplo = int(seed // 8 % 2)
+        n = int(r.choice([0, 1, int(r.integers(2, 40)), int(r.integers(40, 130))], p=[.05, .1, .45, .4]))
+        incx, incy = int(r.choice([1, 2, -1, -3])), int(r.choice([1, 2, -1, -3]))
+        M = rng.standard_normal((n, n)) + (1j * rng.standard_normal((n, n)) if cplx else 0)
+        S = (herm_of(M, uplo) if cplx else sym_of(M, uplo))
+        ap = packed_store(S, uplo, dt)
+        if cplx and n:  # the diagonal's imaginary part is not read
+            k = 0
+            for j in range(n):
+                d = j if uplo == UPPER else 0
+                ap[k + d] = ap[k + d].real + 0.375j
+                k += j + 1 if uplo == UPPER else n - j
+        pad = np.concatenate([ap, np.full(3, 5.0, dt)])
+        pa, a0 = b.dev(pad)
+        if cplx:
+            x, ix = cstrided(n, incx, dt)
+            y, iy = cstrided(n, incy, dt)
+        else:
+            x, ix = strided(n, incx, dt)
+            y, iy = strided(n, incy, dt)
+        px, _ = b.dev(x)
+        py, _ = b.dev(y)
+        xv, yv = x.astype(np.complex128)[ix], y.astype(np.complex128)[iy]
+        Pn = CPX[dt][0] if cplx else P(dt)
+        rt = CPX[dt][1] if cplx else ctype(dt)
+        al = complex(0.75, -0.5) if (cplx and two) else 0.75
+        apv = cptr(al, rt)[0] if (cplx and two) else ptr(al, rt)[0]
+        nm = ("hpr" if cplx else "spr") + ("2" if two else "")
+        args = (b.h, uplo, n, apv, c_void_p(px), incx) + ((c_void_p(py), incy) if two else ()) + (c_void_p(pa),)
+        b.call("cublas%s%s_v2" % (Pn, nm), *args)
+        cv = np.conj if cplx else (lambda v: v)
+        upd = al * np.outer(xv, cv(yv if two else xv))
+        if two:
+            upd = upd + (np.conj(al) if cplx else al) * np.outer(yv, cv(xv))
+        W = S + upd
+        if cplx and n:
+            W[np.arange(n), np.arange(n)] = W.diagonal().real
+        want = np.concatenate([packed_store(W, uplo, np.complex128), np.full(3, 5.0)])
+        got = b.get(pa, a0).astype(np.complex128)
+        return crel(got, want) if n else float(np.max(np.abs(got - want))), (ctol(dt, n) if cplx else tol(dt, n)) * 4
+
+
+def crotg_ref(a, b):
+    """reference BLAS crotg: (c, s, r)"""
+    if abs(a) == 0:
+        return 0.0, 1 + 0j, b
+    scale = abs(a) + abs(b)
+    norm = scale * np.sqrt(abs(a / scale) ** 2 + abs(b / scale) ** 2)
+    alpha = a / abs(a)
+    return abs(a) / norm, alpha * np.conj(b) / norm, alpha * norm
+
+
+for dt in (np.complex64, np.complex128):
+    @case
+    def complex_rot_rotg(b, dt=dt):
+        """Crot / Zrot with a complex sine (increments of either sign, host and device scalars) and Crotg / Zrotg
+        (a = 0 too, host and device pointer modes)"""
+        Pc, rt, real = CPX[dt]
+        e = 0.0
+        for n, incx, incy, mode in ((1, 1, 1, 0), (300, 2, -3, 0), (517, -1, 1, 1)):
+            x, ix = cstrided(n, incx, dt)
+            y, iy = cstrided(n, incy, dt)
+            px, x0 = b.dev(x)
+            py, y0 = b.dev(y)
+            c, s = 0.6, complex(0.48, -0.64)
+            if mode:
+                pcv = b.cu.alloc(np.array([c], real).tobytes())
+                psv = b.cu.alloc(np.array([s], dt).tobytes())
+                b.set_pointer_mode(1)
+                try:
+                    b.call("cublas%srot_v2" % Pc, b.h, n, c_void_p(px), incx, c_void_p(py), incy, c_void_p(pcv),
+                           c_void_p(psv))
+                finally:
+                    b.set_pointer_mode(0)
+            else:
+                b.call("cublas%srot_v2" % Pc, b.h, n, c_void_p(px), incx, c_void_p(py), incy, ptr(c, rt)[0],
+                       cptr(s, rt)[0])
+            xv, yv = x0.astype(np.complex128)[ix], y0.astype(np.complex128)[iy]
+            wx, wy = x0.astype(np.complex128).copy(), y0.astype(np.complex128).copy()
+            wx[ix] = c * xv + s * yv
+            wy[iy] = c * yv - np.conj(s) * xv
+            e = max(e, crel(b.get(px, x0), wx), crel(b.get(py, y0), wy))
+        for a, bb in ((3 - 4j, 1 + 2j), (0j, 2 - 1j), (1e-3 + 2j, -5 + 0.5j), (2 + 0j, 0j)):
+            cw, sw, rw = crotg_ref(complex(dt(a)), complex(dt(bb)))
+            for mode in (0, 1):
+                if mode:
+                    pa_, pb_ = b.cu.alloc(np.array([a], dt).tobytes()), b.cu.alloc(np.array([bb], dt).tobytes())
+                    pc_, ps_ = b.cu.alloc(np.zeros(1, real).tobytes()), b.cu.alloc(np.zeros(1, dt).tobytes())
+                    b.set_pointer_mode(1)
+                    try:
+                        b.call("cublas%srotg_v2" % Pc, b.h, c_void_p(pa_), c_void_p(pb_), c_void_p(pc_), c_void_p(ps_))
+                    finally:
+                        b.set_pointer_mode(0)
+                    r_ = b.get(pa_, np.zeros(1, dt))[0]
+                    c_ = b.get(pc_, np.zeros(1, real))[0]
+                    s_ = b.get(ps_, np.zeros(1, dt))[0]
+                else:
+                    av, bv = (rt * 2)(a.real, a.imag), (rt * 2)(bb.real, bb.imag)
+                    cvv, svv = rt(), (rt * 2)()
+                    b.call("cublas%srotg_v2" % Pc, b.h, ctypes.byref(av), ctypes.byref(bv), ctypes.byref(cvv),
+                           ctypes.byref(svv))
+                    r_, c_, s_ = complex(av[0], av[1]), cvv.value, complex(svv[0], svv[1])
+                e = max(e, abs(r_ - rw) / max(abs(rw), 1e-30), abs(c_ - cw), abs(s_ - sw))
+                # the rotation zeroes b
+                assert abs(-np.conj(s_) * a + c_ * bb) <= 1e-5 * max(abs(a), abs(bb)), ("rotg", a, bb)
+        return e, ctol(dt, 4)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

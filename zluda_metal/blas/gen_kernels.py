@@ -789,7 +789,8 @@ def geam(p, t):
     i >= j. A~(i, j) is A in the storage of mode & 3: 0 general (a[ao + i ars + j acs]); otherwise (lda = acs) the
     structured matrix of bits 2 symmetric, 3 triangular, 4 upper (the stored triangle), 5 unit diagonal, as a
     dense matrix: 1 full storage, 2 banded (kl sub- / ku superdiagonals, LAPACK band storage; kl for symmetric /
-    triangular), 3 packed. A is not read where alpha is 0 (except products), B where beta is 0."""
+    triangular), 3 packed. A is not read where alpha is 0 (except products), B where beta is 0. Bit 13 writes C
+    packed (the triangle of bit 4, from co; with bit 7 / 8 masking the other)."""
     L = lambda s: s.format(t=t)
     return """    gpu.func @{p}geam(%m: i32, %n: i32, %mode: i32, %alpha: {t}, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %kl: i32, %ku: i32, %beta: {t}, %b: memref<?x{t}, 1>, %bo: i32, %brs: i32, %bcs: i32, %c: memref<?x{t}, 1>, %co: i32, %crs: i32, %ccs: i32) kernel {{
 {g2d}      %true = arith.constant true
@@ -938,7 +939,23 @@ def geam(p, t):
             %k1 = arith.muli %j, %ccs : i32
             %k2 = arith.addi %k0, %k1 : i32
             %k3 = arith.addi %co, %k2 : i32
-            %ki = arith.index_cast %k3 : i32 to index
+            // packed output (bit 13): column j of the triangle at j (j + 1) / 2 (upper) or j (2 n - j - 1) / 2
+            %m8192 = arith.constant 8192 : i32
+            %b8192 = arith.andi %mode, %m8192 : i32
+            %pko = arith.cmpi ne, %b8192, %c0 : i32
+            %oj1 = arith.addi %j, %c1 : i32
+            %ou0 = arith.muli %j, %oj1 : i32
+            %ou1 = arith.divsi %ou0, %c2 : i32
+            %ou = arith.addi %i, %ou1 : i32
+            %onj = arith.subi %n2, %j : i32
+            %onj1 = arith.subi %onj, %c1 : i32
+            %ol0 = arith.muli %j, %onj1 : i32
+            %ol1 = arith.divsi %ol0, %c2 : i32
+            %ol = arith.addi %i, %ol1 : i32
+            %opk = arith.select %up, %ou, %ol : i32
+            %opk2 = arith.addi %co, %opk : i32
+            %k4 = arith.select %pko, %opk2, %k3 : i32
+            %ki = arith.index_cast %k4 : i32 to index
             memref.store %res, %c[%ki] : memref<?x{t}, 1>
           }}
         }}
@@ -1746,7 +1763,8 @@ def cgeam(p, t):
     with a zero stride), m x n, C(i, j) = c[co + i crs + j ccs]; A~ as in the real geam (bits 0-1 the storage:
     general, full, banded, packed; 2 symmetric, 3 triangular, 4 upper, 5 unit diagonal; bits 7 / 8 write only
     i <= j / i >= j). Bit 9 Hermitian (with bit 2: the mirrored triangle conjugated, the diagonal's imaginary part
-    taken as 0), 10 conjugates A~, 11 op(B), 12 writes the diagonal's imaginary part as 0 (herk). Offsets and
+    taken as 0), 10 conjugates A~, 11 op(B), 12 writes the diagonal's imaginary part as 0 (herk), 13 writes C
+    packed (as the real geam). Offsets and
     strides in complex elements. A is not read where alpha is 0 (except products), B where beta is 0."""
     g = _mlirgen()
     k = g.Kernel("%sgeam" % p, [("m", "i32"), ("n", "i32"), ("mode", "i32"), ("ar", t), ("ai", t), ("a", g.buf(t)),
@@ -1847,6 +1865,10 @@ def cgeam(p, t):
                 rr, ri = k.select(prod, prr, sr), k.select(prod, pri, si_)
                 ri = k.select(k.band(realdiag, k.cmpi("eq", i, j)), zero, ri)
                 ce = k.add("co", k.add(k.mul(i, "crs"), k.mul(j, "ccs")))
+                # packed output (bit 13)
+                pku = k.add(i, k.divs(k.mul(j, k.add(j, 1)), 2))
+                pkl = k.add(i, k.divs(k.mul(j, k.sub(k.sub(n2, j), 1)), 2))
+                ce = k.select(bit(8192), k.add("co", k.select(up, pku, pkl)), ce)
                 ce2 = k.add(ce, ce)
                 k.store(rr, "c", ce2)
                 k.store(ri, "c", k.add(ce2, 1))

@@ -228,9 +228,9 @@ checked-in `blas/zluda_blas.agx.o`.
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
 * level 1: S / D `axpy scal copy swap dot nrm2 asum amax amin rot rotg rotm rotmg`; C / Z `axpy scal
-  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`, `I(c/z)amax I(c/z)amin` (|re| + |im|)
-* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 trmv tbmv tpmv trsv tbsv
-  tpsv`; C / Z `gemv gemvStridedBatched gemvBatched gbmv hemv symv hbmv hpmv geru gerc her her2 syr syr2 trmv tbmv
+  (Cs/Zd)scal copy swap dotu dotc (Sc/Dz)nrm2 (Sc/Dz)asum (Cs/Zd)rot`, C / Z `rot rotg` (complex sine), `I(c/z)amax I(c/z)amin` (|re| + |im|)
+* level 2: S / D `gemv gemvStridedBatched gemvBatched gbmv symv sbmv spmv ger syr syr2 spr spr2 trmv tbmv tpmv trsv tbsv
+  tpsv`; C / Z `gemv gemvStridedBatched gemvBatched gbmv hemv symv hbmv hpmv geru gerc her her2 hpr hpr2 syr syr2 trmv tbmv
   tpmv trsv tbsv tpsv`
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
@@ -238,8 +238,7 @@ checked-in `blas/zluda_blas.agx.o`.
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `Crot` / `Crotg` with a complex sine, packed rank updates (`spr`, `spr2`, `hpr`,
-  `hpr2`), `gelsBatched` and the complex batched LU / QR;
+* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
   matrices beyond 2^31 elements
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
@@ -266,7 +265,8 @@ onto the kernels:
   finish (an atomic count) combines them in block order (deterministic).
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
-  tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
+  tbmv, tpmv, symm, trmm; packed rank updates (spr, spr2, hpr, hpr2) update a dense copy and write the triangle
+  back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
 * trsv / tbsv / tpsv / trsm: systems of at most 32 unknowns (the blocked factorizations' trsm) are solved in
   registers, a SIMD group per right-hand side (trsm: B's columns, or rows on the right): lane l loads its unknown
   and its row of the triangle at once, then 32 unrolled steps, each solved unknown broadcast by a shuffle. Longer
