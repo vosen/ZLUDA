@@ -1136,10 +1136,21 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
     // batch of S column chunks, their partial y the columns of a scratch matrix P (a last one for the remaining
     // columns), then y = P ones + beta y, itself a small GEMV (ZLUDA_BLAS_GEMV_SPLIT=0 disables)
     let esz = std::mem::size_of::<T>() as u64;
-    if tri == 0 && batch == 1 && incx > 0 && (cs == 1 || rows < 64) && rows < 1024 && cols >= 8192
+    // f64 (emulated, compute-bound) with fewer than 256 row blocks of 32 also splits long rows, into about 512 row
+    // blocks in all: dgemv N 4096x4096 679.1 -> 620.3 us, 2048x8192 676.3 -> 622.4, 1024x8192 354.5 -> 322.1,
+    // 512x16384 699.7 -> 322.5 (not 2048 columns: 2048x2048 175.2 -> 186.0, 8192x2048 607.6 -> 620.8); f32 (memory
+    // bound) only under 512 rows: sgemv N 256x32768 135.2 -> 119.4, but 512x16384 101.1 -> 115.4, 4096x4096 207.1 -> 240.5
+    let f32_rows = std::env::var("ZLUDA_BLAS_GEMV_SPLIT_F32_ROWS").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(512);
+    let wide_d = cs != 1 && rows >= 64 && cols >= 4096 && (esz == 8 && rows < 8192 || esz == 4 && rows < f32_rows);
+    if tri == 0 && batch == 1 && incx > 0 && ((cs == 1 || rows < 64) && rows < 1024 && cols >= 8192 || wide_d)
         && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
     {
-        let s = (2048 / rows).clamp(2, (cols / 1024).min(256));
+        let s = if wide_d {
+            let t = std::env::var("ZLUDA_BLAS_GEMV_SPLIT_S").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(512 * 32 / rows);
+            t.clamp(2, cols / 1024)
+        } else {
+            (2048 / rows).clamp(2, (cols / 1024).min(256))
+        };
         let chunk = cols / s;
         let rem = cols - s * chunk;
         let ncol = s + (rem > 0) as i32;

@@ -168,7 +168,9 @@ for dt in (np.float32, np.float64):
     # (the last two: few rows of a long dot product, split into column chunks with a remainder)
     for trans, m, n, lda in ((N, 100, 70, 100), (T, 64, 129, 80), (N, 1, 300, 5), (T, 9001, 40, 9003), (N, 30, 8500, 31),
                                   # (short contiguous rows over many rows: gemv_n, lanes over rows)
-                                  (T, 16, 3000, 18)):
+                                  (T, 16, 3000, 18),
+                                  # (f64, and f32 under 512 rows: many rows, long rows split into chunks with a remainder)
+                                  (N, 200, 4301, 203)):
         @case
         def gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda):
             A = rng.standard_normal((n, lda)).astype(dt)  # column-major m x n with leading dimension lda: A[j, i]
