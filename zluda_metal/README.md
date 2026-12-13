@@ -402,8 +402,10 @@ capture; handle, plan and descriptor calls still work.
   initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
   works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
   eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
-  on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
-  64-bit `Xgesvd`.
+  on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
+  factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
+  residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
+  implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
 * **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
   memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
   (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`.

@@ -29,10 +29,11 @@ disjoint column pairs (a round-robin tournament: every pair once in nn - 1 round
   the rounds). The usual path; with two blocks it is a whole sweep in one launch.
 * {p}jsmall(m, n, nn, b, v, withv, tol, maxsw, flag): every sweep in one launch with B and V in threadgroup memory
   (small matrices); flag[0] = the sweeps done.
-* {p}jinit(m, n, mode, a, lda, b, v, colsum): B = A (mode 0, m x n), or the symmetric matrix of A's lower (1) or
-  upper (2) triangle; V = I (n x n); colsum[j] = sum |B(i, j)|. A thread per column.
+* {p}jinit(m, n, mode, a, lda, b, b2, dup, v, colsum): B = A (mode 0, m x n), the symmetric matrix of A's lower (1) or
+  upper (2) triangle, or A's upper triangle (3); B2 = B too (dup); V = I (n x n); colsum[j] = sum |B(i, j)|.
+  A SIMD group per column.
 * {p}diagadd(n, b, ldb, s): B(i, i) += s.
-* {p}coldot(m, n, x, ldx, y, ldy, out): out[j] = x_j . y_j, a thread per column.
+* {p}coldot(m, n, x, ldx, y, ldy, out): out[j] = x_j . y_j, a SIMD group per column.
 * {p}permcols(m, n, src, lds, idx, scl, usescl, dst, ldd, trans): dst(:, c) = src(:, idx[c]) * scl[c] (usescl),
   or into row c of dst (trans).
 """
@@ -866,14 +867,16 @@ def jsmall(p, t, ru=1):
 
 
 def jinit(p, t):
-    """B (m x n) = A or its symmetric completion (mode 1 lower, 2 upper), and B2 = B too if dup, V = I, colsum = the
-    column sums of |B|: a SIMD group a column, its lanes over the rows 4 at a time (the loads issued before use)"""
+    """B (m x n) = A, its symmetric completion (mode 1 lower, 2 upper) or its upper triangle (3), and B2 = B too if
+    dup, V = I, colsum = the column sums of |B|: a SIMD group a column, its lanes over the rows 4 at a time (the loads
+    issued before use)"""
     k = Kernel("%sjinit" % p, [("m", "i32"), ("n", "i32"), ("mode", "i32"), ("a", buf(t)), ("lda", "i32"),
                                ("b", buf(t)), ("b2", buf(t)), ("dup", "i32"), ("v", buf(t)), ("colsum", buf(t))])
     dup = k.cmpi("ne", "dup", 0)
     zero, one = k.const(0.0, t), k.const(1.0, t)
     lower = k.cmpi("eq", "mode", 1)
     upper = k.cmpi("eq", "mode", 2)
+    triu = k.cmpi("eq", "mode", 3)
     lane = k.from_index(k.lane())
     gi, gn = k.ids()
     with k.for_(k.divu(gi, 32), "n", k.divu(gn, 32)) as j:
@@ -885,7 +888,8 @@ def jinit(p, t):
                 ic = k.mins(i, k.sub("m", 1))
                 # the mirror (A(j, i)) where the stored triangle does not hold A(i, j)
                 mirror = k.bor(k.band(lower, k.cmpi("slt", ic, j)), k.band(upper, k.cmpi("sgt", ic, j)))
-                xs.append(k.load("a", k.select(mirror, k.add(j, k.mul(ic, "lda")), k.add(ic, k.mul(j, "lda")))))
+                x = k.load("a", k.select(mirror, k.add(j, k.mul(ic, "lda")), k.add(ic, k.mul(j, "lda"))))
+                xs.append(k.select(k.band(triu, k.cmpi("sgt", ic, j)), zero, x))
             for i, ok, x in zip(rows, oks, xs):
                 with k.if_(ok):
                     e = k.add(i, k.mul(j, "m"))

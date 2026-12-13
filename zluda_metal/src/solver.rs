@@ -813,8 +813,8 @@ fn complete_basis(u: &mut Vec<f64>, m: usize, from: usize, cols: usize, given: &
     }
 }
 
-unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int, s: *mut T, u: *mut T,
-                         ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
+unsafe fn gesvd<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int,
+                         s: *mut T, u: *mut T, ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
     let (ju, jv) = (jobu as u8, jobvt as u8);
     if !b"ASON".contains(&ju) || !b"ASON".contains(&jv) || (ju == b'O' && jv == b'O') || m < n || n < 0
         || lda < m.max(1)
@@ -829,11 +829,20 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
         return Ok(());
     }
     let sz = std::mem::size_of::<T>() as u64;
-    let (b, v) = (tmp((m * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
-    jinit::<T>(m, n, 0, a, lda, b.0, None, v.0)?;
-    jacobi::<T>(m, n, b.0, v.0, jv != b'N')?;
+    // a tall A is factored A = QR first and R's columns rotated: rotations over n rows instead of m, and U = Q U_R
+    // (A is destroyed either way; not for U in A's place, which holds Q)
+    let qr = m >= 2 * n && n >= 2 && ju != b'O'
+        && std::env::var("ZLUDA_SOLVER_GESVD_QR").map(|v| v != "0").unwrap_or(true);
+    let tau = tmp(n as u64 * sz)?;
+    let rows = if qr { n } else { m };
+    if qr {
+        geqrf::<T>(h.bh(), m, n, a, lda, tau.0 as *mut T)?;
+    }
+    let (b, v) = (tmp((rows * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
+    jinit::<T>(rows, n, if qr { 3 } else { 0 }, a, lda, b.0, None, v.0)?;
+    jacobi::<T>(rows, n, b.0, v.0, jv != b'N')?;
     // the singular values are the column norms, U's columns the normalized columns
-    let sv: Vec<f64> = coldot::<T>(m, n, b.0, m, b.0, m)?.iter().map(|x| x.max(0.0).sqrt()).collect();
+    let sv: Vec<f64> = coldot::<T>(rows, n, b.0, rows, b.0, rows)?.iter().map(|x| x.max(0.0).sqrt()).collect();
     let idx = order(&sv, true);
     let svt: Vec<T> = idx.iter().map(|&i| T::from_f64(sv[i as usize])).collect();
     write_slice(s as u64, &svt).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
@@ -848,7 +857,11 @@ unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mu
             .collect();
         let st = Tmp::with(&scl).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
         let (dst, ldd) = if ju == b'O' { (a, lda) } else { (u, ldu) };
-        permcols::<T>(m, n, b.0, m, &it, Some(&st), dst as u64, ldd, false)?;
+        permcols::<T>(rows, n, b.0, rows, &it, Some(&st), dst as u64, ldd, false)?;
+        if qr {
+            store::<T>(&vec![0.0; ((m - n) * n) as usize], at(dst, ldd, n, 0), ldd, m - n, n)?;
+            ormqr::<T>(h, LEFT, OP_N, m, n, n, a, lda, tau.0 as *const T, dst, ldd, false)?;
+        }
         let cols = if ju == b'A' { m } else { n };
         if cols > n || given.iter().any(|g| !g) {
             let mut uu = load(dst, ldd, m, n)?;
@@ -1027,8 +1040,7 @@ unsafe fn orgqr_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_i
 unsafe fn gesvd_entry<T: Elem>(h: cusolverDnHandle_t, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut c_void,
                                lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, vt: *mut c_void, ldvt: c_int,
                                inf: *mut c_int) -> R {
-    hd(h)?;
-    gesvd::<T>(jobu, jobvt, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, vt as *mut T, ldvt)?;
+    gesvd::<T>(hd(h)?, jobu, jobvt, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, vt as *mut T, ldvt)?;
     info(inf, 0)
 }
 

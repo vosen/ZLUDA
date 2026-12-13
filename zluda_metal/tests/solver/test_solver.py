@@ -440,7 +440,8 @@ def eig_svd_hard(s):
 def jacobi_row_ranges(s):
     """syevd and gesvd at the sizes of each Jacobi variant's register path: columns of 33 to 64 rows in threadgroup
     memory (jsmall2), 129 to 256 rows by column blocks (jblock8), and around the edges (32, 64, 128, 256 rows); f64
-    (emulated, slow to simulate) at fewer sizes"""
+    (emulated, slow to simulate) at fewer sizes. gesvd factors A = QR first for m >= 2n, except with U over A (job O),
+    which the matrices of more than 128 rows take to keep their rows"""
     for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
         r = np.random.default_rng(23)
         for n in ((33, 40, 64, 129, 150) if p == "S" else (40, 130)):
@@ -465,14 +466,15 @@ def jacobi_row_ranges(s):
             a = r.standard_normal((m, n)).astype(dt)
             ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
             pa = s.put(a)
+            ju = b"O" if m > 128 else b"S"
             ps, pu, pvt, inf = (s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(m * n * isz)),
                                 s.cu.alloc(bytes(n * n * isz)), s.info())
-            s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, b"S", b"S", m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
+            s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, ju, b"S", m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
                  "gesvd")
-            what = "%sgesvd %d x %d" % (p, m, n)
+            what = "%sgesvd %d x %d %s" % (p, m, n, ju.decode())
             sv = s.get(ps, (n,), dt).astype(np.float64)
             close(sv, ref, tol * m * ref[0], what + " values")
-            u = s.get(pu, (m, n), dt).astype(np.float64)
+            u = s.get(pa if ju == b"O" else pu, (m, n), dt).astype(np.float64)
             vt = s.get(pvt, (n, n), dt).astype(np.float64)
             close(u.T @ u, np.eye(n), tol * m, what + " U orthonormal")
             close(vt @ vt.T, np.eye(n), tol * m, what + " VT orthogonal")
@@ -481,8 +483,8 @@ def jacobi_row_ranges(s):
 
 @case
 def gesvd_tall(s):
-    """gesvd of 4100 x 6 (B of 4096 rows or more: a workgroup per column pair) and of the same with a zero column (U
-    completed on the host)"""
+    """gesvd of 4100 x 6 and of the same with a zero column (U completed on the host): A = QR first, then 6 x 6 R's
+    columns rotated; with U over A (job O) A's own (B of 4096 rows or more: a workgroup per column pair)"""
     for p, dt, tol in (("S", np.float32, 2e-5), ("D", np.float64, 1e-12)):
         r = np.random.default_rng(5)
         m, n = 4100, 6
@@ -492,7 +494,7 @@ def gesvd_tall(s):
         for k, a in enumerate((a0, a1)):
             a = a.astype(dt)
             ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
-            for ju, jv in ((b"S", b"S"), (b"N", b"N")):
+            for ju, jv in ((b"S", b"S"), (b"N", b"N"), (b"O", b"S")):
                 pa = s.put(a)
                 ps, pu, pvt, inf = (s.cu.alloc(bytes(n * a.itemsize)), s.cu.alloc(bytes(m * n * a.itemsize)),
                                     s.cu.alloc(bytes(n * n * a.itemsize)), s.info())
@@ -501,8 +503,8 @@ def gesvd_tall(s):
                 what = "%sgesvd tall %d %s%s" % (p, k, ju.decode(), jv.decode())
                 sv = s.get(ps, (n,), dt).astype(np.float64)
                 close(sv, ref, tol * 64, what + " values")
-                if ju == b"S":
-                    u = s.get(pu, (m, n), dt).astype(np.float64)
+                if ju != b"N":
+                    u = s.get(pa if ju == b"O" else pu, (m, n), dt).astype(np.float64)
                     vt = s.get(pvt, (n, n), dt).astype(np.float64)
                     close(u.T @ u, np.eye(n), tol * 64, what + " U orthonormal")
                     close(vt @ vt.T, np.eye(n), tol * 64, what + " VT orthogonal")
