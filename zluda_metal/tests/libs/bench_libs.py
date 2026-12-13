@@ -207,6 +207,7 @@ def cases():
         out.append(("solver %s %d" % (fn, n), run))
 
     for fn in ("getrf", "potrf", "geqrf"):
+        solver(fn, 32)
         solver(fn, 64)
         solver(fn, 192)
     solver("syevd", 40)
