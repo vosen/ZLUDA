@@ -419,17 +419,55 @@ def gemm_mma(name, ta, rb=2, qb=2, tc=None):
 
     def loop(res, hi, init, p, rows, cols):
         """res:N = the accumulators after the k steps 0, 8, ... < %<hi> from init (names prefixed p; chunk r of op(A)
-        at row %<rows[r]>, chunk q of op(B) at column %<cols[q]>)"""
-        w.append("      %%%s:%d = scf.for %%%sl = %%c0 to %%%s step %%c8 iter_args(%s) -> (%s) {" % (
-            res, len(tiles), p, hi, ", ".join("%%%ss%d_%d = %s" % ((p,) + t + (init(i),)) for i, t in enumerate(tiles)), ft))
-        l = "%sl" % p
-        for r in range(rb):
-            w.append("        %%%sa%d = air.simdgroup_matrix_load %%A[%%%s, %%%s] : %s -> %s" % (p, r, rows[r], l, am, v))
-        for q in range(qb):
-            w.append("        %%%sb%d = air.simdgroup_matrix_load %%B[%%%s, %%%s] : %s -> %s" % (p, q, l, cols[q], am, v))
-        for r, q in tiles:
-            w.append("        %%%sn%d_%d = air.simdgroup_matrix_multiply_accumulate %%%sa%d, %%%sb%d, %%%ss%d_%d : %s" % (p, r, q, p, r, p, q, p, r, q, mmt))
-        w.append("        scf.yield %s : %s\n      }" % (", ".join("%%%sn%d_%d" % ((p,) + t) for t in tiles), ft))
+        at row %<rows[r]>, chunk q of op(B) at column %<cols[q]>). The steps go `unroll` at a time, every chunk of
+        them loaded before the first product (their memory waits overlap: AGXInsertWaits waits on the results
+        needed first only; a loop's back edge waits for all), then one step at a time for the rest of k"""
+        unroll = 2 if rb + qb <= 4 else 1
+
+        def body(lv, carried, pre, steps):
+            loaded = []
+            for u in range(steps):
+                if u:
+                    w.append("        %%%sk%d = arith.addi %%%s, %%%sko%d : index" % (pre, u, lv, pre, u))
+                at = lv if not u else "%sk%d" % (pre, u)
+                ch = {}
+                for r in range(rb):
+                    ch["a", r] = "%sa%d_%d" % (pre, r, u)
+                    w.append("        %%%s = air.simdgroup_matrix_load %%A[%%%s, %%%s] : %s -> %s" % (ch["a", r], rows[r], at, am, v))
+                for q in range(qb):
+                    ch["b", q] = "%sb%d_%d" % (pre, q, u)
+                    w.append("        %%%s = air.simdgroup_matrix_load %%B[%%%s, %%%s] : %s -> %s" % (ch["b", q], at, cols[q], am, v))
+                loaded.append(ch)
+            acc = list(carried)
+            for u in range(steps):
+                ch = loaded[u]
+                for i, (r, q) in enumerate(tiles):
+                    o = "%sn%d_%d_%d" % (pre, r, q, u)
+                    w.append("        %%%s = air.simdgroup_matrix_multiply_accumulate %%%s, %%%s, %%%s : %s" % (o, ch["a", r], ch["b", q], acc[i], mmt))
+                    acc[i] = o
+            return acc
+
+        if unroll == 1:
+            w.append("      %%%s:%d = scf.for %%%sl = %%c0 to %%%s step %%c8 iter_args(%s) -> (%s) {" % (
+                res, len(tiles), p, hi, ", ".join("%%%ss%d_%d = %s" % ((p,) + t + (init(i),)) for i, t in enumerate(tiles)), ft))
+            acc = body("%sl" % p, ["%ss%d_%d" % ((p,) + t) for t in tiles], p + "r", 1)
+            w.append("        scf.yield %s : %s\n      }" % (", ".join("%" + x for x in acc), ft))
+            return
+        # the unrolled part: k steps [0, hu) with hu = hi rounded down to 8 unroll
+        pu = p + "u"
+        w.append("      %%%sstep = arith.constant %d : index" % (pu, 8 * unroll))
+        for u in range(1, unroll):
+            w.append("      %%%sko%d = arith.constant %d : index" % (pu, u, 8 * u))
+        w.append("      %%%srem = arith.remui %%%s, %%%sstep : index\n      %%%shu = arith.subi %%%s, %%%srem : index" % (pu, hi, pu, pu, hi, pu))
+        w.append("      %%%sacc:%d = scf.for %%%sl = %%c0 to %%%shu step %%%sstep iter_args(%s) -> (%s) {" % (
+            pu, len(tiles), pu, pu, pu, ", ".join("%%%ss%d_%d = %s" % ((pu,) + t + (init(i),)) for i, t in enumerate(tiles)), ft))
+        acc = body("%sl" % pu, ["%ss%d_%d" % ((pu,) + t) for t in tiles], pu, unroll)
+        w.append("        scf.yield %s : %s\n      }" % (", ".join("%" + x for x in acc), ft))
+        # the rest one step at a time
+        w.append("      %%%s:%d = scf.for %%%sl = %%%shu to %%%s step %%c8 iter_args(%s) -> (%s) {" % (
+            res, len(tiles), p, pu, hi, ", ".join("%%%ss%d_%d = %%%sacc#%d" % ((p,) + t + (pu, i)) for i, t in enumerate(tiles)), ft))
+        acc = body("%sl" % p, ["%ss%d_%d" % ((p,) + t) for t in tiles], p + "r", 1)
+        w.append("        scf.yield %s : %s\n      }" % (", ".join("%" + x for x in acc), ft))
 
     if not tc:
         loop("r", "ki", lambda i: "%z", "", ["i%d" % (r + 1) for r in range(rb)], ["j%d" % (q + 1) for q in range(qb)])

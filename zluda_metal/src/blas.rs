@@ -471,9 +471,13 @@ fn split_k(half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32) -> Option<i32> 
     if tiles >= 64 || steps < 24 {
         return None;
     }
-    // the most parts up to 16 that keep at least 3 steps each and about 256 groups at most
+    // the most parts up to 16 (about 256 groups at most) with an even number of steps each, at least 4 (the kernel
+    // takes them two at a time), else with at least 3
     let most = (256 / tiles).clamp(1, 16) as i32;
-    let s = (2..=most).rev().find(|&s| steps % s == 0 && steps / s >= 3)?;
+    let s = (2..=most)
+        .rev()
+        .find(|&s| steps % s == 0 && steps / s >= 4 && steps / s % 2 == 0)
+        .or_else(|| (2..=most).rev().find(|&s| steps % s == 0 && steps / s >= 3))?;
     // the partial products and the parts' strides must stay 32-bit
     let kc = (k / s) as i64;
     let (_, acs) = strides(g.ta, g.lda);
