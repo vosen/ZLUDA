@@ -26,8 +26,11 @@
                           __zluda_ptx_impl_sreg_nctaid(0) * (__zluda_ptx_impl_sreg_ctaid(1) + __zluda_ptx_impl_sreg_nctaid(1) * __zluda_ptx_impl_sreg_ctaid(2));
         return linear % 38u;
     }
-    uint64_t FUNC(sreg_gridid)() { return 0; }
+    // %gridid: devrt.inc
     uint64_t FUNC(sreg_current_graph_exec)() { return 0; }
+    // one locality domain (10.36: in [0, N)), its SMs all in the guaranteed set (10.37: 0)
+    uint32_t FUNC(sreg_locality_domain_id)() { return 0; }
+    uint32_t FUNC(sreg_locality_domain_supplemental_sm)() { return 0; }
 
     // shared memory of the CTA (PTX ISA 10.29-10.32): the kernel's static .shared bytes (resolved per kernel by the AIR
     // lowering) and the launch's dynamic size (a hidden kernel parameter); allocated in 128-byte units; the reserved

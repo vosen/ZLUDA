@@ -122,6 +122,15 @@
         return TxS4{(uint16_t)r.x, (uint16_t)r.y, (uint16_t)r.z, (uint16_t)r.w};
     }
     TxL4 FUNC(mm_ld4_64)(uint64_t h, uint32_t ctrl) { return mm_ld(h, ctrl); }
+    // .v8 (16-bit and 8-bit element types only: .f16 .bf16 .e5m2x2 .e4m3x2 .e5m2 .e4m3, 8-bit ones in 16-bit registers)
+    typedef uint16_t MmS8 __attribute__((ext_vector_type(8)));
+    MmS8 FUNC(mm_ld8_16)(uint64_t h, uint32_t ctrl)
+    {
+        uint32_t eb = (ctrl >> 16) & 15;
+        TxL4 lo = mm_ld(h, ctrl), hi = mm_ld(h + 4 * eb, ctrl);
+        return MmS8{(uint16_t)lo.x, (uint16_t)lo.y, (uint16_t)lo.z, (uint16_t)lo.w,
+                    (uint16_t)hi.x, (uint16_t)hi.y, (uint16_t)hi.z, (uint16_t)hi.w};
+    }
 
     // multimem.st / red: st / red on each buffer (red: a read-modify-write of each element, compare-and-swap loops)
     static inline void mm_rmw(uint64_t addr, uint32_t eb, uint32_t ctrl, uint64_t v)
@@ -170,6 +179,12 @@
     void FUNC(mm_st_32)(uint64_t h, TxU4 v, uint32_t ctrl) { mm_st(h, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
     void FUNC(mm_st_16)(uint64_t h, TxS4 v, uint32_t ctrl) { mm_st(h, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
     void FUNC(mm_st_64)(uint64_t h, TxL4 v, uint32_t ctrl) { mm_st(h, v, ctrl); }
+    void FUNC(mm_st8_16)(uint64_t h, MmS8 v, uint32_t ctrl)
+    {
+        uint32_t eb = (ctrl >> 16) & 15;
+        mm_st(h, TxL4{v.s0, v.s1, v.s2, v.s3}, ctrl);
+        mm_st(h + 4 * eb, TxL4{v.s4, v.s5, v.s6, v.s7}, ctrl);
+    }
 
     // ---------------------------------------------------------------- fabric (ptx_mm.sail exec_fabric)
     // the logical endpoints of the .fabric harness directive: 16 entries of 8 words (id + 1, size, buffer count, up to 5
@@ -199,12 +214,19 @@
     }
     typedef uint64_t FbP __attribute__((ext_vector_type(2)));
     typedef uint32_t FbQ __attribute__((ext_vector_type(2)));
+    // an operation on an endpoint the table does not hold, or outside its size, fails (9.7.11.4.1): the report
+    // predicate is set and the complete-tx still performed, so that the phase completes
+    static inline void fb_fail(SHARED_SPACE uint64_t *bar, uint32_t tx)
+    {
+        mb_report_on(bar);
+        __zluda_ptx_impl_mbar_tx(bar, tx, 1);
+    }
     void FUNC(fabric_get)(SHARED_SPACE uint8_t *d, uint32_t lid, uint64_t loff, uint32_t n, SHARED_SPACE uint64_t *bar)
     {
         FbP le = {lid, loff};
         FbEp e = fb_find(le.x);
         if (!fb_count(e, le.y, n, false))
-            return;
+            return fb_fail(bar, n);
         uint64_t a = fb_dev(e, 0) + le.y;
         for (uint32_t i = 0; i < n; i++)
             d[i] = (uint8_t)tx_rd(a + i, 1);
@@ -217,6 +239,8 @@
         FbEp e = fb_find(le.x);
         bool all = (ctrl >> 13) & 1;
         uint64_t k = fb_count(e, le.y, n, all);
+        if (!k || (((ctrl >> 15) & 1) && !fb_count(e, mc.y, 8, all)))
+            return fb_fail(bar, n / 16);
         uint32_t eb = (ctrl >> 9) & 15;
         bool red = (ctrl >> 16) & 1;
         uint32_t mctrl = (ctrl & 15) | (((ctrl >> 4) & 31) << 3) | (1u << 8);
@@ -240,15 +264,15 @@
         }
         if ((ctrl >> 15) & 1)
         {
-            // counted completion: the counter at every destination device counts the bytes
-            uint64_t kc = fb_count(e, mc.y, 8, all);
-            for (uint64_t i = 0; i < kc; i++)
+            // counted completion (9.7.11.4.3): the counter at every destination device counts the bytes accessed
+            for (uint64_t i = 0; i < k; i++)
                 __atomic_fetch_add((TX_GLOBAL uint64_t *)(uintptr_t)(fb_dev(e, i) + mc.y), (uint64_t)n, __ATOMIC_RELAXED);
         }
-        if (k)
-            __zluda_ptx_impl_mbar_tx(bar, n / 16, 1);
+        __zluda_ptx_impl_mbar_tx(bar, n / 16, 1);
     }
-    // try_pullred: lane 0 reduces the element of every device into shared memory (ctrl as mm_red_elem's)
+    // try_pullred: lane 0 reduces the elements of every device into shared memory (the operation is the warp's: size
+    // is the bytes of all its lanes together), as multimem.ld_reduce's mm_red_elem: each value in the accumulation
+    // type, the result back in the element type.  ctrl: 0-2 op, 3-7 element type, 11-15 accumulation type, 16-19 bytes
     void FUNC(fabric_pullred)(SHARED_SPACE uint8_t *d, uint32_t lid, uint64_t loff, uint32_t n, SHARED_SPACE uint64_t *bar, uint32_t ctrl)
     {
         FbP le = {lid, loff};
@@ -257,58 +281,102 @@
         FbEp e = fb_find(le.x);
         uint64_t k = fb_count(e, le.y, n, true);
         if (!k)
-            return;
-        uint32_t eb = (ctrl >> 16) & 15, op = ctrl & 7, t = (ctrl >> 3) & 31;
+            return fb_fail(bar, n);
+        uint32_t eb = (ctrl >> 16) & 15, op = ctrl & 7, l = (ctrl >> 3) & 31, ac = (ctrl >> 11) & 31;
         for (uint32_t j = 0; j + eb <= n; j += eb)
         {
             uint64_t acc = 0;
             for (uint64_t i = 0; i < k; i++)
             {
-                uint64_t v = tx_rd(fb_dev(e, i) + le.y + j, (int)eb);
-                acc = i == 0 ? v : mm_bin(op, t, acc, v);
+                uint64_t x = mm_to(l, ac, tx_rd(fb_dev(e, i) + le.y + j, (int)eb));
+                acc = i == 0 ? x : mm_comb(op, ac, acc, x);
             }
+            acc = mm_back(l, ac, acc);
             for (uint32_t b = 0; b < eb; b++)
                 d[j + b] = (uint8_t)(acc >> (8 * b));
         }
         __zluda_ptx_impl_mbar_tx(bar, n, 1);
     }
-    // try_atom [le, off], [dst], [src], [mbar]: the old value to dst, at the offset within the 16-byte chunk
+    // the atomic operation of try_atom on one lane: op 0-5 as mm_bin, 6 exch, 7 cas (x: the swap value)
+    static inline uint64_t fb_aop(uint32_t op, uint32_t t, uint64_t old, uint64_t v, uint64_t x)
+    {
+        return op == 6 ? v : op == 7 ? (old == v ? x : old) : mm_bin(op, t, old, v);
+    }
+    // try_atom [le, off], [dst], [src], [mbar]: the old value to dst, the input (and the cas swap value 16 bytes
+    // further) from src, both at the offset of off within its 16-byte chunk.  ctrl: 0-3 op, 4-8 type, 9-13 element
+    // bytes, 14-15 lanes (f16x2 / bf16x2: 2)
     void FUNC(fabric_atom)(uint32_t lid, uint64_t loff, SHARED_SPACE uint8_t *dd, SHARED_SPACE uint8_t *ss, SHARED_SPACE uint64_t *bar,
                            uint32_t ctrl)
     {
         FbP le = {lid, loff};
-        uint32_t op = ctrl & 15, t = (ctrl >> 4) & 31, eb = (ctrl >> 9) & 15;
+        uint32_t op = ctrl & 15, t = (ctrl >> 4) & 31, eb = (ctrl >> 9) & 31, lanes = (ctrl >> 14) & 3;
         FbEp e = fb_find(le.x);
         if (!fb_count(e, le.y, eb, false))
-            return;
+            return fb_fail(bar, 1);
         uint64_t so = le.y % 16;
+        uint64_t a = fb_dev(e, 0) + le.y;
+        if (eb == 16)
+        {
+            // .b128 (exch / cas): the two 64-bit halves, the whole operation one turn of the memory lock
+            uint64_t v[2], x[2], o[2];
+            for (int h = 0; h < 2; h++)
+            {
+                v[h] = x[h] = 0;
+                for (uint32_t b = 0; b < 8; b++)
+                {
+                    v[h] |= (uint64_t)ss[8 * h + b] << (8 * b);
+                    x[h] |= (uint64_t)ss[16 + 8 * h + b] << (8 * b);
+                }
+            }
+            MEM_SERIAL({
+                volatile TX_GLOBAL uint64_t *p = (volatile TX_GLOBAL uint64_t *)(uintptr_t)a;
+                o[0] = p[0];
+                o[1] = p[1];
+                bool eq = o[0] == v[0] && o[1] == v[1];
+                if (op == 6 || eq)
+                {
+                    p[0] = op == 6 ? v[0] : x[0];
+                    p[1] = op == 6 ? v[1] : x[1];
+                }
+            })
+            for (int h = 0; h < 2; h++)
+                for (uint32_t b = 0; b < 8; b++)
+                    dd[8 * h + b] = (uint8_t)(o[h] >> (8 * b));
+            __zluda_ptx_impl_mbar_tx(bar, 1, 1);
+            return;
+        }
         uint64_t v = 0, x = 0;
         for (uint32_t b = 0; b < eb; b++)
         {
             v |= (uint64_t)ss[so + b] << (8 * b);
             x |= (uint64_t)ss[16 + so + b] << (8 * b);
         }
-        uint64_t a = fb_dev(e, 0) + le.y, old;
-        uint64_t m = eb == 8 ? ~0ull : (1ull << (8 * eb)) - 1;
+        uint64_t old;
         if (eb == 8)
         {
             TX_GLOBAL uint64_t *p = (TX_GLOBAL uint64_t *)(uintptr_t)a;
             old = __atomic_load_n(p, __ATOMIC_RELAXED);
             uint64_t nw;
             do
-            {
-                nw = op == 6 ? v : op == 7 ? (old == v ? x : old) : op == 8 ? (old >= v ? 0 : old + 1) : op == 9 ? ((old == 0 || old > v) ? v : old - 1) : mm_bin(op, t, old, v);
-            } while (!__atomic_compare_exchange_n(p, &old, nw, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+                nw = fb_aop(op, t, old, v, x);
+            while (!__atomic_compare_exchange_n(p, &old, nw, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
         }
         else
         {
+            // 32-bit elements, f16x2 / bf16x2 lane by lane
+            int lw = lanes == 2 ? 16 : 32;
+            uint64_t lm = lanes == 2 ? 0xFFFFull : 0xFFFFFFFFull;
             TX_GLOBAL uint32_t *p = (TX_GLOBAL uint32_t *)(uintptr_t)a;
             uint32_t o = __atomic_load_n(p, __ATOMIC_RELAXED), nw;
             do
             {
-                uint64_t ov = o & m;
-                uint64_t r = op == 6 ? v : op == 7 ? (ov == (v & m) ? x : ov) : op == 8 ? (ov >= (v & m) ? 0 : ov + 1) : op == 9 ? ((ov == 0 || ov > (v & m)) ? v : ov - 1) : mm_bin(op, t, ov, v);
-                nw = (uint32_t)(r & m);
+                uint64_t r = 0;
+                if (op >= 6)
+                    r = fb_aop(op, t, o, v, x);
+                else
+                    for (uint32_t j = 0; j < (lanes == 2 ? 2u : 1u); j++)
+                        r |= (mm_bin(op, t, ((uint64_t)o >> (lw * j)) & lm, (v >> (lw * j)) & lm) & lm) << (lw * j);
+                nw = (uint32_t)r;
             } while (!__atomic_compare_exchange_n(p, &o, nw, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
             old = o;
         }
@@ -316,79 +384,67 @@
             dd[so + b] = (uint8_t)(old >> (8 * b));
         __zluda_ptx_impl_mbar_tx(bar, 1, 1);
     }
-    // fabric tensor forms: [tmap, le, off, {dims}, {coords}] with .override::global_address (the endpoint's device
-    // address) and .override::global_dim (tmOv of ptx_tma.sail); v: the n coordinates, then the n dims
-    static inline void fb_tm(Tm *t, uint64_t tmap, uint64_t ga, I32x8 v, int n, I32x8 *cs)
+    // fabric tensor forms (9.7.11.5.7-9): [tensorMap, le, off{, counterOff}{, attributeOverrideInfo}, tensorCoords];
+    // .override::global_address with the endpoint's device address at off, the attributes as cp.async.bulk.tensor's
+    // (memory.rs tensor_operands: a, b and ctrl in b[7]; here also 16 .multimem, 17 .counted::bytes)
+    void FUNC(fabric_tget_x)(SHARED_SPACE uint8_t *dst, uint32_t lid, FbP ot, I32x8 a, I32x8 b, SHARED_SPACE uint64_t *mb)
     {
-        tm_read(tmap, t);
-        t->w[3] = ga;
-        I32x8 c = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < 5; i++)
-            if (i < n)
-            {
-                c[i] = v[i];
-                t->w[4 + i] = (uint32_t)v[n + i];
-            }
-        *cs = c;
-    }
-    static inline void fabric_tget(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint32_t lid, uint64_t off, I32x8 v,
-                                   SHARED_SPACE uint64_t *mb, int n)
-    {
+        uint64_t off = ot.x, tmap = ot.y;
         FbEp e = fb_find(lid);
-        if (e.e < 0 || off > e.size)
-            return;
-        uint64_t ga = fb_dev(e, 0) + off;
+        bool bad = e.e < 0 || off >= e.size || !e.n;
+        uint64_t ga = bad ? 0 : fb_dev(e, 0) + off;
         MEM_SERIAL({
+            uint32_t ctrl = (uint32_t)b[7];
             Tm t;
-            I32x8 cs;
-            fb_tm(&t, tmap, ga, v, n, &cs);
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            tma_load_impl(dst, &t, cs, mb, inf, 0);
-        })
-    }
-    void FUNC(fabric_tget1)(SHARED_SPACE uint8_t *d, uint64_t t, uint32_t l, uint64_t o, I32x8 v, SHARED_SPACE uint64_t *mb) { fabric_tget(d, t, l, o, v, mb, 1); }
-    void FUNC(fabric_tget2)(SHARED_SPACE uint8_t *d, uint64_t t, uint32_t l, uint64_t o, I32x8 v, SHARED_SPACE uint64_t *mb) { fabric_tget(d, t, l, o, v, mb, 2); }
-    void FUNC(fabric_tget3)(SHARED_SPACE uint8_t *d, uint64_t t, uint32_t l, uint64_t o, I32x8 v, SHARED_SPACE uint64_t *mb) { fabric_tget(d, t, l, o, v, mb, 3); }
-    // try_put / try_red .tensor (tile): the tensor store on each destination device; ctrl: 0-3 op (tma_store's: 0 store,
-    // 1 add ...), 4-6 rank, 7 multimem
-    void FUNC(fabric_tput)(uint64_t tmap, uint32_t lid, uint64_t loff, I32x8 v, SHARED_SPACE uint8_t *src, uint32_t ctrl)
-    {
-        FbP lo = {lid, loff};
-        FbEp e = fb_find(lo.x);
-        int n = (ctrl >> 4) & 7;
-        uint32_t op = ctrl & 15;
-        uint64_t k = (e.e < 0 || lo.y > e.size) ? 0 : ((ctrl >> 7) & 1) ? e.n : (e.n ? 1 : 0);
-        for (uint64_t d = 0; d < k; d++)
-        {
-            uint64_t ga = fb_dev(e, d) + lo.y;
-            MEM_SERIAL({
-                Tm t;
-                I32x8 cs;
-                fb_tm(&t, tmap, ga, v, n, &cs);
-                uint32_t eb = tm_eb(&t), c = tm_etc(&t), md = tm_effmode(&t);
-                uint32_t base = (uint32_t)(uintptr_t)src;
+            tm_read(tmap, &t);
+            I32x8 cs = a;
+            tm_override(&t, ga, a, b, ctrl, &cs);
+            if (bad)
+            {
+                // a failed get: the report, and the complete-tx of the box's bytes
                 TmIt it;
                 tm_it_init(&t, &it);
-                int64_t cnt = tm_count(&t, false, &it);
-                for (int64_t i = 0; i < cnt; i++)
-                {
-                    int64_t a = tm_addr_t(&t, cs, &it);
-                    tm_it_next(&t, &it);
-                    if (a < 0)
-                        continue;
-                    uint32_t sa = tm_swizzle(md, base + (uint32_t)i * eb);
-                    uint64_t val = s_rd((volatile SHARED_SPACE uint8_t *)(src + (int32_t)(sa - base)), eb);
-                    if (op != 0)
-                        val = red_elem(op, c, g_rd((uint64_t)a, eb), val, eb);
-                    g_wr((uint64_t)a, eb, val);
-                }
+                mb_report_on(mb);
+                __zluda_ptx_impl_mbar_tx(mb, (uint32_t)(tm_count(&t, false, &it) * tm_eb(&t)), 1);
+            }
+            else
+            {
+                I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
+                tma_load_impl(dst, &t, cs, mb, inf, 0);
+            }
+        })
+    }
+    // try_put / try_red .tensor: the tensor store (reduction) on each destination device, the counters, then the
+    // complete-tx of sizeBytes / 16; ln: le, sizeBytes; oct: off, counterOff, tensorMap
+    typedef uint64_t FbP4 __attribute__((ext_vector_type(4)));
+    void FUNC(fabric_tput_x)(FbQ ln, FbP4 oct, I32x8 a, I32x8 b, SHARED_SPACE uint8_t *src, SHARED_SPACE uint64_t *mb)
+    {
+        uint64_t tmap = oct.z;
+        FbP oc = {oct.x, oct.y};
+        uint32_t ctrl = (uint32_t)b[7], n = ln.y;
+        FbEp e = fb_find(ln.x);
+        bool all = (ctrl >> 16) & 1, counted = (ctrl >> 17) & 1;
+        uint64_t k = (e.e < 0 || oc.x >= e.size) ? 0 : all ? e.n : (e.n ? 1 : 0);
+        if (!k || (counted && !fb_count(e, oc.y, 8, all)))
+            return fb_fail(mb, n / 16);
+        for (uint64_t d = 0; d < k; d++)
+        {
+            uint64_t ga = fb_dev(e, d) + oc.x;
+            MEM_SERIAL({
+                Tm t;
+                tm_read(tmap, &t);
+                I32x8 cs = a;
+                tm_override(&t, ga, a, b, ctrl, &cs);
+                tma_store_impl(t, cs, src, ctrl & 15);
             })
         }
+        if (counted)
+            for (uint64_t d = 0; d < k; d++)
+                __atomic_fetch_add((TX_GLOBAL uint64_t *)(uintptr_t)(fb_dev(e, d) + oc.y), (uint64_t)n, __ATOMIC_RELAXED);
+        __zluda_ptx_impl_mbar_tx(mb, n / 16, 1);
     }
-    void FUNC(fabric_tx)(SHARED_SPACE uint64_t *mb, uint32_t n) { __zluda_ptx_impl_mbar_tx(mb, n, 1); }
 
     // ---------------------------------------------------------------- spcompress / spdecompress (ptx_spc.sail)
-    typedef uint32_t SpU8 __attribute__((ext_vector_type(8)));
     // the element of type t (sd bits 2-4) and size es as an XF value
     static inline XF spc_val(uint32_t t, uint32_t es, uint64_t b)
     {
@@ -426,73 +482,98 @@
         if (ni)
             return false;
         int c = xf_cmp(fj, fi);
+        // "The operation treats -0.0 < +0.0" (MAX / MIN; the magnitudes of MAXABS / MINABS are both +0.0)
+        if (c == 0 && xf_zero(fj) && xf_zero(fi) && fj.s != fi.s)
+            c = fj.s ? -1 : 1;
         return (op < 2 ? c > 0 : c < 0) || (c == 0 && j < i);
     }
-    // ctrl: 0-4 element bits, 5-7 index bits, 8-11 data words, 12-15 metadata words, 16-19 compressed words
-    SpU8 FUNC(spcompress)(SpU8 d, uint32_t sd, uint32_t ctrl)
-    {
-        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 15, nm = (ctrl >> 12) & 15, nc = (ctrl >> 16) & 15;
-        uint32_t op = sd & 3, t = (sd >> 2) & 7;
-        uint32_t ne = nd * 32 / es;
-        uint64_t em = (1ull << es) - 1;
-        uint32_t mw[8] = {0, 0, 0, 0, 0, 0, 0, 0}, cw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint32_t km = 0, kc = 0; // bit positions in the metadata and compressed streams
-        for (uint32_t g = 0; g + 4 <= ne; g += 4)
-        {
-            uint64_t el[4];
-            XF fv[4];
-            for (int i = 0; i < 4; i++)
-            {
-                uint32_t bit = (g + i) * es;
-                el[i] = (d[bit / 32] >> (bit % 32)) & em;
-                fv[i] = spc_val(t, es, el[i]);
-            }
-            for (int i = 0; i < 4; i++)
-            {
-                int r = 0;
-                for (int j = 0; j < 4; j++)
-                    if (j != i && spc_before(op, fv[j], fv[i], j, i))
-                        r++;
-                if (r < 2)
-                {
-                    if (kc / 32 < 8)
-                        cw[kc / 32] |= (uint32_t)(el[i] << (kc % 32));
-                    kc += es;
-                    if (km / 32 < 8)
-                        mw[km / 32] |= (uint32_t)i << (km % 32);
-                    km += ib;
-                }
-            }
-        }
-        SpU8 r = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t i = 0; i < nm && i < 8; i++)
-            r[i] = mw[i];
-        for (uint32_t i = 0; i < nc && nm + i < 8; i++)
-            r[nm + i] = cw[i];
-        return r;
+    // spcompress_N: ctrl 0-4 element bits, 5-7 index bits, 8-15 data words, 16-23 metadata words. The result: the
+    // metadata words, then the compressed words. In each group of 4 the two chosen elements keep their order (the
+    // lower index first, as in the ISA's Figure 43), metadata and elements packed from bit 0.
+    // spdecompress_N: ctrl 0-4 element bits, 5-7 index bits, 8-15 destination words, 16-22 .num, 23-25 num_src,
+    // 26-30 num_target. "data[mdata[N][S]] = cdata[N][S]" in order (a later element replaces an earlier one at the
+    // same index); an index past num_target (implementation-specific) is not written.
+#define SPC_DEF(N)                                                                                     \
+    typedef uint32_t SpV##N __attribute__((ext_vector_type(N)));                                        \
+    SpV##N FUNC(spcompress_##N)(SpV##N d, uint32_t sd, uint32_t ctrl)                                   \
+    {                                                                                                  \
+        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 255, nm = (ctrl >> 16) & 255; \
+        uint32_t op = sd & 3, t = (sd >> 2) & 7;                                                       \
+        uint32_t ne = nd * 32 / es;                                                                    \
+        uint64_t em = (1ull << es) - 1;                                                                \
+        SpV##N r = 0;                                                                                  \
+        uint32_t km = 0, kc = 0;                                                                       \
+        for (uint32_t g = 0; g + 4 <= ne; g += 4)                                                      \
+        {                                                                                              \
+            uint64_t el[4];                                                                            \
+            XF fv[4];                                                                                  \
+            for (int i = 0; i < 4; i++)                                                                \
+            {                                                                                          \
+                uint32_t bit = (g + i) * es;                                                           \
+                el[i] = (d[bit / 32] >> (bit % 32)) & em;                                              \
+                fv[i] = spc_val(t, es, el[i]);                                                         \
+            }                                                                                          \
+            for (int i = 0; i < 4; i++)                                                                \
+            {                                                                                          \
+                int rk = 0;                                                                            \
+                for (int j = 0; j < 4; j++)                                                            \
+                    if (j != i && spc_before(op, fv[j], fv[i], j, i))                                  \
+                        rk++;                                                                          \
+                if (rk < 2)                                                                            \
+                {                                                                                      \
+                    uint32_t wc = nm + kc / 32, wm = km / 32;                                          \
+                    if (wc < N)                                                                        \
+                        r[wc] |= (uint32_t)(el[i] << (kc % 32));                                       \
+                    kc += es;                                                                          \
+                    if (wm < N)                                                                        \
+                        r[wm] |= (uint32_t)i << (km % 32);                                             \
+                    km += ib;                                                                          \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        return r;                                                                                      \
+    }                                                                                                  \
+    SpV##N FUNC(spdecompress_##N)(SpV##N mv, SpV##N cv, uint32_t ctrl)                                  \
+    {                                                                                                  \
+        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, num = (ctrl >> 16) & 127, ns = (ctrl >> 23) & 7, \
+                 nt = (ctrl >> 26) & 31;                                                               \
+        uint64_t em = (1ull << es) - 1, im = (1ull << ib) - 1;                                         \
+        SpV##N r = 0;                                                                                  \
+        for (uint32_t n = 0; n < num; n++)                                                             \
+            for (uint32_t s = 0; s < ns; s++)                                                          \
+            {                                                                                          \
+                uint32_t k = n * ns + s;                                                               \
+                uint32_t cb = k * es, mb = k * ib;                                                     \
+                if (cb / 32 >= N || mb / 32 >= N)                                                      \
+                    continue;                                                                          \
+                uint32_t v = (uint32_t)((cv[cb / 32] >> (cb % 32)) & em);                              \
+                uint32_t idx = (uint32_t)((mv[mb / 32] >> (mb % 32)) & im);                            \
+                if (idx >= nt)                                                                         \
+                    continue;                                                                          \
+                uint32_t pos = (n * nt + idx) * es;                                                    \
+                if (pos / 32 < N)                                                                      \
+                    r[pos / 32] = (r[pos / 32] & ~(uint32_t)(em << (pos % 32))) | (v << (pos % 32));   \
+            }                                                                                          \
+        return r;                                                                                      \
     }
-    // ctrl: 0-4 element bits, 5-7 index bits, 8-11 destination words, 12-19 groups (.xN), 20-23 kept, 24-29 group size
-    SpU8 FUNC(spdecompress)(TxU4 mv, TxU4 cv, uint32_t ctrl)
+    SPC_DEF(8)
+    SPC_DEF(16)
+    SPC_DEF(32)
+    SPC_DEF(64)
+    SPC_DEF(128)
+#undef SPC_DEF
+
+    // multimem.cp.async.bulk / multimem.cp.reduce.async.bulk: the shared bytes copied into (or reduced with) the same
+    // offset of every buffer of the window; ctrl as bulk_red's (memory.inc). An address outside a window is UB: it is
+    // treated as a plain global address.
+    void FUNC(mm_bulk)(uint64_t h, SHARED_SPACE uint8_t *s, uint32_t n, uint32_t mask, uint32_t ctrl)
     {
-        uint32_t es = ctrl & 31, ib = (ctrl >> 5) & 7, nd = (ctrl >> 8) & 15, num = (ctrl >> 12) & 255, ns = (ctrl >> 20) & 15,
-                 nt = (ctrl >> 24) & 63;
-        uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint64_t em = (1ull << es) - 1, im = (1ull << ib) - 1;
-        for (uint32_t n = 0; n < num; n++)
-            for (uint32_t s = 0; s < ns; s++)
-            {
-                uint32_t k = n * ns + s;
-                uint32_t cb = k * es, mb = k * ib;
-                if (cb / 32 >= 4 || mb / 32 >= 4)
-                    continue;
-                uint64_t v = (cv[cb / 32] >> (cb % 32)) & em;
-                uint32_t idx = (uint32_t)((mv[mb / 32] >> (mb % 32)) & im);
-                uint32_t pos = (n * nt + idx) * es;
-                if (pos / 32 < 8)
-                    out[pos / 32] |= (uint32_t)(v << (pos % 32));
-            }
-        SpU8 r = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (uint32_t i = 0; i < nd && i < 8; i++)
-            r[i] = out[i];
-        return r;
+        MEM_SERIAL({
+            MmWin w = mm_win(h);
+            uint32_t mk = (ctrl >> 16) & 1 ? mask : 0xFFFFu;
+            if (w.n == 0)
+                bulk_red(nullptr, h, true, (volatile SHARED_SPACE uint8_t *)s, n, ctrl, mk);
+            for (uint64_t i = 0; i < w.n; i++)
+                bulk_red(nullptr, mm_dev(w, i, h), true, (volatile SHARED_SPACE uint8_t *)s, n, ctrl, mk);
+        })
     }

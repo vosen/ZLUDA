@@ -1,0 +1,121 @@
+.version 8.0
+.target sm_80
+.address_size 64
+// txq on two textures (width, height, depth, normalized_coords, filter_mode, addr_mode_0 as the enum { wrap, mirror,
+// clamp_ogl, clamp_to_edge, clamp_to_border }, array_size and num_mipmap_levels: 0, neither is an array or mipmapped)
+// and on a sampler (filter_mode, addr_mode_0, force_unnormalized_coords); suq on a surface (width, height, depth);
+// istypep .texref / .samplerref / .surfref of a texture, a sampler, a surface and an ordinary global address.
+// spec: PTX ISA 9.7.10.5 txq, 9.7.11.4 suq, 9.7.10.6 istypep
+.visible .entry k(.param .u64 ta, .param .u64 tb, .param .u64 sm, .param .u64 sf, .param .u64 out)
+{
+    .reg .b32 %v;
+    .reg .u64 %h, %o;
+    .reg .pred %p;
+    ld.param.u64 %o, [out];
+    ld.param.u64 %h, [ta];
+    txq.width.b32 %v, [%h];
+    st.global.u32 [%o+0], %v;
+    txq.height.b32 %v, [%h];
+    st.global.u32 [%o+4], %v;
+    txq.depth.b32 %v, [%h];
+    st.global.u32 [%o+8], %v;
+    txq.normalized_coords.b32 %v, [%h];
+    st.global.u32 [%o+12], %v;
+    txq.filter_mode.b32 %v, [%h];
+    st.global.u32 [%o+16], %v;
+    txq.addr_mode_0.b32 %v, [%h];
+    st.global.u32 [%o+20], %v;
+    txq.array_size.b32 %v, [%h];
+    st.global.u32 [%o+24], %v;
+    txq.num_mipmap_levels.b32 %v, [%h];
+    st.global.u32 [%o+28], %v;
+    ld.param.u64 %h, [tb];
+    txq.width.b32 %v, [%h];
+    st.global.u32 [%o+32], %v;
+    txq.height.b32 %v, [%h];
+    st.global.u32 [%o+36], %v;
+    txq.depth.b32 %v, [%h];
+    st.global.u32 [%o+40], %v;
+    txq.normalized_coords.b32 %v, [%h];
+    st.global.u32 [%o+44], %v;
+    txq.filter_mode.b32 %v, [%h];
+    st.global.u32 [%o+48], %v;
+    txq.addr_mode_0.b32 %v, [%h];
+    st.global.u32 [%o+52], %v;
+    txq.array_size.b32 %v, [%h];
+    st.global.u32 [%o+56], %v;
+    txq.num_mipmap_levels.b32 %v, [%h];
+    st.global.u32 [%o+60], %v;
+    ld.param.u64 %h, [sm];
+    txq.filter_mode.b32 %v, [%h];
+    st.global.u32 [%o+64], %v;
+    txq.addr_mode_0.b32 %v, [%h];
+    st.global.u32 [%o+68], %v;
+    txq.force_unnormalized_coords.b32 %v, [%h];
+    st.global.u32 [%o+72], %v;
+    ld.param.u64 %h, [sf];
+    suq.width.b32 %v, [%h];
+    st.global.u32 [%o+76], %v;
+    suq.height.b32 %v, [%h];
+    st.global.u32 [%o+80], %v;
+    suq.depth.b32 %v, [%h];
+    st.global.u32 [%o+84], %v;
+    ld.param.u64 %h, [ta];
+    istypep.texref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+88], %v;
+    istypep.samplerref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+92], %v;
+    istypep.surfref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+96], %v;
+    ld.param.u64 %h, [sm];
+    istypep.texref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+100], %v;
+    istypep.samplerref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+104], %v;
+    istypep.surfref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+108], %v;
+    ld.param.u64 %h, [sf];
+    istypep.texref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+112], %v;
+    istypep.samplerref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+116], %v;
+    istypep.surfref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+120], %v;
+    mov.u64 %h, %o;
+    istypep.texref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+124], %v;
+    istypep.samplerref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+128], %v;
+    istypep.surfref %p, %h;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+132], %v;
+    ret;
+}
+
+.buffer IA .f32 [15];
+.buffer IB .u8 [224];
+.buffer IS .u32 [36];
+.texture TA .f32 IA .dims { 5, 3, 1 } .attrs { 1, 1, 2, 1, 0 };
+.texture TB .u16 IB .dims { 7, 2, 4 } .attrs { 2, 0, 3, 0, 0 };
+.sampler SM .attrs { 1, 0, 0 };
+.surface SF .u32 IS .dims { 6, 3, 2 } .attrs { 1 };
+.buffer OUT .u32 [34];
+.launch k <<< 1, 1 >>> (TA, TB, SM, SF, OUT);
+.expect OUT .u32 = {
+    5, 3, 1, 1, 1, 4, 0, 0,
+    7, 2, 4, 0, 0, 1, 0, 0,
+    1, 0, 1, 6, 3, 2, 1, 0,
+    0, 0, 1, 0, 0, 0, 1, 0,
+    0, 0
+};

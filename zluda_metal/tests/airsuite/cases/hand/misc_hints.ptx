@@ -1,0 +1,66 @@
+.version 8.0
+.target sm_90a
+.address_size 64
+
+// instructions without an effect on the program's results: griddepcontrol (no dependent launch here),
+// nanosleep (an immediate and a register: a delay in [0, 2t]), setmaxnreg (.inc / .dec, with a count the kernel's
+// .maxnreg allows) and pmevent; the computation around them is unchanged. %globaltimer does not go backwards across
+// the nanosleep.
+// spec: PTX ISA 9.7.13.13 griddepcontrol, 9.7.19.2 nanosleep, 9.7.19.5 setmaxnreg, 9.7.19.3 pmevent
+.visible .entry hints(.param .u64 p_out, .param .u64 p_ok)
+.maxnreg 128
+{
+    .reg .u32 %t, %v, %d;
+    .reg .u64 %o, %off, %t0, %t1, %ok;
+    .reg .pred %p;
+    griddepcontrol.wait;
+    ld.param.u64 %o, [p_out];
+    ld.param.u64 %ok, [p_ok];
+    cvta.to.global.u64 %o, %o;
+    cvta.to.global.u64 %ok, %ok;
+    mov.u32 %t, %tid.x;
+    mov.u64 %t0, %globaltimer;
+    nanosleep.u32 100;
+    and.b32 %d, %t, 7;
+    nanosleep.u32 %d;
+    mov.u64 %t1, %globaltimer;
+    setmaxnreg.inc.sync.aligned.u32 96;
+    mul.lo.u32 %v, %t, %t;
+    pmevent 3;
+    pmevent.mask 0x10;
+    add.u32 %v, %v, 3;
+    setmaxnreg.dec.sync.aligned.u32 64;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    setp.ge.u64 %p, %t1, %t0;
+    selp.u32 %v, 1, 0, %p;
+    add.u64 %ok, %ok, %off;
+    st.global.u32 [%ok], %v;
+    griddepcontrol.launch_dependents;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.buffer OK .u32 [64];
+.launch hints <<< 1, 64 >>> (OUT, OK);
+.expect OUT .u32 = {
+    0x3, 0x4, 0x7, 0xC, 0x13, 0x1C, 0x27, 0x34,
+    0x43, 0x54, 0x67, 0x7C, 0x93, 0xAC, 0xC7, 0xE4,
+    0x103, 0x124, 0x147, 0x16C, 0x193, 0x1BC, 0x1E7, 0x214,
+    0x243, 0x274, 0x2A7, 0x2DC, 0x313, 0x34C, 0x387, 0x3C4,
+    0x403, 0x444, 0x487, 0x4CC, 0x513, 0x55C, 0x5A7, 0x5F4,
+    0x643, 0x694, 0x6E7, 0x73C, 0x793, 0x7EC, 0x847, 0x8A4,
+    0x903, 0x964, 0x9C7, 0xA2C, 0xA93, 0xAFC, 0xB67, 0xBD4,
+    0xC43, 0xCB4, 0xD27, 0xD9C, 0xE13, 0xE8C, 0xF07, 0xF84
+};
+.expect OK .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1
+};

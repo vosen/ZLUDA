@@ -169,10 +169,12 @@ fn cvt_mods(mods: &[&str]) -> Result<u64, String> {
 pub(crate) fn lower_cvt<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let ntys = m.iter().rev().take_while(|x| cvt_ty(x).is_some()).count();
     if m.contains(&"pack") {
-        // cvt.pack.sat.{u16,s16}.s32 d, a, b;  cvt.pack.sat.{u8,s8}.s32.b32 d, a, b, c
-        let t = m.iter().copied().find(|x| ["u16", "s16", "u8", "s8"].contains(x))?;
-        let ctrl = (t.starts_with('s') as u64) | ((t.ends_with('8') as u64) << 1);
-        if !(ops.len() == 3 || ops.len() == 4) {
+        // cvt.pack.sat.{u16,s16}.s32 d, a, b;  cvt.pack.sat.{u2,s2,u4,s4,u8,s8}.s32.b32 d, a, b, c (9.7.9.23)
+        let t = m.iter().copied().find(|x| ["u16", "s16", "u8", "s8", "u4", "s4", "u2", "s2"].contains(x))?;
+        let w: u64 = t[1..].parse().ok()?;
+        // ctrl: 0 signed, 8-15 the width of the converted values
+        let ctrl = (t.starts_with('s') as u64) | w << 8;
+        if !((w == 16 && ops.len() == 3) || (w < 16 && ops.len() == 4)) {
             return err("cvt.pack operands");
         }
         let c = ops.get(3).map(|o| o.op.clone()).unwrap_or(imm(0));

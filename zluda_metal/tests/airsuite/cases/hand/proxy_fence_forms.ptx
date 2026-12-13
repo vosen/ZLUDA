@@ -1,0 +1,427 @@
+// the bi-directional proxy fences of PTX ISA 9.7.15.4 (fence.proxy.proxykind, fence.proxy.proxykind.sem.scope,
+// membar.proxy.proxykind), one form per lane: a write through the generic proxy, the fence, then an access to the
+// same bytes through the async proxy (cp.async.bulk) or through an aliased address. Written by hand.
+// spec: PTX ISA 9.7.15.4 membar / fence; 9.7.10.28.4.1 cp.async.bulk; 9.7.15.16 mbarrier
+.version 9.5
+.target sm_90
+.address_size 64
+
+.visible .entry t(.param .u64 p_in, .param .u64 p_mid, .param .u64 p_out)
+{
+    .shared .align 16 .b8 sm[512];
+    .shared .align 8 .b64 mbar;
+    .reg .pred %pv, %done, %isg;
+    .reg .u32 %l, %sa, %sc, %mb, %rank, %kind, %c<5>;
+    .reg .u64 %gin, %gmid, %gout, %gi, %gm, %go, %off, %st, %sa64, %gen;
+    ld.param.u64 %gin, [p_in];
+    cvta.to.global.u64 %gin, %gin;
+    ld.param.u64 %gmid, [p_mid];
+    cvta.to.global.u64 %gmid, %gmid;
+    ld.param.u64 %gout, [p_out];
+    cvta.to.global.u64 %gout, %gout;
+    mov.u32 %l, %tid.x;
+    mul.wide.u32 %off, %l, 16;
+    add.u64 %gi, %gin, %off;
+    add.u64 %gm, %gmid, %off;
+    add.u64 %go, %gout, %off;
+    mov.u32 %sa, sm;
+    mad.lo.u32 %sa, %l, 16, %sa;
+    cvt.u64.u32 %sa64, %sa;
+    cvta.shared.u64 %gen, %sa64;
+    mov.u32 %rank, %cluster_ctarank;
+    mapa.shared::cluster.u32 %sc, %sa, %rank;
+    mov.u32 %mb, mbar;
+    setp.eq.u32 %pv, %l, 0;
+    @%pv mbarrier.init.shared::cta.b64 [%mb], 32;
+    bar.sync 0;
+    ld.global.v4.u32 {%c1, %c2, %c3, %c4}, [%gi];
+    xor.b32 %c1, %c1, 0x5A5A5A5A;
+    xor.b32 %c2, %c2, 0x5A5A5A5A;
+    xor.b32 %c3, %c3, 0x5A5A5A5A;
+    xor.b32 %c4, %c4, 0x5A5A5A5A;
+    mov.u32 %kind, 0;
+    setp.eq.u32 %pv, %l, 0;
+    @%pv bra V0;
+    setp.eq.u32 %pv, %l, 1;
+    @%pv bra V1;
+    setp.eq.u32 %pv, %l, 2;
+    @%pv bra V2;
+    setp.eq.u32 %pv, %l, 3;
+    @%pv bra V3;
+    setp.eq.u32 %pv, %l, 4;
+    @%pv bra V4;
+    setp.eq.u32 %pv, %l, 5;
+    @%pv bra V5;
+    setp.eq.u32 %pv, %l, 6;
+    @%pv bra V6;
+    setp.eq.u32 %pv, %l, 7;
+    @%pv bra V7;
+    setp.eq.u32 %pv, %l, 8;
+    @%pv bra V8;
+    setp.eq.u32 %pv, %l, 9;
+    @%pv bra V9;
+    setp.eq.u32 %pv, %l, 10;
+    @%pv bra V10;
+    setp.eq.u32 %pv, %l, 11;
+    @%pv bra V11;
+    setp.eq.u32 %pv, %l, 12;
+    @%pv bra V12;
+    setp.eq.u32 %pv, %l, 13;
+    @%pv bra V13;
+    setp.eq.u32 %pv, %l, 14;
+    @%pv bra V14;
+    setp.eq.u32 %pv, %l, 15;
+    @%pv bra V15;
+    setp.eq.u32 %pv, %l, 16;
+    @%pv bra V16;
+    setp.eq.u32 %pv, %l, 17;
+    @%pv bra V17;
+    setp.eq.u32 %pv, %l, 18;
+    @%pv bra V18;
+    setp.eq.u32 %pv, %l, 19;
+    @%pv bra V19;
+    setp.eq.u32 %pv, %l, 20;
+    @%pv bra V20;
+    setp.eq.u32 %pv, %l, 21;
+    @%pv bra V21;
+    setp.eq.u32 %pv, %l, 22;
+    @%pv bra V22;
+    setp.eq.u32 %pv, %l, 23;
+    @%pv bra V23;
+    setp.eq.u32 %pv, %l, 24;
+    @%pv bra V24;
+    setp.eq.u32 %pv, %l, 25;
+    @%pv bra V25;
+    setp.eq.u32 %pv, %l, 26;
+    @%pv bra V26;
+    setp.eq.u32 %pv, %l, 27;
+    @%pv bra V27;
+    setp.eq.u32 %pv, %l, 28;
+    @%pv bra V28;
+    setp.eq.u32 %pv, %l, 29;
+    @%pv bra V29;
+    setp.eq.u32 %pv, %l, 30;
+    @%pv bra V30;
+    setp.eq.u32 %pv, %l, 31;
+    @%pv bra V31;
+    bra JOIN;
+V0:  // fence.proxy.alias; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    fence.proxy.alias;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V1:  // fence.proxy.async; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V2:  // fence.proxy.async.global; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.global;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V3:  // fence.proxy.async.shared::cta; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cta;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V4:  // fence.proxy.async.shared::cluster; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cluster;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V5:  // membar.proxy.alias; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    membar.proxy.alias;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V6:  // membar.proxy.async; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    membar.proxy.async;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V7:  // membar.proxy.async.global; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    membar.proxy.async.global;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V8:  // membar.proxy.async.shared::cta; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    membar.proxy.async.shared::cta;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V9:  // membar.proxy.async.shared::cluster; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    membar.proxy.async.shared::cluster;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V10:  // fence.proxy.alias.sc.cta; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    fence.proxy.alias.sc.cta;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V11:  // fence.proxy.alias.acq_rel.cluster; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    fence.proxy.alias.acq_rel.cluster;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V12:  // fence.proxy.alias.acquire.gpu; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    fence.proxy.alias.acquire.gpu;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V13:  // fence.proxy.alias.release.sys; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    fence.proxy.alias.release.sys;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V14:  // fence.proxy.async.sc.cluster; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.sc.cluster;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V15:  // fence.proxy.async.acq_rel.gpu; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.acq_rel.gpu;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V16:  // fence.proxy.async.acquire.sys; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.acquire.sys;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V17:  // fence.proxy.async.release.cta; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.release.cta;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V18:  // fence.proxy.async.global.sc.gpu; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.global.sc.gpu;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V19:  // fence.proxy.async.global.acq_rel.sys; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.global.acq_rel.sys;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V20:  // fence.proxy.async.global.acquire.cta; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.global.acquire.cta;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V21:  // fence.proxy.async.global.release.cluster; (g2s)
+    st.global.v4.u32 [%gm], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.global.release.cluster;
+    mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%mb], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%sa], [%gm], 16, [%mb];
+    mov.u32 %kind, 1;
+    bra JOIN;
+V22:  // fence.proxy.async.shared::cta.sc.sys; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cta.sc.sys;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V23:  // fence.proxy.async.shared::cta.acq_rel.cta; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cta.acq_rel.cta;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V24:  // fence.proxy.async.shared::cta.acquire.cluster; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cta.acquire.cluster;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V25:  // fence.proxy.async.shared::cta.release.gpu; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cta.release.gpu;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V26:  // fence.proxy.async.shared::cluster.sc.cta; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cluster.sc.cta;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V27:  // fence.proxy.async.shared::cluster.acq_rel.cluster; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cluster.acq_rel.cluster;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V28:  // fence.proxy.async.shared::cluster.acquire.gpu; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cluster.acquire.gpu;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V29:  // fence.proxy.async.shared::cluster.release.sys; (s2gc)
+    st.shared::cluster.v4.u32 [%sc], {%c1, %c2, %c3, %c4};
+    fence.proxy.async.shared::cluster.release.sys;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V30:  // fence.proxy.async; (s2g)
+    st.shared.v4.u32 [%sa], {%c1, %c2, %c3, %c4};
+    fence.proxy.async;
+    cp.async.bulk.global.shared::cta.bulk_group [%go], [%sa], 16;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+V31:  // membar.proxy.alias; (alias)
+    st.v4.u32 [%gen], {%c1, %c2, %c3, %c4};
+    membar.proxy.alias;
+    ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    mbarrier.arrive.shared::cta.b64 %st, [%mb];
+    bra JOIN;
+JOIN:
+    mbarrier.try_wait.parity.shared::cta.b64 %done, [%mb], 0;
+    @!%done bra JOIN;
+    setp.eq.u32 %isg, %kind, 1;
+    @%isg ld.shared.v4.u32 {%c1, %c2, %c3, %c4}, [%sa];
+    @%isg st.global.v4.u32 [%go], {%c1, %c2, %c3, %c4};
+    ret;
+}
+
+.buffer IN .u32 = {
+    0x9E3779B1, 0x3C6EF362, 0xDAA66D13, 0x78DDE6C4, 0x965FDC8A, 0x3497563B, 0xD2CECFEC, 0x7106499D,
+    0x8E883F63, 0x2CBFB914, 0xCAF732C5, 0x692EAC76, 0x86B0A23C, 0x24E81BED, 0xC31F959E, 0x61570F4F,
+    0x7ED90515, 0x1D107EC6, 0xBB47F877, 0x597F7228, 0x770167EE, 0x1538E19F, 0xB3705B50, 0x51A7D501,
+    0x6F29CAC7, 0x0D614478, 0xAB98BE29, 0x49D037DA, 0x67522DA0, 0x0589A751, 0xA3C12102, 0x41F89AB3,
+    0x5F7A9079, 0xFDB20A2A, 0x9BE983DB, 0x3A20FD8C, 0x57A2F352, 0xF5DA6D03, 0x9411E6B4, 0x32496065,
+    0x4FCB562B, 0xEE02CFDC, 0x8C3A498D, 0x2A71C33E, 0x47F3B904, 0xE62B32B5, 0x8462AC66, 0x229A2617,
+    0x401C1BDD, 0xDE53958E, 0x7C8B0F3F, 0x1AC288F0, 0x38447EB6, 0xD67BF867, 0x74B37218, 0x12EAEBC9,
+    0x306CE18F, 0xCEA45B40, 0x6CDBD4F1, 0x0B134EA2, 0x28954468, 0xC6CCBE19, 0x650437CA, 0x033BB17B,
+    0x20BDA741, 0xBEF520F2, 0x5D2C9AA3, 0xFB641454, 0x18E60A1A, 0xB71D83CB, 0x5554FD7C, 0xF38C772D,
+    0x110E6CF3, 0xAF45E6A4, 0x4D7D6055, 0xEBB4DA06, 0x0936CFCC, 0xA76E497D, 0x45A5C32E, 0xE3DD3CDF,
+    0x015F32A5, 0x9F96AC56, 0x3DCE2607, 0xDC059FB8, 0xF987957E, 0x97BF0F2F, 0x35F688E0, 0xD42E0291,
+    0xF1AFF857, 0x8FE77208, 0x2E1EEBB9, 0xCC56656A, 0xE9D85B30, 0x880FD4E1, 0x26474E92, 0xC47EC843,
+    0xE200BE09, 0x803837BA, 0x1E6FB16B, 0xBCA72B1C, 0xDA2920E2, 0x78609A93, 0x16981444, 0xB4CF8DF5,
+    0xD25183BB, 0x7088FD6C, 0x0EC0771D, 0xACF7F0CE, 0xCA79E694, 0x68B16045, 0x06E8D9F6, 0xA52053A7,
+    0xC2A2496D, 0x60D9C31E, 0xFF113CCF, 0x9D48B680, 0xBACAAC46, 0x590225F7, 0xF7399FA8, 0x95711959,
+    0xB2F30F1F, 0x512A88D0, 0xEF620281, 0x8D997C32, 0xAB1B71F8, 0x4952EBA9, 0xE78A655A, 0x85C1DF0B
+};
+.buffer MID .u32 = {
+    0xDEAD0000, 0xDEAD0001, 0xDEAD0002, 0xDEAD0003, 0xDEAD0004, 0xDEAD0005, 0xDEAD0006, 0xDEAD0007,
+    0xDEAD0008, 0xDEAD0009, 0xDEAD000A, 0xDEAD000B, 0xDEAD000C, 0xDEAD000D, 0xDEAD000E, 0xDEAD000F,
+    0xDEAD0010, 0xDEAD0011, 0xDEAD0012, 0xDEAD0013, 0xDEAD0014, 0xDEAD0015, 0xDEAD0016, 0xDEAD0017,
+    0xDEAD0018, 0xDEAD0019, 0xDEAD001A, 0xDEAD001B, 0xDEAD001C, 0xDEAD001D, 0xDEAD001E, 0xDEAD001F,
+    0xDEAD0020, 0xDEAD0021, 0xDEAD0022, 0xDEAD0023, 0xDEAD0024, 0xDEAD0025, 0xDEAD0026, 0xDEAD0027,
+    0xDEAD0028, 0xDEAD0029, 0xDEAD002A, 0xDEAD002B, 0xDEAD002C, 0xDEAD002D, 0xDEAD002E, 0xDEAD002F,
+    0xDEAD0030, 0xDEAD0031, 0xDEAD0032, 0xDEAD0033, 0xDEAD0034, 0xDEAD0035, 0xDEAD0036, 0xDEAD0037,
+    0xDEAD0038, 0xDEAD0039, 0xDEAD003A, 0xDEAD003B, 0xDEAD003C, 0xDEAD003D, 0xDEAD003E, 0xDEAD003F,
+    0xDEAD0040, 0xDEAD0041, 0xDEAD0042, 0xDEAD0043, 0xDEAD0044, 0xDEAD0045, 0xDEAD0046, 0xDEAD0047,
+    0xDEAD0048, 0xDEAD0049, 0xDEAD004A, 0xDEAD004B, 0xDEAD004C, 0xDEAD004D, 0xDEAD004E, 0xDEAD004F,
+    0xDEAD0050, 0xDEAD0051, 0xDEAD0052, 0xDEAD0053, 0xDEAD0054, 0xDEAD0055, 0xDEAD0056, 0xDEAD0057,
+    0xDEAD0058, 0xDEAD0059, 0xDEAD005A, 0xDEAD005B, 0xDEAD005C, 0xDEAD005D, 0xDEAD005E, 0xDEAD005F,
+    0xDEAD0060, 0xDEAD0061, 0xDEAD0062, 0xDEAD0063, 0xDEAD0064, 0xDEAD0065, 0xDEAD0066, 0xDEAD0067,
+    0xDEAD0068, 0xDEAD0069, 0xDEAD006A, 0xDEAD006B, 0xDEAD006C, 0xDEAD006D, 0xDEAD006E, 0xDEAD006F,
+    0xDEAD0070, 0xDEAD0071, 0xDEAD0072, 0xDEAD0073, 0xDEAD0074, 0xDEAD0075, 0xDEAD0076, 0xDEAD0077,
+    0xDEAD0078, 0xDEAD0079, 0xDEAD007A, 0xDEAD007B, 0xDEAD007C, 0xDEAD007D, 0xDEAD007E, 0xDEAD007F
+};
+.buffer OUT .u32 [128];
+.launch t <<<1, 32>>> (IN, MID, OUT);
+.expect OUT .u32 = {
+    0xC46D23EB, 0x6634A938, 0x80FC3749, 0x2287BC9E, 0xCC0586D0, 0x6ECD0C61, 0x889495B6, 0x2B5C13C7,
+    0xD4D26539, 0x76E5E34E, 0x90AD689F, 0x3374F62C, 0xDCEAF866, 0x7EB241B7, 0x9945CFC4, 0x3B0D5515,
+    0x24835F4F, 0x474A249C, 0xE11DA22D, 0x03252872, 0x2D5B3DB4, 0x4F62BBC5, 0xE92A010A, 0x0BFD8F5B,
+    0x3573909D, 0x573B1E22, 0xF1C2E473, 0x138A6D80, 0x3D0877FA, 0x5FD3FD0B, 0xF99B7B58, 0x1BA2C0E9,
+    0x0520CA23, 0xA7E85070, 0xC1B3D981, 0x607AA7D6, 0x0DF8A908, 0xAF803759, 0xCE4BBCEE, 0x68133A3F,
+    0x15910C71, 0xB4589586, 0xD66013D7, 0x702B9964, 0x1DA9E35E, 0xBC7168EF, 0xDE38F63C, 0x78C07C4D,
+    0x1A464187, 0x8409CFD4, 0x26D15565, 0x4098D2AA, 0x621E24EC, 0x8C21A23D, 0x2EE92842, 0x48B0B193,
+    0x6A36BBD5, 0x94FE011A, 0x36818EAB, 0x514914F8, 0x72CF1E32, 0x9C96E443, 0x3F5E6D90, 0x5961EB21,
+    0x7AE7FD1B, 0xE4AF7AA8, 0x0776C0F9, 0xA13E4E0E, 0x42BC5040, 0xED47D991, 0x0F0EA726, 0xA9D62D77,
+    0x4B5436A9, 0xF51FBCFE, 0x17273A0F, 0xB1EE805C, 0x536C9596, 0xFD341327, 0x1FFF9974, 0xB9876685,
+    0x5B0568FF, 0xC5CCF60C, 0x67947C5D, 0x865FC5E2, 0xA3DDCF24, 0xCDE55575, 0x6FACD2BA, 0x8E7458CB,
+    0xABF5A20D, 0xD5BD2852, 0x7444B1E3, 0x960C3F30, 0xB382016A, 0xD2558EBB, 0x7C1D14C8, 0x9E249219,
+    0xB85AE453, 0xDA626DE0, 0x4435EB31, 0xE6FD7146, 0x80737AB8, 0x223AC0C9, 0x4CC24E1E, 0xEE95D7AF,
+    0x880BD9E1, 0x2AD2A736, 0x549A2D47, 0xF6ADAA94, 0x9023BCCE, 0x32EB3A1F, 0x5CB283AC, 0xFF7A09FD,
+    0x98F81337, 0x3A839944, 0xA54B6695, 0xC712ECDA, 0xE090F61C, 0x03587FAD, 0xAD63C5F2, 0xCF2B4303,
+    0xE8A95545, 0x0B70D28A, 0xB53858DB, 0xD7C32668, 0xF1412BA2, 0x1308B1F3, 0xBDD03F00, 0xDF9B8551
+};
+.expect MID .u32 = {
+    0xDEAD0000, 0xDEAD0001, 0xDEAD0002, 0xDEAD0003, 0xCC0586D0, 0x6ECD0C61, 0x889495B6, 0x2B5C13C7,
+    0xD4D26539, 0x76E5E34E, 0x90AD689F, 0x3374F62C, 0xDEAD000C, 0xDEAD000D, 0xDEAD000E, 0xDEAD000F,
+    0xDEAD0010, 0xDEAD0011, 0xDEAD0012, 0xDEAD0013, 0xDEAD0014, 0xDEAD0015, 0xDEAD0016, 0xDEAD0017,
+    0x3573909D, 0x573B1E22, 0xF1C2E473, 0x138A6D80, 0x3D0877FA, 0x5FD3FD0B, 0xF99B7B58, 0x1BA2C0E9,
+    0xDEAD0020, 0xDEAD0021, 0xDEAD0022, 0xDEAD0023, 0xDEAD0024, 0xDEAD0025, 0xDEAD0026, 0xDEAD0027,
+    0xDEAD0028, 0xDEAD0029, 0xDEAD002A, 0xDEAD002B, 0xDEAD002C, 0xDEAD002D, 0xDEAD002E, 0xDEAD002F,
+    0xDEAD0030, 0xDEAD0031, 0xDEAD0032, 0xDEAD0033, 0xDEAD0034, 0xDEAD0035, 0xDEAD0036, 0xDEAD0037,
+    0x6A36BBD5, 0x94FE011A, 0x36818EAB, 0x514914F8, 0x72CF1E32, 0x9C96E443, 0x3F5E6D90, 0x5961EB21,
+    0x7AE7FD1B, 0xE4AF7AA8, 0x0776C0F9, 0xA13E4E0E, 0x42BC5040, 0xED47D991, 0x0F0EA726, 0xA9D62D77,
+    0x4B5436A9, 0xF51FBCFE, 0x17273A0F, 0xB1EE805C, 0x536C9596, 0xFD341327, 0x1FFF9974, 0xB9876685,
+    0x5B0568FF, 0xC5CCF60C, 0x67947C5D, 0x865FC5E2, 0xA3DDCF24, 0xCDE55575, 0x6FACD2BA, 0x8E7458CB,
+    0xDEAD0058, 0xDEAD0059, 0xDEAD005A, 0xDEAD005B, 0xDEAD005C, 0xDEAD005D, 0xDEAD005E, 0xDEAD005F,
+    0xDEAD0060, 0xDEAD0061, 0xDEAD0062, 0xDEAD0063, 0xDEAD0064, 0xDEAD0065, 0xDEAD0066, 0xDEAD0067,
+    0xDEAD0068, 0xDEAD0069, 0xDEAD006A, 0xDEAD006B, 0xDEAD006C, 0xDEAD006D, 0xDEAD006E, 0xDEAD006F,
+    0xDEAD0070, 0xDEAD0071, 0xDEAD0072, 0xDEAD0073, 0xDEAD0074, 0xDEAD0075, 0xDEAD0076, 0xDEAD0077,
+    0xDEAD0078, 0xDEAD0079, 0xDEAD007A, 0xDEAD007B, 0xDEAD007C, 0xDEAD007D, 0xDEAD007E, 0xDEAD007F
+};

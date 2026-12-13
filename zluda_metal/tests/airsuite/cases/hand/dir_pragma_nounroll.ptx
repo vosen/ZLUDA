@@ -1,0 +1,40 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// .pragma "nounroll" at module, entry and statement level (in a loop header): no effect on the results
+// spec: PTX ISA 11.5.7 .pragma, 12.1 "nounroll"
+.pragma "nounroll";
+
+.visible .entry k(.param .u64 p_out)
+.pragma "nounroll";
+{
+    .reg .u32 %t, %i, %y, %v;
+    .reg .u64 %o, %a;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %i, 0;
+    mov.u32 %y, 0;
+LOOP:
+    .pragma "nounroll";
+    mad.lo.u32 %v, %i, %i, %t;
+    add.u32 %y, %y, %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 10;
+    @%p bra LOOP;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [32];
+.launch k <<< 1, 32 >>> (OUT);
+.expect OUT .u32 = {
+    285, 295, 305, 315, 325, 335, 345, 355,
+    365, 375, 385, 395, 405, 415, 425, 435,
+    445, 455, 465, 475, 485, 495, 505, 515,
+    525, 535, 545, 555, 565, 575, 585, 595
+};

@@ -104,9 +104,17 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
         };
         if state_space == ast::StateSpace::Reg {
             let (reg_type, reg_space) = self.resolver.get_typed(reg)?;
-            if *reg_space != ast::StateSpace::Reg {
-                return Err(error_mismatched_type());
-            }
+            // `var+imm` as a value (mov.u64 d, var+imm; cvta.global.u64 d, var+imm; mapa ..., var+imm, ...): the
+            // variable's address plus the offset, computed at the instruction's type (the add's operand takes the
+            // address of the variable, see insert_implicit_conversions)
+            let reg_type = if *reg_space != ast::StateSpace::Reg {
+                match type_ {
+                    ast::Type::Scalar(_) => type_,
+                    _ => return Err(error_mismatched_type()),
+                }
+            } else {
+                reg_type
+            };
             let reg_scalar_type = match reg_type {
                 ast::Type::Scalar(underlying_type) => *underlying_type,
                 _ => return Err(error_mismatched_type()),
@@ -277,7 +285,8 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
             typ: scalar_t,
             packed: temporary_vector,
             unpacked: vector_elements,
-            relaxed_type_check,
+            relaxed_type_check: relaxed_type_check || self.helper,
+            widen: self.helper && !is_dst,
         });
         if is_dst {
             self.post_stmts.push(statement);

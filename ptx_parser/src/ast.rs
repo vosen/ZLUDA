@@ -1677,7 +1677,7 @@ pub struct ShfDetails {
     pub direction: ShiftDirection,
     pub mode: FunnelShiftMode,
 }
-#[cfg_attr(debug_assertions, derive(PartialEq))]
+#[cfg_attr(any(debug_assertions, test), derive(PartialEq))]
 #[derive(Clone, Copy, Display, Debug)]
 pub enum RegOrImmediate<Ident> {
     Reg(Ident),
@@ -1758,7 +1758,7 @@ pub trait Operand: Sized {
     fn from_ident(ident: Self::Ident) -> Self;
 }
 
-#[cfg_attr(debug_assertions, derive(PartialEq))]
+#[cfg_attr(any(debug_assertions, test), derive(PartialEq))]
 #[derive(Copy, Clone, Debug)]
 pub enum ImmediateValue {
     U64(u64),
@@ -2025,8 +2025,12 @@ impl LdMatrixDetails {
             shape,
             number,
             transpose,
-            // without .shared the address is generic (it must fall in the .shared window)
-            state_space: ss.unwrap_or(StateSpace::Generic),
+            // without .shared the address is generic (it must fall in the .shared window); .shared::cta is .shared
+            state_space: match ss {
+                None => StateSpace::Generic,
+                Some(StateSpace::SharedCta) => StateSpace::Shared,
+                Some(s) => s,
+            },
             type_,
         }
     }
@@ -2060,6 +2064,13 @@ pub enum TuningDirective {
     ReqNCtaPerCluster(u32, u32, u32),
     ExplicitCluster,
     MaxClusterRank(u32),
+    /// `.blocksareclusters` (11.9.1): the launch's grid is in clusters of `.reqnctapercluster` CTAs
+    BlocksAreClusters,
+    /// `.abi_preserve N` / `.abi_preserve_control N` (11.5.8, 11.5.9): no effect without an ABI
+    AbiPreserve(u32),
+    AbiPreserveControl(u32),
+    /// `.language` (11.9.2): no effect
+    Language,
 }
 
 pub struct MethodDeclaration<'input, ID> {

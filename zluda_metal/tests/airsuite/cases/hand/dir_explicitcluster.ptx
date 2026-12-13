@@ -1,0 +1,36 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// .explicitcluster with .reqnctapercluster 2: the cluster dimension comes from the directive; each CTA writes
+// %cluster_nctarank * 100 + %cluster_ctarank * 10 + %nclusterid.x
+// spec: PTX ISA 11.8.2 .explicitcluster, 11.8.1 .reqnctapercluster, 10.x %cluster_nctarank / %cluster_ctarank
+.visible .entry k(.param .u64 p_out) .explicitcluster .reqnctapercluster 2
+{
+    .reg .u32 %c, %v, %w;
+    .reg .u64 %o, %a;
+    .reg .pred %q;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %v, %tid.x;
+    setp.ne.u32 %q, %v, 0;
+    @%q bra END;
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %v, %cluster_nctarank;
+    mul.lo.u32 %v, %v, 100;
+    mov.u32 %w, %cluster_ctarank;
+    mad.lo.u32 %v, %w, 10, %v;
+    mov.u32 %w, %nclusterid.x;
+    add.u32 %v, %v, %w;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %v;
+END:
+    ret;
+}
+
+.buffer OUT .u32 [6];
+.launch k <<< 6, 32 >>> (OUT);
+.expect OUT .u32 = {
+    203, 213, 203, 213, 203, 213
+};

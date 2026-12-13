@@ -1,0 +1,84 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// each frame of a recursive function has its own .local array: the function fills it, passes its generic address
+// to the recursive call, the callee adds to one element of its caller's array through that pointer, and the caller
+// then sums its array (so frames must not overlap, and a pointer into a caller's frame stays valid in the callee).
+// spec: PTX ISA 5.1.4 Local State Space (per-thread, per-call storage), 6.4.1 Generic Addressing, 9.7.9.20 cvta,
+// 9.7.12.2 call
+.func (.param .u32 r) walk(.param .u32 n, .param .u64 parent)
+{
+    .local .align 4 .u32 arr[8];
+    .reg .u32 %n, %i, %x, %v, %s, %m;
+    .reg .u64 %pa, %ga, %par, %q, %off;
+    .reg .pred %more, %z, %hasp;
+    ld.param.u32 %n, [n];
+    ld.param.u64 %par, [parent];
+    mov.u64 %pa, arr;
+    mov.u32 %i, 0;
+FILL:
+    mad.lo.u32 %x, %n, 8, %i;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %q, %pa, %off;
+    st.local.u32 [%q], %x;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %more, %i, 8;
+    @%more bra FILL;
+    setp.eq.u32 %z, %n, 0;
+    mov.u32 %v, 0;
+    @%z bra LEAF;
+    sub.u32 %m, %n, 1;
+    cvta.local.u64 %ga, %pa;
+    call (%v), walk, (%m, %ga);
+LEAF:
+    setp.ne.u64 %hasp, %par, 0;
+    @!%hasp bra SUM;
+    and.b32 %i, %n, 7;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %q, %par, %off;
+    ld.u32 %x, [%q];
+    mad.lo.u32 %x, %n, 1000, %x;
+    st.u32 [%q], %x;
+SUM:
+    mov.u32 %s, %v;
+    mov.u32 %i, 0;
+ADD:
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %q, %pa, %off;
+    ld.local.u32 %x, [%q];
+    add.u32 %s, %s, %x;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %more, %i, 8;
+    @%more bra ADD;
+    st.param.u32 [r], %s;
+    ret;
+}
+
+.visible .entry walkk(.param .u64 p_n, .param .u64 p_out)
+{
+    .reg .u32 %t, %n, %v;
+    .reg .u64 %p, %off, %zero;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %p, [p_n];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %n, [%p];
+    mov.u64 %zero, 0;
+    call (%v), walk, (%n, %zero);
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    add.u64 %p, %p, %off;
+    st.global.u32 [%p], %v;
+    ret;
+}
+
+.buffer N .u32 = {
+    0, 1, 2, 7, 8, 9, 40, 99
+};
+.buffer OUT .u32 [8];
+.launch walkk <<<1, 8>>> (N, OUT);
+.expect OUT .u32 = {
+    0x0000001C, 0x00000078, 0x000004FC, 0x000059E8, 0x0000775C, 0x000098F8, 0x000CB85C, 0x004EE5A8
+};

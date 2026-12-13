@@ -1,0 +1,1120 @@
+{
+ "source": "PTX ISA 9.5, the Syntax blocks of section 9.7",
+ "sections": [
+  {
+   "sec": "9.7.1.1",
+   "title": "Integer Arithmetic Instructions: add",
+   "syntax": "add.type1        d, a, b;\nadd{.sat}.type2  d, a, b;\n\n.type1 = { .u16, .u64,\n           .s16, .s64 };\n\n.type2 = { .u32, .u16x2, .u8x4,\n           .s32, .s16x2, .s8x4 };\n"
+  },
+  {
+   "sec": "9.7.1.2",
+   "title": "Integer Arithmetic Instructions: sub",
+   "syntax": "sub.type1        d, a, b;\nsub{.sat}.type2  d, a, b;\n\n.type1 = { .u16, .u32, .u64,\n           .s16, .s64 };\n\n.type2 = { .s32, .u8x4, .s8x4 };\n"
+  },
+  {
+   "sec": "9.7.1.3",
+   "title": "Integer Arithmetic Instructions: mul",
+   "syntax": "mul.mode.type  d, a, b;\n\n.mode = { .hi, .lo, .wide };\n.type = { .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.4",
+   "title": "Integer Arithmetic Instructions: mad",
+   "syntax": "mad.mode.type  d, a, b, c;\nmad.hi.sat.s32 d, a, b, c;\n\n.mode = { .hi, .lo, .wide };\n.type = { .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.5",
+   "title": "Integer Arithmetic Instructions: clmad",
+   "syntax": "clmad.mode.u64 d, a, b, c;\n\n.mode = { .hi, .lo };\n"
+  },
+  {
+   "sec": "9.7.1.6",
+   "title": "Integer Arithmetic Instructions: mul24",
+   "syntax": "mul24.mode.type  d, a, b;\n\n.mode = { .hi, .lo };\n.type = { .u32, .s32 };\n"
+  },
+  {
+   "sec": "9.7.1.7",
+   "title": "Integer Arithmetic Instructions: mad24",
+   "syntax": "mad24.mode.type  d, a, b, c;\nmad24.hi.sat.s32 d, a, b, c;\n\n.mode = { .hi, .lo };\n.type = { .u32, .s32 };\n"
+  },
+  {
+   "sec": "9.7.1.8",
+   "title": "Integer Arithmetic Instructions: sad",
+   "syntax": "sad.type  d, a, b, c;\n\n.type = { .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.9",
+   "title": "Integer Arithmetic Instructions: div",
+   "syntax": "div.type  d, a, b;\n\n.type = { .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.10",
+   "title": "Integer Arithmetic Instructions: rem",
+   "syntax": "rem.type  d, a, b;\n\n.type = { .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.11",
+   "title": "Integer Arithmetic Instructions: abs",
+   "syntax": "abs.type  d, a;\n\n.type = { .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.12",
+   "title": "Integer Arithmetic Instructions: neg",
+   "syntax": "neg.type  d, a;\n\n.type = { .s8x4, .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.13",
+   "title": "Integer Arithmetic Instructions: min",
+   "syntax": "min.type1         d, a, b;\nmin{.relu}.type2  d, a, b;\n\n.type1 = { .u16, .u32, .u64,\n           .u16x2, .u8x4, .s16, .s64 };\n.type2 = { .s16x2, .s32, .s8x4 };\n"
+  },
+  {
+   "sec": "9.7.1.14",
+   "title": "Integer Arithmetic Instructions: max",
+   "syntax": "max.type1         d, a, b;\nmax{.relu}.type2  d, a, b;\n\n.type1 = { .u16, .u32, .u64,\n           .u16x2, .u8x4, .s16, .s64 };\n.type2 = { .s16x2, .s32, .s8x4 };\n"
+  },
+  {
+   "sec": "9.7.1.15",
+   "title": "Integer Arithmetic Instructions: popc",
+   "syntax": "popc.type  d, a;\n\n.type = { .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.1.16",
+   "title": "Integer Arithmetic Instructions: clz",
+   "syntax": "clz.type  d, a;\n\n.type = { .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.1.17",
+   "title": "Integer Arithmetic Instructions: bfind",
+   "syntax": "bfind.type           d, a;\nbfind.shiftamt.type  d, a;\n\n.type = { .u32, .u64,\n          .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.18",
+   "title": "Integer Arithmetic Instructions: fns",
+   "syntax": "fns.b32 d, mask, base, offset;\n"
+  },
+  {
+   "sec": "9.7.1.19",
+   "title": "Integer Arithmetic Instructions: brev",
+   "syntax": "brev.type  d, a;\n\n.type = { .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.1.20",
+   "title": "Integer Arithmetic Instructions: bfe",
+   "syntax": "bfe.type  d, a, b, c;\n\n.type = { .u32, .u64,\n          .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.1.21",
+   "title": "Integer Arithmetic Instructions: bfi",
+   "syntax": "bfi.type  f, a, b, c, d;\n\n.type = { .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.1.22",
+   "title": "Integer Arithmetic Instructions: szext",
+   "syntax": "szext.mode.type  d, a, b;\n\n.mode = { .clamp, .wrap };\n.type = { .u32, .s32 };\n"
+  },
+  {
+   "sec": "9.7.1.23",
+   "title": "Integer Arithmetic Instructions: bmsk",
+   "syntax": "bmsk.mode.b32  d, a, b;\n\n.mode = { .clamp, .wrap };\n"
+  },
+  {
+   "sec": "9.7.1.24",
+   "title": "Integer Arithmetic Instructions: dp4a",
+   "syntax": "dp4a.atype.btype  d, a, b, c;\n\n.atype = .btype = { .u32, .s32 };\n"
+  },
+  {
+   "sec": "9.7.1.25",
+   "title": "Integer Arithmetic Instructions: dp2a",
+   "syntax": "dp2a.mode.atype.btype  d, a, b, c;\n\n.atype = .btype = { .u32, .s32 };\n.mode = { .lo, .hi };\n"
+  },
+  {
+   "sec": "9.7.2.1",
+   "title": "Extended-Precision Arithmetic Instructions: add.cc",
+   "syntax": "add.cc.type  d, a, b;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.2.2",
+   "title": "Extended-Precision Arithmetic Instructions: addc",
+   "syntax": "addc{.cc}.type  d, a, b;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.2.3",
+   "title": "Extended-Precision Arithmetic Instructions: sub.cc",
+   "syntax": "sub.cc.type  d, a, b;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.2.4",
+   "title": "Extended-Precision Arithmetic Instructions: subc",
+   "syntax": "subc{.cc}.type  d, a, b;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.2.5",
+   "title": "Extended-Precision Arithmetic Instructions: mad.cc",
+   "syntax": "mad{.hi,.lo}.cc.type  d, a, b, c;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.2.6",
+   "title": "Extended-Precision Arithmetic Instructions: madc",
+   "syntax": "madc{.hi,.lo}{.cc}.type  d, a, b, c;\n\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.3.1",
+   "title": "Floating Point Instructions: testp",
+   "syntax": "testp.op.type  p, a;  // result is .pred\n\n.op   = { .finite, .infinite,\n          .number, .notanumber,\n          .normal, .subnormal };\n.type = { .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.3.2",
+   "title": "Floating Point Instructions: copysign",
+   "syntax": "copysign.type  d, a, b;\n\n.type = { .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.3.3",
+   "title": "Floating Point Instructions: add",
+   "syntax": "add{.rnd}{.ftz}{.sat}.f32  d, a, b;\nadd{.rnd}{.ftz}.f32x2      d, a, b;\nadd{.rnd}.f64              d, a, b;\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.4",
+   "title": "Floating Point Instructions: sub",
+   "syntax": "sub{.rnd}{.ftz}{.sat}.f32  d, a, b;\nsub{.rnd}{.ftz}.f32x2      d, a, b;\nsub{.rnd}.f64              d, a, b;\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.5",
+   "title": "Floating Point Instructions: mul",
+   "syntax": "mul{.rnd}{.ftz}{.sat}.f32  d, a, b;\nmul{.rnd}{.ftz}.f32x2      d, a, b;\nmul{.rnd}.f64              d, a, b;\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.6",
+   "title": "Floating Point Instructions: fma",
+   "syntax": "fma.rnd{.ftz}{.sat}.f32  d, a, b, c;\nfma.rnd{.ftz}.f32x2      d, a, b, c;\nfma.rnd.f64              d, a, b, c;\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.7",
+   "title": "Floating Point Instructions: mad",
+   "syntax": "mad{.ftz}{.sat}.f32      d, a, b, c;    // .target sm_1x\nmad.rnd{.ftz}{.sat}.f32  d, a, b, c;    // .target sm_20\nmad.rnd.f64              d, a, b, c;    // .target sm_13 and higher\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.8",
+   "title": "Floating Point Instructions: div",
+   "syntax": "div.approx{.ftz}.f32  d, a, b;  // fast, approximate divide\ndiv.full{.ftz}.f32    d, a, b;  // full-range approximate divide\ndiv.rnd{.ftz}.f32     d, a, b;  // IEEE 754 compliant rounding\ndiv.rnd.f64           d, a, b;  // IEEE 754 compliant rounding\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.9",
+   "title": "Floating Point Instructions: abs",
+   "syntax": "abs{.ftz}.f32  d, a;\nabs.f64        d, a;\n"
+  },
+  {
+   "sec": "9.7.3.10",
+   "title": "Floating Point Instructions: neg",
+   "syntax": "neg{.ftz}.f32  d, a;\nneg.f64        d, a;\n"
+  },
+  {
+   "sec": "9.7.3.11",
+   "title": "Floating Point Instructions: min",
+   "syntax": "min{.ftz}{.NaN}{.xorsign.abs}.f32  d, a, b;\nmin{.ftz}{.NaN}{.abs}.f32          d, a, b, c;\nmin.f64                            d, a, b;\n"
+  },
+  {
+   "sec": "9.7.3.12",
+   "title": "Floating Point Instructions: max",
+   "syntax": "max{.ftz}{.NaN}{.xorsign.abs}.f32  d, a, b;\nmax{.ftz}{.NaN}{.abs}.f32          d, a, b, c;\nmax.f64                            d, a, b;\n"
+  },
+  {
+   "sec": "9.7.3.13",
+   "title": "Floating Point Instructions: rcp",
+   "syntax": "rcp.approx{.ftz}.f32  d, a;  // fast, approximate reciprocal\nrcp.rnd{.ftz}.f32     d, a;  // IEEE 754 compliant rounding\nrcp.rnd.f64           d, a;  // IEEE 754 compliant rounding\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.14",
+   "title": "Floating Point Instructions: rcp.approx.ftz.f64",
+   "syntax": "rcp.approx.ftz.f64  d, a;\n"
+  },
+  {
+   "sec": "9.7.3.15",
+   "title": "Floating Point Instructions: sqrt",
+   "syntax": "sqrt.approx{.ftz}.f32  d, a; // fast, approximate square root\nsqrt.rnd{.ftz}.f32     d, a; // IEEE 754 compliant rounding\nsqrt.rnd.f64           d, a; // IEEE 754 compliant rounding\n\n.rnd = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.3.16",
+   "title": "Floating Point Instructions: rsqrt",
+   "syntax": "rsqrt.approx{.ftz}.f32  d, a;\nrsqrt.approx.f64        d, a;\n"
+  },
+  {
+   "sec": "9.7.3.17",
+   "title": "Floating Point Instructions: rsqrt.approx.ftz.f64",
+   "syntax": "rsqrt.approx.ftz.f64 d, a;\n"
+  },
+  {
+   "sec": "9.7.3.18",
+   "title": "Floating Point Instructions: sin",
+   "syntax": "sin.approx{.2pi}{.ftz}.f32  d, a;\n"
+  },
+  {
+   "sec": "9.7.3.19",
+   "title": "Floating Point Instructions: cos",
+   "syntax": "cos.approx{.2pi}{.ftz}.f32  d, a;\n"
+  },
+  {
+   "sec": "9.7.3.20",
+   "title": "Floating Point Instructions: lg2",
+   "syntax": "lg2.approx{.ftz}.f32  d, a;\n"
+  },
+  {
+   "sec": "9.7.3.21",
+   "title": "Floating Point Instructions: ex2",
+   "syntax": "ex2.approx{.ftz}.f32  d, a;\n"
+  },
+  {
+   "sec": "9.7.3.22",
+   "title": "Floating Point Instructions: tanh",
+   "syntax": "tanh.approx.f32 d, a;\n"
+  },
+  {
+   "sec": "9.7.4.1",
+   "title": "Half Precision Floating Point Instructions: add",
+   "syntax": "add{.rnd}{.ftz}{.sat}.f16   d, a, b;\nadd{.rnd}{.ftz}{.sat}.f16x2 d, a, b;\n\nadd{.rnd}.bf16   d, a, b;\nadd{.rnd}.bf16x2 d, a, b;\n\n.rnd = { .rn };\n"
+  },
+  {
+   "sec": "9.7.4.2",
+   "title": "Half Precision Floating Point Instructions: sub",
+   "syntax": "sub{.rnd}{.ftz}{.sat}.f16   d, a, b;\nsub{.rnd}{.ftz}{.sat}.f16x2 d, a, b;\n\nsub{.rnd}.bf16   d, a, b;\nsub{.rnd}.bf16x2 d, a, b;\n\n.rnd = { .rn };\n"
+  },
+  {
+   "sec": "9.7.4.3",
+   "title": "Half Precision Floating Point Instructions: mul",
+   "syntax": "mul{.rnd}{.ftz}{.sat}.f16   d, a, b;\nmul{.rnd}{.ftz}{.sat}.f16x2 d, a, b;\n\nmul{.rnd}.bf16   d, a, b;\nmul{.rnd}.bf16x2 d, a, b;\n\n.rnd = { .rn };\n"
+  },
+  {
+   "sec": "9.7.4.4",
+   "title": "Half Precision Floating Point Instructions: fma",
+   "syntax": "fma.rnd{.ftz}{.sat}.f16     d, a, b, c;\nfma.rnd{.ftz}{.sat}.f16x2   d, a, b, c;\nfma.rnd{.ftz}.relu.f16      d, a, b, c;\nfma.rnd{.ftz}.relu.f16x2    d, a, b, c;\nfma.rnd{.relu}.bf16         d, a, b, c;\nfma.rnd{.relu}.bf16x2       d, a, b, c;\nfma.rnd.oob.{relu}.type     d, a, b, c;\n\n.rnd = { .rn };\n"
+  },
+  {
+   "sec": "9.7.4.5",
+   "title": "Half Precision Floating Point Instructions: neg",
+   "syntax": "neg{.ftz}.f16    d, a;\nneg{.ftz}.f16x2  d, a;\nneg.bf16         d, a;\nneg.bf16x2       d, a;\n"
+  },
+  {
+   "sec": "9.7.4.6",
+   "title": "Half Precision Floating Point Instructions: abs",
+   "syntax": "abs{.ftz}.f16    d, a;\nabs{.ftz}.f16x2  d, a;\nabs.bf16         d, a;\nabs.bf16x2       d, a;\n"
+  },
+  {
+   "sec": "9.7.4.7",
+   "title": "Half Precision Floating Point Instructions: min",
+   "syntax": "min{.ftz}{.NaN}{.xorsign.abs}.f16      d, a, b;\nmin{.ftz}{.NaN}{.xorsign.abs}.f16x2    d, a, b;\nmin{.NaN}{.xorsign.abs}.bf16           d, a, b;\nmin{.NaN}{.xorsign.abs}.bf16x2         d, a, b;\n"
+  },
+  {
+   "sec": "9.7.4.8",
+   "title": "Half Precision Floating Point Instructions: max",
+   "syntax": "max{.ftz}{.NaN}{.xorsign.abs}.f16      d, a, b;\nmax{.ftz}{.NaN}{.xorsign.abs}.f16x2    d, a, b;\nmax{.NaN}{.xorsign.abs}.bf16           d, a, b;\nmax{.NaN}{.xorsign.abs}.bf16x2         d, a, b;\n"
+  },
+  {
+   "sec": "9.7.4.9",
+   "title": "Half Precision Floating Point Instructions: tanh",
+   "syntax": "tanh.approx.type d, a;\n\n.type = {.f16, .f16x2, .bf16, .bf16x2}\n"
+  },
+  {
+   "sec": "9.7.4.10",
+   "title": "Half Precision Floating Point Instructions: ex2",
+   "syntax": "ex2.approx.atype     d, a;\nex2.approx.ftz.btype d, a;\n\n.atype = { .f16,  .f16x2}\n.btype = { .bf16, .bf16x2}\n"
+  },
+  {
+   "sec": "9.7.5.1",
+   "title": "Mixed Precision Floating Point Instructions: add",
+   "syntax": "add{.rnd}{.sat}.cdtype.atype  d, a, c;\n\nadd{.rnd}.dtype2.atype2.ctype2   d, a, c;\nadd.rz.ftz.dtype3.atype3.ctype2  d, a, c;\nadd.rz.dtype4.atype3.ctype2      d, a, c;\n\n.atype = { .f16, .bf16 };\n.cdtype = { .f32 };\n.atype2 = { .f16x2, .bf16x2 };\n.dtype2 = .ctype2 = .atype3 = { .f32x2 };\n.dtype3 = { .f16x2 };\n.dtype4 = { .bf16x2 };\n.rnd   = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.5.2",
+   "title": "Mixed Precision Floating Point Instructions: sub",
+   "syntax": "sub{.rnd}{.sat}.cdtype.atype  d, a, c;\nsub{.rnd}.dtype2.atype2.ctype2   d, a, c;\nsub.rz.ftz.dtype3.atype3.ctype2  d, a, c;\nsub.rz.dtype4.atype3.ctype2      d, a, c;\n\n.atype = { .f16, .bf16 };\n.rnd   = { .rn, .rz, .rm, .rp };\n.cdtype = { .f32 };\n.atype2 = { .f16x2, .bf16x2 };\n.dtype2 = .ctype2 = .atype3 = { .f32x2 };\n.dtype3 = { .f16x2 };\n.dtype4 = { .bf16x2 };\n"
+  },
+  {
+   "sec": "9.7.5.3",
+   "title": "Mixed Precision Floating Point Instructions: fma",
+   "syntax": "fma{.rnd}{.sat}.cdtype.abtype  d, a, b, c;\nfma{.rnd}.dtype.atype.btype.ctype d, a, b, c;\n\n.abtype = { .f16, .bf16 };\n.cdtype = { .f32 };\n.atype  = { .f16x2, .bf16x2 };\n.btype  = .ctype = .dtype = { .f32x2 };\n.rnd    = { .rn, .rz, .rm, .rp };\n"
+  },
+  {
+   "sec": "9.7.5.4",
+   "title": "Mixed Precision Floating Point Instructions: mul",
+   "syntax": "mul.ftz.rz.dtype1.atype1.ctype1 d, a, c;\nmul.rz.dtype2.atype1.ctype1 d, a, c;\nmul.dtype3.atype2.ctype2 d, a, c;\nmul.dtype4.atype3.ctype3 d, a, c;\n\n.dtype1 = { .f16x2 }\n.dtype2 = { .bf16x2 }\n.atype1 = .ctype1 = { .f32x2 }\n.dtype3 = .atype2 = { .bf16x2 }\n.ctype2 = { .f16x2 }\n.dtype4 = .atype3 = { .f16x2 }\n.ctype3 = { .bf16x2 }\n"
+  },
+  {
+   "sec": "9.7.6.1",
+   "title": "Alternate Floating Point Instructions: add",
+   "syntax": "add{.rnd}{.satfinite}.cdtype.atype  d, a, c;\n\n.cdtype = { .e5m2x4, .e4m3x4 };\n.atype  = { .e5m2x4, .e4m3x4, .e3m2x4, .e2m3x4, .e2m1x4, .e2m1p4x4, .ue8m0x4 };\n.rnd    = { .rn };\n"
+  },
+  {
+   "sec": "9.7.6.2",
+   "title": "Alternate Floating Point Instructions: sub",
+   "syntax": "sub{.rnd}{.satfinite}.cdtype.atype  d, a, c;\n\n.cdtype = { .e5m2x4, .e4m3x4 };\n.atype  = { .e5m2x4, .e4m3x4, .e3m2x4, .e2m3x4, .e2m1x4, .e2m1p4x4, .ue8m0x4 };\n.rnd    = { .rn };\n"
+  },
+  {
+   "sec": "9.7.6.3",
+   "title": "Alternate Floating Point Instructions: mul",
+   "syntax": "mul{.rnd}{.satfinite}.dtype.atype.ctype  d, a, c;\n\n.dtype  = { .e5m2x4, .e4m3x4 };\n.atype  = .ctype = { .e5m2x4, .e4m3x4, .e3m2x4, .e2m3x4, .e2m1x4, .e2m1p4x4, .ue8m0x4 };\n.rnd    = { .rn };\n"
+  },
+  {
+   "sec": "9.7.6.4",
+   "title": "Alternate Floating Point Instructions: fma",
+   "syntax": "fma{.rnd}{.satfinite}.cdtype.atype.btype  d, a, b, c;\n\n.cdtype = { .e5m2x4, .e4m3x4 };\n.atype  = .btype = { .e5m2x4, .e4m3x4, .e3m2x4, .e2m3x4, .e2m1x4, .e2m1p4x4, .ue8m0x4 };\n.rnd    = { .rn };\n"
+  },
+  {
+   "sec": "9.7.7.1",
+   "title": "Comparison and Selection Instructions: set",
+   "syntax": "set.CmpOp{.ftz}.dtype.stype         d, a, b;\nset.CmpOp.BoolOp{.ftz}.dtype.stype  d, a, b, {!}c;\n\n.CmpOp  = { eq, ne, lt, le, gt, ge, lo, ls, hi, hs,\n            equ, neu, ltu, leu, gtu, geu, num, nan };\n.BoolOp = { and, or, xor };\n.dtype  = { .u32, .s32, .f32 };\n.stype  = { .b16, .b32, .b64,\n            .u16, .u32, .u64,\n            .s16, .s32, .s64,\n                  .f32, .f64 };\n\nset.CmpOp.type                      d, a, b;\n\n.CmpOp = { eq, ne, lt, le, gt, ge, lo, ls, hi, hs};\n.type  = { .u8x4, .s8x4, .u16x2, .s16x2 };\n"
+  },
+  {
+   "sec": "9.7.7.2",
+   "title": "Comparison and Selection Instructions: setp",
+   "syntax": "setp.CmpOp{.ftz}.type         p[|q], a, b;\nsetp.CmpOp.BoolOp{.ftz}.type  p[|q], a, b, {!}c;\n\n.CmpOp  = { eq, ne, lt, le, gt, ge, lo, ls, hi, hs,\n            equ, neu, ltu, leu, gtu, geu, num, nan };\n.BoolOp = { and, or, xor };\n.type   = { .b16, .b32, .b64,\n            .u16, .u32, .u64,\n            .s16, .s32, .s64,\n                  .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.7.3",
+   "title": "Comparison and Selection Instructions: selp",
+   "syntax": "selp.type d, a, b, c;\n\n.type = { .b16, .b32, .b64,\n          .u16, .u32, .u64,\n          .s16, .s32, .s64,\n                .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.7.4",
+   "title": "Comparison and Selection Instructions: slct",
+   "syntax": "slct.dtype.s32        d, a, b, c;\nslct{.ftz}.dtype.f32  d, a, b, c;\n\n.dtype = { .b16, .b32, .b64,\n           .u16, .u32, .u64,\n           .s16, .s32, .s64,\n                 .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.8.1",
+   "title": "Half Precision Comparison Instructions: set",
+   "syntax": "set.CmpOp{.ftz}.f16.stype            d, a, b;\nset.CmpOp.BoolOp{.ftz}.f16.stype     d, a, b, {!}c;\n\nset.CmpOp.bf16.stype                 d, a, b;\nset.CmpOp.BoolOp.bf16.stype          d, a, b, {!}c;\n\nset.CmpOp{.ftz}.dtype.f16            d, a, b;\nset.CmpOp.BoolOp{.ftz}.dtype.f16     d, a, b, {!}c;\n.dtype  = { .u16, .s16, .u32, .s32}\n\nset.CmpOp.dtype.bf16                 d, a, b;\nset.CmpOp.BoolOp.dtype.bf16          d, a, b, {!}c;\n.dtype  = { .u16, .s16, .u32, .s32}\n\nset.CmpOp{.ftz}.dtype.f16x2          d, a, b;\nset.CmpOp.BoolOp{.ftz}.dtype.f16x2   d, a, b, {!}c;\n.dtype  = { .f16x2, .u32, .s32}\n\nset.CmpOp.dtype.bf16x2               d, a, b;\nset.CmpOp.BoolOp.dtype.bf16x2        d, a, b, {!}c;\n.dtype  = { .bf16x2, .u32, .s32}\n\n.CmpOp  = { eq, ne, lt, le, gt, ge,\n            equ, neu, ltu, leu, gtu, geu, num, nan };\n.BoolOp = { and, or, xor };\n.stype  = { .b16, .b32, .b64,\n            .u16, .u32, .u64,\n            .s16, .s32, .s64,\n            .f16, .f32, .f64};\n"
+  },
+  {
+   "sec": "9.7.8.2",
+   "title": "Half Precision Comparison Instructions: setp",
+   "syntax": "setp.CmpOp{.ftz}.f16           p, a, b;\nsetp.CmpOp.BoolOp{.ftz}.f16    p, a, b, {!}c;\n\nsetp.CmpOp{.ftz}.f16x2         p|q, a, b;\nsetp.CmpOp.BoolOp{.ftz}.f16x2  p|q, a, b, {!}c;\n\nsetp.CmpOp.bf16                p, a, b;\nsetp.CmpOp.BoolOp.bf16         p, a, b, {!}c;\n\nsetp.CmpOp.bf16x2              p|q, a, b;\nsetp.CmpOp.BoolOp.bf16x2       p|q, a, b, {!}c;\n\n.CmpOp  = { eq, ne, lt, le, gt, ge,\n            equ, neu, ltu, leu, gtu, geu, num, nan };\n.BoolOp = { and, or, xor };\n"
+  },
+  {
+   "sec": "9.7.9.1",
+   "title": "Logic and Shift Instructions: and",
+   "syntax": "and.type d, a, b;\n\n.type = { .pred, .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.2",
+   "title": "Logic and Shift Instructions: or",
+   "syntax": "or.type d, a, b;\n\n.type = { .pred, .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.3",
+   "title": "Logic and Shift Instructions: xor",
+   "syntax": "xor.type d, a, b;\n\n.type = { .pred, .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.4",
+   "title": "Logic and Shift Instructions: not",
+   "syntax": "not.type d, a;\n\n.type = { .pred, .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.5",
+   "title": "Logic and Shift Instructions: cnot",
+   "syntax": "cnot.type d, a;\n\n.type = { .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.6",
+   "title": "Logic and Shift Instructions: lop3",
+   "syntax": "lop3.b32 d, a, b, c, immLut;\nlop3.BoolOp.b32 d|p, a, b, c, immLut, q;\n\n.BoolOp   = { .or , .and };\n"
+  },
+  {
+   "sec": "9.7.9.7",
+   "title": "Logic and Shift Instructions: shf",
+   "syntax": "shf.l.mode.b32  d, a, b, c;  // left shift\nshf.r.mode.b32  d, a, b, c;  // right shift\n\n.mode = { .clamp, .wrap };\n"
+  },
+  {
+   "sec": "9.7.9.8",
+   "title": "Logic and Shift Instructions: shl",
+   "syntax": "shl.type d, a, b;\n\n.type = { .b16, .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.9.9",
+   "title": "Logic and Shift Instructions: shr",
+   "syntax": "shr.type d, a, b;\n\n.type = { .b16, .b32, .b64,\n          .u16, .u32, .u64,\n          .s16, .s32, .s64 };\n"
+  },
+  {
+   "sec": "9.7.10.3",
+   "title": "Data Movement and Conversion Instructions: mov",
+   "syntax": "mov.type  d, a;\nmov.type  d, sreg;\nmov.type  d, avar;       // get address of variable\nmov.type  d, avar+imm;   // get address of variable with offset\nmov.u32   d, fname;      // get address of device function\nmov.u64   d, fname;      // get address of device function\nmov.u32   d, kernel;     // get address of entry function\nmov.u64   d, kernel;     // get address of entry function\n\n.type = { .pred,\n          .b16, .b32, .b64,\n          .u16, .u32, .u64,\n          .s16, .s32, .s64,\n                .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.4",
+   "title": "Data Movement and Conversion Instructions: mov",
+   "syntax": "mov.type  d, a;\n\n.type = { .b16, .b32, .b64, .b128 };\n"
+  },
+  {
+   "sec": "9.7.10.5",
+   "title": "Data Movement and Conversion Instructions: shfl (deprecated)",
+   "syntax": "shfl.mode.b32  d[|p], a, b, c;\n\n.mode = { .up, .down, .bfly, .idx };\n"
+  },
+  {
+   "sec": "9.7.10.6",
+   "title": "Data Movement and Conversion Instructions: shfl.sync",
+   "syntax": "shfl.sync.mode.b32  d[|p], a, b, c, membermask;\n\n.mode = { .up, .down, .bfly, .idx };\n"
+  },
+  {
+   "sec": "9.7.10.7",
+   "title": "Data Movement and Conversion Instructions: prmt",
+   "syntax": "prmt.b32{.mode}  d, a, b, c;\n\n.mode = { .f4e, .b4e, .rc8, .ecl, .ecr, .rc16 };\n"
+  },
+  {
+   "sec": "9.7.10.8",
+   "title": "Data Movement and Conversion Instructions: ld",
+   "syntax": "ld{.weak}{.ss}{.cop}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{.unified}{, cache_policy};\n\nld{.weak}{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{.unified}{, cache_policy};\n\nld.volatile{.ss}{.level::prefetch_size}{.vec}.type  d, [a];\n\nld.relaxed.scope{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy};\n\nld.acquire.scope{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy};\n\nld.mmio.sem.sys{.global}.type  d, [a];\n\nld{.ss}.type.proxy::readonly d, [a];\n\n.ss =                       { .const, .global, .local, .param{::entry, ::func}, .shared{::cta, ::cluster} };\n.cop =                      { .ca, .cg, .cs, .lu, .cv };\n.sem =                      { .acquire, .relaxed };\n.level1::eviction_priority = { .L1::evict_normal, .L1::evict_unchanged,\n                               .L1::evict_first, .L1::evict_last, .L1::no_allocate };\n.level2::eviction_priority = {.L2::evict_normal, .L2::evict_first, .L2::evict_last};\n.level::cache_hint =        { .L2::cache_hint };\n.level::prefetch_size =     { .L2::64B, .L2::128B, .L2::256B }\n.scope =                    { .cta, .cluster, .gpu, .sys };\n.vec =                      { .v2, .v4, .v8 };\n.type =                     { .b8, .b16, .b32, .b64, .b128,\n                              .u8, .u16, .u32, .u64,\n                              .s8, .s16, .s32, .s64,\n                              .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.9",
+   "title": "Data Movement and Conversion Instructions: ld.global.nc",
+   "syntax": "ld.global{.cop}.nc{.level::cache_hint}{.level::prefetch_size}.type                 d, [a]{, cache_policy};\nld.global{.cop}.nc{.level::cache_hint}{.level::prefetch_size}.vec.type             d, [a]{, cache_policy};\n\nld.global.nc{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}.type      d, [a]{, cache_policy};\nld.global.nc{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}.vec.type  d, [a]{, cache_policy};\n\n.cop  =                     { .ca, .cg, .cs };     // cache operation\n.level1::eviction_priority = { .L1::evict_normal, .L1::evict_unchanged,\n                               .L1::evict_first, .L1::evict_last, .L1::no_allocate};\n.level2::eviction_priority = {.L2::evict_normal, .L2::evict_first, .L2::evict_last};\n.level::cache_hint =        { .L2::cache_hint };\n.level::prefetch_size =     { .L2::64B, .L2::128B, .L2::256B }\n.vec  =                     { .v2, .v4, .v8 };\n.type =                     { .b8, .b16, .b32, .b64, .b128,\n                              .u8, .u16, .u32, .u64,\n                              .s8, .s16, .s32, .s64,\n                              .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.10",
+   "title": "Data Movement and Conversion Instructions: ldu",
+   "syntax": "ldu{.ss}.type      d, [a];       // load from address\nldu{.ss}.vec.type  d, [a];       // vec load from address\n\n.ss   = { .global };             // state space\n.vec  = { .v2, .v4 };\n.type = { .b8, .b16, .b32, .b64, .b128,\n          .u8, .u16, .u32, .u64,\n          .s8, .s16, .s32, .s64,\n                     .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.11",
+   "title": "Data Movement and Conversion Instructions: st",
+   "syntax": "st{.weak}{.ss}{.cop}{.level::cache_hint}{.vec}.type   [a], b{, cache_policy};\nst{.weak}{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type\n                                                      [a], b{, cache_policy};\nst.volatile{.ss}{.vec}.type                           [a], b;\nst.relaxed.scope{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type\n                                                      [a], b{, cache_policy};\nst.release.scope{.ss}{.level1::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type\n                                                      [a], b{, cache_policy};\nst.mmio.sem.sys{.global}.type         [a], b;\n\n.ss =                       { .global, .local, .param{::func}, .shared{::cta, ::cluster} };\n.sem =                      { .release, .relaxed };\n.level1::eviction_priority = { .L1::evict_normal, .L1::evict_unchanged,\n                               .L1::evict_first, .L1::evict_last, .L1::no_allocate };\n.level2::eviction_priority = { .L2::evict_normal, .L2::evict_first, .L2::evict_last };\n.level::cache_hint =        { .L2::cache_hint };\n.cop =                      { .wb, .cg, .cs, .wt };\n.sem =                      { .relaxed, .release };\n.scope =                    { .cta, .cluster, .gpu, .sys };\n.vec =                      { .v2, .v4, .v8 };\n.type =                     { .b8, .b16, .b32, .b64, .b128,\n                              .u8, .u16, .u32, .u64,\n                              .s8, .s16, .s32, .s64,\n                              .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.12",
+   "title": "Data Movement and Conversion Instructions: st.async",
+   "syntax": "st.async{.weak}{.ss}.completion_mechanism{.vec}.type [a], b, [mbar];\n\n.ss   =                 { .shared::cluster };\n.type =                 { .b32, .b64, .b128,\n                          .u32, .u64,\n                          .s32, .s64,\n                          .f32, .f64 };\n.vec  =                 { .v2, .v4 };\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n\nst.async{.mmio}.sem.scope{.ss}.type [a], b;\n\n.sem =                  { .release };\n.scope =                { .gpu, .sys };\n.ss =                   { .global };\n.type =                 { .b8, .b16, .b32, .b64,\n                          .u8, .u16, .u32, .u64,\n                          .s8, .s16, .s32, .s64,\n                                     .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.13",
+   "title": "Data Movement and Conversion Instructions: multimem.st.async",
+   "syntax": "multimem.st.async.sem.scope{.ss}.type [a], b;\n\n.sem   = { .release };\n.scope = { .gpu, .sys };\n.ss    = { .global };\n.type  = { .b8, .b16, .b32, .b64,\n            .u8, .u16, .u32, .u64,\n            .s8, .s16, .s32, .s64,\n            .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.10.14",
+   "title": "Data Movement and Conversion Instructions: st.bulk",
+   "syntax": "st.bulk{.weak}{.shared::cta}  [a], size, initval; // initval must be zero\n"
+  },
+  {
+   "sec": "9.7.10.15",
+   "title": "Data Movement and Conversion Instructions:\nmultimem.ld_reduce, multimem.st, multimem.red",
+   "syntax": "// Integer type:\n\nmultimem.ld_reduce{.ldsem}{.scope}{.ss}.op.type      d, [a];\nmultimem.ld_reduce.weak{.ss}.op.type                 d, [a];\n\nmultimem.st{.stsem}{.scope}{.ss}.type                [a], b;\nmultimem.st.weak{.ss}.type                           [a], b;\n\nmultimem.red{.redsem}{.scope}{.ss}.op.type           [a], b;\n\n.ss =       { .global }\n.ldsem =    { .relaxed, .acquire }\n.stsem =    { .relaxed, .release }\n.redsem =   { .relaxed, .release }\n.scope =    { .cta, .cluster, .gpu, .sys }\n.op  =      { .min, .max, .add, .and, .or, .xor }\n.type =     { .b32, .b64,  .u32, .u64, .s32, .s64 }\n\n// Floating point type:\n\nmultimem.ld_reduce{.ldsem}{.scope}{.ss}.op{.acc_prec}{.vec}.type    d, [a];\nmultimem.ld_reduce.weak{.ss}.op{.acc_prec}{.vec}.type               d, [a];\n\nmultimem.st{.stsem}{.scope}{.ss}{.vec}.type                         [a], b;\nmultimem.st.weak{.ss}{.vec}.type                                    [a], b;\n\nmultimem.red{.redsem}{.scope}{.ss}.redop{.vec}.redtype              [a], b;\n\n.ss =       { .global }\n.ldsem =    { .relaxed, .acquire }\n.stsem =    { .relaxed, .release }\n.redsem =   { .relaxed, .release }\n.scope =    { .cta, .cluster, .gpu, .sys }\n.op  =      { .min, .max, .add }\n.redop  =   { .add }\n.acc_prec = { .acc::f32, .acc::f16 }\n.vec =      { .v2, .v4, .v8 }\n.type=      { .f16, .f16x2, .bf16, .bf16x2, .f32, .f64, .e5m2, .e5m2x2, .e5m2x4, .e4m3, .e4m3x2, .e4m3x4 }\n.redtype =  { .f16, .f16x2, .bf16, .bf16x2, .f32, .f64 }\n"
+  },
+  {
+   "sec": "9.7.10.16",
+   "title": "Data Movement and Conversion Instructions: prefetch, prefetchu",
+   "syntax": "prefetch{.space}.level                            [a];   // prefetch to data cache\nprefetch{.global}.level::prefetch_size.valid_addr [a];   // prefetch to L1 data cache\nprefetch.global.level::eviction_priority          [a];   // prefetch to data cache\n\nprefetchu.L1  [a];             // prefetch to uniform cache\n\nprefetch{.tensormap_space}.tensormap [a];  // prefetch the tensormap\n\n.space =                    { .global, .local };\n.level =                    { .L1, .L2 };\n.level::prefetch_size =     { .L1::32B };\n.level::eviction_priority = { .L2::evict_last, .L2::evict_normal };\n.tensormap_space =          { .const, .param };\n"
+  },
+  {
+   "sec": "9.7.10.17",
+   "title": "Data Movement and Conversion Instructions: applypriority",
+   "syntax": "applypriority{.global}.level::eviction_priority  [a], size;\n\n.level::eviction_priority = { .L2::evict_normal };\n"
+  },
+  {
+   "sec": "9.7.10.18",
+   "title": "Data Movement and Conversion Instructions: applypriority.async.bulk",
+   "syntax": "applypriority.async.bulk{.src}.completion_mechanism.level::eviction_priority  [a], size;\n\n.level::eviction_priority = { .L2::evict_normal };\n.src = { .global };\n.completion_mechanism = { .bulk_group };\n"
+  },
+  {
+   "sec": "9.7.10.19",
+   "title": "Data Movement and Conversion Instructions: applypriority.async.bulk.tensor",
+   "syntax": "applypriority.async.bulk.tensor.dim{.src}.completion_mechanism{.load_mode}\n   .level::eviction_priority{.override::global_address}{.override_attribute}\n   [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords]{, im2colInfo};\n\n.dim = { .1d, .2d, .3d, .4d, .5d };\n.level::eviction_priority = { .L2::evict_normal };\n.src = { .global };\n.override_attribute = { .override::global_dim_stride, .override::global_dim };\n.completion_mechanism = { .bulk_group };\n.load_mode = { .tile, .tile::gather4, .im2col,\n               .im2col::w, .im2col::w::128 };\n"
+  },
+  {
+   "sec": "9.7.10.20",
+   "title": "Data Movement and Conversion Instructions: discard",
+   "syntax": "discard{.global}.level [a], size;\n\n.level = { .L2 };\n"
+  },
+  {
+   "sec": "9.7.10.21",
+   "title": "Data Movement and Conversion Instructions: createpolicy",
+   "syntax": "// Range-based policy\ncreatepolicy.range{.global}.level::primary_priority{.level::secondary_priority}.b64\n                                   cache_policy, [a], primary-size, total-size;\n\n// Fabric range-based policy\ncreatepolicy.range.fabric.level::primary_priority{.level::secondary_priority}.b64\n                                   cache_policy, [aLe, aOff], primary-size, total-size;\n\n// Fraction-based policy\ncreatepolicy.fractional.level::primary_priority{.level::secondary_priority}.b64\n                                   cache_policy{, fraction};\n\n// Converting the access property from CUDA APIs\ncreatepolicy.cvt.L2.b64            cache_policy, access-property;\n\n.level::primary_priority =   { .L2::evict_last, .L2::evict_normal,\n                               .L2::evict_first, .L2::evict_unchanged };\n.level::secondary_priority = { .L2::evict_first, .L2::evict_unchanged };\n"
+  },
+  {
+   "sec": "9.7.10.22",
+   "title": "Data Movement and Conversion Instructions: isspacep",
+   "syntax": "isspacep.space  p, a;    // result is .pred\n\n.space = { .const, .global, .local, .shared{::cta, ::cluster}, .param{::entry} };\n"
+  },
+  {
+   "sec": "9.7.10.23",
+   "title": "Data Movement and Conversion Instructions: cvta",
+   "syntax": "// convert const, global, local, or shared address to generic address\ncvta.space.size  p, a;        // source address in register a\ncvta.space.size  p, var;      // get generic address of var\ncvta.space.size  p, var+imm;  // generic address of var+offset\n\n// convert generic address to const, global, local, or shared address\ncvta.to.space.size  p, a;\n\n.space = { .const, .global, .local, .shared{::cta, ::cluster}, .param{::entry} };\n.size  = { .u32, .u64 };\n"
+  },
+  {
+   "sec": "9.7.10.24",
+   "title": "Data Movement and Conversion Instructions: cvt",
+   "syntax": "cvt{.irnd}{.ftz}{.sat}.dtype.atype         d, a;  // integer rounding\ncvt{.frnd}{.ftz}{.sat}.dtype.atype         d, a;  // fp rounding\n\ncvt.frnd2{.relu}{.satfinite}{.pzo}.f16.f32       d, a;\ncvt.frnd2{.relu}{.satfinite}{.pzo}.f16x2.f32     d, a, b;\ncvt.rs{.relu}{.satfinite}.f16x2.f32              d, a, b, rbits;\n\ncvt.frnd2{.relu}{.satfinite}{.pzo}.bf16.f32      d, a;\ncvt.frnd2{.relu}{.satfinite}{.pzo}.bf16x2.f32    d, a, b;\ncvt.rs{.relu}{.satfinite}.bf16x2.f32             d, a, b, rbits;\n\ncvt.rna{.satfinite}.tf32.f32                     d, a;\ncvt.frnd2{.satfinite}{.relu}{.pzo}.tf32.f32      d, a;\n\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f8x2type.f32        d, a, b{, scale-factor};\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f8x2type.fp16x2type d, a{, scale-factor};\ncvt.rn{.relu}.f16x2.f8x2type                       d, a;\ncvt.rn{.relu}{.satfinite}{.scaled::n2::ue8m0}.bf16x2.f8x2type d, a{, scale-factor};\ncvt.rs{.relu}.satfinite.f8x4type.f32               d, {a, b, e, f}, rbits;\n\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f4x2type.f32        d, a, b{, scale-factor};\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f4x2type.fp16x2type d, a{, scale-factor};\ncvt.rn{.relu}.f16x2.f4x2type                         d, a;\ncvt.rn{.relu}{.satfinite}{.scaled::n2::ue8m0}.bf16x2.f4x2type d, a{, scale-factor};\ncvt.rs{.relu}.satfinite.f4x4type.f32                 d, {a, b, e, f}, rbits;\n\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f6x2type.f32        d, a, b{, scale-factor};\ncvt.frnd2.satfinite{.relu}{.pzo}{.scaled::n1::ue8m0}.f6x2type.fp16x2type d, a{, scale-factor};\ncvt.rn{.relu}.f16x2.f6x2type                         d, a;\ncvt.rn{.relu}{.satfinite}{.scaled::n2::ue8m0}.bf16x2.f6x2type d, a{, scale-factor};\ncvt.rs{.relu}.satfinite.f6x4type.f32                 d, {a, b, e, f}, rbits;\n\ncvt.frnd3{.satfinite}.ue8m0x2.f32          d, a, b;\ncvt.frnd3{.satfinite}.ue8m0x2.bf16x2       d, a;\ncvt.rn.bf16x2.ue8m0x2                      d, a;\n\ncvt.frnd2.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.f32     d, a, b{, scale-factor};\ncvt.frnd2.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.bf16x2  d, a{, scale-factor};\ncvt.rn{.satfinite}{.relu}{.scaled::n2::ue8m0}.bf16x2.s2f6x2   d, a{, scale-factor};\n\ncvt.frnd4{.satfinite}.ue5m3x2.f32                             d, a, b;\ncvt.frnd2{.satfinite}.scaled::n1::ue8m0.ue5m3x2.f32           d, a, b, scale-factor;\n\ncvt.frnd4{.satfinite}.ue5m3x2.fp16x2type                      d, a;\ncvt.frnd2{.satfinite}.scaled::n1::ue8m0.ue5m3x2.fp16x2type    d, a, scale-factor;\n\ncvt.rn.f16x2.ue5m3x2                                          d, a;\ncvt.rn{.satfinite}{.scaled::n2::ue8m0}.bf16x2.ue5m3x2         d, a{, scale-factor};\n\n.irnd   = { .rni, .rzi, .rmi, .rpi };\n.frnd   = { .rn,  .rz,  .rm,  .rp  };\n.frnd2  = { .rn,  .rz };\n.frnd3  = { .rz,  .rp };\n.frnd4  = { .rn,  .rz, .rp };\n.dtype = .atype = { .u8,   .u16, .u32, .u64,\n                    .s8,   .s16, .s32, .s64,\n                    .bf16, .f16, .f32, .f64 };\n.f8x2type = { .e4m3x2, .e5m2x2 };\n.f4x2type = { .e2m1x2 };\n.f6x2type = { .e2m3x2, .e3m2x2 };\n.f4x4type = { .e2m1x4 };\n.f8x4type = { .e4m3x4, .e5m2x4 };\n.f6x4type = { .e2m3x4, .e3m2x4 };\n.fp16x2type = { .f16x2, .bf16x2 };\n"
+  },
+  {
+   "sec": "9.7.10.25",
+   "title": "Data Movement and Conversion Instructions: cvt.pack",
+   "syntax": "cvt.pack.sat.convertType.abType  d, a, b;\n    .convertType  = { .u16, .s16 }\n    .abType       = { .s32 }\n\ncvt.pack.sat.convertType.abType.cType  d, a, b, c;\n    .convertType  = { .u2, .s2, .u4, .s4, .u8, .s8 }\n    .abType       = { .s32 }\n    .cType        = { .b32 }\n"
+  },
+  {
+   "sec": "9.7.10.26",
+   "title": "Data Movement and Conversion Instructions: mapa",
+   "syntax": "mapa{.space}.type          d, a, b;\n\n// Maps shared memory address in register a into CTA b.\nmapa.shared::cluster.type  d, a, b;\n\n// Maps shared memory variable into CTA b.\nmapa.shared::cluster.type  d, sh, b;\n\n// Maps shared memory variable into CTA b.\nmapa.shared::cluster.type  d, sh + imm, b;\n\n// Maps generic address in register a into CTA b.\nmapa.type                  d, a, b;\n\n.space = { .shared::cluster }\n.type  = { .u32, .u64 }\n"
+  },
+  {
+   "sec": "9.7.10.27",
+   "title": "Data Movement and Conversion Instructions: getctarank",
+   "syntax": "getctarank{.space}.type d, a;\n\n// Get cta rank from source shared memory address in register a.\ngetctarank.shared::cluster.type d, a;\n\n// Get cta rank from shared memory variable.\ngetctarank.shared::cluster.type d, var;\n\n// Get cta rank from shared memory variable+offset.\ngetctarank.shared::cluster.type d, var + imm;\n\n// Get cta rank from generic address of shared memory variable in register a.\ngetctarank.type d, a;\n\n.space = { .shared::cluster }\n.type  = { .u32, .u64 }\n"
+  },
+  {
+   "sec": "9.7.10.28.3.1",
+   "title": "Data Movement and Conversion Instructions: cp.async",
+   "syntax": "cp.async.ca.shared{::cta}.global{.level::cache_hint}{.level::prefetch_size}\n                         [dst], [src], cp-size{, src-size}{, cache_policy} ;\ncp.async.cg.shared{::cta}.global{.level::cache_hint}{.level::prefetch_size}\n                         [dst], [src], 16{, src-size}{, cache_policy} ;\ncp.async.ca.shared{::cta}.global{.level::cache_hint}{.level::prefetch_size}\n                         [dst], [src], cp-size{, ignore-src}{, cache_policy} ;\ncp.async.cg.shared{::cta}.global{.level::cache_hint}{.level::prefetch_size}\n                         [dst], [src], 16{, ignore-src}{, cache_policy} ;\n\n.level::cache_hint =     { .L2::cache_hint }\n.level::prefetch_size =  { .L2::64B, .L2::128B, .L2::256B }\ncp-size =                { 4, 8, 16 }\n"
+  },
+  {
+   "sec": "9.7.10.28.3.2",
+   "title": "Data Movement and Conversion Instructions: cp.async.commit_group",
+   "syntax": "cp.async.commit_group ;\n"
+  },
+  {
+   "sec": "9.7.10.28.3.3",
+   "title": "Data Movement and Conversion Instructions:\ncp.async.wait_group / cp.async.wait_all",
+   "syntax": "cp.async.wait_group N;\ncp.async.wait_all ;\n"
+  },
+  {
+   "sec": "9.7.10.28.4.1",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk",
+   "syntax": "// global -> shared::cta\ncp.async.bulk{.sem}.dst.src.completion_mechanism{.level::cache_hint}{.ignore_oob}\n                      [dstMem], [srcMem], size{, ignoreBytesLeft, ignoreBytesRight}, [mbar] {, cache_policy}\n\n.sem =                  { .weak }\n.dst =                  { .shared::cta }\n.src =                  { .global }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.level::cache_hint =    { .L2::cache_hint }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\ncp.async.bulk.sem.scope.dst.src.completion_mechanism{.level::cache_hint}{.ignore_oob}.type\n                      [dstMem], [srcMem], size{, ignoreBytesLeft, ignoreBytesRight}, [mbar] {, cache_policy};\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster, .gpu, .sys }\n.dst =                  { .shared::cta }\n.src =                  { .global }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.level::cache_hint =    { .L2::cache_hint }\n.type =                 { .b128 }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\n\n// global -> shared::cluster\ncp.async.bulk{.sem}.dst.src.completion_mechanism{.multicast}{.level::cache_hint}\n                      [dstMem], [srcMem], size, [mbar] {, ctaMask} {, cache_policy}\n\n.sem =                  { .weak }\n.dst =                  { .shared::cluster }\n.src =                  { .global }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.level::cache_hint =    { .L2::cache_hint }\n.multicast =            { .multicast::cluster{::16b, ::32b} }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\ncp.async.bulk.sem.scope.dst.src.completion_mechanism{.multicast}{.level::cache_hint}.type\n                      [dstMem], [srcMem], size, [mbar] {, ctaMask} {, cache_policy};\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster, .gpu, .sys }\n.dst =                  { .shared::cluster }\n.src =                  { .global }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.level::cache_hint =    { .L2::cache_hint }\n.type =                 { .b128 }\n.multicast =            { .multicast::cluster{::16b, ::32b} }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\n\n// shared::cta -> shared::cluster\ncp.async.bulk{.sem}.dst.src.completion_mechanism [dstMem], [srcMem], size, [mbar]\n\n.sem =                  { .weak }\n.dst =                  { .shared::cluster }\n.src =                  { .shared::cta }\n.completion_mechanism = { .mbarrier::complete_tx::bytes }\n\ncp.async.bulk.sem.scope.dst.src.completion_mechanism.type [dstMem], [srcMem], size, [mbar];\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster }\n.dst =                  { .shared::cluster }\n.src =                  { .shared::cta }\n.completion_mechanism = { .mbarrier::complete_tx::bytes }\n.type =                 { .b128 }\n\n\n// shared::cta -> global\ncp.async.bulk{.sem}.dst.src.completion_mechanism{.level::cache_hint}{.cp_mask}\n                      [dstMem], [srcMem], size {, cache_policy} {, byteMask}\n\n.sem =                  { .weak }\n.dst =                  { .global }\n.src =                  { .shared::cta }\n.completion_mechanism = { .bulk_group }\n.level::cache_hint =    { .L2::cache_hint }\n\ncp.async.bulk.sem.scope.dst.src.completion_mechanism{.level::cache_hint}{.cp_mask}.type\n                      [dstMem], [srcMem], size {, cache_policy} {, byteMask};\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster, .gpu, .sys }\n.dst =                  { .global }\n.src =                  { .shared::cta }\n.completion_mechanism = { .bulk_group }\n.level::cache_hint =    { .L2::cache_hint }\n.type =                 { .b128 }\n"
+  },
+  {
+   "sec": "9.7.10.28.4.2",
+   "title": "Data Movement and Conversion Instructions: cp.reduce.async.bulk",
+   "syntax": "cp.reduce.async.bulk{.sem.scope}.dst.src.completion_mechanism.redOp.type\n              [dstMem], [srcMem], size, [mbar]\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster }\n.dst =                  { .shared::cluster }\n.src =                  { .shared::cta }\n.completion_mechanism = { .mbarrier::complete_tx::bytes }\n.redOp=                 { .and, .or, .xor,\n                          .add, .inc, .dec,\n                          .min, .max }\n.type =                 { .b32, .u32, .s32, .b64, .u64 }\n\n\ncp.reduce.async.bulk{.sem.scope}.dst.src.completion_mechanism{.level::cache_hint}.redOp.type\n               [dstMem], [srcMem], size{, cache_policy}\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster, .gpu, .sys }\n.dst =                  { .global      }\n.src =                  { .shared::cta }\n.completion_mechanism = { .bulk_group }\n.level::cache_hint    = { .L2::cache_hint }\n.redOp=                 { .and, .or, .xor,\n                          .add, .inc, .dec,\n                          .min, .max }\n.type =                 { .f16, .bf16, .b32, .u32, .s32, .b64, .u64, .s64, .f32, .f64 }\n\n\ncp.reduce.async.bulk{.sem.scope}.dst.src.completion_mechanism{.level::cache_hint}.add.noftz.type\n               [dstMem], [srcMem], size{, cache_policy}\n\n.sem =                  { .relaxed }\n.scope =                { .cta, .cluster, .gpu, .sys }\n.dst  =                 { .global }\n.src  =                 { .shared::cta }\n.completion_mechanism = { .bulk_group }\n.type =                 { .f16, .bf16, .f32 }\n"
+  },
+  {
+   "sec": "9.7.10.28.4.3",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk.prefetch",
+   "syntax": "cp.async.bulk.prefetch.L2.src{.level::cache_hint}         [srcMem], size {, cache_policy};\ncp.async.bulk.prefetch.L2.src{.level::eviction_priority}  [srcMem], size;\n\n.src =                { .global }\n.level::cache_hint =  { .L2::cache_hint }\n.level::eviction_priority = { .L2::evict_last }\n"
+  },
+  {
+   "sec": "9.7.10.28.4.4",
+   "title": "Data Movement and Conversion Instructions: multimem.cp.async.bulk",
+   "syntax": "multimem.cp.async.bulk{.sem}.dst.src.completion_mechanism{.cp_mask}\n    [dstMem], [srcMem], size{, byteMask};\n\n    .sem                  = { .weak }\n    .dst                  = { .global }\n    .src                  = { .shared::cta }\n    .completion_mechanism = { .bulk_group }\n\nmultimem.cp.async.bulk.sem.scope.dst.src.completion_mechanism{.cp_mask}.type\n    [dstMem], [srcMem], size{, byteMask};\n\n    .sem                  = { .relaxed }\n    .scope                = { .cta, .cluster, .gpu, .sys }\n    .dst                  = { .global }\n    .src                  = { .shared::cta }\n    .completion_mechanism = { .bulk_group }\n    .type                 = { .b128 }\n"
+  },
+  {
+   "sec": "9.7.10.28.4.5",
+   "title": "Data Movement and Conversion Instructions: multimem.cp.reduce.async.bulk",
+   "syntax": "multimem.cp.reduce.async.bulk{.sem.scope}.dst.src.completion_mechanism.redOp.type  [dstMem], [srcMem], size;\n\n    .sem                  =  { .relaxed }\n    .scope                = { .cta, .cluster, .gpu, .sys }\n    .dst                  = { .global }\n    .src                  = { .shared::cta }\n    .completion_mechanism = { .bulk_group }\n    .redOp                = { .and, .or, .xor,\n                              .add, .inc, .dec,\n                              .min, .max }\n    .type                 = { .f16, .bf16,\n                              .b32, .u32, .s32,\n                              .b64, .u64, .s64,\n                              .f32, .f64 }\n\nmultimem.cp.reduce.async.bulk{.sem.scope}.dst.src.completion_mechanism.add.noftz.type  [dstMem], [srcMem], size;\n\n    .sem                  = { .relaxed }\n    .scope                = { .cta, .cluster, .gpu, .sys }\n    .dst                  = { .global }\n    .src                  = { .shared::cta }\n    .completion_mechanism = { .bulk_group }\n    .type                 = { .f16, .bf16, .f32 }\n"
+  },
+  {
+   "sec": "9.7.10.28.5.3",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk.tensor",
+   "syntax": "// global -> shared::cta\ncp.async.bulk.tensor.dim.dst.src{.load_mode}.completion_mechanism{.cta_group}{.level::cache_hint}{.override::global_address}{.override_attribute}\n                                   [dstMem], [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords], [mbar]{, im2colInfo} {, cache_policy}\n\n.dst =                  { .shared::cta }\n.src =                  { .global }\n.dim =                  { .1d, .2d, .3d, .4d, .5d }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.cta_group =            { .cta_group::1, .cta_group::2 }\n.load_mode =            { .tile, .tile::gather4, .im2col, .im2col::w, .im2col::w::128 }\n.level::cache_hint =    { .L2::cache_hint }\n.override_attribute =   { .override::global_dim, .override::global_dim_stride }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\n\n// global -> shared::cluster\ncp.async.bulk.tensor.dim.dst.src{.load_mode}.completion_mechanism{.multicast}{.cta_group}{.level::cache_hint}{.override::global_address}{.override_attribute}\n                                   [dstMem], [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords], [mbar]{, im2colInfo}\n                                   {, ctaMask} {, cache_policy}\n\n.dst =                  { .shared::cluster }\n.src =                  { .global }\n.dim =                  { .1d, .2d, .3d, .4d, .5d }\n.completion_mechanism = { .mbarrier::complete_tx::bytes{.report_mechanism} }\n.cta_group =            { .cta_group::1, .cta_group::2 }\n.load_mode =            { .tile, .tile::gather4, .im2col, .im2col::w, .im2col::w::128 }\n.level::cache_hint =    { .L2::cache_hint }\n.multicast =            { .multicast::cluster{::16b, ::32b} }\n.override_attribute =   { .override::global_dim, .override::global_dim_stride }\n.report_mechanism =     { .mbarrier::report::disabled,\n                          .mbarrier::report::validity::per_16bytes::80000000,\n                          .mbarrier::report::validity::per_16bytes::8000,\n                          .mbarrier::report::validity::per_16bytes::80,\n                          .mbarrier::report::validity::per_16bytes::8,\n                          .mbarrier::report::validity::per_element::ff\n                        }\n\n\n// shared::cta -> global\ncp.async.bulk.tensor.dim.dst.src{.load_mode}.completion_mechanism{.level::cache_hint}{.override::global_address}{.override_attribute}\n                                   [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords], [srcMem] {, cache_policy}\n\n.dst =                  { .global }\n.src =                  { .shared::cta }\n.dim =                  { .1d, .2d, .3d, .4d, .5d }\n.completion_mechanism = { .bulk_group }\n.load_mode =            { .tile, .tile::scatter4, .im2col_no_offs, .im2col_no_offs::w }\n.level::cache_hint =    { .L2::cache_hint }\n.override_attribute =   { .override::global_dim, .override::global_dim_stride }\n"
+  },
+  {
+   "sec": "9.7.10.28.5.4",
+   "title": "Data Movement and Conversion Instructions: cp.reduce.async.bulk.tensor",
+   "syntax": "// shared::cta -> global:\ncp.reduce.async.bulk.tensor.dim.dst.src.redOp{.load_mode}.completion_mechanism{.level::cache_hint}{.override::global_address}{.override_attribute}\n                                          [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords], [srcMem] {,cache_policy}\n\n.dst =                  { .global }\n.src =                  { .shared::cta }\n.dim =                  { .1d, .2d, .3d, .4d, .5d }\n.completion_mechanism = { .bulk_group }\n.load_mode =            { .tile, .im2col_no_offs, .im2col_no_offs::w }\n.redOp =                { .add, .min, .max, .inc, .dec, .and, .or, .xor}\n.override_attribute =   { .override::global_dim, .override::global_dim_stride }\n"
+  },
+  {
+   "sec": "9.7.10.28.5.5",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk.prefetch.tensor",
+   "syntax": "// global -> L2:\ncp.async.bulk.prefetch.tensor.dim.L2.src{.load_mode}{.level::cache_hint}{.override::global_address}{.override_attribute}\n                                                             [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords]\n                                                             {, im2colInfo } {, cache_policy}\n\ncp.async.bulk.prefetch.tensor.dim.L2.src{.load_mode}{.level::eviction_priority}{.override::global_address}{.override_attribute}\n                                                             [tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords]\n                                                             {, im2colInfo }\n\n.src =                { .global }\n.dim =                { .1d, .2d, .3d, .4d, .5d }\n.load_mode =          { .tile, .tile::gather4, .im2col, .im2col::w, .im2col::w::128 }\n.level::cache_hint =  { .L2::cache_hint }\n.level::eviction_priority = { .L2::evict_last }\n.override_attribute =  { .override::global_dim, .override::global_dim_stride }\n"
+  },
+  {
+   "sec": "9.7.10.28.6.1",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk.commit_group",
+   "syntax": "cp.async.bulk.commit_group;\n"
+  },
+  {
+   "sec": "9.7.10.28.6.2",
+   "title": "Data Movement and Conversion Instructions: cp.async.bulk.wait_group",
+   "syntax": "cp.async.bulk.wait_group{.read} N;\ncp.async.bulk.wait_group.sync_restrict::proxy::async N;\n"
+  },
+  {
+   "sec": "9.7.10.29",
+   "title": "Data Movement and Conversion Instructions: tensormap.replace",
+   "syntax": "tensormap.replace.mode.field1{.ss}.b1024.type  [addr], new_val;\ntensormap.replace.mode.field2{.ss}.b1024.type  [addr], ord, new_val;\ntensormap.replace.mode.field3{.ss}.b1024.type  [addr], new_val;\ntensormap.replace.mode.field4{.alloc_class}{.ss}.b1024.type  [addr], new_val;\ntensormap.replace.mode.alloc_class{.ss}.b1024  [addr];\n\n.mode        = { .tile }\n.field1      = { .rank }\n.field2      = { .box_dim, .global_dim, .global_stride, .element_stride  }\n.field3      = { .elemtype,  .interleave_layout, .swizzle_mode, .swizzle_atomicity, .fill_mode }\n.field4      = { .global_address }\n.alloc_class = { .alloc_small, .alloc_large, .alloc_same }\n.ss          = { .global, .shared::cta }\n.type        = { .b32, .b64 }\n"
+  },
+  {
+   "sec": "9.7.10.30",
+   "title": "Data Movement and Conversion Instructions: tensormap.query.alloc_class_large",
+   "syntax": "tensormap.query.alloc_class_large{.ss}.b1024  p, [addr];\n\n.ss = { .global, .shared::cta, .const, .param{::entry} }\n"
+  },
+  {
+   "sec": "9.7.10.31",
+   "title": "Data Movement and Conversion Instructions: spcompress",
+   "syntax": "spcompress.elemsize.idxsize.spfactor.num mdata, cdata, data, spdesc;\n\n.elemsize = { .b8, .b16 }\n.idxsize  = { .b2, .b4 }\n.spfactor = { .sp::2:4 }\n.num      = { .x1, .x2, .x4, .x8, .x16, .x32, .x64 }\n"
+  },
+  {
+   "sec": "9.7.10.32",
+   "title": "Data Movement and Conversion Instructions: spdecompress",
+   "syntax": "spdecompress.elemsize.idxsize.spfactor.num data, mdata, cdata;\n\n.elemsize  = { .b8, .b16 }\n.idxsize   = { .b2, .b4 }\n.spfactor  = { .sp::1:2, .sp::1:4, .sp::1:8, .sp::1:16,\n               .sp::2:4, .sp::2:8, .sp::2:16,\n               .sp::4:8, .sp::4:16 }\n.num       = { .x1, .x2, .x4, .x8, .x16, .x32, .x64 }\n"
+  },
+  {
+   "sec": "9.7.11.5.1",
+   "title": "Fabric Instructions: fabric.try_get",
+   "syntax": "fabric.try_get.async.dst.completion_mechanism{.level::cache_hint}.sem.scope.b128 [dst], [srcLeId, srcDataOff], size, [bar] {, cache_policy};\n\n.dst = { .shared::cta }\n.completion_mechanism = { .mbarrier::complete_tx::bytes.mbarrier::report::fabric }\n.sem = { .relaxed }\n.scope = { .sys }\n.level::cache_hint = { .L2::cache_hint }\n"
+  },
+  {
+   "sec": "9.7.11.5.2",
+   "title": "Fabric Instructions: fabric.try_put",
+   "syntax": "fabric.try_put.async{.multimem}.src.completion_mechanism0{.level::cache_hint}.sem.scope.b128 [dstLeId, dstDataOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_put.async{.multimem}.src.completion_mechanism0{.level::cache_hint}.cp_mask.sem.scope.b128 [dstLeId, dstDataOff], [src], size, [bar], bytemask {, cache_policy};\n\nfabric.try_put.async{.multimem}.src.completion_mechanism1{.level::cache_hint}.sem.scope.b128 [dstLeId, dstDataOff, dstCounterOff], [src], size, [bar] {, cache_policy};\n\n.src = { .shared::cta }\n.completion_mechanism0 = { .mbarrier::complete_tx::16B.mbarrier::report::fabric }\n.completion_mechanism1 = { .mbarrier::complete_tx::16B.mbarrier::report::fabric.counted::bytes }\n.sem = { .relaxed }\n.scope = { .sys }\n.level::cache_hint = { .L2::cache_hint }\n"
+  },
+  {
+   "sec": "9.7.11.5.3",
+   "title": "Fabric Instructions: fabric.try_red",
+   "syntax": "fabric.try_red.async{.multimem}.src.completion_mechanism0{.level::cache_hint}.sem.scope.redOpBit.typeBit [dstLeId, dstDataOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_red.async{.multimem}.src.completion_mechanism0{.level::cache_hint}.sem.scope.redOpMinMax.typeMinMax [dstLeId, dstDataOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_red.async{.multimem}.src.completion_mechanism0{.level::cache_hint}.sem.scope.redOpArith.typeArith [dstLeId, dstDataOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_red.async{.multimem}.src.completion_mechanism1{.level::cache_hint}.sem.scope.redOpBit.typeBit [dstLeId, dstDataOff, dstCounterOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_red.async{.multimem}.src.completion_mechanism1{.level::cache_hint}.sem.scope.redOpMinMax.typeMinMax [dstLeId, dstDataOff, dstCounterOff], [src], size, [bar] {, cache_policy};\n\nfabric.try_red.async{.multimem}.src.completion_mechanism1{.level::cache_hint}.sem.scope.redOpAdd.typeAdd [dstLeId, dstDataOff, dstCounterOff], [src], size, [bar] {, cache_policy};\n\n.src = { .shared::cta }\n.completion_mechanism0 = { .mbarrier::complete_tx::16B.mbarrier::report::fabric }\n.completion_mechanism1 = { .mbarrier::complete_tx::16B.mbarrier::report::fabric.counted::bytes }\n.sem = { .relaxed }\n.scope = { .sys }\n.level::cache_hint = { .L2::cache_hint }\n.redOpBit = { .and, .xor, .or }\n.typeBit = { .b32, .b64 }\n.redOpMinMax = { .min, .max }\n.typeMinMax = { .u32, .s32, .u64, .s64, .f16, .bf16 }\n.redOpArith = { .add }\n.typeArith = { .u32, .u64, .f16, .bf16, .f32, .f64 }\n.redOpAdd = { .add }\n.typeAdd = { .u32, .u64, .f16, .bf16, .f32, .f64 }\n"
+  },
+  {
+   "sec": "9.7.11.5.4",
+   "title": "Fabric Instructions: fabric.try_pullred",
+   "syntax": "fabric.try_pullred.async.multimem.dst.completion_mechanism.sem.scope.redOpBit.typeBit.sync [dst], [srcLeId, srcDataOff], size, [bar], imm-membermask;\n\nfabric.try_pullred.async.multimem.dst.completion_mechanism.sem.scope.redOpMinMax.typeMinMax.sync [dst], [srcLeId, srcDataOff], size, [bar], imm-membermask;\n\nfabric.try_pullred.async.multimem.dst.completion_mechanism.sem.scope.redOpAdd.typeAdd.sync [dst], [srcLeId, srcDataOff], size, [bar], imm-membermask;\n\nfabric.try_pullred.async.multimem.dst.completion_mechanism.sem.scope.redOpAddAcc16.typeAddAcc16.sync [dst], [srcLeId, srcDataOff], size, [bar], imm-membermask;\n\nfabric.try_pullred.async.multimem.dst.completion_mechanism.sem.scope.redOpAddAcc32.typeAddAcc32.sync [dst], [srcLeId, srcDataOff], size, [bar], imm-membermask;\n\n.dst = { .shared::cta }\n.completion_mechanism = { .mbarrier::complete_tx::bytes.mbarrier::report::fabric }\n.sem = { .relaxed }\n.scope = { .sys }\n.redOpBit = { .and, .xor, .or }\n.typeBit = { .b32, .b64 }\n.redOpMinMax = { .min, .max }\n.typeMinMax = { .u32, .s32, .u64, .s64, .bf16, .f16, .e4m3, .e5m2 }\n.redOpAdd = { .add }\n.typeAdd = { .u32, .u64, .f16, .bf16, .f32 }\n.redOpAddAcc16 = { .add.acc::f16 }\n.typeAddAcc16 = { .e4m3, .e5m2 }\n.redOpAddAcc32 = { .add.acc::f32 }\n.typeAddAcc32 = { .f16, .bf16 }\n"
+  },
+  {
+   "sec": "9.7.11.5.5",
+   "title": "Fabric Instructions: fabric.submit",
+   "syntax": "fabric.submit{.submitop};\nfabric.submit.commit_group;\n\n.submitop = { .op_restrict::fetching }\n"
+  },
+  {
+   "sec": "9.7.11.5.6",
+   "title": "Fabric Instructions: fabric.wait",
+   "syntax": "fabric.wait.sync_restrict::read N;\n\nfabric.wait.sync_restrict::reads;    // Deprecated\n"
+  },
+  {
+   "sec": "9.7.11.5.7",
+   "title": "Fabric Instructions: fabric.try_get.async.tensor",
+   "syntax": "fabric.try_get.async.tensor.dim.dst{.load_mode}.completion_mechanism\n    {.level::cache_hint}.override::global_address{.override_attribute}\n    .sem.sco.b128\n    [dstMem], [tensorMap, tensorMapLeId, tensorMapOff\n    {, attributeOverrideInfo}, tensorCoords], [mbar] {, cache_policy};\n\n.dim                    = { .1d, .2d, .3d, .4d, .5d };\n.dst                    = { .shared::cta };\n.load_mode              = { .tile };\n.completion_mechanism   = { .mbarrier::complete_tx::bytes.mbarrier::report::fabric };\n.sem.sco                = { .relaxed.sys };\n.level::cache_hint      = { .L2::cache_hint };\n.override_attribute     = { .override::global_dim, .override::global_dim_stride };\n"
+  },
+  {
+   "sec": "9.7.11.5.8",
+   "title": "Fabric Instructions: fabric.try_put.async.tensor",
+   "syntax": "// Form 0\nfabric.try_put.async.tensor{.multimem}.dim.src{.load_mode}.completion_mechanism0\n    {.level::cache_hint}.override::global_address{.override_attribute}\n    .sem.sco.b128\n    [tensorMap, tensorMapLeId, tensorMapOff\n    {, attributeOverrideInfo}, tensorCoords], [src], sizeBytes, [mbar] {, cache_policy};\n\n// Form 1 (counted::bytes)\nfabric.try_put.async.tensor{.multimem}.dim.src{.load_mode}.completion_mechanism1\n    {.level::cache_hint}.override::global_address{.override_attribute}\n    .sem.sco.b128\n    [tensorMap, tensorMapLeId, tensorMapOff, counterOff\n    {, attributeOverrideInfo}, tensorCoords], [src], sizeBytes, [mbar] {, cache_policy};\n\n.dim                    = { .1d, .2d, .3d, .4d, .5d };\n.src                    = { .shared::cta };\n.load_mode              = { .tile };\n.completion_mechanism0  = { .mbarrier::complete_tx::16B.mbarrier::report::fabric };\n.completion_mechanism1  = { .mbarrier::complete_tx::16B.mbarrier::report::fabric.counted::bytes };\n.sem.sco                = { .relaxed.sys };\n.level::cache_hint      = { .L2::cache_hint };\n.override_attribute     = { .override::global_dim, .override::global_dim_stride };\n"
+  },
+  {
+   "sec": "9.7.11.5.9",
+   "title": "Fabric Instructions: fabric.try_red.async.tensor",
+   "syntax": "// Form 0\nfabric.try_red.async.tensor{.multimem}.dim.src{.load_mode}.completion_mechanism0\n    {.level::cache_hint}.override::global_address{.override_attribute}\n    .sem.sco.redOp\n    [tensorMap, tensorMapLeId, tensorMapOff\n    {, attributeOverrideInfo}, tensorCoords], [src], sizeBytes, [mbar] {, cache_policy};\n\n// Form 1 (counted::bytes)\nfabric.try_red.async.tensor{.multimem}.dim.src{.load_mode}.completion_mechanism1\n    {.level::cache_hint}.override::global_address{.override_attribute}\n    .sem.sco.redOp\n    [tensorMap, tensorMapLeId, tensorMapOff, counterOff\n    {, attributeOverrideInfo}, tensorCoords], [src], sizeBytes, [mbar] {, cache_policy};\n\n.dim                    = { .1d, .2d, .3d, .4d, .5d };\n.src                    = { .shared::cta };\n.load_mode              = { .tile };\n.completion_mechanism0  = { .mbarrier::complete_tx::16B.mbarrier::report::fabric };\n.completion_mechanism1  = { .mbarrier::complete_tx::16B.mbarrier::report::fabric.counted::bytes };\n.sem.sco                = { .relaxed.sys };\n.level::cache_hint      = { .L2::cache_hint };\n.override_attribute     = { .override::global_dim, .override::global_dim_stride };\n.redOp                  = { .and, .xor, .or, .add, .min, .max };\n"
+  },
+  {
+   "sec": "9.7.11.5.10",
+   "title": "Fabric Instructions: fabric.try_atom",
+   "syntax": "// Bitwise operations\nfabric.try_atom.async.src.completion_mechanism{.level::cache_hint}.sem.sco.redOpBit.typeBit\n    [dstLeId, dstDataOff], [smem_dst], [smem_src], [mbar] {, cache_policy};\n\n// Exchange / compare-and-swap\nfabric.try_atom.async.src.completion_mechanism{.level::cache_hint}.sem.sco.redOpExchCas.typeExchCas\n    [dstLeId, dstDataOff], [smem_dst], [smem_src], [mbar] {, cache_policy};\n\n// Min / max operations\nfabric.try_atom.async.src.completion_mechanism{.level::cache_hint}.sem.sco.redOpMinMax.typeMinMax\n    [dstLeId, dstDataOff], [smem_dst], [smem_src], [mbar] {, cache_policy};\n\n// Add operation\nfabric.try_atom.async.src.completion_mechanism{.level::cache_hint}.sem.sco.redOpAdd.typeAdd\n    [dstLeId, dstDataOff], [smem_dst], [smem_src], [mbar] {, cache_policy};\n\n.src                    = { .shared::cta };\n.completion_mechanism   = { .mbarrier::complete_tx::16B.mbarrier::report::fabric };\n.level::cache_hint      = { .L2::cache_hint };\n.sem.sco                = { .relaxed.sys };\n\n.redOpBit               = { .and, .xor, .or };\n.typeBit                = { .b32, .b64 };\n\n.redOpExchCas           = { .exch, .cas };\n.typeExchCas            = { .b32, .b64, .b128 };\n\n.redOpMinMax            = { .min, .max };\n.typeMinMax             = { .u32, .u64, .f16x2, .bf16x2 };\n\n.redOpAdd               = { .add };\n.typeAdd                = { .u32, .u64, .f16x2, .bf16x2, .f32, .f64 };\n"
+  },
+  {
+   "sec": "9.7.12.3",
+   "title": "Texture Instructions: tex",
+   "syntax": "tex.geom.v4.dtype.ctype  d, [a, c] {, e} {, f};\ntex.geom.v4.dtype.ctype  d[|p], [a, b, c] {, e} {, f};  // explicit sampler\n\ntex.geom.v2.f16x2.ctype  d[|p], [a, c] {, e} {, f};\ntex.geom.v2.f16x2.ctype  d[|p], [a, b, c] {, e} {, f};  // explicit sampler\n\n// mipmaps\ntex.base.geom.v4.dtype.ctype   d[|p], [a, {b,} c] {, e} {, f};\ntex.level.geom.v4.dtype.ctype  d[|p], [a, {b,} c], lod {, e} {, f};\ntex.grad.geom.v4.dtype.ctype   d[|p], [a, {b,} c], dPdx, dPdy {, e} {, f};\n\ntex.base.geom.v2.f16x2.ctype   d[|p], [a, {b,} c] {, e} {, f};\ntex.level.geom.v2.f16x2.ctype  d[|p], [a, {b,} c], lod {, e} {, f};\ntex.grad.geom.v2.f16x2.ctype   d[|p], [a, {b,} c], dPdx, dPdy {, e} {, f};\n\n.geom  = { .1d, .2d, .3d, .a1d, .a2d, .cube, .acube, .2dms, .a2dms };\n.dtype = { .u32, .s32, .f16,  .f32 };\n.ctype = {       .s32, .f32 };          // .cube, .acube require .f32\n                                        // .2dms, .a2dms require .s32\n"
+  },
+  {
+   "sec": "9.7.12.4",
+   "title": "Texture Instructions: tld4",
+   "syntax": "tld4.comp.2d.v4.dtype.f32    d[|p], [a, c] {, e} {, f};\ntld4.comp.geom.v4.dtype.f32  d[|p], [a, b, c] {, e} {, f};  // explicit sampler\n\n.comp  = { .r, .g, .b, .a };\n.geom  = { .2d, .a2d, .cube, .acube };\n.dtype = { .u32, .s32, .f32 };\n"
+  },
+  {
+   "sec": "9.7.12.5",
+   "title": "Texture Instructions: txq",
+   "syntax": "txq.tquery.b32         d, [a];       // texture attributes\ntxq.level.tlquery.b32  d, [a], lod;  // texture attributes\ntxq.squery.b32         d, [a];       // sampler attributes\n\n.tquery  = { .width, .height, .depth,\n             .channel_data_type, .channel_order,\n             .normalized_coords, .array_size,\n             .num_mipmap_levels, .num_samples};\n\n.tlquery = { .width, .height, .depth };\n\n.squery  = { .force_unnormalized_coords, .filter_mode,\n             .addr_mode_0, addr_mode_1, addr_mode_2 };\n"
+  },
+  {
+   "sec": "9.7.12.6",
+   "title": "Texture Instructions: istypep",
+   "syntax": "istypep.type   p, a;  // result is .pred\n\n.type = { .texref, .samplerref, .surfref };\n"
+  },
+  {
+   "sec": "9.7.13.1",
+   "title": "Surface Instructions: suld",
+   "syntax": "suld.b.geom{.cop}.vec.dtype.clamp  d, [a, b];  // unformatted\n\n.geom  = { .1d, .2d, .3d, .a1d, .a2d };\n.cop   = { .ca, .cg, .cs, .cv };               // cache operation\n.vec   = { none, .v2, .v4 };\n.dtype = { .b8 , .b16, .b32, .b64 };\n.clamp = { .trap, .clamp, .zero };\n"
+  },
+  {
+   "sec": "9.7.13.2",
+   "title": "Surface Instructions: sust",
+   "syntax": "sust.b.{1d,2d,3d}{.cop}.vec.ctype.clamp  [a, b], c;  // unformatted\nsust.p.{1d,2d,3d}.vec.b32.clamp          [a, b], c;  // formatted\n\nsust.b.{a1d,a2d}{.cop}.vec.ctype.clamp   [a, b], c;  // unformatted\n\n.cop   = { .wb, .cg, .cs, .wt };                     // cache operation\n.vec   = { none, .v2, .v4 };\n.ctype = { .b8 , .b16, .b32, .b64 };\n.clamp = { .trap, .clamp, .zero };\n"
+  },
+  {
+   "sec": "9.7.13.3",
+   "title": "Surface Instructions: sured",
+   "syntax": "sured.b.op.geom.ctype.clamp  [a,b],c; // byte addressing\nsured.p.op.geom.ctype.clamp  [a,b],c; // sample addressing\n\n.op    = { .add, .min, .max, .and, .or };\n.geom  = { .1d, .2d, .3d };\n.ctype = { .u32, .u64, .s32, .b32, .s64 };  // for sured.b\n.ctype = { .b32, .b64 };                    // for sured.p\n.clamp = { .trap, .clamp, .zero };\n"
+  },
+  {
+   "sec": "9.7.13.4",
+   "title": "Surface Instructions: suq",
+   "syntax": "suq.query.b32   d, [a];\n\n.query = { .width, .height, .depth,\n           .channel_data_type, .channel_order,\n           .array_size, .memory_layout };\n"
+  },
+  {
+   "sec": "9.7.14.1",
+   "title": "Control Flow Instructions: {}",
+   "syntax": "{ instructionList }\n"
+  },
+  {
+   "sec": "9.7.14.2",
+   "title": "Control Flow Instructions: @",
+   "syntax": "@{!}p    instruction;\n"
+  },
+  {
+   "sec": "9.7.14.3",
+   "title": "Control Flow Instructions: bra",
+   "syntax": "@p   bra{.uni}  tgt;           // tgt is a label\n     bra{.uni}  tgt;           // unconditional branch\n"
+  },
+  {
+   "sec": "9.7.14.4",
+   "title": "Control Flow Instructions: brx.idx",
+   "syntax": "@p    brx.idx{.uni} index, tlist;\n      brx.idx{.uni} index, tlist;\n"
+  },
+  {
+   "sec": "9.7.14.5",
+   "title": "Control Flow Instructions: call",
+   "syntax": "// direct call to named function, func is a symbol\ncall{.uni} (ret-param), func, (param-list);\ncall{.uni} func, (param-list);\ncall{.uni} func;\n\n// indirect call via pointer, with full list of call targets\ncall{.uni} (ret-param), fptr, (param-list), flist;\ncall{.uni} fptr, (param-list), flist;\ncall{.uni} fptr, flist;\n\n// indirect call via pointer, with no knowledge of call targets\ncall{.uni} (ret-param), fptr, (param-list), fproto;\ncall{.uni} fptr, (param-list), fproto;\ncall{.uni} fptr, fproto;\n"
+  },
+  {
+   "sec": "9.7.14.6",
+   "title": "Control Flow Instructions: ret",
+   "syntax": "ret{.uni};\n"
+  },
+  {
+   "sec": "9.7.14.7",
+   "title": "Control Flow Instructions: exit",
+   "syntax": "exit;\n"
+  },
+  {
+   "sec": "9.7.15.1",
+   "title": "Parallel Synchronization and Communication Instructions: bar, barrier",
+   "syntax": "barrier{.cta}.sync{.aligned}      a{, b};\nbarrier{.cta}.arrive{.aligned}    a, b;\n\nbarrier{.cta}.red.popc{.aligned}.u32  d, a{, b}, {!}c;\nbarrier{.cta}.red.op{.aligned}.pred   p, a{, b}, {!}c;\n\nbar{.cta}.sync      a{, b};\nbar{.cta}.arrive    a, b;\n\nbar{.cta}.red.popc.u32  d, a{, b}, {!}c;\nbar{.cta}.red.op.pred   p, a{, b}, {!}c;\n\n.op = { .and, .or };\n"
+  },
+  {
+   "sec": "9.7.15.2",
+   "title": "Parallel Synchronization and Communication Instructions: bar.warp.sync",
+   "syntax": "bar.warp.sync      membermask;\n"
+  },
+  {
+   "sec": "9.7.15.3",
+   "title": "Parallel Synchronization and Communication Instructions: barrier.cluster",
+   "syntax": "barrier.cluster.arrive{.sem}{.aligned};\nbarrier.cluster.wait{.acquire}{.aligned};\n\n.sem = {.release, .relaxed}\n"
+  },
+  {
+   "sec": "9.7.15.4",
+   "title": "Parallel Synchronization and Communication Instructions: membar / fence",
+   "syntax": "// Thread fence:\nfence{.sem}.scope;\n\n// Thread fence:\nfence.acquire.sync_restrict::shared::cluster.cluster;\nfence.release.sync_restrict::shared::cta.cluster;\n\n// Operation fence:\nfence.op_restrict.release.cluster;\n\n// Proxy fence (bi-directional):\nfence.proxy.proxykind;\nfence.proxy.proxykind{.sem}.scope;\n\n// Proxy fence (uni-directional):\nfence.proxy.to_proxykind::from_proxykind.release.scope;\nfence.proxy.to_proxykind::from_proxykind.acquire.scope  [addr], size;\nfence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;\nfence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;\nfence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster;\nfence.proxy.to_proxykind::from_proxykind_fabric.alias.sem_fabric.sys;\n\n// Generic-proxy to generic-proxy alias fence:\nfence.alias.sync_restrict::read.release.sys;\n\n// Old style membar:\nmembar.level;\nmembar.proxy.proxykind;\n\n.sem       = { .sc, .acq_rel, .acquire, .release };\n.scope     = { .cta, .cluster, .gpu, .sys };\n.level     = { .cta, .gl, .sys };\n.proxykind = { .alias, .async, .async.global, .async.shared::{cta, cluster} };\n.op_restrict = { .mbarrier_init };\n.to_proxykind::from_proxykind = {.tensormap::generic};\n.to_proxykind::from_proxykind_fabric = {.generic::fabric, .fabric::generic, .fabric::fabric };\n.sem_fabric = { .acquire, .release };\n"
+  },
+  {
+   "sec": "9.7.15.5",
+   "title": "Parallel Synchronization and Communication Instructions: atom",
+   "syntax": "atom{.sem}{.scope}{.space}.op{.level::cache_hint}.type d, [a], b{, cache_policy};\n\natom{.sem}{.scope}{.space}.cas.type1 d, [a], b, c;\n\natom{.sem}{.scope}{.space}.exch{.level::cache_hint}.type2 d, [a], b {, cache_policy};\n\natom{.sem}{.scope}{.space}.add.noftz{.level::cache_hint}.type3   d, [a], b{, cache_policy};\n\n.space =              { .global, .shared{::cta, ::cluster} };\n.sem =                { .relaxed, .acquire, .release, .acq_rel };\n.scope =              { .cta, .cluster, .gpu, .sys };\n\n.op =                 { .and, .or, .xor,\n                        .add, .inc, .dec,\n                        .min, .max };\n.level::cache_hint =  { .L2::cache_hint };\n.type =               { .b32, .b64, .u32, .u64, .s32, .s64, .f32, .f64 };\n.type1 =              { .b16, .b32, .b64, .b128 };\n.type2 =              { .b32, .b64, .b128 };\n.type3 =              { .f16, .f16x2, .bf16, .bf16x2, .f32 };\n\natom{.sem}{.scope}{.global}.add{.noftz}{.level::cache_hint}.vec_32_bit.f32                  d, [a], b{, cache_policy};\natom{.sem}{.scope}{.global}.op.noftz{.level::cache_hint}.vec_16_bit.half_word_type  d, [a], b{, cache_policy};\natom{.sem}{.scope}{.global}.op.noftz{.level::cache_hint}.vec_32_bit.packed_type     d, [a], b{, cache_policy};\n\n.sem =               { .relaxed, .acquire, .release, .acq_rel };\n.scope =             { .cta, .cluster, .gpu, .sys };\n.op =                { .add, .min, .max };\n.half_word_type =    { .f16, .bf16 };\n.packed_type =       { .f16x2, .bf16x2 };\n.vec_16_bit =        { .v2, .v4, .v8 }\n.vec_32_bit =        { .v2, .v4 };\n.level::cache_hint = { .L2::cache_hint }\n"
+  },
+  {
+   "sec": "9.7.15.6",
+   "title": "Parallel Synchronization and Communication Instructions: red",
+   "syntax": "red{.sem}{.scope}{.space}.op{.level::cache_hint}.type          [a], b{, cache_policy};\n\nred{.sem}{.scope}{.space}.add.noftz{.level::cache_hint}.type1   [a], b{, cache_policy};\n\n.space =              { .global, .shared{::cta, ::cluster} };\n.sem =                { .relaxed, .release };\n.scope =              { .cta, .cluster, .gpu, .sys };\n\n.op =                 { .and, .or, .xor,\n                        .add, .inc, .dec,\n                        .min, .max };\n.level::cache_hint =  { .L2::cache_hint };\n.type =               { .b32, .b64, .u32, .u64, .s32, .s64, .f32, .f64 };\n.type1 =              { .f16, .f16x2, .bf16, .bf16x2, .f32 };\n\nred{.sem}{.scope}{.global}.add{.noftz}{.level::cache_hint}.vec_32_bit.f32 [a], b{, cache_policy};\nred{.sem}{.scope}{.global}.op.noftz{.level::cache_hint}. vec_16_bit.half_word_type [a], b{, cache_policy};\nred{.sem}{.scope}{.global}.op.noftz{.level::cache_hint}.vec_32_bit.packed_type [a], b {, cache_policy};\n\n.sem =                { .relaxed, .release };\n.scope =              { .cta, .cluster, .gpu, .sys };\n.op =                 { .add, .min, .max };\n.half_word_type =     { .f16, .bf16 };\n.packed_type =        { .f16x2,.bf16x2 };\n.vec_16_bit =         { .v2, .v4, .v8 }\n.vec_32_bit =         { .v2, .v4 };\n.level::cache_hint =  { .L2::cache_hint }\n"
+  },
+  {
+   "sec": "9.7.15.7",
+   "title": "Parallel Synchronization and Communication Instructions: red.async",
+   "syntax": "// Increment and Decrement reductions\nred.async.sem.scope{.ss}.completion_mechanism.op.type [a], b, [mbar];\n\n.sem  =                 { .relaxed };\n.scope =                { .cluster };\n.ss   =                 { .shared::cluster };\n.op   =                 { .inc, .dec };\n.type =                 { .u32 };\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n\n\n// MIN and MAX reductions\nred.async.sem.scope{.ss}.completion_mechanism.op.type [a], b, [mbar];\n\n.sem  = { .relaxed };\n.scope = { .cluster };\n.ss   = { .shared::cluster };\n.op   = { .min, .max };\n.type = { .u32, .s32 };\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n\n// Bitwise AND, OR and XOR reductions\nred.async.sem.scope{.ss}.completion_mechanism.op.type [a], b, [mbar];\n\n.sem  = { .relaxed };\n.scope = { .cluster };\n.ss   = { .shared::cluster };\n.op   = { .and, .or, .xor };\n.type = { .b32 };\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n\n// ADD reductions\nred.async.sem.scope{.ss}.completion_mechanism.add.type [a], b, [mbar];\n\n.sem  = { .relaxed };\n.scope = { .cluster };\n.ss   = { .shared::cluster };\n.type = { .u32, .s32, .u64 };\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n\nred.async{.mmio}.sem.scope{.ss}.add.type [a], b;\n\n.sem  = { .release };\n.scope = { .gpu, .sys };\n.ss   = { .global };\n.type = { .u32, .s32, .u64, .s64 };\n"
+  },
+  {
+   "sec": "9.7.15.8",
+   "title": "Parallel Synchronization and Communication Instructions: multimem.red.async",
+   "syntax": "multimem.red.async.sem.scope{.ss}.op.type [a], b;\n\n.sem   = { .release };\n.scope = { .gpu, .sys };\n.ss    = { .global };\n.op    = { .add };\n.type  = { .u32, .s32, .u64 };\n"
+  },
+  {
+   "sec": "9.7.15.9",
+   "title": "Parallel Synchronization and Communication Instructions: vote (deprecated)",
+   "syntax": "vote.mode.pred  d, {!}a;\nvote.ballot.b32 d, {!}a;  // 'ballot' form, returns bitmask\n\n.mode = { .all, .any, .uni };\n"
+  },
+  {
+   "sec": "9.7.15.10",
+   "title": "Parallel Synchronization and Communication Instructions: vote.sync",
+   "syntax": "vote.sync.mode.pred  d, {!}a, membermask;\nvote.sync.ballot.b32 d, {!}a, membermask;  // 'ballot' form, returns bitmask\n\n.mode = { .all, .any, .uni };\n"
+  },
+  {
+   "sec": "9.7.15.11",
+   "title": "Parallel Synchronization and Communication Instructions: match.sync",
+   "syntax": "match.any.sync.type  d, a, membermask;\nmatch.all.sync.type  d[|p], a, membermask;\n\n.type = { .b32, .b64 };\n"
+  },
+  {
+   "sec": "9.7.15.12",
+   "title": "Parallel Synchronization and Communication Instructions: activemask",
+   "syntax": "activemask.b32 d;\n"
+  },
+  {
+   "sec": "9.7.15.13",
+   "title": "Parallel Synchronization and Communication Instructions: redux.sync",
+   "syntax": "redux.sync.op.type dst, src, membermask;\n.op   = {.add, .min, .max}\n.type = {.u32, .s32}\n\nredux.sync.op.b32 dst, src, membermask;\n.op   = {.and, .or, .xor}\n\nredux.sync.op{.abs.}{.NaN}.f32 dst, src, membermask;\n.op   = { .min, .max }\n"
+  },
+  {
+   "sec": "9.7.15.14",
+   "title": "Parallel Synchronization and Communication Instructions: griddepcontrol",
+   "syntax": "griddepcontrol.action;\n\n.action   = { .launch_dependents, .wait }\n"
+  },
+  {
+   "sec": "9.7.15.15",
+   "title": "Parallel Synchronization and Communication Instructions: elect.sync",
+   "syntax": "elect.sync d|p, membermask;\n"
+  },
+  {
+   "sec": "9.7.15.16.12",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.init",
+   "syntax": "mbarrier.init{.layout}{.shared{::cta}}.b64 [addr], count;\n\n.layout = { .layout::v0, .layout::v1 }\n"
+  },
+  {
+   "sec": "9.7.15.16.13",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.inval",
+   "syntax": "mbarrier.inval{.shared{::cta}}.b64 [addr];\n"
+  },
+  {
+   "sec": "9.7.15.16.14",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.expect_tx",
+   "syntax": "mbarrier.expect_tx{.sem.scope}{.space}.b64 [addr], txCount;\n\n.sem   = { .relaxed }\n.scope = { .cta, .cluster }\n.space = { .shared{::cta} }\n\nmbarrier.expect_tx{.sem.scope}{.space}{.multicast}.b64 [addr], txCount{, ctaMask};\n\n.sem      = { .relaxed }\n.scope    = { .cta, .cluster }\n.space    = { .shared::cluster }\n.multicast = { .multicast::cluster::32b }\n"
+  },
+  {
+   "sec": "9.7.15.16.15",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.complete_tx",
+   "syntax": "mbarrier.complete_tx{.sem.scope}{.space}.b64 [addr], txCount;\n\n.sem   = { .relaxed }\n.scope = { .cta, .cluster }\n.space = { .shared{::cta} }\n\nmbarrier.complete_tx{.sem.scope}{.space}{.multicast}.b64 [addr], txCount {, ctaMask};\n\n.sem      = { .relaxed }\n.scope    = { .cta, .cluster }\n.space    = { .shared::cluster }\n.multicast = { .multicast::cluster::32b }\n"
+  },
+  {
+   "sec": "9.7.15.16.16",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.arrive",
+   "syntax": "mbarrier.arrive{.sem.scope}{.shared{::cta}}.b64                         state, [addr]{, count};\nmbarrier.arrive{.sem.scope}{.shared::cluster}{.multicast}.b64           _, [addr] {,count} {, ctaMask};\nmbarrier.arrive.expect_tx{.sem.scope}{.shared{::cta}}.b64               state, [addr], txCount;\nmbarrier.arrive.expect_tx{.sem.scope}{.shared::cluster}{.multicast}.b64 _, [addr], txCount {, ctaMask};\nmbarrier.arrive.noComplete{.release.cta}{.shared{::cta}}.b64            state, [addr], count;\n\n.sem   = { .release, .relaxed }\n.scope = { .cta, .cluster }\n.multicast = { .multicast::cluster::32b }\n"
+  },
+  {
+   "sec": "9.7.15.16.17",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.arrive_drop",
+   "syntax": "mbarrier.arrive_drop{.sem.scope}{.shared{::cta}}.b64                          state, [addr] {, count};\nmbarrier.arrive_drop{.sem.scope}{.shared::cluster}{.multicast}.b64            _,     [addr] {, count} {, ctaMask};\nmbarrier.arrive_drop.expect_tx{.sem.scope}{.shared{::cta}}.b64                state, [addr], tx_count;\nmbarrier.arrive_drop.expect_tx{.sem.scope}{.shared::cluster}{.multicast}.b64  _,     [addr], tx_count {, ctaMask};\nmbarrier.arrive_drop.noComplete{.release.cta}{.shared{::cta}}.b64             state, [addr], count;\n\n.sem   = { .release, .relaxed }\n.scope = { .cta, .cluster }\n.multicast = { .multicast::cluster::32b }\n"
+  },
+  {
+   "sec": "9.7.15.16.18",
+   "title": "Parallel Synchronization and Communication Instructions: cp.async.mbarrier.arrive",
+   "syntax": "cp.async.mbarrier.arrive{.noinc}{.shared{::cta}}.b64 [addr];\n"
+  },
+  {
+   "sec": "9.7.15.16.19",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.test_wait / mbarrier.try_wait",
+   "syntax": "// without parity\nmbarrier.test_wait{.phase_type::primary}{.sem.scope}{.ss}.b64      waitComplete, [addr], state;\n\nmbarrier.test_wait.phase_type::primary{.sem}{.scope}{.ss}.b64      waitComplete|reportPredicate\n                                                                   {, reportValue}, [addr], state;\n\n// with parity\nmbarrier.test_wait.parity{.phase_type}{.sem.scope}{.ss}.b64        waitComplete, [addr], phaseParity;\n\nmbarrier.test_wait.parity.phase_type::primary{.sem}{.scope}{.ss}.b64  waitComplete|reportPredicate\n                                                                      {, reportValue}, [addr], phaseParity;\n\n// without parity\nmbarrier.try_wait{.phase_type::primary}{.sem.scope}{.ss}.b64      waitComplete, [addr], state {, timeHint};\n\nmbarrier.try_wait.phase_type::primary{.sem}{.scope}{.ss}.b64      waitComplete|reportPredicate {, reportValue},\n                                                                  [addr], state {, timeHint};\n\n// with parity\nmbarrier.try_wait.parity{.phase_type}{.sem.scope}{.ss}.b64            waitComplete, [addr], phaseParity {, timeHint};\n\nmbarrier.try_wait.parity.phase_type::primary{.sem}{.scope}{.ss}.b64   waitComplete|reportPredicate {, reportValue},\n                                                                      [addr], phaseParity {, timeHint};\n\n\n.ss   = { .shared{::cta} }\n.sem   = { .acquire, .relaxed }\n.scope = { .cta, .cluster }\n.phase_type = { .phase_type::primary, .phase_type::conditional }\n"
+  },
+  {
+   "sec": "9.7.15.16.20",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.pending_count",
+   "syntax": "mbarrier.pending_count{.layout}.b64 count, state;\n\n.layout = { .layout::v0 }\n"
+  },
+  {
+   "sec": "9.7.15.16.21",
+   "title": "Parallel Synchronization and Communication Instructions: mbarrier.check_layout",
+   "syntax": "mbarrier.check_layout.layout{.ss}.b64 p, [addr];\n\n.layout = { .layout::v0, .layout::v1 }\n.ss = { .shared::cta }\n"
+  },
+  {
+   "sec": "9.7.15.17",
+   "title": "Parallel Synchronization and Communication Instructions: tensormap.cp_fenceproxy",
+   "syntax": "tensormap.cp_fenceproxy.cp_qualifiers.fence_qualifiers.sync.aligned  [dst], [src], size;\n\n.cp_qualifiers    = { .global.shared::cta }\n.fence_qualifiers = { .to_proxy::from_proxy.release.scope }\n.to_proxy::from_proxy  = { .tensormap::generic }\n.scope            = { .cta, .cluster, .gpu , .sys }\n"
+  },
+  {
+   "sec": "9.7.15.18",
+   "title": "Parallel Synchronization and Communication Instructions: clusterlaunchcontrol.try_cancel",
+   "syntax": "clusterlaunchcontrol.try_cancel.async{.space}.completion_mechanism{.multicast::cluster::all}.b128 [addr], [mbar];\n\n.completion_mechanism = { .mbarrier::complete_tx::bytes };\n.space = { .shared::cta };\n"
+  },
+  {
+   "sec": "9.7.15.19",
+   "title": "Parallel Synchronization and Communication Instructions: clusterlaunchcontrol.query_cancel",
+   "syntax": "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 pred, try_cancel_response;\n\nclusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 {xdim, ydim, zdim, _},  try_cancel_response;\n\nclusterlaunchcontrol.query_cancel.get_first_ctaid{::dimension}.b32.b128 reg, try_cancel_response;\n\n::dimension = { ::x, ::y, ::z };\n"
+  },
+  {
+   "sec": "9.7.16.4.3",
+   "title": "Warp-level Matrix Load Instruction: wmma.load",
+   "syntax": "wmma.load.a.sync.aligned.layout.shape{.ss}.atype r, [p] {, stride};\nwmma.load.b.sync.aligned.layout.shape{.ss}.btype r, [p] {, stride};\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride};\n\n.layout = {.row, .col};\n.shape  = {.m16n16k16, .m8n32k16, .m32n8k16};\n.ss     = {.global, .shared{::cta}};\n.atype  = {.f16, .s8, .u8};\n.btype  = {.f16, .s8, .u8};\n.ctype  = {.f16, .f32, .s32};\n\nwmma.load.a.sync.aligned.layout.shape{.ss}.atype r, [p] {, stride}\nwmma.load.b.sync.aligned.layout.shape{.ss}.btype r, [p] {, stride}\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride}\n.layout = {.row, .col};\n.shape  = {.m16n16k16, .m8n32k16, .m32n8k16};\n.ss     = {.global, .shared{::cta}};\n.atype  = {.bf16 };\n.btype  = {.bf16 };\n.ctype  = {.f32 };\n\nwmma.load.a.sync.aligned.layout.shape{.ss}.atype r, [p] {, stride}\nwmma.load.b.sync.aligned.layout.shape{.ss}.btype r, [p] {, stride}\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride}\n.layout = {.row, .col};\n.shape  = {.m16n16k8 };\n.ss     = {.global, .shared{::cta}};\n.atype  = {.tf32 };\n.btype  = {.tf32 };\n.ctype  = {.f32 };\n\nwmma.load.a.sync.aligned.layout.shape{.ss}.atype r, [p] {, stride}\nwmma.load.b.sync.aligned.layout.shape{.ss}.btype r, [p] {, stride}\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride}\n.layout = {.row, .col};\n.shape  = {.m8n8k4 };\n.ss     = {.global, .shared{::cta}};\n.atype  = {.f64 };\n.btype  = {.f64 };\n.ctype  = {.f64 };\n\nwmma.load.a.sync.aligned.row.shape{.ss}.atype r, [p] {, stride}\nwmma.load.b.sync.aligned.col.shape{.ss}.btype r, [p] {, stride}\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride}\n.layout = {.row, .col};\n.shape  = {.m8n8k32};\n.ss     = {.global, .shared{::cta}};\n.atype  = {.s4, .u4};\n.btype  = {.s4, .u4};\n.ctype  = {.s32};\n\nwmma.load.a.sync.aligned.row.shape{.ss}.atype r, [p] {, stride}\nwmma.load.b.sync.aligned.col.shape{.ss}.btype r, [p] {, stride}\nwmma.load.c.sync.aligned.layout.shape{.ss}.ctype r, [p] {, stride}\n.layout = {.row, .col};\n.shape  = {.m8n8k128};\n.ss     = {.global, .shared{::cta}};\n.atype  = {.b1};\n.btype  = {.b1};\n.ctype  = {.s32};\n"
+  },
+  {
+   "sec": "9.7.16.4.4",
+   "title": "Warp-level Matrix Store Instruction: wmma.store",
+   "syntax": "wmma.store.d.sync.aligned.layout.shape{.ss}.type [p], r {, stride};\n\n.layout = {.row, .col};\n.shape  = {.m16n16k16, .m8n32k16, .m32n8k16};\n.ss     = {.global, .shared{::cta}};\n.type   = {.f16, .f32, .s32};\n\nwmma.store.d.sync.aligned.layout.shape{.ss}.type [p], r {, stride}\n.layout = {.row, .col};\n.shape  = {.m8n8k32, .m8n8k128};\n.ss     = {.global, .shared{::cta}};\n.type   = {.s32};\n\nwmma.store.d.sync.aligned.layout.shape{.ss}.type [p], r {, stride}\n.layout = {.row, .col};\n.shape  = {.m16n16k8};\n.ss     = {.global, .shared{::cta}};\n.type   = {.f32};\n\nwmma.store.d.sync.aligned.layout.shape{.ss}.type [p], r {, stride}\n.layout = {.row, .col};\n.shape  = {.m8n8k4 };\n.ss     = {.global, .shared{::cta}};\n.type   = {.f64};\n"
+  },
+  {
+   "sec": "9.7.16.4.5",
+   "title": "Warp-level Matrix Multiply-and-Accumulate Instruction: wmma.mma",
+   "syntax": "// Floating point (.f16 multiplicands) wmma.mma\nwmma.mma.sync.aligned.alayout.blayout.shape.dtype.ctype d, a, b, c;\n\n// Integer (.u8/.s8 multiplicands) wmma.mma\nwmma.mma.sync.aligned.alayout.blayout.shape.s32.atype.btype.s32{.satfinite} d, a, b, c;\n\n.alayout = {.row, .col};\n.blayout = {.row, .col};\n.shape  =  {.m16n16k16, .m8n32k16, .m32n8k16};\n.dtype   = {.f16, .f32};\n.atype   = {.s8, .u8};\n.btype   = {.s8, .u8};\n.ctype   = {.f16, .f32};\n\nwmma.mma.sync.aligned.alayout.blayout.shape.f32.atype.btype.f32 d, a, b, c;\n.alayout = {.row, .col};\n.blayout = {.row, .col};\n.shape   = {.m16n16k16, .m8n32k16, .m32n8k16};\n.atype   = {.bf16 };\n.btype   = {.bf16};\n\nwmma.mma.sync.aligned.alayout.blayout.shape.f32.atype.btype.f32 d, a, b, c;\n.alayout = {.row, .col};\n.blayout = {.row, .col};\n.shape   = {.m16n16k8 };\n.atype   = {.tf32 };\n.btype   = {.tf32};\n\nwmma.mma.sync.aligned.alayout.blayout.shape{.rnd}.f64.f64.f64.f64 d, a, b, c;\n.alayout = {.row, .col};\n.blayout = {.row, .col};\n.shape   = {.m8n8k4 };\n.rnd = { .rn, .rz, .rm, .rp };\n\nwmma.mma.sync.aligned.row.col.shape.s32.atype.btype.s32{.satfinite} d, a, b, c;\n.shape  = {.m8n8k32};\n.atype  = {.s4, .u4};\n.btype  = {.s4, .u4};\n\nwmma.mma.op.popc.sync.aligned.row.col.shape.s32.atype.btype.s32 d, a, b, c;\n.shape  = {.m8n8k128};\n.atype  = {.b1};\n.btype  = {.b1};\n.op     = {.xor, .and}\n"
+  },
+  {
+   "sec": "9.7.16.5.14",
+   "title": "Multiply-and-Accumulate Instruction: mma",
+   "syntax": "mma.sync.aligned.m8n8k4.alayout.blayout.dtype.f16.f16.ctype  d, a, b, c;\nmma.sync.aligned.m16n8k8.row.col.dtype.f16.f16.ctype  d, a, b, c;\nmma.sync.aligned.m16n8k16.row.col.dtype.f16.f16.ctype d, a, b, c;\n\n.alayout = {.row, .col};\n.blayout = {.row, .col};\n.ctype   = {.f16, .f32};\n.dtype   = {.f16, .f32};\n\nmma.sync.aligned.m16n8k4.row.col.f32.tf32.tf32.f32        d, a, b, c;\nmma.sync.aligned.m16n8k8.row.col.f32.atype.btype.f32      d, a, b, c;\nmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32       d, a, b, c;\nmma.sync.aligned.shape.row.col.dtype.f8type.f8type.ctype  d, a, b, c;\nmma.sync.aligned.m16n8k32.row.col.kind.dtype.f8f6f4type.f8f6f4type.ctype d, a, b, c;\n\n.atype      = {.bf16, .tf32};\n.btype      = {.bf16, .tf32};\n.f8type     = {.e4m3, .e5m2};\n.f8f6f4type = {.e4m3, .e5m2, .e3m2, .e2m3, .e2m1};\n.ctype      = {.f16, .f32};\n.dtype      = {.f16, .f32};\n.shape      = {.m16n8k16, .m16n8k32};\n.kind       = {.kind::f8f6f4};\n\nmma.sync.aligned.m16n8k64.row.col.kind.block_scale{.scale_vec_size}.f32.e2m1.e2m1.f32.stype d, a, b, c, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.kind           = {.kind::mxf4};\n.scale_vec_size = {.scale_vec::2X};\n.stype          = {.ue8m0};\n\nmma.sync.aligned.m16n8k64.row.col.kind.block_scale.scale_vec_size.f32.e2m1.e2m1.f32.stype d, a, b, c, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.kind           = {.kind::mxf4nvf4};\n.scale_vec_size = {.scale_vec::2X, .scale_vec::4X};\n.stype          = {.ue8m0, .ue4m3};\n\nmma.sync.aligned.m16n8k32.row.col.kind.block_scale{.scale_vec_size}.f32.f8f6f4type.f8f6f4type.f32.stype d, a, b, c, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.kind           = {.kind::mxf8f6f4};\n.scale_vec_size = {.scale_vec::1X};\n.f8f6f4type     = {.e4m3, .e5m2, .e3m2, .e2m3, .e2m1};\n.stype          = {.ue8m0};\n\nmma.sync.aligned.shape.row.col.f64.f64.f64.f64 d, a, b, c;\n\n.shape   = {.m8n8k4, .m16n8k4, .m16n8k8, .m16n8k16};\n\nmma.sync.aligned.shape.row.col{.satfinite}.s32.atype.btype.s32 d, a, b, c;\n\n.shape   = {.m8n8k16, .m16n8k16, .m16n8k32}\n.atype   = {.u8, .s8};\n.btype   = {.u8, .s8};\n\nmma.sync.aligned.shape.row.col{.satfinite}.s32.atype.btype.s32 d, a, b, c;\n\n.shape   = {.m8n8k32, .m16n8k32, .m16n8k64}\n.atype   = {.u4, .s4};\n.btype   = {.u4, .s4};\n\nmma.sync.aligned.shape.row.col.s32.b1.b1.s32.bitOp.popc d, a, b, c;\n\n.bitOp = {.xor, .and}\n.shape = {.m8n8k128, .m16n8k128, .m16n8k256}\n"
+  },
+  {
+   "sec": "9.7.16.5.15",
+   "title": "Warp-level matrix load instruction: ldmatrix",
+   "syntax": "ldmatrix.sync.aligned.shape.num{.trans}{.ss}.type r, [p];\n\nldmatrix.sync.aligned.m8n16.num{.ss}.dst_fmt.src_fmt        r, [p];\nldmatrix.sync.aligned.m16n16.num.trans{.ss}.dst_fmt.src_fmt r, [p];\n\nldmatrix.sync.aligned.m8n16.num{.ss}.dtype.ctype            r, [p];\n\n.shape   = {.m8n8, .m16n16};\n.num     = {.x1, .x2, .x4};\n.ss      = {.shared{::cta}};\n.type    = {.b16, .b8};\n.dst_fmt = { .b8x16 };\n.src_fmt = { .b6x16_p32, .b4x16_p64 };\n.dtype   = { .s8 };\n.ctype   = { .s4 };\n"
+  },
+  {
+   "sec": "9.7.16.5.16",
+   "title": "Warp-level matrix store instruction: stmatrix",
+   "syntax": "stmatrix.sync.aligned.shape.num{.trans}{.ss}.type [p], r;\n\n.shape  = {.m8n8, .m16n8};\n.num    = {.x1, .x2, .x4};\n.ss     = {.shared{::cta}};\n.type   = {.b16, .b8};\n"
+  },
+  {
+   "sec": "9.7.16.5.17",
+   "title": "Warp-level matrix transpose instruction: movmatrix",
+   "syntax": "movmatrix.sync.aligned.shape.trans.type d, a;\n\n.shape  = {.m8n8};\n.type   = {.b16};\n"
+  },
+  {
+   "sec": "9.7.16.6.3",
+   "title": "Multiply-and-Accumulate Instruction: mma.sp / mma.sp::ordered_metadata",
+   "syntax": "mma.spvariant.sync.aligned.m16n8k16.row.col.dtype.f16.f16.ctype  d, a, b, c, e, f;\nmma.spvariant.sync.aligned.m16n8k32.row.col.dtype.f16.f16.ctype  d, a, b, c, e, f;\n\n.ctype     = {.f16, .f32};\n.dtype     = {.f16, .f32};\n.spvariant = {.sp, .sp::ordered_metadata};\n\nmma.spvariant.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32     d, a, b, c, e, f;\nmma.spvariant.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32     d, a, b, c, e, f;\nmma.spvariant.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32      d, a, b, c, e, f;\nmma.spvariant.sync.aligned.m16n8k16.row.col.f32.tf32.tf32.f32     d, a, b, c, e, f;\nmma.spvariant.sync.aligned.m16n8k64.row.col.f32.f8type.f8type.f32 d, a, b, c, e, f;\nmma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.kind.dtype.f8f6f4type.f8f6f4type.ctype d, a, b, c, e, f;\n\n.f8type     = {.e4m3, .e5m2};\n.spvariant  = {.sp, .sp::ordered_metadata};\n.f8f6f4type = {.e4m3, .e5m2, .e3m2, .e2m3, .e2m1};\n.kind       = {.kind::f8f6f4};\n.ctype      = {.f16, .f32};\n.dtype      = {.f16, .f32};\n\nmma.spvariant.sync.aligned.m16n8k128.row.col.kind.block_scale{.scale_vec_size}.f32.e2m1.e2m1.f32.stype d, a, b, c, e, f, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.spvariant      = {.sp::ordered_metadata};\n.kind           = {.kind::mxf4};\n.scale_vec_size = {.scale_vec::2X};\n.stype          = {.ue8m0};\n\nmma.spvariant.sync.aligned.m16n8k128.row.col.kind.block_scale.scale_vec_size.f32.e2m1.e2m1.f32.stype d, a, b, c, e, f, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.spvariant      = {.sp::ordered_metadata};\n.kind           = {.kind::mxf4nvf4};\n.scale_vec_size = {.scale_vec::2X, .scale_vec::4X};\n.stype          = {.ue8m0, .ue4m3};\n\nmma.spvariant.sync.aligned.m16n8k64.row.col.kind.block_scale{.scale_vec_size}.f32.f8f6f4type.f8f6f4type.f32.stype d, a, b, c, e, f, scale-a-data, {byte-id-a, thread-id-a}, scale-b-data, {byte-id-b, thread-id-b};\n\n.spvariant      = {.sp::ordered_metadata};\n.kind           = {.kind::mxf8f6f4};\n.scale_vec_size = {.scale_vec::1X};\n.f8f6f4type     = {.e4m3, .e5m2, .e3m2, .e2m3, .e2m1};\n.stype          = {.ue8m0};\n\nmma.spvariant.sync.aligned.shape.row.col{.satfinite}.s32.atype.btype.s32 d, a, b, c, e, f;\n\n.shape     = {.m16n8k32, .m16n8k64}\n.atype     = {.u8, .s8};\n.btype     = {.u8, .s8};\n.spvariant = {.sp, .sp::ordered_metadata};\n\nmma.spvariant.sync.aligned.shape.row.col{.satfinite}.s32.atype.btype.s32 d, a, b, c, e, f;\n\n.shape     = {.m16n8k64, .m16n8k128}\n.atype     = {.u4, .s4};\n.btype     = {.u4, .s4};\n.spvariant = {.sp, .sp::ordered_metadata};\n"
+  },
+  {
+   "sec": "9.7.17.5.2",
+   "title": "Asynchronous Multiply-and-Accumulate Instruction: wgmma.mma_async",
+   "syntax": "wgmma.mma_async.sync.aligned.shape.dtype.f16.f16  d, a-desc, b-desc, scale-d, imm-scale-a, imm-scale-b, imm-trans-a, imm-trans-b;\n\nwgmma.mma_async.sync.aligned.shape.dtype.f16.f16  d, a, b-desc, scale-d, imm-scale-a, imm-scale-b, imm-trans-b;\n\n.shape   = {.m64n8k16, .m64n16k16, .m64n24k16, .m64n32k16,\n            .m64n40k16, .m64n48k16, .m64n56k16, .m64n64k16,\n            .m64n72k16, .m64n80k16, .m64n88k16, .m64n96k16,\n            .m64n104k16, .m64n112k16, .m64n120k16, .m64n128k16,\n            .m64n136k16, .m64n144k16, .m64n152k16, .m64n160k16,\n            .m64n168k16, .m64n176k16, .m64n184k16, .m64n192k16,\n            .m64n200k16, .m64n208k16, .m64n216k16, .m64n224k16,\n            .m64n232k16, .m64n240k16, .m64n248k16, .m64n256k16};\n.dtype   = {.f16, .f32};\n\n.bf16 floating point type:\n\nwgmma.mma_async.sync.aligned.shape.dtype.bf16.bf16  d, a-desc, b-desc, scale-d, imm-scale-a, imm-scale-b, imm-trans-a, imm-trans-b;\n\nwgmma.mma_async.sync.aligned.shape.dtype.bf16.bf16  d, a, b-desc, scale-d, imm-scale-a, imm-scale-b, imm-trans-b;\n\n.shape   = {.m64n8k16, .m64n16k16, .m64n24k16, .m64n32k16,\n            .m64n40k16, .m64n48k16, .m64n56k16, .m64n64k16,\n            .m64n72k16, .m64n80k16, .m64n88k16, .m64n96k16,\n            .m64n104k16, .m64n112k16, .m64n120k16, .m64n128k16,\n            .m64n136k16, .m64n144k16, .m64n152k16, .m64n160k16,\n            .m64n168k16, .m64n176k16, .m64n184k16, .m64n192k16,\n            .m64n200k16, .m64n208k16, .m64n216k16, .m64n224k16,\n            .m64n232k16, .m64n240k16, .m64n248k16, .m64n256k16};\n.dtype  = {.f32};\n\n.tf32 floating point type:\n\nwgmma.mma_async.sync.aligned.shape.dtype.tf32.tf32  d, a-desc, b-desc, scale-d, imm-scale-a, imm-scale-b;\n\nwgmma.mma_async.sync.aligned.shape.dtype.tf32.tf32  d, a, b-desc, scale-d, imm-scale-a, imm-scale-b;\n\n.shape   = {.m64n8k8, .m64n16k8, .m64n24k8, .m64n32k8,\n            .m64n40k8, .m64n48k8, .m64n56k8, .m64n64k8,\n            .m64n72k8, .m64n80k8, .m64n88k8, .m64n96k8,\n            .m64n104k8, .m64n112k8, .m64n120k8, .m64n128k8,\n            .m64n136k8, .m64n144k8, .m64n152k8, .m64n160k8,\n            .m64n168k8, .m64n176k8, .m64n184k8, .m64n192k8,\n            .m64n200k8, .m64n208k8, .m64n216k8, .m64n224k8,\n            .m64n232k8, .m64n240k8, .m64n248k8, .m64n256k8};\n.dtype  = {.f32};\n\nFP8 floating point type\n\nwgmma.mma_async.sync.aligned.shape.dtype.atype.btype  d, a-desc, b-desc, scale-d, imm-scale-a, imm-scale-b;\n\nwgmma.mma_async.sync.aligned.shape.dtype.atype.btype  d, a, b-desc, scale-d, imm-scale-a, imm-scale-b;\n\n.shape   = {.m64n8k32, .m64n16k32, .m64n24k32, .m64n32k32,\n            .m64n40k32, .m64n48k32, .m64n56k32, .m64n64k32,\n            .m64n72k32, .m64n80k32, .m64n88k32, .m64n96k32,\n            .m64n104k32, .m64n112k32, .m64n120k32, .m64n128k32,\n            .m64n136k32, .m64n144k32, .m64n152k32, .m64n160k32,\n            .m64n168k32, .m64n176k32, .m64n184k32, .m64n192k32,\n            .m64n200k32, .m64n208k32, .m64n216k32, .m64n224k32,\n            .m64n232k32, .m64n240k32, .m64n248k32, .m64n256k32};\n.atype  = {.e4m3, .e5m2};\n.btype  = {.e4m3, .e5m2};\n.dtype  = {.f16, .f32};\n\nwgmma.mma_async.sync.aligned.shape{.satfinite}.s32.atype.btype  d, a-desc, b-desc, scale-d;\n\nwgmma.mma_async.sync.aligned.shape{.satfinite}.s32.atype.btype  d, a, b-desc, scale-d;\n\n.shape   = {.m64n8k32, .m64n16k32, .m64n24k32, .m64n32k32,\n            .m64n48k32, .m64n64k32, .m64n80k32, .m64n96k32,\n            .m64n112k32, .m64n128k32, .m64n144k32, .m64n160k32,\n            .m64n176k32, .m64n192k32, .m64n208k32, .m64n224k32};\n.atype  = {.s8, .u8};\n.btype  = {.s8, .u8};\n\nwgmma.mma_async.sync.aligned.shape.s32.b1.b1.op.popc  d, a-desc, b-desc, scale-d;\n\nwgmma.mma_async.sync.aligned.shape.s32.b1.b1.op.popc  d, a, b-desc, scale-d;\n\n.shape   = {.m64n8k256, .m64n16k256, .m64n24k256, .m64n32k256,\n            .m64n48k256, .m64n64k256, .m64n80k256, .m64n96k256,\n            .m64n112k256, .m64n128k256, .m64n144k256, .m64n160k256,\n            .m64n176k256, .m64n192k256, .m64n208k256, .m64n224k256,\n            .m64n240k256, .m64n256k256};\n.op  = {.and};\n"
+  },
+  {
+   "sec": "9.7.17.6.3",
+   "title": "Asynchronous Multiply-and-Accumulate Instruction: wgmma.mma_async.sp",
+   "syntax": "wgmma.mma_async.sp.sync.aligned.shape.dtype.f16.f16  d, a-desc, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b, imm-trans-a, imm-trans-b;\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.f16.f16  d, a, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b, imm-trans-b;\n\n.shape   = {.m64n8k32, .m64n16k32, .m64n24k32, .m64n32k32,\n            .m64n40k32, .m64n48k32, .m64n56k32, .m64n64k32,\n            .m64n72k32, .m64n80k32, .m64n88k32, .m64n96k32,\n            .m64n104k32, .m64n112k32, .m64n120k32, .m64n128k32,\n            .m64n136k32, .m64n144k32, .m64n152k32, .m64n160k32,\n            .m64n168k32, .m64n176k32, .m64n184k32, .m64n192k32,\n            .m64n200k32, .m64n208k32, .m64n216k32, .m64n224k32,\n            .m64n232k32, .m64n240k32, .m64n248k32, .m64n256k32};\n.dtype   = {.f16, .f32};\n\n.bf16 floating point type:\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.bf16.bf16  d, a-desc, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b, imm-trans-a, imm-trans-b;\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.bf16.bf16  d, a, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b, imm-trans-b;\n\n.shape   = {.m64n8k32, .m64n16k32, .m64n24k32, .m64n32k32,\n            .m64n40k32, .m64n48k32, .m64n56k32, .m64n64k32,\n            .m64n72k32, .m64n80k32, .m64n88k32, .m64n96k32,\n            .m64n104k32, .m64n112k32, .m64n120k32, .m64n128k32,\n            .m64n136k32, .m64n144k32, .m64n152k32, .m64n160k32,\n            .m64n168k32, .m64n176k32, .m64n184k32, .m64n192k32,\n            .m64n200k32, .m64n208k32, .m64n216k32, .m64n224k32,\n            .m64n232k32, .m64n240k32, .m64n248k32, .m64n256k32};\n.dtype  = {.f32};\n\n.tf32 floating point type:\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.tf32.tf32  d, a-desc, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b;\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.tf32.tf32  d, a, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b;\n\n.shape   = {.m64n8k16, .m64n16k16, .m64n24k16, .m64n32k16,\n            .m64n40k16, .m64n48k16, .m64n56k16, .m64n64k16,\n            .m64n72k16, .m64n80k16, .m64n88k16, .m64n96k16,\n            .m64n104k16, .m64n112k16, .m64n120k16, .m64n128k16,\n            .m64n136k16, .m64n144k16, .m64n152k16, .m64n160k16,\n            .m64n168k16, .m64n176k16, .m64n184k16, .m64n192k16,\n            .m64n200k16, .m64n208k16, .m64n216k16, .m64n224k16,\n            .m64n232k16, .m64n240k16, .m64n248k16, .m64n256k16};\n.dtype  = {.f32};\n\nFP8 floating point type\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.atype.btype  d, a-desc, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b;\n\nwgmma.mma_async.sp.sync.aligned.shape.dtype.atype.btype  d, a, b-desc, sp-meta, sp-sel, scale-d, imm-scale-a, imm-scale-b;\n\n.shape   = {.m64n8k64, .m64n16k64, .m64n24k64, .m64n32k64,\n            .m64n40k64, .m64n48k64, .m64n56k64, .m64n64k64,\n            .m64n72k64, .m64n80k64, .m64n88k64, .m64n96k64,\n            .m64n104k64, .m64n112k64, .m64n120k64, .m64n128k64,\n            .m64n136k64, .m64n144k64, .m64n152k64, .m64n160k64,\n            .m64n168k64, .m64n176k64, .m64n184k64, .m64n192k64,\n            .m64n200k64, .m64n208k64, .m64n216k64, .m64n224k64,\n            .m64n232k64, .m64n240k64, .m64n248k64, .m64n256k64};\n.atype  = {.e4m3, .e5m2};\n.btype  = {.e4m3, .e5m2};\n.dtype  = {.f16, .f32};\n\nwgmma.mma_async.sp.sync.aligned.shape{.satfinite}.s32.atype.btype  d, a-desc, b-desc, sp-meta, sp-sel, scale-d;\n\nwgmma.mma_async.sp.sync.aligned.shape{.satfinite}.s32.atype.btype  d, a, b-desc, sp-meta, sp-sel, scale-d;\n\n.shape   = {.m64n8k64, .m64n16k64, .m64n24k64, .m64n32k64,\n            .m64n48k64, .m64n64k64, .m64n80k64, .m64n96k64,\n            .m64n112k64, .m64n128k64, .m64n144k64, .m64n160k64,\n            .m64n176k64, .m64n192k64, .m64n208k64, .m64n224k64,\n            .m64n240k64, .m64n256k64};\n.atype  = {.s8, .u8};\n.btype  = {.s8, .u8};\n"
+  },
+  {
+   "sec": "9.7.17.7.1",
+   "title": "Asynchronous Multiply-and-Accumulate Instruction: wgmma.fence",
+   "syntax": "wgmma.fence.sync.aligned;\n"
+  },
+  {
+   "sec": "9.7.17.7.2",
+   "title": "Asynchronous Multiply-and-Accumulate Instruction: wgmma.commit_group",
+   "syntax": "wgmma.commit_group.sync.aligned;\n"
+  },
+  {
+   "sec": "9.7.17.7.3",
+   "title": "Asynchronous Multiply-and-Accumulate Instruction: wgmma.wait_group",
+   "syntax": "wgmma.wait_group.sync.aligned N;\n"
+  },
+  {
+   "sec": "9.7.18.7.1",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.alloc, tcgen05.dealloc, tcgen05.relinquish_alloc_permit",
+   "syntax": "tcgen05.alloc{.exclusive}.cta_group.sync.aligned{.shared::cta}.b32  [dst], nCols;\n\ntcgen05.dealloc{.exclusive}.cta_group.sync.aligned.b32              taddr, nCols;\n\ntcgen05.relinquish_alloc_permit.cta_group.sync.aligned;\n\n.cta_group = { .cta_group::1, .cta_group::2 }\n"
+  },
+  {
+   "sec": "9.7.18.8.3",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.ld",
+   "syntax": "// Base load instruction:\n\ntcgen05.ld.sync.aligned.shape1.num{.pack}.b32    r, [taddr];\n\ntcgen05.ld.sync.aligned.shape2.num{.pack}.b32    r, [taddr], immHalfSplitoff;\n\n.shape1 = { .16x64b, .16x128b, .16x256b, .32x32b }\n.shape2 = { .16x32bx2 }\n.num    = { .x1, .x2, .x4, .x8, .x16, .x32, .x64, .x128 }\n.pack   = { .pack::16b }\n\n// Floating point type load along with reduction :\n\ntcgen05.ld.red.sync.aligned.shape3.num.redOp{.abs}{.NaN}.f32 r, redval, [taddr];\n\ntcgen05.ld.red.sync.aligned.shape4.num.redOp{.abs}{.NaN}.f32 r, redval, [taddr], immHalfSplitoff;\n\n// Integer type load along with reduction :\n\ntcgen05.ld.red.sync.aligned.shape3.num.redOp.type r, redval, [taddr];\n\ntcgen05.ld.red.sync.aligned.shape4.num.redOp.type r, redval, [taddr], immHalfSplitoff;\n\n.shape3 = { .32x32b   }\n.shape4 = { .16x32bx2 }\n.redOp  = { .min, .max }\n.type   = { .u32, .s32 }\n\ntcgen05.ld.spcompress.sync.aligned.shape.num.rowop.spfactor{.abs}.type.idxsize mdata, cdata, [taddr];\n\ntcgen05.ld.red.spcompress.sync.aligned.shape.num.rowop.spfactor{.abs}{.NaN}.type.idxsize mdata, cdata, redval, [taddr];\n\n.shape    = { .32x32b }\n.rowop    = { .min, .max }\n.type     = { .f32 }\n.idxsize  = { .b2 }\n.spfactor = { .sp::2:4 }\n.num      = { .x4, .x8, .x16, .x32, .x64, .x128 }\n"
+  },
+  {
+   "sec": "9.7.18.8.4",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.st",
+   "syntax": "tcgen05.st.sync.aligned.shape1.num{.unpack}.b32    [taddr], r;\n\ntcgen05.st.sync.aligned.shape2.num{.unpack}.b32    [taddr], immHalfSplitoff, r;\n\n.shape1 = { .16x64b, .16x128b, .16x256b, .32x32b }\n.shape2 = { .16x32bx2 }\n.num    = { .x1, .x2, .x4, .x8, .x16, .x32, .x64, .x128 }\n.unpack = { .unpack::16b }\n"
+  },
+  {
+   "sec": "9.7.18.8.5",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.wait",
+   "syntax": "tcgen05.wait_operation.sync.aligned;\n\n.wait_operation = { .wait::ld, .wait::st }\n"
+  },
+  {
+   "sec": "9.7.18.9.2",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.cp",
+   "syntax": "tcgen05.cp.cta_group.shape{.multicast}{.dst_fmt.src_fmt} [taddr], s-desc;\n\n.cta_group = { .cta_group::1, .cta_group::2 }\n.src_fmt   = { .b6x16_p32 , .b4x16_p64 }\n.dst_fmt   = { .b8x16 }\n.shape     = { .128x256b, .4x256b, .128x128b, .64x128b**, .32x128b*** }\n.multicast = { .warpx2::02_13** , .warpx2::01_23**, .warpx4*** }\n"
+  },
+  {
+   "sec": "9.7.18.9.3",
+   "title": "Tensorcore 5th Generation Instructions: tcgen05.shift",
+   "syntax": "tcgen05.shift.cta_group.down  [taddr];\n\n.cta_group = { .cta_group::1, .cta_group::2 }\n"
+  },
+  {
+   "sec": "9.7.18.10.10.1",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.mma",
+   "syntax": "// 1. Floating-point type without block scaling:\n\ntcgen05.mma.cta_group.kind   [d-tmem],  a-desc,  b-desc, idesc,\n                             { disable-output-lane }, enable-input-d {, scale-input-d};\n\ntcgen05.mma.cta_group.kind   [d-tmem], [a-tmem], b-desc, idesc,\n                             { disable-output-lane }, enable-input-d {, scale-input-d};\n\n.kind      = { .kind::f16, .kind::tf32, .kind::f8f6f4 }\n.cta_group = { .cta_group::1, .cta_group::2 }\n\n----------------------------------------------------------------------------------\n\n// 2. Floating-point type with block scaling:\n\ntcgen05.mma.cta_group.kind.block_scale{.scale_vectorsize}\n                                        [d-tmem],  a-desc,  b-desc, idesc,\n                                        [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\ntcgen05.mma.cta_group.kind.block_scale{.scale_vectorsize}\n                                        [d-tmem], [a-tmem], b-desc, idesc,\n                                        [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\n.kind = { .kind::mxf8f6f4, .kind::mxf4, .kind::mxf4nvf4 }\n.cta_group      = { .cta_group::1,   .cta_group::2 }\n.scale_vectorsize = { .scale_vec::1X, .scale_vec::2X, .scale_vec::4X, .block16, .block32 }\n\n----------------------------------------------------------------------------------\n\n// 3. Convolution MMA for floating-point type without block scaling:\n\ntcgen05.mma.cta_group.kind.collector_a_usage{.collector_b_usage}\n                                           [d-tmem],  a-desc,  b-desc, idesc,\n                                           { disable-output-lane }, enable-input-d {, scale-input-d};\n\ntcgen05.mma.cta_group.kind{.ashift}.collector_a_usage{.collector_b_usage}\n                                           [d-tmem], [a-tmem], b-desc, idesc,\n                                           { disable-output-lane }, enable-input-d {, scale-input-d};\n\ntcgen05.mma.cta_group.kind.ashift{.collector_a_usage}{.collector_b_usage}\n                                           [d-tmem], [a-tmem], b-desc, idesc,\n                                           { disable-output-lane }, enable-input-d {, scale-input-d};\n\n.kind      = { .kind::f16, .kind::tf32, .kind::f8f6f4 }\n.cta_group = { .cta_group::1,   .cta_group::2 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 4. Activation Stationary MMA for floating-point type with block scaling:\n\ntcgen05.mma.cta_group.kind.block_scale{.scale_vectorsize}.collector_a_usage{.collector_b_usage}\n                                            [d-tmem],  a-desc,  b-desc, idesc,\n                                            [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\ntcgen05.mma.cta_group.kind.block_scale{.scale_vectorsize}.collector_a_usage{.collector_b_usage}\n                                            [d-tmem], [a-tmem], b-desc, idesc,\n                                            [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\n.cta_group       = { .cta_group::1,   .cta_group::2 }\n.scale_vectorsize  = { .scale_vec::1X, .scale_vec::2X, .scale_vec::4X, .block16, .block32 }\n.kind            = { .kind::mxf8f6f4, .kind::mxf4, .kind::mxf4nvf4 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 5. Integer type:\n\ntcgen05.mma.cta_group.kind  [d-tmem],  a-desc,  b-desc, idesc,\n                              { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind  [d-tmem], [a-tmem], b-desc, idesc,\n                              { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::ti16.collector_b_usage\n                            [d-tmem], a-desc, b-desc, idesc,\n                            { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::ti16.collector_b_usage\n                            [d-tmem], [a-tmem], b-desc, idesc,\n                            { disable-output-lane }, enable-input-d;\n\n.cta_group = { .cta_group::1,   .cta_group::2  }\n.kind = { .kind::i8, .kind::ti16 }\n.collector_b_usage = { .collector::buffer::op }\n::buffer         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 6. Convolution MMA for integer type:\n\ntcgen05.mma.cta_group.kind.collector_a_usage          [d-tmem],  a-desc,  b-desc, idesc,\n                                                        { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind.ashift{.collector_a_usage} [d-tmem], [a-tmem], b-desc, idesc,\n                                                        { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind{.ashift}.collector_a_usage [d-tmem], [a-tmem], b-desc, idesc,\n                                                        { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::ti16.collector_a_usage.collector_b_usage\n                                                      [d-tmem],  a-desc,  b-desc, idesc,\n                                                      { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::ti16.ashift{.collector_a_usage}.collector_b_usage\n                                                      [d-tmem], [a-tmem], b-desc, idesc,\n                                                      { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::ti16{.ashift}.collector_a_usage.collector_b_usage\n                                                      [d-tmem], [a-tmem], b-desc, idesc,\n                                                      { disable-output-lane }, enable-input-d;\n\n.cta_group         = { .cta_group::1,   .cta_group::2 }\n.kind              = { .kind::i8, .kind::ti16 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op               = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 7. Decompression of pre-compressed B matrix\n\ntcgen05.mma.cta_group.kind::f8f6f4.decompress::lut::b{.collector_a_usage}{.collector_b_usage}\n                                               [d-tmem],  a-desc,  b-compressed-desc,\n                                               [b-decompress-metadata], idesc,\n                                               { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::f8f6f4.decompress::lut::b{.collector_a_usage}{.collector_b_usage}\n                                               [d-tmem], [a-tmem], b-compressed-desc,\n                                               [b-decompress-metadata],  idesc,\n                                               { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.cta_group.kind::mxf8f6f4.block_scale.decompress::lut::b{.scale_vectorsize}{.collector_a_usage}{.collector_b_usage}\n                                               [d-tmem],  a-desc,  b-compressed-desc,\n                                               [b-decompress-metadata], idesc,\n                                               [scale-A-tmem], [scale-B-tmem],\n                                               enable-input-d;\n\ntcgen05.mma.cta_group.kind::mxf8f6f4.block_scale.decompress::lut::b{.scale_vectorsize}{.collector_a_usage}{.collector_b_usage}\n                                               [d-tmem], [a-tmem], b-compressed-desc,\n                                               [b-decompress-metadata],  idesc,\n                                               [scale-A-tmem], [scale-B-tmem],\n                                               enable-input-d;\n\n.cta_group        = { .cta_group::1,   .cta_group::2 }\n.scale_vectorsize = { .block32 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n"
+  },
+  {
+   "sec": "9.7.18.10.10.2",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.mma.sp",
+   "syntax": "// 1. Floating-point type without block scaling:\n\ntcgen05.mma.sp.cta_group.kind  [d-tmem],  a-desc,  b-desc, [sp-meta-tmem] ,  idesc,\n                               { disable-output-lane }, enable-input-d{, scale-input-d};\n\ntcgen05.mma.sp.cta_group.kind  [d-tmem], [a-tmem], b-desc, [sp-meta-tmem] , idesc,\n                               { disable-output-lane }, enable-input-d{, scale-input-d};\n\n.kind       = { .kind::f16, , .kind::tf32, .kind::f8f6f4 }\n.cta_group  = { .cta_group::1,  .cta_group::2 }\n\n----------------------------------------------------------------------------------\n\n// 2. Floating-point type with block scaling:\n\ntcgen05.mma.sp.cta_group.kind.block_scale{.scale_vectorsize}\n                                         [d-tmem],  a-desc,  b-desc , [sp-meta-tmem] , idesc,\n                                         [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind.block_scale{.scale_vectorsize}\n                                         [d-tmem], [a-tmem], b-desc , [sp-meta-tmem] , idesc,\n                                         [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\n.scale_vectorsize = { .scale_vec::1X, .scale_vec::2X, .scale_vec::4X, .block16, .block32 }\n.cta_group      = { .cta_group::1,  .cta_group::2 }\n.kind = { .kind::mxf8f6f4, .kind::mxf4, .kind::mxf4nvf4 }\n\n----------------------------------------------------------------------------------\n\n// 3. Convolution MMA with floating-point type without block scaling:\n\ntcgen05.mma.sp.cta_group.kind.collector_a_usage{.collector_b_usage}           [d-tmem],  a-desc,  b-desc,\n                                                        [sp-meta-tmem] ,  idesc,\n                                                        { disable-output-lane }, enable-input-d\n                                                        {, scale-input-d};\n\ntcgen05.mma.sp.cta_group.kind.ashift{.collector_a_usage}{.collector_b_usage}  [d-tmem], [a-tmem], b-desc,\n                                                        [sp-meta-tmem] , idesc,\n                                                        { disable-output-lane }, enable-input-d\n                                                        {, scale-input-d};\n\ntcgen05.mma.sp.cta_group.kind{.ashift}.collector_a_usage{.collector_b_usage}  [d-tmem], [a-tmem], b-desc,\n                                                        [sp-meta-tmem] , idesc,\n                                                        { disable-output-lane }, enable-input-d\n                                                        {, scale-input-d};\n\n.kind            = { .kind::f16, .kind::tf32, .kind::f8f6f4 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 4. Activation Stationary MMA with floating-point type with block scaling:\n\ntcgen05.mma.sp.cta_group.kind.block_scale{.scale_vectorsize}.collector_a_usage{.collector_b_usage}\n                                         [d-tmem],  a-desc,  b-desc , [sp-meta-tmem] , idesc,\n                                         [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind.block_scale{.scale_vectorsize}.collector_a_usage{.collector_b_usage}\n                                         [d-tmem], [a-tmem], b-desc , [sp-meta-tmem] , idesc,\n                                         [scale-A-tmem], [scale-B-tmem], enable-input-d;\n\n.kind = { .kind::mxf8f6f4, .kind::mxf4, .kind::mxf4nvf4 }\n.scale_vectorsize = { .scale_vec::1X, .scale_vec::2X, .scale_vec::4X, .block16, .block32 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 5. Integer type:\n\ntcgen05.mma.sp.cta_group.kind [d-tmem],  a-desc,  b-desc, [sp-meta-tmem] , idesc,\n                              { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind [d-tmem], [a-tmem], b-desc, [sp-meta-tmem] , idesc,\n                              { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind::ti16.collector_b_usage\n                         [d-tmem],  a-desc,  b-desc, idesc,\n                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind::ti16.collector_b_usage\n                         [d-tmem], [a-tmem], b-desc, idesc,\n                         { disable-output-lane }, enable-input-d;\n\n.cta_group      = { .cta_group::1,  .cta_group::2 }\n.kind = { .kind::i8, .kind::ti16 }\n.collector_b_usage = { .collector::buffer::op }\n::buffer         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n\n----------------------------------------------------------------------------------\n\n// 6. Convolution MMA with Integer type:\n\ntcgen05.mma.sp.cta_group.kind.collector_a_usage          [d-tmem],  a-desc,  b-desc,\n                                                         [sp-meta-tmem] , idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind.ashift{.collector_a_usage} [d-tmem], [a-tmem], b-desc,\n                                                         [sp-meta-tmem], idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind{.ashift}.collector_a_usage [d-tmem], [a-tmem], b-desc,\n                                                         [sp-meta-tmem], idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind::ti16.collector_a_usage.collector_b_usage\n                                                         [d-tmem],  a-desc,  b-desc, idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind::ti16.ashift{.collector_a_usage}.collector_b_usage\n                                                         [d-tmem], [a-tmem], b-desc, idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\ntcgen05.mma.sp.cta_group.kind::ti16{.ashift}.collector_a_usage.collector_b_usage\n                                                         [d-tmem], [a-tmem], b-desc, idesc,\n                                                         { disable-output-lane }, enable-input-d;\n\n.cta_group = { .cta_group::1,   .cta_group::2 }\n.kind = { .kind::i8, .kind::ti16 }\n.collector_a_usage = { .collector::buffer_a::op }\n.collector_b_usage = { .collector::buffer_b::op }\n::buffer_a         = { ::a }\n::buffer_b         = { ::b }\n::op             = { ::fill, ::use, ::lastuse, ::discard* }\n"
+  },
+  {
+   "sec": "9.7.18.10.10.3",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.mma.ws",
+   "syntax": "// 1. Floating-point type without block scaling:\n\ntcgen05.mma.ws.cta_group::1.kind{.collector_usage}    [d-tmem],  a-desc,  b-desc,  idesc,\n                                                      enable-input-d {, zero-column-mask-desc };\n\ntcgen05.mma.ws.cta_group::1.kind{.collector_usage}    [d-tmem], [a-tmem], b-desc, idesc,\n                                                      enable-input-d {, zero-column-mask-desc };\n\n.kind = { .kind::f16, .kind::tf32, .kind::f8f6f4 }\n\n----------------------------------------------------------------------------------\n\n// 2. Integer type:\n\ntcgen05.mma.ws.cta_group::1.kind{.collector_usage} [d-tmem],  a-desc,  b-desc, idesc,\n                                                   enable-input-d {, zero-column-mask-desc};\n\ntcgen05.mma.ws.cta_group::1.kind{.collector_usage} [d-tmem], [a-tmem], b-desc, idesc,\n                                                   enable-input-d {, zero-column-mask-desc};\n\n.collector_usage = { .collector::buffer::op }\n.kind = { .kind::i8, .kind::ti16 }\n::buffer = { ::b0, ::b1, ::b2, ::b3 }\n::op   = { ::fill, ::use, ::lastuse, ::discard}\n"
+  },
+  {
+   "sec": "9.7.18.10.10.4",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.mma.ws.sp",
+   "syntax": "// 1. Floating-point type without block scaling:\n\ntcgen05.mma.ws.sp.cta_group::1.kind{.collector_usage} [d-tmem],  a-desc,  b-desc,\n                                                      [sp-meta-tmem] ,  idesc,\n                                                      enable-input-d {, zero-column-mask-desc};\n\ntcgen05.mma.ws.sp.cta_group::1.kind{.collector_usage} [d-tmem], [a-tmem], b-desc,\n                                                      [sp-meta-tmem] , idesc,\n                                                      enable-input-d {, zero-column-mask-desc};\n\n.kind = { .kind::f16, .kind::tf32, .kind::f8f6f4 }\n\n----------------------------------------------------------------------------------\n\n// 2. Integer type:\n\ntcgen05.mma.ws.sp.cta_group::1.kind{.collector_usage} [d-tmem], a-desc, b-desc,\n                                                      [sp-meta-tmem] , idesc,\n                                                      enable-input-d {, zero-column-mask-desc};\n\ntcgen05.mma.ws.sp.cta_group::1.kind{.collector_usage} [d-tmem], [a-tmem], b-desc,\n                                                      [sp-meta-tmem] , idesc,\n                                                      enable-input-d {, zero-column-mask-desc};\n\n.collector_usage = { .collector::buffer::op }\n.kind = { .kind::i8, .kind::ti16 }\n::buffer = { ::b0, ::b1, ::b2, ::b3 }\n::op   = { ::fill, ::use, ::lastuse, ::discard }\n"
+  },
+  {
+   "sec": "9.7.18.11.1",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.fence",
+   "syntax": "tcgen05.fence::before_thread_sync ;\ntcgen05.fence::after_thread_sync  ;\n"
+  },
+  {
+   "sec": "9.7.18.12.1",
+   "title": "TensorCore 5th Generation Instructions: tcgen05.commit",
+   "syntax": "tcgen05.commit.cta_group.completion_mechanism{.shared::cluster}{.multicast}.b64\n                                                            [mbar] {, ctaMask};\n\ntcgen05.commit.cta_group.completion_mechanism.sync_restrict::shared::read::mma::a{.shared::cluster}{.multicast}.b64\n                                                            [mbar] {, ctaMask};\n\n.completion_mechanism = { .mbarrier::arrive::one }\n.cta_group            = { .cta_group::1, .cta_group::2 }\n.multicast            = { .multicast::cluster{::16b, ::32b} }\n"
+  },
+  {
+   "sec": "9.7.19.1",
+   "title": "Stack Manipulation Instructions: stacksave",
+   "syntax": "stacksave.type  d;\n\n.type = { .u32, .u64 };\n"
+  },
+  {
+   "sec": "9.7.19.2",
+   "title": "Stack Manipulation Instructions: stackrestore",
+   "syntax": "stackrestore.type  a;\n\n.type = { .u32, .u64 };\n"
+  },
+  {
+   "sec": "9.7.19.3",
+   "title": "Stack Manipulation Instructions: alloca",
+   "syntax": "alloca.type  ptr, size{, immAlign};\n\n.type = { .u32, .u64 };\n"
+  },
+  {
+   "sec": "9.7.20.1.1",
+   "title": "Scalar Video Instructions: vadd, vsub, vabsdiff, vmin, vmax",
+   "syntax": "// 32-bit scalar operation, with optional secondary operation\nvop.dtype.atype.btype{.sat}       d, a{.asel}, b{.bsel};\nvop.dtype.atype.btype{.sat}.op2   d, a{.asel}, b{.bsel}, c;\n\n// 32-bit scalar operation, with optional data merge\nvop.dtype.atype.btype{.sat}  d.dsel, a{.asel}, b{.bsel}, c;\n\n vop   = { vadd, vsub, vabsdiff, vmin, vmax };\n.dtype = .atype = .btype = { .u32, .s32 };\n.dsel  = .asel  = .bsel  = { .b0, .b1, .b2, .b3, .h0, .h1 };\n.op2   = { .add, .min, .max };\n"
+  },
+  {
+   "sec": "9.7.20.1.2",
+   "title": "Scalar Video Instructions: vshl, vshr",
+   "syntax": "// 32-bit scalar operation, with optional secondary operation\nvop.dtype.atype.u32{.sat}.mode       d, a{.asel}, b{.bsel};\nvop.dtype.atype.u32{.sat}.mode.op2   d, a{.asel}, b{.bsel}, c;\n\n// 32-bit scalar operation, with optional data merge\nvop.dtype.atype.u32{.sat}.mode  d.dsel, a{.asel}, b{.bsel}, c;\n\n vop   = { vshl, vshr };\n.dtype = .atype = { .u32, .s32 };\n.mode  = { .clamp, .wrap };\n.dsel  = .asel  = .bsel  = { .b0, .b1, .b2, .b3, .h0, .h1 };\n.op2   = { .add, .min, .max };\n"
+  },
+  {
+   "sec": "9.7.20.1.3",
+   "title": "Scalar Video Instructions: vmad",
+   "syntax": "// 32-bit scalar operation\nvmad.dtype.atype.btype{.sat}{.scale}     d, {-}a{.asel}, {-}b{.bsel},\n                                         {-}c;\nvmad.dtype.atype.btype.po{.sat}{.scale}  d, a{.asel}, b{.bsel}, c;\n\n.dtype = .atype = .btype = { .u32, .s32 };\n.asel  = .bsel  = { .b0, .b1, .b2, .b3, .h0, .h1 };\n.scale = { .shr7, .shr15 };\n"
+  },
+  {
+   "sec": "9.7.20.1.4",
+   "title": "Scalar Video Instructions: vset",
+   "syntax": "// 32-bit scalar operation, with optional secondary operation\nvset.atype.btype.cmp       d, a{.asel}, b{.bsel};\nvset.atype.btype.cmp.op2   d, a{.asel}, b{.bsel}, c;\n\n// 32-bit scalar operation, with optional data merge\nvset.atype.btype.cmp  d.dsel, a{.asel}, b{.bsel}, c;\n\n.atype = .btype = { .u32, .s32 };\n.cmp   = { .eq, .ne, .lt, .le, .gt, .ge };\n.dsel  = .asel  = .bsel  = { .b0, .b1, .b2, .b3, .h0, .h1 };\n.op2   = { .add, .min, .max };\n"
+  },
+  {
+   "sec": "9.7.20.2.1",
+   "title": "SIMD Video Instructions: vadd2, vsub2, vavrg2, vabsdiff2, vmin2, vmax2",
+   "syntax": "// SIMD instruction with secondary SIMD merge operation\nvop2.dtype.atype.btype{.sat}  d{.mask}, a{.asel}, b{.bsel}, c;\n\n// SIMD instruction with secondary accumulate operation\nvop2.dtype.atype.btype.add  d{.mask}, a{.asel}, b{.bsel}, c;\n\n vop2  = { vadd2, vsub2, vavrg2, vabsdiff2, vmin2, vmax2 };\n.dtype = .atype = .btype = { .u32, .s32 };\n.mask  = { .h0, .h1, .h10 };  // defaults to .h10\n.asel  = .bsel  = { .hxy, where x,y are from { 0, 1, 2, 3 } };\n   .asel defaults to .h10\n   .bsel defaults to .h32\n"
+  },
+  {
+   "sec": "9.7.20.2.2",
+   "title": "SIMD Video Instructions: vset2",
+   "syntax": "// SIMD instruction with secondary SIMD merge operation\nvset2.atype.btype.cmp  d{.mask}, a{.asel}, b{.bsel}, c;\n\n// SIMD instruction with secondary accumulate operation\nvset2.atype.btype.cmp.add  d{.mask}, a{.asel}, b{.bsel}, c;\n\n.atype = .btype = { .u32, .s32 };\n.cmp   = { .eq, .ne, .lt, .le, .gt, .ge };\n.mask  = { .h0, .h1, .h10 };  // defaults to .h10\n.asel  = .bsel  = { .hxy, where x,y are from { 0, 1, 2, 3 } };\n   .asel defaults to .h10\n   .bsel defaults to .h32\n"
+  },
+  {
+   "sec": "9.7.20.2.3",
+   "title": "SIMD Video Instructions: vadd4, vsub4, vavrg4, vabsdiff4, vmin4, vmax4",
+   "syntax": "// SIMD instruction with secondary SIMD merge operation\nvop4.dtype.atype.btype{.sat}  d{.mask}, a{.asel}, b{.bsel}, c;\n\n// SIMD instruction with secondary accumulate operation\nvop4.dtype.atype.btype.add  d{.mask}, a{.asel}, b{.bsel}, c;\nvop4  = { vadd4, vsub4, vavrg4, vabsdiff4, vmin4, vmax4 };\n\n.dtype = .atype = .btype = { .u32, .s32 };\n.mask  = { .b0,\n           .b1, .b10\n           .b2, .b20, .b21, .b210,\n           .b3, .b30, .b31, .b310, .b32, .b320, .b321, .b3210 };\n    defaults to .b3210\n.asel = .bsel = .bxyzw, where x,y,z,w are from { 0, ..., 7 };\n   .asel defaults to .b3210\n   .bsel defaults to .b7654\n"
+  },
+  {
+   "sec": "9.7.20.2.4",
+   "title": "SIMD Video Instructions: vset4",
+   "syntax": "// SIMD instruction with secondary SIMD merge operation\nvset4.atype.btype.cmp  d{.mask}, a{.asel}, b{.bsel}, c;\n\n// SIMD instruction with secondary accumulate operation\nvset4.atype.btype.cmp.add  d{.mask}, a{.asel}, b{.bsel}, c;\n\n.atype = .btype = { .u32, .s32 };\n.cmp   = { .eq, .ne, .lt, .le, .gt, .ge };\n.mask  = { .b0,\n           .b1, .b10\n           .b2, .b20, .b21, .b210,\n           .b3, .b30, .b31, .b310, .b32, .b320, .b321, .b3210 };\n    defaults to .b3210\n.asel = .bsel = .bxyzw, where x,y,z,w are from { 0, ..., 7 };\n   .asel defaults to .b3210\n   .bsel defaults to .b7654\n"
+  },
+  {
+   "sec": "9.7.21.1",
+   "title": "Miscellaneous Instructions: brkpt",
+   "syntax": "brkpt;\n"
+  },
+  {
+   "sec": "9.7.21.2",
+   "title": "Miscellaneous Instructions: nanosleep",
+   "syntax": "nanosleep.u32 t;\n"
+  },
+  {
+   "sec": "9.7.21.3",
+   "title": "Miscellaneous Instructions: pmevent",
+   "syntax": "pmevent       a;    // trigger a single performance monitor event\npmevent.mask  a;    // trigger one or more performance monitor events\n"
+  },
+  {
+   "sec": "9.7.21.4",
+   "title": "Miscellaneous Instructions: trap",
+   "syntax": "trap;\n"
+  },
+  {
+   "sec": "9.7.21.5",
+   "title": "Miscellaneous Instructions: setmaxnreg",
+   "syntax": "setmaxnreg.action.sync.aligned.u32 imm-reg-count;\n\n.action = { .inc, .dec };\n"
+  },
+  {
+   "sec": "9.7.21.6",
+   "title": "Miscellaneous Instructions: trace.mark",
+   "syntax": "trace.mark{.payload_size} event-id {, payload} {, event-label};\ntrace.mark.cond{.payload_size} event-id, {!}predicate {, payload} {, event-label};\n\n.payload_size = { .b32, .b64 };\n"
+  }
+ ]
+}

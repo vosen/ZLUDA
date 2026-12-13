@@ -7,23 +7,29 @@
 .visible .entry kernel()
 {
 	.reg .f32 	    temp;
+	.reg .f64 	    wide;
 
-    add.rz.ftz.f32     temp, temp, temp;
+    add.ftz.f32     temp, temp, temp;
+    add.rz.f64     wide, wide, wide;
     call use_modes;
-    add.rp.ftz.f32     temp, temp, temp;
+    add.ftz.f32     temp, temp, temp;
+    add.rp.f64     wide, wide, wide;
 	ret;
 }
 
 .func use_modes()
 {
 	.reg .f32   temp;
+	.reg .f64   wide;
     .reg .pred  pred;
     @pred bra SET_RM;
     @!pred bra SET_RZ;
 SET_RM:
-    add.rm.f32     temp, temp, temp;
+    add.f32     temp, temp, temp;
+    add.rm.f64     wide, wide, wide;
     ret;
 SET_RZ:
-    add.rz.f32     temp, temp, temp;
+    add.f32     temp, temp, temp;
+    add.rz.f64     wide, wide, wide;
     ret;
 }

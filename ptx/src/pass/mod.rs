@@ -190,6 +190,8 @@ enum PtxSpecialRegister {
     LanemaskEq,
     LanemaskGt,
     Clock64,
+    /// %clock_hi: the upper 32 bits of %clock64 (PTX ISA 10.23)
+    ClockHi,
     Globaltimer,
     GlobaltimerLo,
     GlobaltimerHi,
@@ -210,6 +212,9 @@ enum PtxSpecialRegister {
     Perctamemoryoffset,
     Perctamemorysize,
     CurrentGraphExec,
+    /// %locality_domain_id / %locality_domain_supplemental_sm (PTX ISA 10.36, 10.37)
+    LocalityDomainId,
+    LocalityDomainSupplementalSm,
     Envreg0,
     Envreg1,
     Envreg2,
@@ -282,6 +287,7 @@ impl PtxSpecialRegister {
             Self::LanemaskEq => "%lanemask_eq",
             Self::LanemaskGt => "%lanemask_gt",
             Self::Clock64 => "%clock64",
+            Self::ClockHi => "%clock_hi",
             Self::Globaltimer => "%globaltimer",
             Self::GlobaltimerLo => "%globaltimer_lo",
             Self::GlobaltimerHi => "%globaltimer_hi",
@@ -302,6 +308,8 @@ impl PtxSpecialRegister {
             Self::Perctamemoryoffset => "%perctamemoryoffset",
             Self::Perctamemorysize => "%perctamemorysize",
             Self::CurrentGraphExec => "%current_graph_exec",
+            Self::LocalityDomainId => "%locality_domain_id",
+            Self::LocalityDomainSupplementalSm => "%locality_domain_supplemental_sm",
             Self::Envreg0 => "%envreg0",
             Self::Envreg1 => "%envreg1",
             Self::Envreg2 => "%envreg2",
@@ -382,6 +390,7 @@ impl PtxSpecialRegister {
             PtxSpecialRegister::LanemaskEq => ast::ScalarType::U32,
             PtxSpecialRegister::LanemaskGt => ast::ScalarType::U32,
             PtxSpecialRegister::Clock64 => ast::ScalarType::U64,
+            PtxSpecialRegister::ClockHi => ast::ScalarType::U32,
             PtxSpecialRegister::Globaltimer => ast::ScalarType::U64,
             PtxSpecialRegister::GlobaltimerLo => ast::ScalarType::U32,
             PtxSpecialRegister::GlobaltimerHi => ast::ScalarType::U32,
@@ -402,6 +411,8 @@ impl PtxSpecialRegister {
             PtxSpecialRegister::Perctamemoryoffset => ast::ScalarType::U64,
             PtxSpecialRegister::Perctamemorysize => ast::ScalarType::U32,
             PtxSpecialRegister::CurrentGraphExec => ast::ScalarType::U64,
+            PtxSpecialRegister::LocalityDomainId => ast::ScalarType::U32,
+            PtxSpecialRegister::LocalityDomainSupplementalSm => ast::ScalarType::U32,
             PtxSpecialRegister::Envreg0 => ast::ScalarType::U32,
             PtxSpecialRegister::Envreg1 => ast::ScalarType::U32,
             PtxSpecialRegister::Envreg2 => ast::ScalarType::U32,
@@ -502,6 +513,7 @@ impl PtxSpecialRegister {
             PtxSpecialRegister::LanemaskEq => "sreg_lanemask_eq",
             PtxSpecialRegister::LanemaskGt => "sreg_lanemask_gt",
             PtxSpecialRegister::Clock64 => "sreg_clock64",
+            PtxSpecialRegister::ClockHi => "sreg_clock_hi",
             PtxSpecialRegister::Globaltimer => "sreg_globaltimer",
             PtxSpecialRegister::GlobaltimerLo => "sreg_globaltimer_lo",
             PtxSpecialRegister::GlobaltimerHi => "sreg_globaltimer_hi",
@@ -522,6 +534,8 @@ impl PtxSpecialRegister {
             PtxSpecialRegister::Perctamemoryoffset => "sreg_perctamemoryoffset",
             PtxSpecialRegister::Perctamemorysize => "sreg_perctamemorysize",
             PtxSpecialRegister::CurrentGraphExec => "sreg_current_graph_exec",
+            PtxSpecialRegister::LocalityDomainId => "sreg_locality_domain_id",
+            PtxSpecialRegister::LocalityDomainSupplementalSm => "sreg_locality_domain_supplemental_sm",
             PtxSpecialRegister::Envreg0 => "sreg_envreg0",
             PtxSpecialRegister::Envreg1 => "sreg_envreg1",
             PtxSpecialRegister::Envreg2 => "sreg_envreg2",
@@ -893,6 +907,7 @@ impl<T: ast::Operand<Ident = SpirvWord>> Statement<ast::Instruction<T>, T> {
                 packed,
                 mut unpacked,
                 relaxed_type_check,
+                widen,
             }) => {
                 let (packed, unpacked) = if is_extract {
                     for ident in unpacked.iter_mut().flatten() {
@@ -939,6 +954,7 @@ impl<T: ast::Operand<Ident = SpirvWord>> Statement<ast::Instruction<T>, T> {
                     packed,
                     unpacked,
                     relaxed_type_check,
+                    widen,
                 })
             }
             Statement::FunctionPointer(FunctionPointerDetails { dst, src }) => {
@@ -1056,6 +1072,8 @@ struct RepackVectorDetails {
     // None discards an extracted lane without allocating a destination register.
     unpacked: Vec<Option<SpirvWord>>,
     relaxed_type_check: bool,
+    // the vector operand of a helper call: narrower registers are zero-extended into its elements
+    widen: bool,
 }
 
 impl std::fmt::Display for RepackVectorDetails {

@@ -5,14 +5,14 @@
 //   __zluda_devrt_printf  the printf FIFO's device address (0: no FIFO)
 //   __zluda_devrt_heap    the device heap's device address (0: no heap)
 //   __zluda_devrt_clock   [0] the cycle counter (advanced by the reads), [1] its value at the launch, [2] the
-//                         launch's %globaltimer in ns
+//                         launch's %globaltimer in ns, [3] the launch's number in its context (%gridid)
 //
 // Every layout below is shared with device_rt.rs.
 #define DEVICE_SPACE __attribute__((address_space(1)))
 
     DEVICE_SPACE uint64_t __zluda_devrt_printf;
     DEVICE_SPACE uint64_t __zluda_devrt_heap;
-    DEVICE_SPACE uint64_t __zluda_devrt_clock[3];
+    DEVICE_SPACE uint64_t __zluda_devrt_clock[4];
 
     // ---------------------------------------------------------------------
     // Clocks
@@ -40,7 +40,10 @@
         return __zluda_devrt_clock[2] + (cycles - __zluda_devrt_clock[1]) * 1000u / 1398u;
     }
     uint64_t FUNC(sreg_clock64)() { return clock_tick(); }
+    // %gridid (PTX ISA 10.10): the temporal grid launch number for this context, one per launch
+    uint64_t FUNC(sreg_gridid)() { return __zluda_devrt_clock[3]; }
     uint32_t FUNC(sreg_clock)() { return (uint32_t)clock_tick(); }
+    uint32_t FUNC(sreg_clock_hi)() { return (uint32_t)(clock_tick() >> 32); }
     uint64_t FUNC(sreg_globaltimer)() { return timer_ns(clock_tick()); }
     uint32_t FUNC(sreg_globaltimer_lo)() { return (uint32_t)timer_ns(clock_tick()); }
     uint32_t FUNC(sreg_globaltimer_hi)() { return (uint32_t)(timer_ns(clock_tick()) >> 32); }

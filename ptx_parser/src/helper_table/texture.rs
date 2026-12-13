@@ -254,7 +254,7 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
                             v.push(None);
                         }
                     }
-                    call.dst_vec(o, if wide { k as u8 } else if k == 2 { 2 } else { 4 }, et)
+                    call.dst_vec(o, if wide || eb < 4 { k as u8 } else if k == 2 { 2 } else { 4 }, et)
                 }
             };
             call.src(a.op.clone(), ScalarType::B64).src_vec(vec4(c), 4, ScalarType::B32).imm(ctrl).build()

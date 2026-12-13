@@ -59,7 +59,8 @@ fn arith<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         "add" => 0,
         "sub" => 1,
         "mul" => 2,
-        "fma" => 3,
+        // mad.rnd.f32 / .f64 is fma (9.7.3.7)
+        "fma" | "mad" => 3,
         "min" => 4,
         "max" => 5,
         _ => return None,
@@ -119,6 +120,28 @@ fn arith<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
                 .imm(ctrl)
                 .build()
         }
+        // {add,sub}{.rnd}.f32x2.{f16x2,bf16x2}.f32x2 d, a, c: each lane convert(a[i]) op c[i] (ffma_f32x2_pair
+        // with op < 3 ignores b)
+        ["f32x2", h @ ("f16x2" | "bf16x2"), "f32x2"] if opc < 2 && ops.len() == 3 => {
+            ctrl |= opc | ftype(h)?.0 << 20;
+            Call::new("ffma_f32x2_pair")
+                .dst(op(0), ScalarType::B64)
+                .src(op(1), ScalarType::B32)
+                .src(imm(0), ScalarType::B32)
+                .src(op(2), ScalarType::B64)
+                .imm(ctrl)
+                .build()
+        }
+        // mul.bf16x2.bf16x2.f16x2 / mul.f16x2.f16x2.bf16x2 d, a, c: d[i] = a[i] * convert(c[i])
+        [d @ ("f16x2" | "bf16x2"), a, c @ ("f16x2" | "bf16x2")] if opc == 2 && d == a && c != d && ops.len() == 3 => {
+            ctrl |= 2 | ftype(d)?.0 << 4 | ftype(c)?.0 << 20;
+            Call::new("fmul_cross")
+                .dst(op(0), ScalarType::B32)
+                .src(op(1), ScalarType::B32)
+                .src(op(2), ScalarType::B32)
+                .imm(ctrl)
+                .build()
+        }
         ["f32x2", h @ ("f16x2" | "bf16x2"), _, "f32x2"] if opc == 3 && ops.len() == 4 => {
             ctrl |= opc | ftype(h)?.0 << 20;
             Call::new("ffma_f32x2_pair")
@@ -171,17 +194,30 @@ fn is_sink(o: &Op) -> bool {
 
 /// set / setp on f16 / bf16 / f16x2 / bf16x2 sources
 fn compare<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
-    let tys: Vec<&str> = m.iter().copied().filter(|x| cvt::cvt_ty(x).is_some()).collect();
+    // the b types compare as the unsigned ones
+    fn ub<'a>(x: &'a str) -> &'a str {
+        match x {
+        "b16" => "u16",
+        "b32" => "u32",
+        "b64" => "u64",
+        x => x,
+        }
+    }
+    let tys: Vec<&str> = m.iter().map(|x| ub(*x)).filter(|x| cvt::cvt_ty(x).is_some()).collect();
     let st = *tys.last()?;
     let (code, pk) = match st {
-        "f32" => (1u64, false),
-        "f16" => (2u64, false),
-        "bf16" => (3, false),
-        "f16x2" => (2, true),
-        "bf16x2" => (3, true),
+        "f16x2" | "bf16x2" => (cvt::cvt_ty(st)?.code as u64, true),
+        "f64" | "f32" | "f16" | "bf16" | "u16" | "u32" | "u64" | "s16" | "s32" | "s64" => {
+            (cvt::cvt_ty(st)?.code as u64, false)
+        }
         _ => return None,
     };
-    let cmpc = m.iter().find_map(|x| CMPS.iter().position(|c| c == x))? as u64;
+    // lo ls hi hs: lt le gt ge (on unsigned types)
+    let cmpc = m.iter().find_map(|x| {
+        CMPS.iter()
+            .position(|c| c == x)
+            .or_else(|| ["lo", "ls", "hi", "hs"].iter().position(|c| c == x).map(|p| p + 2))
+    })? as u64;
     let bop = if m.contains(&"and") {
         1
     } else if m.contains(&"or") {
@@ -199,18 +235,33 @@ fn compare<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     if bop != 0 && ops.len() != 4 {
         return err("compare needs c");
     }
-    if !pk && ops[0].pair.is_some() {
-        return err("scalar compare with two destinations");
+    if code >= 16 && cmpc >= 6 {
+        return err("unordered / num / nan comparison of integers");
     }
-    let mut ctrl = cmpc | code << 4 | (pk as u64) << 8 | bop << 9 | ftz << 11 | negc << 12;
-    let w = if pk || st == "f32" { ScalarType::B32 } else { ScalarType::B16 };
-    let sw = if st == "f32" { 32 } else { 16 };
+    // integer source types (codes 16-23): the low four bits, bit 13 for the rest
+    let mut ctrl = cmpc | (code & 15) << 4 | (code >> 4) << 13 | (pk as u64) << 8 | bop << 9 | ftz << 11 | negc << 12;
+    let sw = if pk { 32 } else { cvt::cvt_ty(st)?.ew };
+    let w = bits(sw);
     let call = |name: String| {
         Call::new(name)
     };
     if base == "setp" {
         if tys.len() != 1 {
             return err("setp types");
+        }
+        if !pk && ops[0].pair.is_some() {
+            // setp p|q on a scalar type: p = BoolOp(t, c), q = BoolOp(!t, c)
+            let d0 = if ops[0].sink { None } else { Some(ops[0].op.clone()) };
+            let d1 = ops[0].pair.clone().filter(|p| !is_sink(p));
+            let cl = match (d0, d1) {
+                (Some(p), Some(q)) => {
+                    call(format!("fsetp2_{sw}")).dst(p, ScalarType::Pred).dst2(q, ScalarType::Pred)
+                }
+                (Some(p), None) => call(format!("fsetp_{sw}")).dst(p, ScalarType::Pred),
+                (None, Some(q)) => call(format!("fsetp2_{sw}_hi")).dst(q, ScalarType::Pred),
+                (None, None) => return err("setp without destination"),
+            };
+            return cl.src(ops[1].op.clone(), w).src(ops[2].op.clone(), w).src(c, ScalarType::Pred).imm(ctrl).build();
         }
         if !pk {
             return call(format!("fsetp_{sw}"))
@@ -328,11 +379,18 @@ fn approx<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
             .src(cvt::fimm(ops[1].op.clone(), 32), ScalarType::B32)
             .imm(ftz)
             .build(),
+        // .2pi: the operand in cycles (bit 1)
         ("sin" | "cos", "f32") => Call::new("fsincos_f32")
             .dst(ops[0].op.clone(), ScalarType::B32)
             .src(cvt::fimm(ops[1].op.clone(), 32), ScalarType::B32)
-            .imm((base == "cos") as u64 | ftz)
+            .imm((base == "cos") as u64 | (m.contains(&"2pi") as u64) << 1 | ftz)
             .build(),
+        // rsqrt.approx.f64 without .ftz: subnormals supported, the full binary64 result
+        ("rsqrt", "f64") if ftz == 0 => Call::new("frsqrt_f64")
+            .dst(ops[0].op.clone(), ScalarType::B64)
+            .src(cvt::fimm(ops[1].op.clone(), 64), ScalarType::B64)
+            .build(),
+        // rcp / rsqrt .approx.ftz.f64 (9.7.3.14, 9.7.3.17): from the upper word, the lower word zero
         ("rcp" | "rsqrt", "f64") => Call::new("fapx64")
             .dst(ops[0].op.clone(), ScalarType::B64)
             .src(cvt::fimm(ops[1].op.clone(), 64), ScalarType::B64)
@@ -381,7 +439,16 @@ fn ipack<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         "set" => 6,
         _ => return None,
     };
-    let cmpc = m.iter().find_map(|x| ["eq", "ne", "lt", "le", "gt", "ge"].iter().position(|c| c == x)).unwrap_or(0) as u64;
+    // lo ls hi hs: lt le gt ge (unsigned types)
+    let cmpc = m
+        .iter()
+        .find_map(|x| {
+            ["eq", "ne", "lt", "le", "gt", "ge"]
+                .iter()
+                .position(|c| c == x)
+                .or_else(|| ["lo", "ls", "hi", "hs"].iter().position(|c| c == x).map(|p| p + 2))
+        })
+        .unwrap_or(0) as u64;
     let ctrl = opc
         | (t.ends_with("x2") as u64) << 4
         | (t.starts_with('s') as u64) << 5
@@ -401,6 +468,13 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
     if m.iter().any(|x| matches!(*x, "u8x4" | "s8x4" | "u16x2" | "s16x2")) {
         return ipack(base, m, ops);
     }
+    if base == "add" && m == ["sat", "u32"] && ops.len() == 3 {
+        return Call::new("iadd_sat_u32")
+            .dst(ops[0].op.clone(), ScalarType::U32)
+            .src(ops[1].op.clone(), ScalarType::U32)
+            .src(ops[2].op.clone(), ScalarType::U32)
+            .build();
+    }
     if (base == "min" || base == "max") && m == ["relu", "s32"] && ops.len() == 3 {
         // min / max.relu.s32: negative results clamp to 0
         return Call::new("iminmax_relu_s32")
@@ -412,6 +486,7 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
     }
     match base {
         "add" | "sub" | "mul" | "fma" | "min" | "max" => arith(base, m, ops),
+        "mad" if m.iter().any(|x| matches!(*x, "rn" | "rz" | "rm" | "rp")) => arith(base, m, ops),
         "set" | "setp" => compare(base, m, ops),
         "div" if m.contains(&"approx") => approx(base, m, ops),
         "div" | "sqrt" | "rcp" if !m.contains(&"approx") => divsqrt(base, m, ops),
@@ -435,6 +510,8 @@ pub(super) fn preempts(_opcode: &str, base: &str, m: &[&str]) -> bool {
         "add" | "sub" | "mul" | "fma" => {
             m.iter().any(half) || (m.contains(&"f32") && any(&["rz", "rm", "rp", "sat"]))
         }
+        // mad.rnd.f32 with a directed rounding (mad without .rnd is the grammar's)
+        "mad" => m.contains(&"f32") && any(&["rz", "rm", "rp"]),
         // min / max: .ftz .NaN .xorsign .abs (llvm.canonicalize is not available), halves, f64 NaN payloads
         "min" | "max" => m.iter().any(half) || m.contains(&"f64") || any(&["ftz", "NaN", "xorsign", "abs"]),
         // the approximate forms the model defines exactly (see `approx`)

@@ -1,0 +1,187 @@
+.version 8.6
+.target sm_100a
+.address_size 64
+// multimem.ld_reduce / st / red on a window over three buffers (the harness directive .multimem: an address of the
+// window stands for the same offset in each buffer).  ld_reduce: integer add (wrapping), min / max (signed), and / or
+// / xor, u64 / s64; f32 .v4, f16x2 add / min / max, bf16x2 add with .acc::f32, f16 .v8 add, bf16 .v8 max, f64 add,
+// e4m3x4 add with .acc::f16, e5m2x2 .v2 add, .weak and .acquire forms.  st: u32, .v4.f32, .v8.f16 (every buffer
+// gets the value).  red: u32 add from all 32 threads, f32 add, f16x2 .v2 add, s32 min, b32 xor, u64 add, bf16 .v8 add
+// (each buffer's element combined with the operand).  The values make every result exact, so the unspecified order
+// of the reduction across the buffers does not matter.
+// spec: PTX ISA 9.7.9.15 multimem.ld_reduce, multimem.st, multimem.red
+.visible .entry k(.param .u64 p_mm, .param .u64 p_out)
+{
+    .reg .b32 %r<8>, %t;
+    .reg .b64 %d<2>;
+    .reg .f32 %f<4>;
+    .reg .b16 %h<8>;
+    .reg .u64 %mm, %o;
+    .reg .pred %p;
+    ld.param.u64 %mm, [p_mm];
+    ld.param.u64 %o, [p_out];
+    mov.u32 %t, %tid.x;
+    // every thread: red.add.u32 1 into word 176
+    multimem.red.relaxed.gpu.global.add.u32 [%mm+176], 1;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra END;
+    multimem.ld_reduce.relaxed.sys.global.add.u32 %r0, [%mm+0];
+    multimem.ld_reduce.relaxed.sys.global.min.s32 %r1, [%mm+4];
+    multimem.ld_reduce.relaxed.sys.global.max.s32 %r2, [%mm+8];
+    multimem.ld_reduce.relaxed.sys.global.and.b32 %r3, [%mm+12];
+    multimem.ld_reduce.relaxed.sys.global.or.b32 %r4, [%mm+12];
+    multimem.ld_reduce.relaxed.sys.global.xor.b32 %r5, [%mm+12];
+
+
+    st.global.v4.b32 [%o], {%r0, %r1, %r2, %r3};
+    st.global.v2.b32 [%o+16], {%r4, %r5};
+    multimem.ld_reduce.relaxed.sys.global.add.u64 %d0, [%mm+16];
+    multimem.ld_reduce.relaxed.sys.global.min.s64 %d1, [%mm+24];
+    st.global.b64 [%o+24], %d0;
+    st.global.b64 [%o+32], %d1;
+    multimem.ld_reduce.relaxed.sys.global.max.s64 %d0, [%mm+24];
+    st.global.b64 [%o+40], %d0;
+    multimem.ld_reduce.relaxed.sys.global.add.v4.f32 {%f0, %f1, %f2, %f3}, [%mm+32];
+    st.global.v4.f32 [%o+48], {%f0, %f1, %f2, %f3};
+    multimem.ld_reduce.relaxed.sys.global.add.f16x2 %r0, [%mm+48];
+    st.global.b32 [%o+64], %r0;
+    multimem.ld_reduce.relaxed.sys.global.min.f16x2 %r0, [%mm+48];
+    st.global.b32 [%o+68], %r0;
+    multimem.ld_reduce.relaxed.sys.global.max.f16x2 %r0, [%mm+48];
+    st.global.b32 [%o+72], %r0;
+    multimem.ld_reduce.relaxed.sys.global.add.acc::f32.bf16x2 %r0, [%mm+52];
+    st.global.b32 [%o+76], %r0;
+    multimem.ld_reduce.relaxed.sys.global.add.v8.f16 {%h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7}, [%mm+64];
+    mov.b32 %r0, {%h0, %h1};
+    mov.b32 %r1, {%h2, %h3};
+    mov.b32 %r2, {%h4, %h5};
+    mov.b32 %r3, {%h6, %h7};
+    st.global.v4.b32 [%o+80], {%r0, %r1, %r2, %r3};
+    multimem.ld_reduce.relaxed.sys.global.max.v8.bf16 {%h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7}, [%mm+80];
+    mov.b32 %r0, {%h0, %h1};
+    mov.b32 %r1, {%h2, %h3};
+    mov.b32 %r2, {%h4, %h5};
+    mov.b32 %r3, {%h6, %h7};
+    st.global.v4.b32 [%o+96], {%r0, %r1, %r2, %r3};
+    multimem.ld_reduce.relaxed.sys.global.add.f64 %d0, [%mm+96];
+    st.global.b64 [%o+112], %d0;
+    multimem.ld_reduce.relaxed.sys.global.add.acc::f16.e4m3x4 %r0, [%mm+104];
+    st.global.b32 [%o+120], %r0;
+    multimem.ld_reduce.relaxed.sys.global.add.v2.e5m2x2 {%h0, %h1}, [%mm+108];
+    mov.b32 %r0, {%h0, %h1};
+    st.global.b32 [%o+124], %r0;
+    multimem.ld_reduce.relaxed.sys.global.add.f32 %f0, [%mm+112];
+    st.global.f32 [%o+128], %f0;
+    multimem.ld_reduce.weak.global.add.u32 %r0, [%mm];
+    multimem.ld_reduce.acquire.sys.global.add.u32 %r1, [%mm];
+    xor.b32 %r1, %r1, %r0;
+    xor.b32 %r0, %r0, %r1;
+    st.global.b32 [%o+132], %r0;
+    // st and red
+    multimem.st.relaxed.sys.global.u32 [%mm+128], 0xC0FFEE;
+    mov.f32 %f0, 0f3F800000;
+    mov.f32 %f1, 0fC0000000;
+    mov.f32 %f2, 0f40600000;
+    mov.f32 %f3, 0f3E000000;
+    multimem.st.release.gpu.global.v4.f32 [%mm+144], {%f0, %f1, %f2, %f3};
+    mov.b16 %h0, 0x3C00;
+    mov.b16 %h1, 0x4000;
+    mov.b16 %h2, 0x4200;
+    mov.b16 %h3, 0x4400;
+    mov.b16 %h4, 0xBC00;
+    mov.b16 %h5, 0xC000;
+    mov.b16 %h6, 0xC200;
+    mov.b16 %h7, 0xC400;
+    multimem.st.weak.global.v8.f16 [%mm+160], {%h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7};
+    multimem.red.relaxed.sys.global.add.f32 [%mm+180], 0f3FC00000;
+    // f16x2 pairs (0.5, 0.25) and (-1, 2)
+    mov.b32 %r0, 0x34003800;
+    mov.b32 %r1, 0x4000BC00;
+    multimem.red.relaxed.sys.global.add.v2.f16x2 [%mm+184], {%r0, %r1};
+    multimem.red.relaxed.sys.global.min.s32 [%mm+192], 7;
+    multimem.red.release.sys.global.xor.b32 [%mm+196], 0x0F0F0F0F;
+    mov.b64 %d0, 3;
+    multimem.red.relaxed.sys.global.add.u64 [%mm+200], %d0;
+    // bf16 addends 1, 0.5, 0, -1, 0, 1, 0, 8
+    mov.b16 %h0, 0x3F80;
+    mov.b16 %h1, 0x3F00;
+    mov.b16 %h2, 0x0000;
+    mov.b16 %h3, 0xBF80;
+    mov.b16 %h4, 0x0000;
+    mov.b16 %h5, 0x3F80;
+    mov.b16 %h6, 0x0000;
+    mov.b16 %h7, 0x4100;
+    multimem.red.relaxed.sys.global.add.v8.bf16 [%mm+208], {%h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7};
+END:
+    ret;
+}
+
+.buffer A0 .u32 = {
+    0xFFFFFFF0, 0xFFFFFFFB, 0xFFFFFFFB, 0xF0F0FF00, 0x0, 0xFFFFFFFF, 0x0, 0xFFFFFF00,
+    0x3FC00000, 0x40100000, 0xBF400000, 0x42C80000, 0x42003C00, 0xC0003FC0, 0x0, 0x0,
+    0x40003C00, 0x44004200, 0xBC003800, 0xC8006400, 0xC0003F80, 0xC0804040, 0xBF803F00, 0xC1004480,
+    0x0, 0x40040000, 0x48B83038, 0x4842383C, 0x3FA00000, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x64, 0x3F800000, 0x40003C00, 0x44004200,
+    0xFFFFFFFD, 0xFFFF0000, 0xFFFFFFFE, 0xFFFFFFFF, 0x40003F80, 0x40804040, 0x40C040A0, 0x410040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};
+.buffer A1 .u32 = {
+    0x20, 0x3, 0xFFFFFFF7, 0xFF0F0F0, 0x7, 0x1, 0x5, 0x0,
+    0x3E800000, 0xC0800000, 0x3F000000, 0x3E000000, 0x4400C100, 0x3F004020, 0x0, 0x0,
+    0x40003400, 0x4400C200, 0x46003800, 0x30004000, 0xC0403E80, 0x4080C040, 0x40C03F00, 0xBE004000,
+    0x0, 0x3FD00000, 0x48402840, 0x44BC383C, 0xBF000000, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0xC8, 0x40000000, 0x38003800, 0x38003800,
+    0x9, 0x12345678, 0x5, 0x0, 0x40003F80, 0x40804040, 0x40C040A0, 0x410040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};
+.buffer A2 .u32 = {
+    0x5, 0x7, 0xFFFFFFFF, 0xFFFF0000, 0x23456789, 0x1, 0xFFFFFFFD, 0xFFFFFFFF,
+    0x41000000, 0x3F800000, 0x3D800000, 0xC2480000, 0xBC003800, 0x3E804040, 0x0, 0x0,
+    0x38003C00, 0xCC003A00, 0xC5003400, 0x48004000, 0x3F00BF80, 0xC1803F40, 0xC0A03E80, 0xC1004000,
+    0x0, 0x3FF00000, 0x50302830, 0x44B83840, 0x42000000, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x12C, 0xC0400000, 0xC000BC00, 0xC400C200,
+    0xFFFFFFEC, 0x0, 0x0, 0x100, 0x40003F80, 0x40804040, 0x40C040A0, 0x410040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};
+.multimem MM .size 256 { A0, A1, A2 };
+.buffer OUT .u32 [34];
+.launch k <<< 1, 32 >>> (MM, OUT);
+.expect OUT .u32 = {
+    0x15, 0xFFFFFFFB, 0xFFFFFFFF, 0xF00000, 0xFFFFFFF0, 0xFF0FF0, 0x23456790, 0x1,
+    0x0, 0xFFFFFF00, 0x5, 0x0, 0x411C0000, 0xBF400000, 0xBE400000, 0x42488000,
+    0x4600BC00, 0xBC00C100, 0x44003C00, 0xBFA040E0, 0x44804080, 0xC8003A00, 0x3D00, 0x30006404,
+    0x3F003F80, 0x40804040, 0x40C03F00, 0xBE004480, 0x0, 0x400E0000, 0x583C3846, 0x4C3E3E44,
+    0x42030000, 0x15
+};
+.expect A0 .u32 = {
+    0xFFFFFFF0, 0xFFFFFFFB, 0xFFFFFFFB, 0xF0F0FF00, 0x0, 0xFFFFFFFF, 0x0, 0xFFFFFF00,
+    0x3FC00000, 0x40100000, 0xBF400000, 0x42C80000, 0x42003C00, 0xC0003FC0, 0x0, 0x0,
+    0x40003C00, 0x44004200, 0xBC003800, 0xC8006400, 0xC0003F80, 0xC0804040, 0xBF803F00, 0xC1004480,
+    0x0, 0x40040000, 0x48B83038, 0x4842383C, 0x3FA00000, 0x0, 0x0, 0x0,
+    0xC0FFEE, 0x0, 0x0, 0x0, 0x3F800000, 0xC0000000, 0x40600000, 0x3E000000,
+    0x40003C00, 0x44004200, 0xC000BC00, 0xC400C200, 0x84, 0x40200000, 0x40803E00, 0x46004000,
+    0xFFFFFFFD, 0xF0F00F0F, 0x1, 0x0, 0x40204000, 0x40404040, 0x40E040A0, 0x418040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};
+.expect A1 .u32 = {
+    0x20, 0x3, 0xFFFFFFF7, 0xFF0F0F0, 0x7, 0x1, 0x5, 0x0,
+    0x3E800000, 0xC0800000, 0x3F000000, 0x3E000000, 0x4400C100, 0x3F004020, 0x0, 0x0,
+    0x40003400, 0x4400C200, 0x46003800, 0x30004000, 0xC0403E80, 0x4080C040, 0x40C03F00, 0xBE004000,
+    0x0, 0x3FD00000, 0x48402840, 0x44BC383C, 0xBF000000, 0x0, 0x0, 0x0,
+    0xC0FFEE, 0x0, 0x0, 0x0, 0x3F800000, 0xC0000000, 0x40600000, 0x3E000000,
+    0x40003C00, 0x44004200, 0xC000BC00, 0xC400C200, 0xE8, 0x40600000, 0x3A003C00, 0x4100B800,
+    0x7, 0x1D3B5977, 0x8, 0x0, 0x40204000, 0x40404040, 0x40E040A0, 0x418040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};
+.expect A2 .u32 = {
+    0x5, 0x7, 0xFFFFFFFF, 0xFFFF0000, 0x23456789, 0x1, 0xFFFFFFFD, 0xFFFFFFFF,
+    0x41000000, 0x3F800000, 0x3D800000, 0xC2480000, 0xBC003800, 0x3E804040, 0x0, 0x0,
+    0x38003C00, 0xCC003A00, 0xC5003400, 0x48004000, 0x3F00BF80, 0xC1803F40, 0xC0A03E80, 0xC1004000,
+    0x0, 0x3FF00000, 0x50302830, 0x44B83840, 0x42000000, 0x0, 0x0, 0x0,
+    0xC0FFEE, 0x0, 0x0, 0x0, 0x3F800000, 0xC0000000, 0x40600000, 0x3E000000,
+    0x40003C00, 0x44004200, 0xC000BC00, 0xC400C200, 0x14C, 0xBFC00000, 0xBF00B800, 0xC000C400,
+    0xFFFFFFEC, 0xF0F0F0F, 0x3, 0x100, 0x40204000, 0x40404040, 0x40E040A0, 0x418040E0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
+};

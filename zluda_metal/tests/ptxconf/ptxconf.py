@@ -40,7 +40,7 @@ import concurrent.futures as cf
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LIB = os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so")
 
-HARNESS = ("buffer", "launch", "print", "expect", "patch", "append", "tensormap", "texture", "sampler", "surface",
+HARNESS = ("buffer", "launch", "print", "expect", "patch", "append", "copyglobal", "tensormap", "texture", "sampler", "surface",
            "multimem", "fabric", "memmodel", "ub", "occupancy", "cooplaunch", "convergence", "isacheck")
 # .ub strict: the model's undefined-behaviour checking; the programs that enable it expect their normal results (an
 # undefined behaviour the model would report is not detected here)
@@ -165,7 +165,19 @@ def parse_launch(body):
     parts.append(cur)
     grid, block = dim(parts[0]), dim(parts[1])
     shared = int(parts[2].strip(), 0) if len(parts) > 2 else 0
-    return name, grid, block, shared, split_list(args)
+    # arguments: commas inside {...} (an array parameter's elements) do not separate them
+    out, depth, cur = [], 0, ""
+    for c in args:
+        depth += c == "{"
+        depth -= c == "}"
+        if c == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += c
+    if cur.strip():
+        out.append(cur.strip())
+    return name, grid, block, shared, out
 
 
 def kernel_params(module, name):
@@ -233,17 +245,18 @@ class Buffer:
         self.ptr = None
 
 
-# .tensormap NAME .type BUFFER .dims {..} .strides {..} .box {..} .swizzle Z [.im2col {lower} {upper} .estrides {..}];
+# .tensormap NAME .type BUFFER .dims {..} .strides {..} .box {..} .swizzle Z [.im2col {lower} {upper}] [.estrides {..}]
+#            [.rank N] [.interleave N];  (.rank: the rank field when it differs from the number of dims)
 # builds the 128-byte tensor-map object in PTX-formalization's encoding (sail/ptx/ptx_tma.sail tmBlob / harness_tma):
 # 16 little-endian u64 words: 0 magic, 1 element type (tensormap.replace.elemtype numbering) | im2col lower corners
 # << 8, 2 rank | im2col upper corners << 8, 3 global address, 4-8 dims, 9-12 strides of dims 1-4, 13 box 0-3 (16 bits
 # each), 14 box 4 | swizzle mode << 16 | fill mode << 24 | interleave << 32 | im2col flag << 40 | swizzle atomicity
-# << 48, 15 element strides (8 bits each).
+# << 48 | allocation class << 56 (0 small, 1 large), 15 element strides (8 bits each).
 TM_ETYPE = {"u8": 0, "u16": 1, "u32": 2, "s32": 3, "u64": 4, "s64": 5, "f16": 6, "f32": 7, "f64": 9, "bf16": 10,
             "tf32": 11}
 
 
-def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None):
+def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None, estrides=None, rank=None, interleave=None):
     nth = lambda l, i: l[i] if i < len(l) else 0
     zm = z & 255
     mode = 3 if 3 <= zm <= 6 else zm
@@ -252,13 +265,19 @@ def tensormap_words(ty, addr, ds, ss, bs, z, im2col=None):
         [nth(ss, i) for i in range(4)] + \
         [nth(bs, 0) | nth(bs, 1) << 16 | nth(bs, 2) << 32 | nth(bs, 3) << 48,
          nth(bs, 4) | mode << 16 | (z >> 8) << 24 | atom << 48, 0x0101010101010101]
+    pack = lambda l, wd, off: sum((v + off) << (wd * i) for i, v in enumerate(l))
     if im2col is not None:
-        ls, us, es = im2col
-        pack = lambda l, wd, off: sum((v + off) << (wd * i) for i, v in enumerate(l))
+        ls, us = im2col
         w[1] |= pack(ls, 16, 32768) << 8
         w[2] |= pack(us, 16, 32768) << 8
         w[14] |= 1 << 40
-        w[15] = pack(es, 8, 0)
+    if estrides is not None:
+        # unlisted dimensions: 1 (tile mode), 0 (im2col maps, as before)
+        w[15] = pack(estrides + ([] if im2col is not None else [1] * (8 - len(estrides))), 8, 0)
+    if rank is not None:
+        w[2] = (w[2] & ~255) | rank
+    if interleave is not None:
+        w[14] |= interleave << 32
     return [x & (2 ** 64 - 1) for x in w]
 
 
@@ -269,13 +288,22 @@ def parse_tensormap(body):
         raise Unsupported("tensormap syntax")
     ints = lambda t: [int(x, 0) for x in split_list(t)]
     name, ty, buf, ds, ss, bs, z, rest = m.groups()
-    im2col = None
-    if rest.strip():
-        mi = re.match(r"\.im2col\s*\{([^}]*)\}\s*\{([^}]*)\}\s*\.estrides\s*\{([^}]*)\}\s*$", rest.strip(), re.S)
+    opts = {"im2col": None, "estrides": None, "rank": None, "interleave": None}
+    rest = rest.strip()
+    while rest:
+        mi = (re.match(r"\.(im2col)\s*\{([^}]*)\}\s*\{([^}]*)\}\s*", rest) or
+              re.match(r"\.(estrides)\s*\{([^}]*)\}\s*", rest) or re.match(r"\.(rank|interleave)\s+(\w+)\s*", rest))
         if not mi:
             raise Unsupported("tensormap syntax")
-        im2col = tuple(ints(x) for x in mi.groups())
-    return name, ty, buf, ints(ds), ints(ss), ints(bs), int(z, 0), im2col
+        k = mi.group(1)
+        if k == "im2col":
+            opts[k] = (ints(mi.group(2)), ints(mi.group(3)))
+        elif k == "estrides":
+            opts[k] = ints(mi.group(2))
+        else:
+            opts[k] = int(mi.group(2), 0)
+        rest = rest[mi.end():]
+    return name, ty, buf, ints(ds), ints(ss), ints(bs), int(z, 0), opts
 
 
 # .texture N .T BUF .dims { w, h, d } .attrs { ... };  .surface N .T BUF .dims { .. } .attrs { .. };
@@ -362,6 +390,40 @@ def ulps(g, w, ty):
     return abs(ordered(g) - ordered(w))
 
 
+def parse_expect_mods(mods):
+    """modifiers of .expect: .anynan, .tol ULP REL ABS (an element within ULP units in the last place of the
+    expected value, or within REL relative or ABS absolute error, matches)"""
+    anynan, tol = False, None
+    for mm in re.finditer(r"\.(anynan|tol)\b((?:\s+[\w+-][\w.+-]*){0,3})", mods or ""):
+        if mm.group(1) == "anynan":
+            anynan = True
+        else:
+            u, r, a = (float(x) for x in mm.group(2).split())
+            tol = (u, r, a)
+    return anynan, tol
+
+
+def expect_ok(g, w, ty, anynan, tol):
+    if g == w:
+        return True
+    eb, mb = FMT[ty]
+    emask = ((1 << eb) - 1) << mb
+    isnan = lambda x: (x & emask) == emask and x & ((1 << mb) - 1)
+    if isnan(w):
+        return anynan and bool(isnan(g))
+    if tol is None or isnan(g):
+        return False
+    if (g & emask) == emask or (w & emask) == emask:  # infinities must match exactly
+        return False
+    u, r, a = tol
+    gf, wf = fval(g, ty), fval(w, ty)
+    bias = (1 << (eb - 1)) - 1
+    e = max(math.frexp(abs(wf))[1] - 1, 1 - bias) if wf else 1 - bias
+    ulp = 2.0 ** (e - mb)
+    # the expected value is the correctly rounded result: allow half an ulp for its own rounding
+    return abs(gf - wf) <= max(u * ulp, r * abs(wf), a) + 0.5 * ulp
+
+
 def run_program(path, lib):
     approx, approx_int = [], False
     text = open(path, errors="replace").read()
@@ -395,11 +457,11 @@ def run_program(path, lib):
                 data = pack_vals(vals, ty).ljust(count * SIZES[ty], b"\0")
                 bufs[name] = last = Buffer(name, ty, data)
             elif d == "tensormap":
-                name, ty, buf, ds, ss, bs, z, im2col = parse_tensormap(body)
+                name, ty, buf, ds, ss, bs, z, opts = parse_tensormap(body)
                 b = bufs[buf]
                 if b.ptr is None:
                     b.ptr = cuda.alloc(bytes(b.data))
-                words = tensormap_words(ty, b.ptr, ds, ss, bs, z, im2col)
+                words = tensormap_words(ty, b.ptr, ds, ss, bs, z, **opts)
                 bufs[name] = last = Buffer(name, "u64", pack_vals(words, "u64"))
             elif d in ("texture", "surface", "sampler"):
                 if d == "sampler":
@@ -468,6 +530,18 @@ def run_program(path, lib):
                 m = re.match(r"(\w+)\s+\.(\w+)\s*=\s*(\{.*\})\s*$", body, re.S)
                 b = bufs[m.group(1)]
                 b.data += pack_vals([parse_value(v, m.group(2)) for v in split_list(m.group(3))], m.group(2))
+            elif d == "copyglobal":
+                # .copyglobal SYMBOL = BUF;  the buffer's current bytes into a module variable (e.g. a .const one)
+                m = re.match(r"(\w+)\s*=\s*(\w+)\s*$", body)
+                if not m:
+                    raise Unsupported("copyglobal syntax")
+                gp, gs = ctypes.c_uint64(), ctypes.c_size_t()
+                cuda.check(cuda.cuModuleGetGlobal_v2(ctypes.byref(gp), ctypes.byref(gs), mod, m.group(1).encode()),
+                           "cuModuleGetGlobal " + m.group(1))
+                b = bufs[m.group(2)]
+                data = cuda.read(b.ptr, len(b.data)) if b.ptr is not None else bytes(b.data)
+                data = data[:gs.value]
+                cuda.check(cuda.cuMemcpyHtoD_v2(gp.value, data, len(data)), "copyglobal")
             elif d == "patch":
                 m = re.match(r"(\w+)\s+\.(\w+)\s*@\s*(\w+)\s*=\s*(\{.*\})\s*$", body, re.S)
                 name, ty, off, init = m.groups()
@@ -492,6 +566,22 @@ def run_program(path, lib):
                         if b.ptr is None:
                             b.ptr = cuda.alloc(bytes(b.data))
                         v = b.ptr.to_bytes(8, "little")
+                    elif a.startswith("@") and a[1:] in bufs and i < len(ptys) and ptys[i][1] is not None:
+                        # @BUF: an array parameter (a struct passed by value) holding the buffer's current bytes
+                        b = bufs[a[1:]]
+                        n = ptys[i][1] * SIZES.get(ptys[i][0], 1)
+                        v = (cuda.read(b.ptr, len(b.data)) if b.ptr is not None else bytes(b.data))[:n].ljust(n, b"\0")
+                    elif i < len(ptys) and ptys[i][1] is not None:
+                        # an array parameter (a struct passed by value): {e0, e1, ...} of the element type, the
+                        # rest zero
+                        ty, n = ptys[i]
+                        if ty not in SIZES or not a.startswith("{"):
+                            raise Unsupported("array param " + a[:40])
+                        els = split_list(a)
+                        if len(els) > n:
+                            raise Unsupported("array param: %d elements for %d" % (len(els), n))
+                        v = b"".join(parse_value(e, ty).to_bytes(SIZES[ty], "little") for e in els)
+                        v = v.ljust(n * SIZES[ty], b"\0")
                     else:
                         ty = ptys[i][0] if i < len(ptys) else "u64"
                         if ty not in SIZES:
@@ -502,12 +592,16 @@ def run_program(path, lib):
                 r = cuda.cuLaunchKernel(fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, None,
                                         arr, None)
                 if r != 0 or cuda.cuCtxSynchronize() != 0:
+                    if checks:  # an .expect before the failed launch differed
+                        return {"status": "FAIL", "detail": "; ".join(checks)[-1500:]}
                     return {"status": "LAUNCH", "detail": "%s (CUresult %d): %s" % (name, r, cuda.last_error()[-1500:])}
             elif d == "expect":
-                m = re.match(r"(\w+)\s+\.(\w+)\s*(?:@\s*(\w+))?\s*=\s*(\{.*\})\s*$", body, re.S)
+                m = re.match(r"(\w+)\s+\.(\w+)\s*(?:@\s*(\w+))?\s*((?:\.(?:anynan|tol\s+[\w.+-]+\s+[\w.+-]+\s+[\w.+-]+)\s*)*)"
+                             r"=\s*(\{.*\})\s*$", body, re.S)
                 if not m:
                     raise Unsupported("expect syntax")
-                name, ty, off, init = m.groups()
+                name, ty, off, mods, init = m.groups()
+                anynan, tol = parse_expect_mods(mods)
                 want = [parse_value(v, ty) for v in split_list(init)]
                 o = int(off, 0) * SIZES[ty] if off else 0
                 n = len(want) * SIZES[ty]
@@ -521,8 +615,14 @@ def run_program(path, lib):
                     got = cuda.read(gp.value + o, n)
                 gv = [int.from_bytes(got[i * SIZES[ty]:(i + 1) * SIZES[ty]], "little") for i in range(len(want))]
                 nexp += 1
+                if (anynan or tol) and ty in FLOAT_TYPES:
+                    # .anynan: an expected NaN matches any NaN (the ISA leaves the payload unspecified);
+                    # .tol: the ISA's error bound of an .approx instruction (see expect_ok)
+                    gv = [w if expect_ok(g, w, ty, anynan, tol) else g for g, w in zip(gv, want)]
                 if gv != want:
                     bad = [(i, hex(g), hex(w)) for i, (g, w) in enumerate(zip(gv, want)) if g != w]
+                    if os.environ.get("PTXCONF_DUMP"):  # every differing element (index, got, expected) on stderr
+                        sys.stderr.write("%s %s\n" % (name, bad))
                     if FAST and all(close(g, w, ty) for g, w in zip(gv, want) if g != w):
                         approx.append("%s: %d/%d within %d ulp, first %s" % (name, len(bad), len(want), ULP, bad[:2]))
                         if ty not in FLOAT_TYPES:

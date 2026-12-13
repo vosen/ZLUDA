@@ -85,8 +85,9 @@ fn insert_implicit_conversions_impl<'input>(
     // exact ones reject them: a helper's slot types do not know the register's width
     // mov too (PTX ISA 9.7.10.3 / the Sail model: `mov.u16 %r32, ..` writes the value zero-extended to the register)
     let is_mov = matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Mov { .. }));
-    let is_helper =
-        is_mov || matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Helper { .. }));
+    let widen = matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Helper { .. }))
+        || matches!(stmt, ExpandedStatement::RepackVector(RepackVectorDetails { widen: true, .. }));
+    let is_helper = is_mov || widen;
     let statement = stmt.visit_map::<SpirvWord, TranslateError>(
         &mut |operand,
               type_state: Option<(&ast::Type, ast::StateSpace)>,
@@ -129,7 +130,7 @@ fn insert_implicit_conversions_impl<'input>(
                 None => conversion_fn((*operand_space, &operand_type), (instruction_space, instr_type), is_32bit),
             };
             let conv = match conv {
-                Err(_) if is_helper && !relaxed_type_check => {
+                Err(_) if is_helper && (!relaxed_type_check || widen) => {
                     let relaxed = if is_dst {
                         should_convert_relaxed_dst_wrapper
                     } else {
@@ -138,6 +139,10 @@ fn insert_implicit_conversions_impl<'input>(
                     match relaxed((*operand_space, &operand_type), (instruction_space, instr_type), is_32bit) {
                         // the model's mov writes the value as it is (zero-extended), also for .s types
                         Ok(Some(ConversionKind::SignExtend)) if is_mov => Ok(Some(ConversionKind::Default)),
+                        // a narrower integer register as a helper's source: zero-extended
+                        Err(_) if widen && !is_dst && narrower_int(&operand_type, instr_type, *operand_space) => {
+                            Ok(Some(ConversionKind::Default))
+                        }
                         c => c,
                     }
                 }
@@ -504,4 +509,15 @@ fn should_convert_relaxed_src(
         _ if valid_vector_scalar_bitcast(src_type, instr_type) => Some(ConversionKind::Default),
         _ => None,
     }
+}
+
+/// a bit-size or integer register narrower than the bit-size or integer type it is used as
+fn narrower_int(operand: &ast::Type, instr: &ast::Type, space: ast::StateSpace) -> bool {
+    let (ast::Type::Scalar(o), ast::Type::Scalar(i)) = (operand, instr) else {
+        return false;
+    };
+    let int = |t: &ast::ScalarType| {
+        matches!(t.kind(), ast::ScalarKind::Bit | ast::ScalarKind::Unsigned | ast::ScalarKind::Signed)
+    };
+    space == ast::StateSpace::Reg && int(o) && int(i) && o.size_of() < i.size_of()
 }

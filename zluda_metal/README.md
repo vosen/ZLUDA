@@ -47,7 +47,7 @@ asserts next to each check.
 | Memory (`memory.rs`) | `cuMemAlloc` (0 bytes: `CUDA_ERROR_INVALID_VALUE`), `cuMemGetInfo` tracks what is allocated, `cuMemAllocPitch` (512-byte pitch), 1D / 2D / 3D copies and their async forms (`cuMemcpy2D`, `cuMemcpy3D`, unified `cuMemcpy`, peer copies), `cuMemsetD8/16/32`, `cuMemsetD2D8/16/32` and async forms, bounds checked; pinned (`cuMemAllocHost`, `cuMemHostAlloc`), registered (`cuMemHostRegister`, with the documented overlap errors) and managed (`cuMemAllocManaged`, `cuMemPrefetchAsync`, `cuMemAdvise`) memory is mapped for the device at its host address (zero copy: a kernel writes the host's buffer); `cuMemHostGetDevicePointer`, `cuMemHostGetFlags`; `cuPointerGetAttribute(s)` (every attribute; unknown pointers per the documented `cuPointerGetAttributes` defaults), `cuPointerSetAttribute` (SYNC_MEMOPS); the stream ordered allocator (`cuMemAllocAsync`, `cuMemFreeAsync` in stream order, the default memory pool and its attributes) |
 | Streams and events (`stream.rs`) | streams run their work in order: in the calling thread when idle, otherwise on the stream's worker thread, so `cuLaunchHostFunc` / `cuStreamAddCallback` run asynchronously and `cuStreamQuery` / `cuEventQuery` return `CUDA_ERROR_NOT_READY` while work waits behind them; the legacy default stream synchronizes with blocking streams, non-blocking ones are independent; `cuStreamWaitEvent` orders streams; priorities (clamped), flags, ids, context; `cuEventElapsedTime` measures the simulated GPU time (the AGX Performance Simulator's prediction of each kernel; kernels are timed once a timing event exists; `ZLUDA_EVENT_TIMING=wall` for host time) and returns the documented `INVALID_HANDLE` / `NOT_READY` errors |
 | Modules and functions (`cuda.rs`) | `cuModuleLoad(Data(Ex))`, `cuModuleGetFunctionCount`, `cuModuleEnumerateFunctions`, `cuModuleGetLoadingMode`; `cuFuncGetAttribute` for every attribute (registers and stack from the AGX code, PTX target version), `cuFuncSetAttribute` (dynamic shared memory opt-in, carveout, cluster hints; read-only ones rejected), `cuFuncGetName` / `GetModule` / `GetParamInfo` / `IsLoaded` |
-| Launches | grid, block and shared memory limits checked as CUDA does (the dynamic shared memory against the function's `MAX_DYNAMIC_SHARED_SIZE_BYTES`, registers against the core); `cuLaunchCooperativeKernel` and `cuLaunchKernelEx`'s cooperative attribute (the grid must be co-resident by the occupancy model, and one block while the functional model runs blocks one after another, see the device runtime below: `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`), `cuLaunchKernelEx` with launch attributes; a launch whose shared memory (static and dynamic) exceeds the GPU's threadgroup memory (32 KiB on Apple GPUs, 64 KiB in the AGX model) runs the kernel recompiled with its shared memory in per-CTA device memory (barriers then order device memory; slower, cached per dynamic size; `ZLUDA_NO_SHARED_SPILL=1` reports `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` instead) |
+| Launches | grid, block and shared memory limits checked as CUDA does (the dynamic shared memory against the function's `MAX_DYNAMIC_SHARED_SIZE_BYTES`, registers against the core); the kernel's launch directives enforced (a block other than `.reqntid`'s or above `.maxntid`'s product fails, an `.explicitcluster` kernel needs cluster dimensions, a `.blocksareclusters` grid counts clusters); `cuLaunchCooperativeKernel` and `cuLaunchKernelEx`'s cooperative attribute (the grid must be co-resident by the occupancy model, and one block while the functional model runs blocks one after another, see the device runtime below: `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`), `cuLaunchKernelEx` with launch attributes; a launch whose shared memory (static and dynamic) exceeds the GPU's threadgroup memory (32 KiB on Apple GPUs, 64 KiB in the AGX model) runs the kernel recompiled with its shared memory in per-CTA device memory (barriers then order device memory; slower, cached per dynamic size; `ZLUDA_NO_SHARED_SPILL=1` reports `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` instead) |
 | Occupancy (`occupancy.rs`) | `cuOccupancyMaxActiveBlocksPerMultiprocessor(WithFlags)`, `cuOccupancyMaxPotentialBlockSize(WithFlags)` (with the block-size-to-shared-memory callback), `cuOccupancyAvailableDynamicSMemPerBlock`, from the simulator's occupancy model (registers, threads, shared memory) |
 | Library API (`library.rs`) | CUDA 12's context-independent `cuLibraryLoadData` / `LoadFromFile` / `Unload` / `GetKernel` / `GetModule` / `GetGlobal` / `GetKernelCount` / `EnumerateKernels`, `cuKernelGetFunction` / `GetAttribute` / `SetAttribute` / `GetName` / `GetLibrary` / `GetParamInfo`; a `CUkernel` launches directly; `cuLink*` with one PTX input |
 | Graphs (`graph.rs`) | explicit graphs (kernel, memcpy, memset, host, empty, event record / wait nodes, dependencies, node and edge queries, clone), stream capture (`cuStreamBeginCapture` in the three modes, fork / join through events, `cuStreamIsCapturing`, `cuStreamGetCaptureInfo` v1-v3, the documented invalidation errors: synchronizing a capturing stream, unsafe calls in global mode, implicit legacy-stream dependencies, unjoined forks, isolation), `cuGraphInstantiate*`, `cuGraphLaunch` (nodes in a topological order on the stream) |
@@ -65,7 +65,10 @@ runtime's private export tables (`cuGetExportTable`). Managed and mapped host me
 ZLUDA's emitter produces IR for AMDGPU. `air_lower.cpp`:
 
 1. links the Metal helper library and inlines everything into the kernels
-   (Metal has no recursion; helpers become `alwaysinline`);
+   (Metal has no calls; helpers become `alwaysinline`). A recursive PTX
+   function first becomes a loop over a per-thread stack of frames
+   (`ZLUDA_METAL_STACK_SIZE` bytes per thread and function, 16 KiB by
+   default; an overflow traps);
 2. runs SROA/InstCombine and `InferAddressSpaces` on the flat address space,
    then recovers pointer provenance from PTX's integer pointer arithmetic
    (`ptrtoint`/`add`/`inttoptr`, also through loop phis and compares) so that
@@ -110,6 +113,37 @@ CC=clang CXX=clang++ cargo test
 ```bash
 CC=clang CXX=clang++ tests/e2e/run.sh
 ```
+
+The `ptx` crate's own tests are in the main workspace and link the HIP / ROCm
+libraries. Without ROCm they build against the system LLVM and stand-in
+libraries: one whose HIP calls all return `hipErrorNoDevice`, and empty ones for
+the rest.
+
+```bash
+mkdir -p /tmp/hipstub && cd /tmp/hipstub
+printf '#define F(n) int n() { return 100; }\nF(hipInit) F(hipMalloc) F(hipFree) F(hipMemcpyAsync) F(hipMemcpyWithStream) F(hipMemset) F(hipModuleLoadData) F(hipModuleUnload) F(hipModuleGetFunction) F(hipModuleLaunchKernel) F(hipStreamCreate) F(hipStreamSynchronize) F(hipGetDevicePropertiesR0600)\n' > stub.c
+clang -shared -fPIC -o libamdhip64.so stub.c
+for l in rocm_smi64 rocsparse hipfft MIOpen hipblaslt rocblas; do echo > e.c; clang -shared -fPIC -o lib$l.so e.c; done
+```
+
+```bash
+ZLUDA_SYSTEM_LLVM_CONFIG=llvm-config-18 LIBRARY_PATH=/tmp/hipstub LD_LIBRARY_PATH=/tmp/hipstub CC=clang CXX=clang++ cargo test -p ptx
+```
+
+The parser and pass tests then pass. The `_cuda` and `_amdgpu` tests need a
+GPU. The `_llvm` tests compare with LLVM IR printed by the ROCm LLVM on Windows
+(attribute syntax, and an `llvm.amdgcn.s.dcache.inv` call ZLUDA emits on Windows
+only), so they cannot match a Linux build. Of their 193 files, 148 match once
+numbering, attribute lines and that call are left out. The other 45 differ
+where this branch lowers an instruction differently: the exact helpers of
+`ptx_parser/src/helper_table` (half and directed-rounding arithmetic, `cvt`,
+the approximate functions, `bar.red`, video instructions, `bmsk`), `rem` by zero
+and of `INT_MIN` by -1, the `sub.cc` borrow, and `ld.global.nc` as an
+invariant load. Upstream's whole-module tests used three NVIDIA-compiled
+vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
+`debug_module_hand.ptx` (a `.target sm_80, debug` module with a local stack
+frame, a `.param` call block, `.file` / `.loc` with `inlined_at` and the DWARF
+`.section` forms of ISA 11.6.2) take their place, written by hand.
 
 `run.sh` compiles `tests/e2e/kernels.cu` to PTX with
 `clang -x cuda --cuda-device-only -nocudainc -nocudalib` (the tiny
@@ -168,6 +202,9 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
   gives each operation its PTX rounding and denormal mode (`!agx.keep-denormals` for IEEE binary32
   operations, which the AGX ALU otherwise flushes). Helpers can request IEEE binary32 operations with
   `__zluda_ieee_*_f32`.
+* Metal AIR (non-portable) has no `double`: `air_lower.cpp` (softF64) rewrites a kernel's binary64
+  operations, after inlining, into integer helpers on the bit patterns (`ptx/lib/metal_impl/softf64.inc`
+  and `fop_64`), correctly rounded in each operation's mode (the same mode-register dataflow).
 * Instructions outside ZLUDA's grammar are lowered by `ptx_parser/src/helpers.rs` and
   `helper_table/` (one module per family: video, misc, cvt, float, matrix, tensor, memory) to calls of
   helpers in `ptx/lib/metal_impl/*.inc`, written from PTX-formalization's Sail model.
@@ -396,6 +433,7 @@ Tests and tools (no NVIDIA or Apple tool anywhere: PTX is hand written or from c
 
 | Tool | What |
 | --- | --- |
+| `tests/airsuite/run.py` | the AIR pipeline suite on the Metal backend: ~750 hand-written and generated PTX programs (`gen.py`: every instruction variant against `refmodel.py`, the ISA's semantics in Python), each run on the software Metal device and its AIR verified and checked structurally; see `tests/airsuite/README.md` |
 | `tests/device/test_device.py` | device runtime: printf, malloc / free, clocks, limits, special registers, cooperative launches |
 | `tests/ptxconf/ptxconf.py` | PTX-formalization's harness programs (`.buffer`/`.launch`/`.expect`, `.tensormap`), every `.expect` checked bit for bit; `triage.py` ranks blockers |
 | `tests/stress/gen.sh OUT` | a large generated suite (the formalization's ISA generators with new seeds, 512 cases per launch, ~880 programs, with `stress/gen/gen_sincos.py` and `gen_transc.py`: `sin` / `cos` / `ex2` / `lg2` / `rsqrt` / `sqrt` / `rcp` `.approx` against the model, where the hardware's approximations differ); `stress/gen/gen_tanh.py` adds exact `tanh.approx` cases |

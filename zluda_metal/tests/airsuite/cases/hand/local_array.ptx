@@ -1,0 +1,81 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// a .local array indexed with run-time values: each thread fills 16 words, sorts them with a nested loop
+// (insertion sort), then reads two elements at thread-dependent positions.
+// spec: PTX ISA 5.1.4 Local State Space, 9.7.9.8 ld / 9.7.9.9 st .local
+.visible .entry localsort(.param .u64 p_out)
+{
+    .local .align 4 .u32 arr[16];
+    .reg .u32 %t, %i, %j, %x, %y, %k, %r, %sum, %v;
+    .reg .u64 %base, %pi, %pj, %off, %o;
+    .reg .pred %p, %q, %r1;
+    mov.u32 %t, %tid.x;
+    mov.u64 %base, arr;
+    mov.u32 %i, 0;
+    mov.u32 %sum, 0;
+FILL:
+    mul.lo.u32 %x, %i, %i;
+    mad.lo.u32 %x, %t, 3, %x;
+    and.b32 %x, %x, 255;
+    add.u32 %sum, %sum, %x;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %pi, %base, %off;
+    st.local.u32 [%pi], %x;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 16;
+    @%p bra FILL;
+    // insertion sort: for i in 1..16: j = i; while j > 0 && a[j-1] > a[j]: swap, j--
+    mov.u32 %i, 1;
+OUTER:
+    mov.u32 %j, %i;
+INNER:
+    setp.eq.u32 %q, %j, 0;
+    @%q bra NEXT;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %pj, %base, %off;
+    ld.local.u32 %y, [%pj];
+    ld.local.u32 %x, [%pj+-4];
+    setp.le.u32 %r1, %x, %y;
+    @%r1 bra NEXT;
+    st.local.u32 [%pj], %x;
+    st.local.u32 [%pj+-4], %y;
+    sub.u32 %j, %j, 1;
+    bra INNER;
+NEXT:
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 16;
+    @%p bra OUTER;
+    rem.u32 %k, %t, 16;
+    mul.wide.u32 %off, %k, 4;
+    add.u64 %pi, %base, %off;
+    ld.local.u32 %v, [%pi];
+    sub.u32 %r, 15, %k;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %pi, %base, %off;
+    ld.local.u32 %x, [%pi];
+    shl.b32 %x, %x, 8;
+    or.b32 %v, %v, %x;
+    shl.b32 %x, %sum, 16;
+    or.b32 %v, %v, %x;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch localsort <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    0x4D8E100, 0x508C704, 0x538AF0A, 0x5689912, 0x598851C, 0x5C87328, 0x5F86336, 0x6285546,
+    0x6584958, 0x6883F6C, 0x6B83782, 0x5E82A85, 0x618289D, 0x64828B7, 0x6782AD3, 0x6A80EF1,
+    0x6D8F411, 0x708DC33, 0x738C637, 0x768B23D, 0x6988D40, 0x6C87F48, 0x6F87352, 0x728695E,
+    0x758616C, 0x7885B7C, 0x7B8578E, 0x7E855A2, 0x81855B8, 0x74838BB, 0x7781ED3, 0x7A806ED,
+    0x7D8F009, 0x808DC27, 0x838CA47, 0x868BA69, 0x898AC6D, 0x8C8A073, 0x7F88B76, 0x828857E,
+    0x8588188, 0x8887F94, 0x8B87FA2, 0x8E881B2, 0x91865C4, 0x84830C7, 0x8781ADB, 0x8A806F1,
+    0x8D8F409, 0x908E423, 0x938D63F, 0x968CA5D, 0x898B560, 0x8C8AF80, 0x8F8ABA2, 0x928A9A6,
+    0x958A9AC, 0x988ABB4, 0x9B88FBE, 0x8E85AC1, 0x91844CD, 0x94830DB, 0x9781EEB, 0x9A80EFD
+};

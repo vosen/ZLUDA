@@ -120,6 +120,28 @@ fn run_statement<'a, 'input>(
             result.push(Statement::Instruction(instruction));
             result.extend(visitor.post.drain(..).map(Statement::Instruction));
         }
+        // cvta.param{::entry} d, kparam: the generic address of a kernel parameter, which now lives in .param::entry
+        Statement::Instruction(ast::Instruction::Cvta {
+            mut data,
+            mut arguments,
+        }) if matches!(data.direction, ast::CvtaDirection::ExplicitToGeneric)
+            && matches!(
+                data.state_space,
+                ast::StateSpace::Param | ast::StateSpace::ParamEntry
+            ) =>
+        {
+            if let Some(RemapAction::LDStSpaceChange {
+                name, new_space, ..
+            }) = visitor.variables.get(&arguments.src)
+            {
+                arguments.src = *name;
+                data.state_space = *new_space;
+            }
+            let instruction = ast::visit_map(ast::Instruction::Cvta { data, arguments }, visitor)?;
+            result.extend(visitor.pre.drain(..).map(Statement::Instruction));
+            result.push(Statement::Instruction(instruction));
+            result.extend(visitor.post.drain(..).map(Statement::Instruction));
+        }
         Statement::PtrAccess(ptr_access) => {
             let statement = Statement::PtrAccess(visitor.visit_ptr_access(ptr_access)?);
             let statement = statement.visit_map(visitor)?;
@@ -313,11 +335,16 @@ impl<'a, 'input> InsertMemSSAVisitor<'a, 'input> {
                     let generic_var = self
                         .resolver
                         .register_unnamed(Some((data.typ.clone(), ast::StateSpace::Reg)));
+                    // the address's size is the mov's (mov.u32 under .address_size 32)
+                    let size = match &data.typ {
+                        ast::Type::Scalar(t) if t.size_of() == 4 => 32,
+                        _ => 64,
+                    };
                     self.pre.push(ast::Instruction::Cvta {
                         data: ast::CvtaDetails {
                             state_space: *new_space,
                             direction: ast::CvtaDirection::ExplicitToGeneric,
-                            size: 64,
+                            size,
                         },
                         arguments: ast::CvtaArgs {
                             dst: generic_var,
@@ -364,11 +391,30 @@ impl<'a, 'input> ast::VisitorMap<SpirvWord, SpirvWord, TranslateError>
     fn visit(
         &mut self,
         ident: SpirvWord,
-        _type_space: Option<(&ast::Type, ast::StateSpace)>,
+        type_space: Option<(&ast::Type, ast::StateSpace)>,
         is_dst: bool,
         _relaxed_type_check: bool,
     ) -> Result<SpirvWord, TranslateError> {
         if let Some(remap) = self.variables.get(&ident) {
+            // a parameter used as a value (the `kparam+imm` of `cvta.param.u64 d, kparam+imm`, which
+            // expand_operands turns into an add): its address in its new space (insert_implicit_conversions takes it)
+            if let (
+                RemapAction::LDStSpaceChange { name, .. },
+                false,
+                Some((_, ast::StateSpace::Reg)),
+            ) = (remap, is_dst, type_space)
+            {
+                return Ok(*name);
+            }
+            // a kernel parameter as a .param::entry pointer operand of a helper function
+            // (tensormap.query.alloc_class_large.param [kparam])
+            if let (RemapAction::LDStSpaceChange { name, new_space, .. }, false, Some((_, space))) =
+                (remap, is_dst, type_space)
+            {
+                if space == *new_space && space == ast::StateSpace::ParamEntry {
+                    return Ok(*name);
+                }
+            }
             match remap {
                 RemapAction::PreLdPostSt { name, type_ } => {
                     if is_dst {

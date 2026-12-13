@@ -329,7 +329,12 @@
         if (mode == 1)
             return sfAddr(b, tx_min64(tx_max64(xs.x, 0), tx_max64(sfDim(b, 0) * sfTb(b) - n, 0)), tx_min64(tx_max64(xs.y, 0), sfDim(b, 1) - 1),
                           tx_min64(tx_max64(xs.z, 0), sfDim(b, 2) - 1), tx_min64(tx_max64(xs.l, 0), sfLayers(b) - 1), n);
-        return sfAddr(b, xs.x, xs.y, xs.z, xs.l, n);
+        int64_t a = sfAddr(b, xs.x, xs.y, xs.z, xs.l, n);
+        // .trap: "causes an execution trap on out-of-bounds addresses" (a launch failure); .zero: loads read 0,
+        // stores are dropped
+        if (a < 0 && mode == 0)
+            __builtin_trap();
+        return a;
     }
     TxL4 FUNC(suld)(uint64_t b, TxU4 c, uint32_t ctrl)
     {
@@ -371,7 +376,6 @@
         return TxL2{r.x, r.y};
     }
     TxL4 FUNC(suld_v4_64)(uint64_t b, TxU4 c, uint32_t ctrl) { return __zluda_ptx_impl_suld(b, c, ctrl); }
-
     static inline int chBytesOf(uint64_t f) { return f <= 3 ? 1 : f <= 8 ? 2 : 4; }
     static inline int64_t maskPow(uint64_t f) { return (int64_t)((1ull << (8 * chBytesOf(f) - ((f == 1 || f == 5) ? 1 : 0))) - 1); }
     static inline double sfClamp(double x, double lo, double hi)

@@ -1,0 +1,104 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// message passing between the two warps of a CTA, published four ways (by lane % 4): st.release.gpu / ld.acquire.gpu;
+// fence.acq_rel.gpu + st.relaxed.gpu / ld.relaxed.gpu + fence.acq_rel.gpu; membar.cta + st.volatile /
+// ld.volatile + membar.cta; atom.release.gpu.exch / atom.acquire.gpu.or (read-modify-write). In each, once the
+// consumer observes the flag, the producer's earlier write of the data must be visible.
+// spec: PTX ISA 8 Memory Consistency Model (8.7 release and acquire patterns, 8.8 morally strong operations),
+// 9.7.13.1 membar / fence, 9.7.9.8 ld (.acquire .relaxed .volatile), 9.7.9.9 st (.release .relaxed .volatile),
+// 9.7.13.5 atom (.release .acquire)
+// Metal's atomics are relaxed: each of the eight release / acquire / fence points must be a fence in the AIR.
+// air-require: call void @air\.atomic\.fence >= 8
+.visible .entry mp(.param .u64 p_data, .param .u64 p_flag, .param .u64 p_out)
+{
+    .reg .u32 %t, %l, %w, %v, %f, %m, %one, %old;
+    .reg .u64 %data, %flag, %out, %off, %pd, %pf, %po;
+    .reg .pred %prod, %q, %k0, %k1, %k2;
+    mov.u32 %t, %tid.x;
+    and.b32 %l, %t, 31;
+    shr.u32 %w, %t, 5;
+    ld.param.u64 %data, [p_data];
+    cvta.to.global.u64 %data, %data;
+    ld.param.u64 %flag, [p_flag];
+    cvta.to.global.u64 %flag, %flag;
+    ld.param.u64 %out, [p_out];
+    cvta.to.global.u64 %out, %out;
+    mul.wide.u32 %off, %l, 4;
+    add.u64 %pd, %data, %off;
+    add.u64 %pf, %flag, %off;
+    add.u64 %po, %out, %off;
+    and.b32 %m, %l, 3;
+    setp.eq.u32 %k0, %m, 0;
+    setp.eq.u32 %k1, %m, 1;
+    setp.eq.u32 %k2, %m, 2;
+    mov.u32 %one, 1;
+    setp.eq.u32 %prod, %w, 0;
+    @!%prod bra CONSUMER;
+    mad.lo.u32 %v, %l, 7, 1;
+    st.global.u32 [%pd], %v;
+    @%k0 bra P0;
+    @%k1 bra P1;
+    @%k2 bra P2;
+    atom.release.gpu.global.exch.b32 %old, [%pf], %one;
+    bra DONE;
+P0:
+    st.release.gpu.global.u32 [%pf], %one;
+    bra DONE;
+P1:
+    fence.acq_rel.gpu;
+    st.relaxed.gpu.global.u32 [%pf], %one;
+    bra DONE;
+P2:
+    membar.cta;
+    st.volatile.global.u32 [%pf], %one;
+    bra DONE;
+CONSUMER:
+    @%k0 bra C0;
+    @%k1 bra C1;
+    @%k2 bra C2;
+C3:
+    atom.acquire.gpu.global.or.b32 %f, [%pf], 0;
+    setp.eq.u32 %q, %f, 0;
+    @%q bra C3;
+    bra READ;
+C0:
+    ld.acquire.gpu.global.u32 %f, [%pf];
+    setp.eq.u32 %q, %f, 0;
+    @%q bra C0;
+    bra READ;
+C1:
+    ld.relaxed.gpu.global.u32 %f, [%pf];
+    setp.eq.u32 %q, %f, 0;
+    @%q bra C1;
+    fence.acq_rel.gpu;
+    bra READ;
+C2:
+    ld.volatile.global.u32 %f, [%pf];
+    setp.eq.u32 %q, %f, 0;
+    @%q bra C2;
+    membar.cta;
+READ:
+    ld.global.u32 %v, [%pd];
+    st.global.u32 [%po], %v;
+DONE:
+    ret;
+}
+
+.buffer DATA .u32 [32];
+.buffer FLAG .u32 [32];
+.buffer OUT .u32 [32];
+.launch mp <<<1, 64>>> (DATA, FLAG, OUT);
+.expect OUT .u32 = {
+    1, 8, 15, 22, 29, 36, 43, 50,
+    57, 64, 71, 78, 85, 92, 99, 106,
+    113, 120, 127, 134, 141, 148, 155, 162,
+    169, 176, 183, 190, 197, 204, 211, 218
+};
+.expect FLAG .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1
+};

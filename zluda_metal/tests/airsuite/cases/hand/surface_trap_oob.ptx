@@ -1,0 +1,26 @@
+.version 8.0
+.target sm_80
+.address_size 64
+// surfaces: an access outside the surface with the .trap mode (the default) is a fault, reported as a launch error;
+// the in-range suld.b before it is fine.  x is in bytes for suld.b: x = 16 of a 4-texel u32 row is outside.
+// spec: PTX ISA 9.7.11.1 suld (.clamp, .zero, .trap: "causes an execution trap on out-of-bounds addresses")
+// expect-launch-error: trap|fault|launch
+.visible .entry k(.param .u64 s, .param .u64 out)
+{
+    .reg .b32 %v, %x;
+    .reg .u64 %h, %o;
+    ld.param.u64 %h, [s];
+    ld.param.u64 %o, [out];
+    mov.u32 %x, 12;
+    suld.b.1d.b32.trap {%v}, [%h, {%x}];
+    st.global.b32 [%o], %v;
+    mov.u32 %x, 16;
+    suld.b.1d.b32.trap {%v}, [%h, {%x}];
+    st.global.b32 [%o+4], %v;
+    ret;
+}
+
+.buffer IMG .u32 = { 1, 2, 3, 4 };
+.surface S .u32 IMG .dims { 4, 1, 1 } .attrs { 1 };
+.buffer OUT .u32 [2];
+.launch k <<< 1, 1 >>> (S, OUT);

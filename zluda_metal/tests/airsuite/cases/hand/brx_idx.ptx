@@ -1,0 +1,49 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// an indirect branch through a .branchtargets list (brx.idx), divergent within the warp.
+// spec: PTX ISA 9.7.12.2 brx.idx, 5.4 .branchtargets
+.visible .entry jump(.param .u64 p_out)
+{
+    .reg .u32 %t, %k, %v;
+    .reg .u64 %o, %off;
+    mov.u32 %t, %tid.x;
+    rem.u32 %k, %t, 5;
+    ts: .branchtargets L0, L1, L2, L3, L4;
+    brx.idx %k, ts;
+L0:
+    add.u32 %v, %t, 1;
+    bra DONE;
+L1:
+    shl.b32 %v, %t, 1;
+    bra DONE;
+L2:
+    mul.lo.u32 %v, %t, %t;
+    bra DONE;
+L3:
+    sub.u32 %v, 1000, %t;
+    bra DONE;
+L4:
+    mov.u32 %v, 77;
+DONE:
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch jump <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    1, 2, 4, 997, 77, 6, 12, 49,
+    992, 77, 11, 22, 144, 987, 77, 16,
+    32, 289, 982, 77, 21, 42, 484, 977,
+    77, 26, 52, 729, 972, 77, 31, 62,
+    1024, 967, 77, 36, 72, 1369, 962, 77,
+    41, 82, 1764, 957, 77, 46, 92, 2209,
+    952, 77, 51, 102, 2704, 947, 77, 56,
+    112, 3249, 942, 77, 61, 122, 3844, 937
+};

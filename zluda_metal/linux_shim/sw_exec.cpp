@@ -11,6 +11,14 @@
 // threadgroup barriers and SIMD-group operations (shuffle, ballot) behave as on
 // a GPU with 32-wide SIMD groups. Threadgroups of a dispatch run one after the
 // other.
+//
+// SIMD-group operations follow the SIMT model: an operation is executed by the
+// lanes that reach it together, the active lanes. A lane waits at one until
+// every lane of its SIMD group has stopped: at a SIMD-group operation, at a
+// threadgroup barrier, or at the end of the kernel. The lanes stopped at the
+// same operation (the same call site in the JIT-compiled code) then execute
+// it with exactly those lanes active, as a GPU runs one side of a divergent
+// branch.
 
 #include "sw_exec.h"
 
@@ -34,6 +42,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cfenv>
@@ -45,6 +54,9 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 
 #include <sys/mman.h>
 
@@ -67,7 +79,6 @@ struct DynBarrier
     unsigned expected = 0;
     unsigned arrived = 0;
     uint64_t generation = 0;
-    std::function<void()> onRelease;
 
     void reset(unsigned n)
     {
@@ -75,6 +86,7 @@ struct DynBarrier
         expected = n;
         arrived = 0;
     }
+    std::function<void()> onRelease; // with m held, before the waiting threads resume
     void releaseLocked()
     {
         if (onRelease)
@@ -249,13 +261,14 @@ extern "C"
         t_ctx.simd->setState(t_ctx.lane, SimdGroup::Blocked);
         t_ctx.group->tgBarrier.arriveAndWait();
     }
-    __attribute__((noinline)) void zsw_simd_barrier()
+    // (site: the SIMD-group operation's call site in the kernel, numbered by splitSimdCallSites)
+    __attribute__((noinline)) void zsw_simd_barrier(uint64_t site)
     {
-        t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBarrier, __builtin_return_address(0), 0, 0);
+        t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBarrier, (const void *)(uintptr_t)site, 0, 0);
     }
-    __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane, uint64_t site)
     {
-        return uint32_t(t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpShuffle, __builtin_return_address(0), value, srcLane));
+        return uint32_t(t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpShuffle, (const void *)(uintptr_t)site, value, srcLane));
     }
     // the host's rounding mode around a directed-rounding operation (directedRoundings): 0 nearest, 1 down,
     // 2 up, 3 toward zero
@@ -264,9 +277,9 @@ extern "C"
         static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
         fesetround(modes[mode & 3]);
     }
-    __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
+    __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate, uint64_t site)
     {
-        return t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBallot, __builtin_return_address(0), predicate != 0, 0);
+        return t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBallot, (const void *)(uintptr_t)site, predicate != 0, 0);
     }
     // air.atomic.global.{add,sub}.f32: the GPU's float atomic on device memory flushes subnormal inputs and results to
     // sign-preserving zero (PTX's atom / red .global.add.f32 without .noftz, which ZLUDA maps to it); returns the old
@@ -287,6 +300,63 @@ extern "C"
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
+    // conversions to bfloat (LLVM's libcalls on a host without AVX512-BF16 in the JIT, see jit()): round to nearest
+    // even, subnormals kept, in integer arithmetic (the threads may run with flush-to-zero / denormals-are-zero)
+    static uint16_t zsw_round_bf16(uint32_t sign, uint64_t mant, int lsb) // |x| = mant * 2^lsb
+    {
+        if (mant == 0)
+            return (uint16_t)(sign << 15);
+        int lead = lsb + 63 - __builtin_clzll(mant); // exponent of the leading bit
+        int t = lead < -126 ? -126 : lead;           // exponent of the result's leading bit position
+        int k = (t - 7) - lsb;                       // bits below the result's last place
+        uint64_t q;
+        if (k <= 0)
+            q = mant << -k;
+        else if (k >= 64)
+            q = 0;
+        else
+        {
+            q = mant >> k;
+            uint64_t rem = mant & ((1ull << k) - 1), half = 1ull << (k - 1);
+            if (rem > half || (rem == half && (q & 1)))
+                q++;
+        }
+        if (q == 256)
+        {
+            q = 128;
+            t++;
+        }
+        if (t > 127)
+            return (uint16_t)((sign << 15) | 0x7F80);
+        if (q < 128)
+            return (uint16_t)((sign << 15) | q);
+        return (uint16_t)((sign << 15) | ((uint32_t)(t + 127) << 7) | (q - 128));
+    }
+    __bf16 zsw_truncsfbf2(float x)
+    {
+        uint32_t u;
+        memcpy(&u, &x, 4);
+        uint32_t sign = u >> 31, e = (u >> 23) & 255, m = u & 0x7FFFFF;
+        uint16_t r;
+        if (e == 255)
+            r = (uint16_t)((sign << 15) | 0x7F80 | (m ? 0x40 | (m >> 16) : 0));
+        else
+            r = zsw_round_bf16(sign, e ? (m | 0x800000) : m, (e ? (int)e : 1) - 150);
+        return __builtin_bit_cast(__bf16, r);
+    }
+    __bf16 zsw_truncdfbf2(double x)
+    {
+        uint64_t u;
+        memcpy(&u, &x, 8);
+        uint32_t sign = (uint32_t)(u >> 63), e = (uint32_t)(u >> 52) & 2047;
+        uint64_t m = u & ((1ull << 52) - 1);
+        uint16_t r;
+        if (e == 2047)
+            r = (uint16_t)((sign << 15) | 0x7F80 | (m ? 0x40 | (uint32_t)(m >> 45) : 0));
+        else
+            r = zsw_round_bf16(sign, e ? (m | (1ull << 52)) : m, (e ? (int)e : 1) - 1075);
+        return __builtin_bit_cast(__bf16, r);
+    }
 }
 
 namespace zsw
@@ -454,11 +524,51 @@ SmallVector<StringRef, 8> splitName(StringRef name)
 }
 
 // Gives an air.* declaration a host implementation
+// SIMD-group operations are told apart by their call site: every call of one gets its own copy of the air.*
+// function, named NAME.zsw.site.N, N numbering the calls in the order of the code (the lanes waiting at the same copy
+// execute it together, the earliest in the code first: see SimdGroup::tryExecute)
+static bool isSimdOp(StringRef n)
+{
+    return n == "air.simdgroup.barrier" || n.starts_with("air.simd_shuffle.") || n.starts_with("air.simd_ballot.");
+}
+static uint64_t simdSite(const Function &f)
+{
+    size_t at = f.getName().rfind(".zsw.site.");
+    uint64_t n = 0;
+    if (at != StringRef::npos)
+        f.getName().substr(at + 10).getAsInteger(10, n);
+    return n;
+}
+static StringRef simdBaseName(StringRef n)
+{
+    size_t at = n.rfind(".zsw.site.");
+    return at == StringRef::npos ? n : n.substr(0, at);
+}
+static void splitSimdCallSites(Module &m)
+{
+    std::vector<CallInst *> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction())
+                    if (callee->isDeclaration() && isSimdOp(callee->getName()))
+                        calls.push_back(ci);
+    uint64_t site = 0;
+    for (CallInst *ci : calls)
+    {
+        Function *f = ci->getCalledFunction();
+        Function *copy = Function::Create(f->getFunctionType(), GlobalValue::ExternalLinkage,
+                                          f->getName() + ".zsw.site." + Twine(++site), &m);
+        copy->copyAttributesFrom(f);
+        ci->setCalledFunction(copy);
+    }
+}
+
 void defineAirFunction(Function &f)
 {
     Module &m = *f.getParent();
     LLVMContext &c = m.getContext();
-    StringRef name = f.getName();
+    StringRef name = simdBaseName(f.getName());
     auto parts = splitName(name);
     BasicBlock *bb = BasicBlock::Create(c, "entry", &f);
     IRBuilder<> b(bb);
@@ -495,7 +605,7 @@ void defineAirFunction(Function &f)
     }
     if (name == "air.simdgroup.barrier")
     {
-        b.CreateCall(host("zsw_simd_barrier", b.getVoidTy(), {}));
+        b.CreateCall(host("zsw_simd_barrier", b.getVoidTy(), {b.getInt64Ty()}), {b.getInt64(simdSite(f))});
         return ret(nullptr);
     }
     if (name.starts_with("air.simd_shuffle."))
@@ -508,14 +618,16 @@ void defineAirFunction(Function &f)
         Value *v = b.CreateBitCast(arg(0), b.getIntNTy(bits));
         v = b.CreateZExt(v, b.getInt32Ty());
         Value *lane = b.CreateZExt(arg(1), b.getInt32Ty());
-        Value *r = b.CreateCall(host("zsw_simd_shuffle", b.getInt32Ty(), {b.getInt32Ty(), b.getInt32Ty()}), {v, lane});
+        Value *r = b.CreateCall(host("zsw_simd_shuffle", b.getInt32Ty(), {b.getInt32Ty(), b.getInt32Ty(), b.getInt64Ty()}),
+                                {v, lane, b.getInt64(simdSite(f))});
         r = b.CreateTrunc(r, b.getIntNTy(bits));
         return ret(b.CreateBitCast(r, t));
     }
     if (name.starts_with("air.simd_ballot."))
     {
         Value *p = b.CreateZExt(arg(0), b.getInt32Ty());
-        Value *r = b.CreateCall(host("zsw_simd_ballot", b.getInt64Ty(), {b.getInt32Ty()}), {p});
+        Value *r = b.CreateCall(host("zsw_simd_ballot", b.getInt64Ty(), {b.getInt32Ty(), b.getInt64Ty()}),
+                                {p, b.getInt64(simdSite(f))});
         return ret(b.CreateZExtOrTrunc(r, rt));
     }
     if (name == "air.atomic.fence")
@@ -593,7 +705,16 @@ void defineAirFunction(Function &f)
         if (base == "fma")
             return ret(b.CreateIntrinsic(Intrinsic::fma, {rt}, {arg(0), arg(1), arg(2)}));
         if (base == "fabs")
+        {
+            // fabs clears the sign bit; on 16-bit formats as an integer operation (the host's half / bfloat
+            // arithmetic goes through binary32 conversions that need not keep subnormals)
+            if (rt->getScalarSizeInBits() == 16)
+            {
+                Type *it = rt->getWithNewType(b.getInt16Ty());
+                return ret(b.CreateBitCast(b.CreateAnd(b.CreateBitCast(arg(0), it), ConstantInt::get(it, 0x7FFF)), rt));
+            }
             return unary(Intrinsic::fabs);
+        }
         if (base == "sqrt" || base == "fast_sqrt")
             return unary(Intrinsic::sqrt);
         if (base == "rsqrt" || base == "fast_rsqrt")
@@ -892,6 +1013,9 @@ struct CompiledKernel
     // dispatch (see tgWindow)
     uint8_t *tgStatic = nullptr;
     ~CompiledKernel();
+    // !air.compile_options has air.compile.denorms_disable: binary32 subnormal operands and results of
+    // arithmetic are flushed to zero (the threads run with the host's flush-to-zero / denormals-are-zero)
+    bool flushDenormals = false;
 };
 
 namespace
@@ -936,7 +1060,23 @@ orc::LLJIT &jit()
     {
         InitializeNativeTarget();
         InitializeNativeTargetAsmPrinter();
-        auto j = orc::LLJITBuilder().create();
+        // X86 domain reassignment (AVX-512 hosts) is quadratic in practice on the large straight-line kernels of
+        // the strict texture sampler: minutes for one tex.grad / tex.level; the code is as good without it
+        {
+            auto &opts = cl::getRegisteredOptions();
+            auto it = opts.find("disable-x86-domain-reassignment");
+            if (it != opts.end())
+                static_cast<cl::opt<bool> *>(it->second)->setValue(true);
+        }
+        // binary32 -> bfloat conversions keep subnormals (the device's bfloat arithmetic is binary32 arithmetic and
+        // a conversion; PTX's .bf16 instructions keep subnormals): not the AVX512-BF16 / AVX-NE-CONVERT
+        // instructions, which treat subnormal sources as zero and flush subnormal results whatever MXCSR says
+        auto host = orc::JITTargetMachineBuilder::detectHost();
+        if (!host)
+            fail(toString(host.takeError()));
+        host->getFeatures().AddFeature("avx512bf16", false);
+        host->getFeatures().AddFeature("avxneconvert", false);
+        auto j = orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(*host)).create();
         if (!j)
             fail("cannot create LLJIT: " + toString(j.takeError()));
         g_jit = std::move(*j);
@@ -1026,6 +1166,12 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         result->name = fn.name;
         // the static threadgroup variables' offsets in the low region
         std::vector<std::pair<std::string, uint64_t>> tgGlobals;
+        if (NamedMDNode *opts = m->getNamedMetadata("air.compile_options"))
+            for (MDNode *o : opts->operands())
+                if (o->getNumOperands() == 1)
+                    if (auto *str = dyn_cast<MDString>(o->getOperand(0).get()))
+                        if (str->getString() == "air.compile.denorms_disable")
+                            result->flushDenormals = true;
         for (GlobalVariable &gv : m->globals())
             if (gv.getAddressSpace() == 3)
             {
@@ -1079,9 +1225,10 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         kernel = m->getFunction(fn.name);
         m->setDataLayout(*hostDL);
         m->setTargetTriple(jtmb->getTargetTriple().str());
+        splitSimdCallSites(*m);
         std::vector<Function *> airDecls;
         for (Function &f : *m)
-            if (f.isDeclaration() && f.getName().starts_with("air."))
+            if (f.isDeclaration() && f.getName().starts_with("air.") && !f.use_empty())
                 airDecls.push_back(&f);
         for (Function *f : airDecls)
             defineAirFunction(*f);
@@ -1158,6 +1305,14 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
             mpm.run(*m, mam);
         }
+        // ZLUDA_SW_DUMP=PATH: the optimized host module of each kernel as textual IR (PATH.<id>.ll), for debugging
+        if (const char *dump = getenv("ZLUDA_SW_DUMP"))
+        {
+            std::error_code ec;
+            raw_fd_ostream os(std::string(dump) + "." + std::to_string(id) + ".ll", ec);
+            if (!ec)
+                m->print(os, nullptr);
+        }
 
         orc::JITDylib &jd = J.getExecutionSession().createBareJITDylib("zsw_kernel_" + std::to_string(id));
         orc::SymbolMap host;
@@ -1172,6 +1327,8 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_atomic_fadd_ftz", (void *)&zsw_atomic_fadd_ftz);
         def("zsw_tanhf", (void *)&zsw_tanhf);
         def("zsw_tanh", (void *)&zsw_tanh);
+        def("__truncsfbf2", (void *)&zsw_truncsfbf2);
+        def("__truncdfbf2", (void *)&zsw_truncdfbf2);
         if (auto e = jd.define(orc::absoluteSymbols(std::move(host))))
             fail(toString(std::move(e)));
         auto gen = orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(J.getDataLayout().getGlobalPrefix());
@@ -1268,6 +1425,17 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
     rearm();
 
     auto worker = [&](unsigned flat) {
+        if (k.flushDenormals)
+        {
+#if defined(__x86_64__) || defined(__i386__)
+            _mm_setcsr(_mm_getcsr() | 0x8040); // FTZ (bit 15) and DAZ (bit 6)
+#elif defined(__aarch64__)
+            uint64_t fpcr;
+            __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+            fpcr |= 1ull << 24; // FZ: flush subnormal inputs and results
+            __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+#endif
+        }
         uint32_t b[BUILTIN_SLOTS] = {};
         b[TID + 0] = flat % tg[0];
         b[TID + 1] = (flat / tg[0]) % tg[1];

@@ -54,6 +54,7 @@
     // assumed zero at launch.
 #define MB_SLOTS 32
 #define MB_TIMEOUT_ROUNDS 4096 // rounds without progress before try_wait gives up (each round re-reads the table: bounded, never a hang)
+#define MB_POLL_IDLE (1u << 22) // polls without a state change before try_wait gives up (SIMD groups run concurrently)
     struct MbSlot
     {
         uint32_t key;
@@ -78,7 +79,7 @@
                 return (volatile SHARED_SPACE MbSlot *)&__zluda_cluster_mb_words[8 * i];
         return nullptr;
     }
-    static inline void mb_bump() { *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch + 1u; }
+    static inline void mb_bump() { __atomic_fetch_add(&__zluda_cluster_mb_epoch, 1u, __ATOMIC_RELEASE); }
     // mbCheck: the phase completes when the pending count and the tx-count are both zero
     static inline void mb_check(volatile SHARED_SPACE MbSlot *s)
     {
@@ -197,6 +198,29 @@
         bool done = mb_done(a, v, ctrl, &rp);
         uint32_t rounds = 0;
         uint32_t epoch = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch;
+        if (__zluda_simd_concurrent())
+        {
+            // the other SIMD groups make progress meanwhile: test_wait observes once, try_wait polls until the phase
+            // completes or (its time limit, PTX ISA 9.7.13.15.16) no mbarrier changed state for MB_POLL_IDLE polls
+            // Every 256 polls the waiting lanes meet at a SIMD-group operation: lanes of the same SIMD group that are
+            // behind them in the program (a predicated arrive or copy before the wait loop: on a GPU the divergent
+            // branch is run before the lanes reconverge at the loop) get their turn at their own SIMD-group operations
+            // (mem_serial's ballot) there; without it the polling lanes would never stop for them.
+            uint32_t idle = 0, polls = 0;
+            while (!done && (ctrl & 2) && idle < MB_POLL_IDLE)
+            {
+                if ((++polls & 255u) == 0 && (uint32_t)air_simd_ballot(true) == 0u)
+                    break;
+                done = mb_done(a, v, ctrl, &rp);
+                uint32_t e = __atomic_load_n(&__zluda_cluster_mb_epoch, __ATOMIC_ACQUIRE);
+                if (e != epoch)
+                    idle = 0, epoch = e;
+                else
+                    idle++;
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return MbWait{(uint32_t)done, done ? rp : 0u};
+        }
         // test_wait yields once (a later observation is a legal schedule); try_wait until the time limit
         uint32_t limit = (ctrl & 2) ? MB_TIMEOUT_ROUNDS : 1;
         while ((uint32_t)air_simd_ballot(!done) != 0 && rounds < limit)
@@ -388,6 +412,9 @@
     {
         if (ff_nan(a, f) || ff_nan(b, f))
             return ff_canon(f);
+        // (Metal has no binary64: the exact integer addition, rounded to nearest even)
+        if (__zluda_no_f64())
+            return f_elem(a, b, 0, (uint32_t)(f == 0 ? T_F32 : f == 1 ? T_F16 : T_BF16) << 4);
         return d_to_ff(ff_to_d(a, f) + ff_to_d(b, f), f);
     }
     // PTX min / max: one NaN gives the other operand, two give the canonical NaN; -0 < +0
@@ -427,6 +454,33 @@
             return o | b;
         if (op == 8)
             return (o ^ b) & msk;
+        if (c == 9 && __zluda_no_f64())
+        {
+            // (Metal has no binary64: integer arithmetic)
+            if (op == 1)
+                return f_elem(o, b, 0, (uint32_t)T_F64 << 4);
+            if (op == 2 || op == 3)
+            {
+                bool nx = (o & ~(1ull << 63)) > 0x7FF0000000000000ull, ny = (b & ~(1ull << 63)) > 0x7FF0000000000000ull;
+                if (nx && ny)
+                    return o | b | (1ull << 51);
+                if (nx)
+                    return b;
+                if (ny)
+                    return o;
+                int64_t x = (int64_t)(o & ~(1ull << 63)), y = (int64_t)(b & ~(1ull << 63));
+                if (o >> 63)
+                    x = -x;
+                if (b >> 63)
+                    y = -y;
+                if (x < y)
+                    return op == 2 ? o : b;
+                if (y < x)
+                    return op == 2 ? b : o;
+                return op == 2 ? (o | b) : (o & b);
+            }
+            return o;
+        }
         if (c == 9)
         {
             double x = __builtin_bit_cast(double, o), y = __builtin_bit_cast(double, b);
@@ -855,34 +909,13 @@
             mb_report_on(mb);
         __zluda_ptx_impl_mbar_tx(mb, n, 1);
     }
-    void FUNC(tma_load)(SHARED_SPACE uint8_t *dst, uint64_t tmap, I32x8 cs, SHARED_SPACE uint64_t *mb, I32x8 inf, uint32_t ctrl)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            tma_load_impl(dst, &t, cs, mb, inf, ctrl);
-        })
-    }
-    // .override::global_address
-    void FUNC(tma_load_ga)(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 cs, SHARED_SPACE uint64_t *mb, uint32_t ctrl)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            t.w[3] = ga;
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            tma_load_impl(dst, &t, cs, mb, inf, ctrl);
-        })
-    }
 
     // cp.async.bulk.tensor stores / cp.reduce.async.bulk.tensor (global <- shared::cta). ctrl: bits 0-3 op (0 store,
     // 1 add, 2 min, 3 max, 4 inc, 5 dec, 6 and, 7 or, 8 xor), bits 4-5 mode (0 tile, 1 scatter4, 2 im2col_no_offs,
     // 3 im2col_no_offs::w)
-    void FUNC(tma_store)(uint64_t tmap, I32x8 cs, SHARED_SPACE uint8_t *src, uint32_t ctrl)
+    static inline void tma_store_impl(Tm t, I32x8 cs, SHARED_SPACE uint8_t *src, uint32_t ctrl)
     {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
+        {
             uint32_t op = ctrl & 15, mode = (ctrl >> 4) & 3;
             uint32_t eb = tm_eb(&t), c = tm_etc(&t), md = tm_effmode(&t);
             uint32_t base = (uint32_t)(uintptr_t)src;
@@ -939,7 +972,7 @@
                 v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
                 g_wr((uint64_t)ga, eb, v);
             }
-        })
+        }
     }
 
     // tensormap.replace.tile.field [addr], {ord,} value (tmReplace of ptx_tma.sail); field codes: 0 global_address,
@@ -968,27 +1001,64 @@
         default: break;
         }
     }
-    void FUNC(tensormap_replace)(uint64_t a, uint32_t f, uint32_t o, uint64_t v)
+    // the allocation class (tensormap.replace .alloc_class, tensormap.query.alloc_class_large): w[14] bits 56-63,
+    // 0 small, 1 large. Field 11: the class alone (v); .global_address sets it from o (0 small, 1 large, 2 unchanged)
+    static inline void tm_replace_all(uint64_t *w, uint32_t f, uint32_t o, uint64_t v)
     {
-        MEM_SERIAL({
-            uint32_t i = f == 0 ? 3 : f == 1 ? 2 : f == 2 ? (o < 4 ? 13 : 14) : f == 3 ? 4 + (o & 7) : f == 4 ? 9 + (o & 3)
-                       : f == 5 ? 15 : f == 6 ? 1 : 14;
-            uint64_t w[16];
-            w[i] = g_rd(a + 8 * i, 8);
+        uint64_t cls = f == 11 ? v : f == 0 ? o : 2;
+        if (f != 11)
             tm_replace(w, f, o, v);
-            g_wr(a + 8 * i, 8, w[i]);
+        if (cls < 2)
+            w[14] = (w[14] & ~(255ull << 56)) | (cls << 56);
+    }
+    // tensormap.replace: "a weak memory operation, on the entire 1024-bit opaque tensor-map object"
+    void FUNC(tensormap_rep)(GLOBAL_SPACE uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
+    {
+        GLOBAL_SPACE uint64_t *p = (GLOBAL_SPACE uint64_t *)a;
+        MEM_SERIAL({
+            uint64_t w[16];
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile GLOBAL_SPACE uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile GLOBAL_SPACE uint64_t *)p)[i] = w[i];
         })
     }
-    void FUNC(tensormap_replace_s)(SHARED_SPACE uint8_t *s, uint32_t f, uint32_t o, uint64_t v)
+    void FUNC(tensormap_rep_s)(SHARED_SPACE uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
     {
+        SHARED_SPACE uint64_t *p = (SHARED_SPACE uint64_t *)a;
         MEM_SERIAL({
-            uint32_t i = f == 0 ? 3 : f == 1 ? 2 : f == 2 ? (o < 4 ? 13 : 14) : f == 3 ? 4 + (o & 7) : f == 4 ? 9 + (o & 3)
-                       : f == 5 ? 15 : f == 6 ? 1 : 14;
             uint64_t w[16];
-            w[i] = s_rd((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8);
-            tm_replace(w, f, o, v);
-            s_wr((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8, w[i]);
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile SHARED_SPACE uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile SHARED_SPACE uint64_t *)p)[i] = w[i];
         })
+    }
+    // generic: the .global or .shared::cta window (resolved by the AIR lowering)
+    void FUNC(tensormap_rep_g)(uint8_t *a, uint32_t f, uint32_t o, uint64_t v)
+    {
+        uint64_t *p = (uint64_t *)a;
+        MEM_SERIAL({
+            uint64_t w[16];
+            for (int i = 0; i < 16; i++)
+                w[i] = ((volatile uint64_t *)p)[i];
+            tm_replace_all(w, f, o, v);
+            for (int i = 0; i < 16; i++)
+                ((volatile uint64_t *)p)[i] = w[i];
+        })
+    }
+    bool FUNC(tensormap_qlarge)(GLOBAL_SPACE uint8_t *a) { return ((((volatile GLOBAL_SPACE uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_s)(SHARED_SPACE uint8_t *a) { return ((((volatile SHARED_SPACE uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_g)(uint8_t *a) { return ((((volatile uint64_t *)a)[14] >> 56) & 255) == 1; }
+    bool FUNC(tensormap_qlarge_c)(const __attribute__((address_space(4))) uint8_t *a)
+    {
+        return ((((const __attribute__((address_space(4))) uint64_t *)a)[14] >> 56) & 255) == 1;
+    }
+    bool FUNC(tensormap_qlarge_p)(const __attribute__((address_space(4))) uint8_t *a)
+    {
+        return ((((const __attribute__((address_space(4))) uint64_t *)a)[14] >> 56) & 255) == 1;
     }
     // tensormap.cp_fenceproxy: 128 bytes shared -> global
     void FUNC(tensormap_cp)(uint64_t d, SHARED_SPACE uint8_t *s)
@@ -998,8 +1068,6 @@
                 g_wr(d + 8 * i, 8, s_rd((volatile SHARED_SPACE uint8_t *)(s + 8 * i), 8));
         })
     }
-    void FUNC(tensormap_replace32)(uint64_t a, uint32_t f, uint32_t o, uint32_t v) { __zluda_ptx_impl_tensormap_replace(a, f, o, v); }
-    void FUNC(tensormap_replace32_s)(SHARED_SPACE uint8_t *s, uint32_t f, uint32_t o, uint32_t v) { __zluda_ptx_impl_tensormap_replace_s(s, f, o, v); }
 
     // ---------------------------------------------------------------- cp.async.bulk / cp.reduce.async.bulk
     // ctrl: bits 0-3 reduction op (red_elem), 4-7 element type code, 8-11 element bytes, 12-15 report pattern, 16 cp_mask
@@ -1036,6 +1104,19 @@
                         hit = true;
             if (hit)
                 mb_report_on(mb);
+            __zluda_ptx_impl_mbar_tx(mb, n, 1);
+        })
+    }
+    // .ignore_oob: the first l and last r bytes "may be out-of-bounds" of the source allocation and their destination
+    // bytes are indeterminate: they are not read (nor written); the complete-tx still counts all n bytes
+    void FUNC(bulk_g2s_oob)(SHARED_SPACE uint8_t *d, GLOBAL_SPACE uint8_t *s, uint32_t n, uint32_t l, uint32_t r,
+                            SHARED_SPACE uint64_t *mb)
+    {
+        MEM_SERIAL({
+            l &= 15;
+            r &= 15;
+            _Pragma("clang loop unroll(disable)") for (uint32_t i = l; i + r < n; i++)
+                ((volatile SHARED_SPACE uint8_t *)d)[i] = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
             __zluda_ptx_impl_mbar_tx(mb, n, 1);
         })
     }
@@ -1090,30 +1171,6 @@
     }
     void FUNC(mem_fence)() {}
 
-    // .override::global_address.override::global_dim{_stride} (tmOv of ptx_tma.sail): v holds the n coordinates, the
-    // n dims, then the n - 1 lower strides; stride = (lower + ((upper >> 4i) & 15) << 32) << 4
-    static inline void tma_load_ov(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 v, SHARED_SPACE uint64_t *mb,
-                                   uint16_t up, int n)
-    {
-        MEM_SERIAL({
-            Tm t;
-            tm_read(tmap, &t);
-            t.w[3] = ga;
-            I32x8 cs = {0, 0, 0, 0, 0, 0, 0, 0};
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < 3; i++) if (i < n)
-            {
-                cs[i] = v[i];
-                t.w[4 + i] = (uint32_t)v[n + i];
-            }
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) if (i < n - 1)
-                t.w[9 + i] = ((uint64_t)(uint32_t)v[2 * n + i] + ((uint64_t)((up >> (4 * i)) & 15) << 32)) << 4;
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            tma_load_impl(dst, &t, cs, mb, inf, 0);
-        })
-    }
-    void FUNC(tma_load_ov1)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 1); }
-    void FUNC(tma_load_ov2)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 2); }
-    void FUNC(tma_load_ov3)(SHARED_SPACE uint8_t *d, uint64_t t, uint64_t g, I32x8 v, SHARED_SPACE uint64_t *mb, uint16_t up) { tma_load_ov(d, t, g, v, mb, up, 3); }
 
     // ---------------------------------------------------------------- atom / red outside the grammar
     // ctrl: bits 0-3 op (1 add, 2 min, 3 max, 4 inc, 5 dec, 6 and, 7 or, 8 xor, 9 exch, 10 cas), 4-7 type code
@@ -1136,15 +1193,21 @@
             return f32_ftz(red_elem(1, 7, f32_ftz(o), f32_ftz(b), 4));
         return red_elem(op, code, o, b, eb);
     }
+    // (atomic: a compare-exchange loop on the element, whichever threads, SIMD groups or CTAs use it; PTX ISA
+    // 9.7.13.5 atom, 9.7.13.6 red). add.f32 without .noftz flushes "on global memory but ... doesn't flush them to
+    // zero on shared memory": through a generic address the memory decides
+#define ATOM_CTRL_g(a, c) (c)
+#define ATOM_CTRL_s(a, c) (c)
+#define ATOM_CTRL_f(a, c) ((((c) >> 8) & 1) && __zluda_metal_isspacep((void *)(a), 5) ? ((c) & ~0x100u) : (c))
 #define ATOM_IMPL(BITS, T, SFX, SPACE)                                                                     \
     T FUNC(atom##BITS##_##SFX)(SPACE T * a, T b, T c, uint32_t ctrl)                                    \
     {                                                                                                     \
-        T r = 0;                                                                                          \
-        MEM_SERIAL({                                                                                      \
-            volatile SPACE T *p = (volatile SPACE T *)a;                                                  \
-            r = *p;                                                                                       \
-            *p = (T)rmw_elem(ctrl, r, b, c, BITS / 8);                                                    \
-        })                                                                                                \
+        ctrl = ATOM_CTRL_##SFX(a, ctrl);                                                                  \
+        T r = __atomic_load_n(a, __ATOMIC_RELAXED);                                                       \
+        while (!__atomic_compare_exchange_n(a, &r, (T)rmw_elem(ctrl, r, b, c, BITS / 8), true,             \
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))                          \
+        {                                                                                                 \
+        }                                                                                                 \
         return r;                                                                                         \
     }
     ATOM_IMPL(16, uint16_t, g, GLOBAL_SPACE)
@@ -1161,16 +1224,17 @@
     typedef uint32_t U32x##N##_##SFX __attribute__((ext_vector_type(N)));                                 \
     U32x##N##_##SFX FUNC(atom_v##N##_##SFX)(SPACE uint32_t * a, U32x##N##_##SFX b, uint32_t ctrl)         \
     {                                                                                                       \
+        ctrl = ATOM_CTRL_##SFX(a, ctrl);                                                                    \
         U32x##N##_##SFX r;                                                                                  \
-        MEM_SERIAL({                                                                                        \
-            volatile SPACE uint32_t *p = (volatile SPACE uint32_t *)a;                                      \
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                  \
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                      \
+        {                                                                                                   \
+            uint32_t o = __atomic_load_n(a + i, __ATOMIC_RELAXED);                                          \
+            while (!__atomic_compare_exchange_n(a + i, &o, (uint32_t)rmw_elem(ctrl, o, b[i], 0, 4), true,  \
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))                        \
             {                                                                                               \
-                uint32_t o = p[i];                                                                          \
-                r[i] = o;                                                                                   \
-                p[i] = (uint32_t)rmw_elem(ctrl, o, b[i], 0, 4);                                             \
             }                                                                                               \
-        })                                                                                                  \
+            r[i] = o;                                                                                       \
+        }                                                                                                   \
         return r;                                                                                           \
     }
     ATOMV_IMPL(2, g, GLOBAL_SPACE)
@@ -1182,7 +1246,31 @@
     ATOMV_IMPL(2, f, )
     ATOMV_IMPL(4, f, )
     ATOMV_IMPL(8, f, )
+    // .v2 / .v4 / .v8 of .f16 / .bf16: 16-bit elements, each updated atomically on its own
+#define ATOMVH_IMPL(N, SFX, SPACE)                                                                          \
+    typedef uint16_t U16x##N##_##SFX __attribute__((ext_vector_type(N)));                                 \
+    U16x##N##_##SFX FUNC(atom_v##N##h_##SFX)(SPACE uint16_t * a, U16x##N##_##SFX b, uint32_t ctrl)        \
+    {                                                                                                       \
+        U16x##N##_##SFX r;                                                                                  \
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                      \
+        {                                                                                                   \
+            uint16_t o = __atomic_load_n(a + i, __ATOMIC_RELAXED);                                          \
+            while (!__atomic_compare_exchange_n(a + i, &o, (uint16_t)rmw_elem(ctrl, o, b[i], 0, 2), true,  \
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))                        \
+            {                                                                                               \
+            }                                                                                               \
+            r[i] = o;                                                                                       \
+        }                                                                                                   \
+        return r;                                                                                           \
+    }
+    ATOMVH_IMPL(2, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(4, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(8, g, GLOBAL_SPACE)
+    ATOMVH_IMPL(2, f, )
+    ATOMVH_IMPL(4, f, )
+    ATOMVH_IMPL(8, f, )
     uint64_t FUNC(mem_zero64)() { return 0; }
+    unsigned __int128 FUNC(mov_b128_copy)(unsigned __int128 q) { return q; }
     unsigned __int128 FUNC(mov_b128_pack)(uint64_t lo, uint64_t hi) { return ((unsigned __int128)hi << 64) | lo; }
     typedef uint64_t U64x2 __attribute__((ext_vector_type(2)));
     U64x2 FUNC(mov_b128_unpack)(unsigned __int128 q) { return U64x2{(uint64_t)q, (uint64_t)(q >> 64)}; }
@@ -1205,6 +1293,13 @@
     void FUNC(stackrestore_u64)(uint64_t a)
     {
         *__zluda_metal_local_sp() = (uint32_t)(a - (uint64_t)(uintptr_t)__zluda_metal_local_stack());
+    }
+    // the .u32 forms (.address_size 32): a .local address is 32 bits (the truncation is the identity on it)
+    uint32_t FUNC(alloca_u32)(uint32_t size, uint32_t align) { return (uint32_t)__zluda_ptx_impl_alloca_u64(size, align); }
+    uint32_t FUNC(stacksave_u32)() { return (uint32_t)__zluda_ptx_impl_stacksave_u64(); }
+    void FUNC(stackrestore_u32)(uint32_t a)
+    {
+        *__zluda_metal_local_sp() = a - (uint32_t)(uintptr_t)__zluda_metal_local_stack();
     }
 
     // ---------------------------------------------------------------- thread-block clusters
@@ -1241,6 +1336,8 @@
         SHARED_SPACE uint8_t *p = (SHARED_SPACE uint8_t *)(uint8_t *)a;
         return (uint64_t)(uintptr_t)(uint8_t *)cl_map(p, r);
     }
+    // .u32 generic addresses (.address_size 32): the generic window offsets fit in 32 bits
+    uint32_t FUNC(mapa_g32)(uint32_t a, uint32_t r) { return (uint32_t)__zluda_ptx_impl_mapa_g64((uint64_t)a, r); }
     uint32_t FUNC(getctarank_c32)(uint32_t a) { return cl_rank_of(a); }
     uint32_t FUNC(getctarank_c64)(uint64_t a) { return cl_rank_of((uint32_t)a); }
     uint32_t FUNC(getctarank_g64)(uint64_t a)
@@ -1248,6 +1345,7 @@
         SHARED_SPACE uint8_t *p = (SHARED_SPACE uint8_t *)(uint8_t *)a;
         return cl_rank_of((uint32_t)(uintptr_t)p);
     }
+    uint32_t FUNC(getctarank_g32)(uint32_t a) { return __zluda_ptx_impl_getctarank_g64((uint64_t)a); }
     // barrier.cluster: the cluster is one threadgroup; arrive is part of wait
     void FUNC(barrier_cluster_wait)() { air_wg_barrier(3, 1); }
 
@@ -1262,6 +1360,10 @@
     {
         for (uint32_t m = cl_mask(mask); m; m &= m - 1)
             __zluda_ptx_impl_mbar_arrive_nd((SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)a, __builtin_ctz(m)), count, tx, drop);
+    }
+    void FUNC(mbar_arrive_mc_g)(uint64_t *a, uint32_t count, uint32_t tx, uint32_t mask, uint32_t drop)
+    {
+        __zluda_ptx_impl_mbar_arrive_mc(MB_G(a), count, tx, mask, drop);
     }
     void FUNC(mbar_tx_mc)(SHARED_SPACE uint64_t *a, uint32_t n, uint32_t mask, uint32_t complete)
     {
@@ -1278,21 +1380,63 @@
             __zluda_ptx_impl_bulk_g2s(cl_map(d, r), s, n, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, r), ctrl);
         }
     }
-    // TMA multicast: ctrl bit 8 .cta_group::2 (the complete-tx goes to the mbarrier of the CTA pair's member of the
-    // mbarrier operand's parity, tmBarLocs of ptx_tma.sail)
-    void FUNC(tma_load_mc)(SHARED_SPACE uint8_t *dst, uint64_t tmap, I32x8 cs, SHARED_SPACE uint64_t *mb, uint32_t mask, uint32_t ctrl)
+    // the tma helpers of every form (memory.rs tensor_operands): a holds the coordinates, then the im2colInfo values
+    // (with .override_attribute: the lower strides); b the sizes, the upper strides, the ctaMask, ctrl. ctrl: bits
+    // 0-7 as tma_load / tma_store, 8 .cta_group::2, 9 .multicast, 10 .override_attribute, 11
+    // .override::global_address, 12-14 the rank
+    static inline void tm_override(Tm *t, uint64_t ga, I32x8 a, I32x8 b, uint32_t ctrl, I32x8 *cs)
+    {
+        if ((ctrl >> 11) & 1)
+            t->w[3] = ga;
+        if ((ctrl >> 10) & 1)
+        {
+            // 9.7.10.28.5.2.2: 8-bit sizes (in the low half of a .b16 register); global_stride[i] =
+            // (lower[i] + (upper[i] << 32)) << 4, the 4-bit upper values packed in one .b16
+            uint32_t n = (ctrl >> 12) & 7, up = (uint32_t)b[5];
+            _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++) if (i < n)
+                t->w[4 + i] = (uint32_t)b[i] & 255u;
+            _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 4; i++) if (i + 1 < n)
+                t->w[9 + i] = ((uint64_t)(uint32_t)a[i] + ((uint64_t)((up >> (4 * i)) & 15u) << 32)) << 4;
+            I32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};
+            *cs = z;
+        }
+    }
+    void FUNC(tma_load_x)(SHARED_SPACE uint8_t *dst, uint64_t tmap, uint64_t ga, I32x8 a, I32x8 b, SHARED_SPACE uint64_t *mb)
     {
         MEM_SERIAL({
+            uint32_t ctrl = (uint32_t)b[7];
             Tm t;
             tm_read(tmap, &t);
-            I32x8 inf = {0, 0, 0, 0, 0, 0, 0, 0};
-            uint32_t par = cl_rank_of((uint32_t)(uintptr_t)mb) % 2;
-            for (uint32_t m = cl_mask(mask); m; m &= m - 1)
+            I32x8 cs = a;
+            tm_override(&t, ga, a, b, ctrl, &cs);
+            I32x8 inf = {a[5], a[6], a[7], 0, 0, 0, 0, 0};
+            uint32_t lc = ctrl & 255;
+            if ((ctrl >> 9) & 1)
             {
-                uint32_t r = __builtin_ctz(m);
-                uint32_t rb = (ctrl >> 8) & 1 ? r - r % 2 + par : r;
-                tma_load_impl(cl_map(dst, r), &t, cs, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, rb), inf, ctrl & 255);
+                // multicast: the same offset in each CTA of the mask; .cta_group::2 signals the mbarrier of the CTA
+                // pair's member with the parity of the CTA holding mbar (tmBarLocs of ptx_tma.sail)
+                uint32_t par = cl_rank_of((uint32_t)(uintptr_t)mb) % 2;
+                for (uint32_t m = cl_mask((uint32_t)b[6]); m; m &= m - 1)
+                {
+                    uint32_t r = __builtin_ctz(m);
+                    uint32_t rb = (ctrl >> 8) & 1 ? r - r % 2 + par : r;
+                    Tm t2 = t;
+                    tma_load_impl(cl_map(dst, r), &t2, cs, (SHARED_SPACE uint64_t *)cl_map((SHARED_SPACE uint8_t *)mb, rb), inf, lc);
+                }
             }
+            else
+                tma_load_impl(dst, &t, cs, mb, inf, lc);
+        })
+    }
+    void FUNC(tma_store_x)(uint64_t tmap, uint64_t ga, I32x8 a, I32x8 b, SHARED_SPACE uint8_t *src)
+    {
+        MEM_SERIAL({
+            uint32_t ctrl = (uint32_t)b[7];
+            Tm t;
+            tm_read(tmap, &t);
+            I32x8 cs = a;
+            tm_override(&t, ga, a, b, ctrl, &cs);
+            tma_store_impl(t, cs, src, ctrl & 255);
         })
     }
     // st.async / red.async: the store (or reduction) into the shared memory of a CTA of the cluster, then a
@@ -1307,6 +1451,31 @@
         MEM_SERIAL({ *(volatile SHARED_SPACE uint64_t *)a = v; })
         __zluda_ptx_impl_mbar_tx(mb, 8, 1);
     }
+    void FUNC(st_async128)(SHARED_SPACE unsigned __int128 *a, unsigned __int128 v, SHARED_SPACE uint64_t *mb)
+    {
+        MEM_SERIAL({
+            ((volatile SHARED_SPACE uint64_t *)a)[0] = (uint64_t)v;
+            ((volatile SHARED_SPACE uint64_t *)a)[1] = (uint64_t)(v >> 64);
+        })
+        __zluda_ptx_impl_mbar_tx(mb, 16, 1);
+    }
+    void FUNC(st_async128_g)(unsigned __int128 *a, unsigned __int128 v, uint64_t *mb) { __zluda_ptx_impl_st_async128((SHARED_SPACE unsigned __int128 *)a, v, (SHARED_SPACE uint64_t *)mb); }
+    // st.async.v2 / .v4: the elements in order, then one complete-tx of all their bytes
+    typedef uint32_t SaU32x2 __attribute__((ext_vector_type(2)));
+    typedef uint32_t SaU32x4 __attribute__((ext_vector_type(4)));
+    typedef uint64_t SaU64x2 __attribute__((ext_vector_type(2)));
+    typedef uint64_t SaU64x4 __attribute__((ext_vector_type(4)));
+#define ST_ASYNC_V(W, N, ET, VT) \
+    void FUNC(st_async##W##x##N)(SHARED_SPACE ET *a, VT v, SHARED_SPACE uint64_t *mb) \
+    { \
+        MEM_SERIAL({ for (int i = 0; i < N; i++) ((volatile SHARED_SPACE ET *)a)[i] = v[i]; }) \
+        __zluda_ptx_impl_mbar_tx(mb, N * sizeof(ET), 1); \
+    } \
+    void FUNC(st_async##W##x##N##_g)(ET *a, VT v, uint64_t *mb) { __zluda_ptx_impl_st_async##W##x##N((SHARED_SPACE ET *)a, v, (SHARED_SPACE uint64_t *)mb); }
+    ST_ASYNC_V(32, 2, uint32_t, SaU32x2)
+    ST_ASYNC_V(32, 4, uint32_t, SaU32x4)
+    ST_ASYNC_V(64, 2, uint64_t, SaU64x2)
+    ST_ASYNC_V(64, 4, uint64_t, SaU64x4)
     void FUNC(st_async32_g)(uint32_t *a, uint32_t v, uint64_t *mb) { __zluda_ptx_impl_st_async32((SHARED_SPACE uint32_t *)a, v, (SHARED_SPACE uint64_t *)mb); }
     void FUNC(st_async64_g)(uint64_t *a, uint64_t v, uint64_t *mb) { __zluda_ptx_impl_st_async64((SHARED_SPACE uint64_t *)a, v, (SHARED_SPACE uint64_t *)mb); }
     void FUNC(red_async32)(SHARED_SPACE uint32_t *a, uint32_t v, SHARED_SPACE uint64_t *mb, uint32_t ctrl)
@@ -1327,15 +1496,15 @@
     }
     void FUNC(red_async32_g)(uint32_t *a, uint32_t v, uint64_t *mb, uint32_t c) { __zluda_ptx_impl_red_async32((SHARED_SPACE uint32_t *)a, v, (SHARED_SPACE uint64_t *)mb, c); }
     void FUNC(red_async64_g)(uint64_t *a, uint64_t v, uint64_t *mb, uint32_t c) { __zluda_ptx_impl_red_async64((SHARED_SPACE uint64_t *)a, v, (SHARED_SPACE uint64_t *)mb, c); }
-    // st.bulk [a], size, 0: zeros
-    void FUNC(st_bulk)(SHARED_SPACE uint8_t *a, uint64_t n)
+    // st.bulk [a], size, 0: zeros (size: a 32- or 64-bit operand of at most 16777216)
+    void FUNC(st_bulk)(SHARED_SPACE uint8_t *a, uint32_t n)
     {
         MEM_SERIAL({
-            for (uint64_t i = 0; i < n; i++)
+            for (uint32_t i = 0; i < n; i++)
                 ((volatile SHARED_SPACE uint8_t *)a)[i] = 0;
         })
     }
-    void FUNC(st_bulk_g)(uint8_t *a, uint64_t n) { __zluda_ptx_impl_st_bulk((SHARED_SPACE uint8_t *)a, n); }
+    void FUNC(st_bulk_g)(uint8_t *a, uint32_t n) { __zluda_ptx_impl_st_bulk((SHARED_SPACE uint8_t *)a, n); }
     // clusterlaunchcontrol.try_cancel: the failure response (16 zero bytes) and a complete-tx of 16 bytes, in each CTA
     // with .multicast::cluster::all
     void FUNC(clc_try_cancel)(SHARED_SPACE uint8_t *a, SHARED_SPACE uint64_t *mb, uint32_t all)
@@ -1355,3 +1524,5 @@
     void FUNC(clc_try_cancel_g)(uint8_t *a, uint64_t *mb, uint32_t all) { __zluda_ptx_impl_clc_try_cancel((SHARED_SPACE uint8_t *)a, (SHARED_SPACE uint64_t *)mb, all); }
     bool FUNC(mem_false)() { return false; }
     uint32_t FUNC(mem_zero32)() { return 0; }
+    typedef uint32_t MemU4 __attribute__((ext_vector_type(4)));
+    MemU4 FUNC(mem_zero32x4)() { return MemU4{0, 0, 0, 0}; }

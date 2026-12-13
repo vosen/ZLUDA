@@ -255,6 +255,15 @@ fn helper_instruction_impl<'a, 'input>(
             _ => {}
         }
         if (i == end || (matches!(t, Token::Comma) && depth == 0)) && i > start {
+            // trace.mark event-id event-label: the label may follow without a comma (the ISA's example); it only
+            // names metadata, so it is dropped
+            if opcode.starts_with("trace.mark") && i - start >= 2 && matches!(toks[i - 1].0, Token::Ident(_)) {
+                if let Some(h) = parse_hop(text, &toks[start..i - 1]) {
+                    ops.push(h);
+                    start = i + 1;
+                    continue;
+                }
+            }
             match parse_hop(text, &toks[start..i]) {
                 Some(h) => ops.push(h),
                 None => return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify)),

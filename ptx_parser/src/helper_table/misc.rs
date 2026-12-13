@@ -12,8 +12,11 @@ pub(super) fn preempts(_opcode: &str, base: &str, m: &[&str]) -> bool {
         || matches!(base, "add" | "sub" | "min" | "max" | "neg" | "abs")
             && m.iter().any(|x| matches!(*x, "u8x4" | "s8x4" | "u16x2" | "s16x2"))
         || base == "dp4a" && m.len() == 2 && m[0] != m[1]
-        || (base == "bar" || base == "barrier") && m.contains(&"red")
+        || (base == "bar" || base == "barrier") && (m.contains(&"red") || m.contains(&"arrive"))
         || base == "mov" && (m.contains(&"v4") || m.contains(&"v2") || m == ["u32"] || m == ["b32"] || m == ["s32"])
+        // vector atom / red (memory.rs atom_red, element by element): the grammar's lowering is an atomicrmw on a
+        // vector type, which the AIR lowering's LLVM cannot read
+        || matches!(base, "atom" | "red") && m.iter().any(|x| matches!(*x, "v2" | "v4" | "v8"))
 }
 
 const VEC_SREGS: [&str; 8] =
@@ -59,6 +62,20 @@ pub(super) fn mov_sreg_members<'i>(m: &[&str], ops: &[HOp<'i>]) -> Option<Vec<as
 
 pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     match base {
+        // trace.mark{.payload_size} event-id {, payload} {, event-label};
+        // trace.mark.cond{.payload_size} event-id, {!}predicate {, payload} {, event-label};
+        // an event for performance monitoring: no effect on the program (the label was dropped by the operand split)
+        "trace" if m.first() == Some(&"mark") => {
+            let id_ok = |o: &HOp<'i>| {
+                matches!(o.op, ast::ParsedOperand::Imm(ast::ImmediateValue::U64(v)) if v <= 4095)
+                    || matches!(o.op, ast::ParsedOperand::Imm(ast::ImmediateValue::S64(v)) if (0..=4095).contains(&v))
+            };
+            let n = 1 + m.contains(&"cond") as usize + (m.contains(&"b32") || m.contains(&"b64")) as usize;
+            if ops.is_empty() || !id_ok(&ops[0]) || !(ops.len() == n || ops.len() == n + 1) {
+                return err("trace.mark operands");
+            }
+            Call::new("mem_nop").build()
+        }
         "bfind" => {
             // bfind{.shiftamt}.type d, a;
             let t = *m.last()?;
@@ -79,6 +96,17 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
                 .src(b.op.clone(), ScalarType::U32)
                 .src(o.op.clone(), ScalarType::S32)
                 .build()
+        }
+        "cnot" => {
+            // cnot.type d, a;  d = (a == 0) ? 1 : 0  (PTX ISA 9.7.9.5, .b16 .b32 .b64)
+            let [d, a] = ops else { return err("cnot operands") };
+            let (name, t) = match m {
+                ["b16"] => ("cnot_b16", ScalarType::B16),
+                ["b32"] => ("cnot_b32", ScalarType::B32),
+                ["b64"] => ("cnot_b64", ScalarType::B64),
+                _ => return err("cnot type"),
+            };
+            Call::new(name).dst(d.op.clone(), t).src(a.op.clone(), t).build()
         }
         "bmsk" => {
             let [d, a, b] = ops else { return err("bmsk operands") };
@@ -152,6 +180,11 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
                 .src(c.op.clone(), ScalarType::B64)
                 .imm(m.contains(&"hi") as u64)
                 .build()
+        }
+        "bar" | "barrier" if m.contains(&"arrive") && !m.contains(&"cluster") => {
+            // bar{.cta}.arrive a, b;  barrier{.cta}.arrive{.aligned} a, b;  (the thread count is required)
+            let [a, b] = ops else { return err("bar.arrive operands") };
+            Call::new("nbar_arrive").src(a.op.clone(), ScalarType::U32).src(b.op.clone(), ScalarType::U32).build()
         }
         "bar" | "barrier" if m.contains(&"red") => {
             // bar{.cta}.red.popc{.aligned}.u32 d, a{, b}, {!}c;  bar{.cta}.red.op{.aligned}.pred p, a{, b}, {!}c;
@@ -323,39 +356,48 @@ fn spc<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         "sp::4:16" => (4, 16),
         _ => (2, 4),
     };
+    // the helpers take vectors of n = 8, 16, .., 128 words (the operands padded with zeros)
+    let width = |k: usize| -> u8 { (k.max(8)).next_power_of_two() as u8 };
+    let pad = |mut v: Vec<Option<ast::RegOrImmediate<&'i str>>>, n: u8| {
+        while v.len() < n as usize {
+            v.push(None);
+        }
+        ast::ParsedOperand::VecPack(v)
+    };
     if base == "spcompress" {
+        // Table 37: data 2 * num, cdata num, mdata ceil(num * idxsize / elemsize) registers
         let [mv, cv, dv, sd] = ops else { return err("spcompress operands") };
         let (mi, ci, di) = (vec_items(&mv.op), vec_items(&cv.op), vec_items(&dv.op));
-        if mi.len() + ci.len() > 8 || di.len() > 8 {
+        if di.len() as u64 != 2 * num || ci.len() as u64 != num || mi.len() as u64 != (num * ib).div_ceil(es) {
             return err("spcompress vector sizes");
         }
-        let ctrl = es | ib << 5 | (di.len() as u64) << 8 | (mi.len() as u64) << 12 | (ci.len() as u64) << 16;
+        let ctrl = es | ib << 5 | (di.len() as u64) << 8 | (mi.len() as u64) << 16;
         let mut out = mi;
         out.extend(ci);
-        while out.len() < 8 {
-            out.push(None);
-        }
-        return Call::new("spcompress")
-            .dst_vec(ast::ParsedOperand::VecPack(out), 8, ScalarType::B32)
-            .src_vec(ast::ParsedOperand::VecPack(di), 8, ScalarType::B32)
+        let n = width(out.len().max(di.len()));
+        return Call::new(format!("spcompress_{n}"))
+            .dst_vec(pad(out, n), n, ScalarType::B32)
+            .src_vec(ast::ParsedOperand::VecPack(di), n, ScalarType::B32)
             .src(sd.op.clone(), ScalarType::B32)
             .imm(ctrl)
             .build();
     }
+    // Table 39: mdata ceil(num_src * idxsize * num / 32), cdata ceil(num_src * elemsize * num / 32), data
+    // ceil(num_target * elemsize * num / 32) registers
     let [dv, mv, cv] = ops else { return err("spdecompress operands") };
     let (di, mi, ci) = (vec_items(&dv.op), vec_items(&mv.op), vec_items(&cv.op));
-    if di.len() > 8 || mi.len() > 4 || ci.len() > 4 {
+    if mi.len() as u64 != (ns * ib * num).div_ceil(32)
+        || ci.len() as u64 != (ns * es * num).div_ceil(32)
+        || di.len() as u64 != (nt * es * num).div_ceil(32)
+    {
         return err("spdecompress vector sizes");
     }
-    let ctrl = es | ib << 5 | (di.len() as u64) << 8 | num << 12 | ns << 20 | nt << 24;
-    let mut d = di;
-    while d.len() < 8 {
-        d.push(None);
-    }
-    Call::new("spdecompress")
-        .dst_vec(ast::ParsedOperand::VecPack(d), 8, ScalarType::B32)
-        .src_vec(ast::ParsedOperand::VecPack(mi), 4, ScalarType::B32)
-        .src_vec(ast::ParsedOperand::VecPack(ci), 4, ScalarType::B32)
+    let ctrl = es | ib << 5 | (di.len() as u64) << 8 | num << 16 | ns << 23 | nt << 26;
+    let n = width(di.len().max(mi.len()).max(ci.len()));
+    Call::new(format!("spdecompress_{n}"))
+        .dst_vec(pad(di, n), n, ScalarType::B32)
+        .src_vec(ast::ParsedOperand::VecPack(mi), n, ScalarType::B32)
+        .src_vec(ast::ParsedOperand::VecPack(ci), n, ScalarType::B32)
         .imm(ctrl)
         .build()
 }

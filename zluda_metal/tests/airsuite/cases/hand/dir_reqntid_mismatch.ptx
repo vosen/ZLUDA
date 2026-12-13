@@ -1,0 +1,18 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// .reqntid 64 launched with 32 threads: the launch must fail
+// spec: PTX ISA 11.5.2 .maxntid, 11.5.3 .reqntid
+// expect-launch-error: .
+.visible .entry k(.param .u64 p_out) .reqntid 64
+{
+    .reg .u64 %o;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    st.global.u32 [%o], 1;
+    ret;
+}
+
+.buffer OUT .u32 [1];
+.launch k <<< 1, (32, 1, 1) >>> (OUT);

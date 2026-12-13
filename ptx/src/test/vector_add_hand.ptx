@@ -1,0 +1,41 @@
+// Written by hand for the ptx crate's tests: c[i] = a[i] + b[i] for i < n (64-bit addressing, one guard).
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry vector_add(
+    .param .u64 vector_add_param_a,
+    .param .u64 vector_add_param_b,
+    .param .u64 vector_add_param_c,
+    .param .u32 vector_add_param_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .f32 %f<4>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<11>;
+
+    ld.param.u64 %rd1, [vector_add_param_a];
+    ld.param.u64 %rd2, [vector_add_param_b];
+    ld.param.u64 %rd3, [vector_add_param_c];
+    ld.param.u32 %r1, [vector_add_param_n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r2, %r3, %r4;
+    setp.ge.s32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+    cvta.to.global.u64 %rd6, %rd3;
+    mul.wide.s32 %rd7, %r5, 4;
+    add.s64 %rd8, %rd4, %rd7;
+    add.s64 %rd9, %rd5, %rd7;
+    add.s64 %rd10, %rd6, %rd7;
+    ld.global.f32 %f1, [%rd8];
+    ld.global.f32 %f2, [%rd9];
+    add.rn.f32 %f3, %f1, %f2;
+    st.global.f32 [%rd10], %f3;
+DONE:
+    ret;
+}

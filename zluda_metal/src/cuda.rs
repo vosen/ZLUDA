@@ -38,6 +38,9 @@ pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
 
 pub use errors::*;
+// (for the integration tests: tests/pipeline.rs drives the driver API in-process)
+pub use context::{cuCtxCreate_v2, cuCtxDestroy_v2};
+pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
 
 /// Compute capability reported to applications
 const CC_MAJOR: c_int = 8;
@@ -1027,6 +1030,7 @@ pub(crate) unsafe fn prepare_launch(
     shared_mem_bytes: c_uint,
     kernel_params: *mut *mut c_void,
     extra: *mut *mut c_void,
+    launch_cluster: Option<[c_uint; 3]>,
 ) -> Result<KernelLaunch, CUresult> {
     let g = global()?;
     let f = function(func)?;
@@ -1034,6 +1038,36 @@ pub(crate) unsafe fn prepare_launch(
     if threads == 0 || grid.contains(&0) {
         return Err(CUDA_ERROR_INVALID_VALUE);
     }
+    // the kernel's launch directives (PTX ISA chapter 11)
+    let ld = &f.info.launch;
+    if let Some(r) = ld.reqntid {
+        if block != r {
+            return Err(report(format!("block {block:?} differs from the kernel's .reqntid {r:?}"), CUDA_ERROR_INVALID_VALUE));
+        }
+    }
+    if let Some(m) = ld.maxntid {
+        if threads > m {
+            return Err(report(format!("block of {threads} threads exceeds the kernel's .maxntid ({m} threads)"),
+                              CUDA_ERROR_INVALID_VALUE));
+        }
+    }
+    if ld.explicitcluster && ld.reqnctapercluster.is_none() && launch_cluster.is_none()
+        && f.attrs.lock().unwrap().cluster.iter().all(|&c| c == 0)
+    {
+        return Err(report("the kernel's .explicitcluster needs cluster dimensions at launch".into(),
+                          CUDA_ERROR_INVALID_CLUSTER_SIZE));
+    }
+    // .blocksareclusters: the grid counts clusters of .reqnctapercluster CTAs
+    let grid = match (ld.blocksareclusters, ld.reqnctapercluster) {
+        (true, Some(c)) => {
+            let mut g2 = [0; 3];
+            for d in 0..3 {
+                g2[d] = grid[d].checked_mul(c[d]).ok_or(CUDA_ERROR_INVALID_VALUE)?;
+            }
+            g2
+        }
+        _ => grid,
+    };
     if block[0] > device::MAX_BLOCK[0] || block[1] > device::MAX_BLOCK[1] || block[2] > device::MAX_BLOCK[2]
         || grid[0] > device::MAX_GRID[0] || grid[1] > device::MAX_GRID[1] || grid[2] > device::MAX_GRID[2]
     {
@@ -1061,7 +1095,7 @@ pub(crate) unsafe fn prepare_launch(
         && shared_mem_bytes as u64 + f.info.static_shared <= device::SHARED_PER_BLOCK_OPTIN as u64 * 4
     {
         let v = spill_variant(func, shared_mem_bytes)?;
-        return prepare_launch(v, grid, block, shared_mem_bytes, kernel_params, extra);
+        return prepare_launch(v, grid, block, shared_mem_bytes, kernel_params, extra, launch_cluster);
     }
     if !f.spill_variant && f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
         let cluster: u32 = f.info.cluster.iter().product();
@@ -1237,7 +1271,7 @@ pub unsafe extern "system" fn cuLaunchKernel(
 ) -> CUresult {
     tri!(ensure_current());
     let l = tri!(prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, extra));
+                                kernel_params, extra, None));
     stream::submit_to(stream, stream::Op::Kernel(l))
 }
 
@@ -1259,7 +1293,7 @@ pub unsafe extern "system" fn cuLaunchCooperativeKernel(
 ) -> CUresult {
     tri!(ensure_current());
     let l = tri!(prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, ptr::null_mut()));
+                                kernel_params, ptr::null_mut(), None));
     tri!(occupancy::check_cooperative(&l));
     stream::submit_to(stream, stream::Op::Kernel(l))
 }
@@ -1301,7 +1335,15 @@ pub unsafe extern "system" fn cuLaunchKernelEx(
     if c.num_attrs > 0 && c.attrs.is_null() {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    let l = tri!(prepare_launch(func, c.grid, c.block, c.shared_mem_bytes, kernel_params, extra));
+    // CLUSTER_DIMENSION given at launch (an .explicitcluster kernel needs it, or its own .reqnctapercluster)
+    let mut launch_cluster = None;
+    for i in 0..c.num_attrs as usize {
+        let a = &*c.attrs.add(i);
+        if a.id == 4 {
+            launch_cluster = Some([a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32]);
+        }
+    }
+    let l = tri!(prepare_launch(func, c.grid, c.block, c.shared_mem_bytes, kernel_params, extra, launch_cluster));
     for i in 0..c.num_attrs as usize {
         let a = &*c.attrs.add(i);
         match a.id {

@@ -1,0 +1,117 @@
+.version 8.1
+.target sm_90
+.address_size 64
+
+// asynchronous writes into the other CTA of a cluster of 2, completed through its mbarrier: each CTA's mbarrier
+// expects one arrival and 512 bytes (mbarrier.arrive.expect_tx by thread 0, after fence.mbarrier_init and a cluster
+// barrier); every thread of the other CTA stores one word with st.async and adds 1 to a counter with red.async, each
+// counting its 4 bytes with complete_tx. After the phase completes (try_wait.parity) each thread reads the word the
+// other CTA's thread wrote, and the counter (64).
+// spec: PTX ISA 9.7.9.12 st.async, 9.7.13.8 red.async, 9.7.13.15 mbarrier (expect_tx, complete_tx, tx-count),
+// 9.7.13.4 fence.mbarrier_init
+.visible .entry casync(.param .u64 p_out)
+.reqnctapercluster 2, 1, 1
+{
+    .shared .align 8 .b64 mb;
+    .shared .align 4 .u32 inbox[64];
+    .shared .align 4 .u32 counter;
+    .reg .u32 %t, %r, %other, %a, %ra, %m, %rm, %cnt, %rc, %v, %one, %ok;
+    .reg .u64 %o, %off, %st;
+    .reg .pred %p0, %done;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %r, %cluster_ctarank;
+    xor.b32 %other, %r, 1;
+    setp.eq.u32 %p0, %t, 0;
+    mov.u32 %m, mb;
+    mov.u32 %cnt, counter;
+    @%p0 mbarrier.init.shared::cta.b64 [%m], 1;
+    mov.u32 %v, 0;
+    @%p0 st.shared.u32 [%cnt], %v;
+    @%p0 fence.mbarrier_init.release.cluster;
+    barrier.cluster.arrive.release;
+    barrier.cluster.wait.acquire;
+    @%p0 mbarrier.arrive.expect_tx.shared::cta.b64 %st, [%m], 512;
+    barrier.cluster.arrive.release;
+    barrier.cluster.wait.acquire;
+    mov.u32 %a, inbox;
+    mad.lo.u32 %a, %t, 4, %a;
+    mapa.shared::cluster.u32 %ra, %a, %other;
+    mapa.shared::cluster.u32 %rm, %m, %other;
+    mapa.shared::cluster.u32 %rc, %cnt, %other;
+    mad.lo.u32 %v, %r, 5000, 0;
+    mad.lo.u32 %v, %t, 3, %v;
+    st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 [%ra], %v, [%rm];
+    mov.u32 %one, 1;
+    red.async.relaxed.cluster.shared::cluster.mbarrier::complete_tx::bytes.add.u32 [%rc], %one, [%rm];
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %done, [%m], 0;
+    @!%done bra WAIT;
+    ld.shared.u32 %v, [%a];
+    ld.shared.u32 %cnt, [%cnt];
+    mov.u32 %ok, 1;
+    mov.u32 %a, %ctaid.x;
+    mad.lo.u32 %a, %a, 64, %t;
+    mul.wide.u32 %off, %a, 12;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %v;
+    st.global.u32 [%o+4], %cnt;
+    st.global.u32 [%o+8], %ok;
+    barrier.cluster.arrive;
+    barrier.cluster.wait;
+    ret;
+}
+
+.buffer OUT .u32 [384];
+.launch casync <<< 2, 64 >>> (OUT);
+.expect OUT .u32 = {
+    5000, 64, 1, 5003, 64, 1, 5006, 64,
+    1, 5009, 64, 1, 5012, 64, 1, 5015,
+    64, 1, 5018, 64, 1, 5021, 64, 1,
+    5024, 64, 1, 5027, 64, 1, 5030, 64,
+    1, 5033, 64, 1, 5036, 64, 1, 5039,
+    64, 1, 5042, 64, 1, 5045, 64, 1,
+    5048, 64, 1, 5051, 64, 1, 5054, 64,
+    1, 5057, 64, 1, 5060, 64, 1, 5063,
+    64, 1, 5066, 64, 1, 5069, 64, 1,
+    5072, 64, 1, 5075, 64, 1, 5078, 64,
+    1, 5081, 64, 1, 5084, 64, 1, 5087,
+    64, 1, 5090, 64, 1, 5093, 64, 1,
+    5096, 64, 1, 5099, 64, 1, 5102, 64,
+    1, 5105, 64, 1, 5108, 64, 1, 5111,
+    64, 1, 5114, 64, 1, 5117, 64, 1,
+    5120, 64, 1, 5123, 64, 1, 5126, 64,
+    1, 5129, 64, 1, 5132, 64, 1, 5135,
+    64, 1, 5138, 64, 1, 5141, 64, 1,
+    5144, 64, 1, 5147, 64, 1, 5150, 64,
+    1, 5153, 64, 1, 5156, 64, 1, 5159,
+    64, 1, 5162, 64, 1, 5165, 64, 1,
+    5168, 64, 1, 5171, 64, 1, 5174, 64,
+    1, 5177, 64, 1, 5180, 64, 1, 5183,
+    64, 1, 5186, 64, 1, 5189, 64, 1,
+    0, 64, 1, 3, 64, 1, 6, 64,
+    1, 9, 64, 1, 12, 64, 1, 15,
+    64, 1, 18, 64, 1, 21, 64, 1,
+    24, 64, 1, 27, 64, 1, 30, 64,
+    1, 33, 64, 1, 36, 64, 1, 39,
+    64, 1, 42, 64, 1, 45, 64, 1,
+    48, 64, 1, 51, 64, 1, 54, 64,
+    1, 57, 64, 1, 60, 64, 1, 63,
+    64, 1, 66, 64, 1, 69, 64, 1,
+    72, 64, 1, 75, 64, 1, 78, 64,
+    1, 81, 64, 1, 84, 64, 1, 87,
+    64, 1, 90, 64, 1, 93, 64, 1,
+    96, 64, 1, 99, 64, 1, 102, 64,
+    1, 105, 64, 1, 108, 64, 1, 111,
+    64, 1, 114, 64, 1, 117, 64, 1,
+    120, 64, 1, 123, 64, 1, 126, 64,
+    1, 129, 64, 1, 132, 64, 1, 135,
+    64, 1, 138, 64, 1, 141, 64, 1,
+    144, 64, 1, 147, 64, 1, 150, 64,
+    1, 153, 64, 1, 156, 64, 1, 159,
+    64, 1, 162, 64, 1, 165, 64, 1,
+    168, 64, 1, 171, 64, 1, 174, 64,
+    1, 177, 64, 1, 180, 64, 1, 183,
+    64, 1, 186, 64, 1, 189, 64, 1
+};

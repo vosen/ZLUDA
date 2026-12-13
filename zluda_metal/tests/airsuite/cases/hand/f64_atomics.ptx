@@ -1,0 +1,70 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// binary64 atomics: 256 threads add 0.25 to one global double (every partial sum is exact, so the old values are
+// 0, 0.25, ..., 63.75 in some order: each thread marks old * 4 in a bitmask with atom.or), red.shared.add.f64 of
+// 1.0 per thread, and a CAS loop on the bits that doubles a value 64 times (exact: 2^64).
+// spec: PTX ISA 9.7.13.5 atom (.add.f64; .cas.b64 compares and swaps the bits), 9.7.13.6 red (.shared .add.f64),
+// 9.7.9.21 cvt.rzi.u32.f64
+.visible .entry atomf(.param .u64 p_ctr, .param .u64 p_mask, .param .u64 p_out)
+{
+    .shared .align 8 .f64 acc;
+    .reg .u32 %t, %k, %w, %bit, %one;
+    .reg .u64 %c, %mk, %o, %off, %old, %new, %seen;
+    .reg .f64 %v, %x, %y;
+    .reg .pred %p, %q;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %c, [p_ctr];
+    cvta.to.global.u64 %c, %c;
+    ld.param.u64 %mk, [p_mask];
+    cvta.to.global.u64 %mk, %mk;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra INIT_DONE;
+    mov.f64 %x, 0d0000000000000000;
+    st.shared.f64 [acc], %x;
+INIT_DONE:
+    bar.sync 0;
+    atom.global.add.f64 %v, [%c], 0d3FD0000000000000;
+    mul.rn.f64 %v, %v, 0d4010000000000000;
+    cvt.rzi.u32.f64 %k, %v;
+    shr.u32 %w, %k, 5;
+    and.b32 %bit, %k, 31;
+    mov.u32 %one, 1;
+    shl.b32 %bit, %one, %bit;
+    mul.wide.u32 %off, %w, 4;
+    add.u64 %off, %mk, %off;
+    atom.global.or.b32 %w, [%off], %bit;
+    red.shared.add.f64 [acc], 0d3FF0000000000000;
+    // a CAS loop: x = old * 2.0, written only if the value is still old
+    setp.ge.u32 %p, %t, 64;
+    @%p bra CAS_DONE;
+    ld.global.u64 %seen, [%c+8];
+RETRY:
+    mov.b64 %x, %seen;
+    mul.rn.f64 %y, %x, 0d4000000000000000;
+    mov.b64 %new, %y;
+    atom.global.cas.b64 %old, [%c+8], %seen, %new;
+    setp.ne.u64 %q, %old, %seen;
+    mov.u64 %seen, %old;
+    @%q bra RETRY;
+CAS_DONE:
+    bar.sync 0;
+    @%p bra DONE;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra DONE;
+    ld.shared.f64 %x, [acc];
+    st.global.f64 [%o], %x;
+DONE:
+    ret;
+}
+
+.buffer CTR .f64 = {0d0000000000000000, 0d3FF0000000000000};
+.buffer MASK .b32 [8];
+.buffer OUT .f64 [1];
+.launch atomf <<<1, 256>>> (CTR, MASK, OUT);
+.expect CTR .f64 = {0d4050000000000000, 0d43F0000000000000};
+.expect MASK .b32 = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF};
+.expect OUT .f64 = {0d4070000000000000};
