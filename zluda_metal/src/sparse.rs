@@ -72,13 +72,6 @@ fn tmp(bytes: u64) -> R<Tmp> {
     Tmp::new(bytes).map_err(|e| fail(e, CUSPARSE_STATUS_ALLOC_FAILED))
 }
 
-/// `n` i32 counters at 0
-fn counters(n: i32) -> R<Tmp> {
-    let t = tmp(n as u64 * 4)?;
-    set_i32(n, 0, t.0)?;
-    Ok(t)
-}
-
 /// out[0..n) = v (i32)
 fn set_i32(n: i32, v: i32, out: u64) -> R {
     launch("set_i32", n as u64, &[i32a(n), i32a(v), ptr(out)])
@@ -319,35 +312,60 @@ struct Csr {
 }
 
 /// 0-based i32 copy of an index array
-fn to_i32(n: i32, a: u64, it: &str, base: i32) -> R<Tmp> {
-    let t = tmp(n as u64 * 4)?;
-    launch(&format!("toi32_{it}"), n as u64, &[i32a(n), ptr(a), i32a(base), ptr(t.0)])?;
-    Ok(t)
+/// Where the entries of a counting sort come from
+#[derive(Clone, Copy)]
+enum Src {
+    /// coordinate arrays: the key and the other index of entry p
+    Coo { major: u64, minor: u64 },
+    /// `nsrc` compressed rows (offsets `ptr`, indices `ind`): the key is the index, the other index the row
+    Rows { nsrc: i32, ptr: u64, ind: u64 },
 }
 
-/// The row of each entry (0-based i32) of a compressed matrix with `m` major offsets
-fn expand_rows(m: i32, nnz: i32, ptr_a: u64, it: &str, base: i32, obase: i32) -> R<Tmp> {
-    let t = tmp(nnz as u64 * 4)?;
-    launch(&format!("expand_{it}"), m as u64, &[i32a(m), ptr(ptr_a), i32a(base), i32a(obase), ptr(t.0)])?;
-    Ok(t)
+/// The sorted entries' offsets, other indices and values
+struct Sorted {
+    ptr: u64,
+    minor: u64,
+    vals: u64,
 }
 
-/// CSR (row offsets, columns, values; i32, 0-based) of the entries (major[p], minor[p], vals[p]), `nmajor` rows:
-/// counting sort by major, rows sorted by minor. copy = false: the pattern only.
-fn counting_sort(nnz: i32, nmajor: i32, major: u64, minor: u64, vals: u64, vt: VT, copy: bool) -> R<(Tmp, Tmp, Tmp)> {
-    let counts = counters(nmajor + 1)?;
-    launch("count_i32", nnz as u64, &[i32a(nnz), ptr(major), i32a(0), ptr(counts.0)])?;
-    launch_g("scan", 1, 1024, &[i32a(nmajor), ptr(counts.0)])?;
-    let cursor = tmp(nmajor as u64 * 4)?;
-    shift_i32(nmajor, counts.0, 0, cursor.0, false)?;
-    let mo = tmp(nnz as u64 * 4)?;
-    let vo = tmp(nnz as u64 * vt.size())?;
+/// Counting sort of `nnz` entries (indices of type `it`, based at `base`) by key into `nmajor` rows, each row sorted
+/// by the other index: fills `ptr` (nmajor + 1 offsets from 0, zeroed here), `minor` (+ obase) and, if copy, `vals_out`.
+/// ptr[1 + key] counts the keys, the scan of the first nmajor - 1 counts leaves ptr[1 + r] = the start of row r, and
+/// the fill's cursors there end at the start of the next row: four launches.
+unsafe fn sort_into(nnz: i32, nmajor: i32, src: Src, it: &str, base: i32, vals: u64, vt: VT, copy: bool, out: &Sorted,
+                    obase: i32) -> R {
+    if !write_slice(out.ptr, &vec![0i32; nmajor as usize + 1]).is_some() {
+        return Err(fail("offsets array is not device memory", CUSPARSE_STATUS_INVALID_VALUE));
+    }
+    if !valid(out.minor, nnz as u64 * 4) || (copy && !valid(out.vals, nnz as u64 * vt.size())) {
+        return Err(fail("output array is not device memory", CUSPARSE_STATUS_INVALID_VALUE));
+    }
+    let cursor = out.ptr + 4;
     let p = vt.p();
-    launch(&format!("fill_{p}_i32"), nnz as u64, &[
-        i32a(nnz), ptr(major), ptr(minor), i32a(0), ptr(vals), i32a(copy as i32), ptr(cursor.0), ptr(mo.0), ptr(vo.0),
-    ])?;
-    launch(&format!("sortseg_{p}"), nmajor as u64, &[i32a(nmajor), ptr(counts.0), ptr(mo.0), ptr(vo.0), i32a(copy as i32)])?;
-    Ok((counts, mo, vo))
+    match src {
+        Src::Coo { major, minor } => {
+            launch(&format!("count_{it}"), nnz as u64, &[i32a(nnz), ptr(major), i32a(base), ptr(cursor)])?;
+            launch_g("scan", 1, 1024, &[i32a(nmajor - 1), ptr(cursor)])?;
+            if obase != 0 {
+                return Err(fail("coordinate sort with an output base", CUSPARSE_STATUS_INTERNAL_ERROR));
+            }
+            launch(&format!("fill_{p}_{it}"), nnz as u64, &[
+                i32a(nnz), ptr(major), ptr(minor), i32a(base), ptr(vals), i32a(copy as i32), ptr(cursor), ptr(out.minor),
+                ptr(out.vals),
+            ])?;
+        }
+        Src::Rows { nsrc, ptr: rp, ind } => {
+            launch(&format!("count_{it}"), nnz as u64, &[i32a(nnz), ptr(ind), i32a(base), ptr(cursor)])?;
+            launch_g("scan", 1, 1024, &[i32a(nmajor - 1), ptr(cursor)])?;
+            let steps = 32 - (nsrc as u32).leading_zeros();
+            launch(&format!("tfill_{p}_{it}"), nnz as u64, &[
+                i32a(nnz), i32a(nsrc), i32a(steps as i32), ptr(rp), ptr(ind), i32a(base), i32a(obase), ptr(vals),
+                i32a(copy as i32), ptr(cursor), ptr(out.minor), ptr(out.vals),
+            ])?;
+        }
+    }
+    launch(&format!("sortseg_{p}"), nmajor as u64, &[i32a(nmajor), ptr(out.ptr), ptr(out.minor), ptr(out.vals),
+                                                     i32a(copy as i32)])
 }
 
 unsafe fn as_csr(a: &SpMat, transpose: bool) -> R<Csr> {
@@ -361,32 +379,37 @@ unsafe fn as_csr(a: &SpMat, transpose: bool) -> R<Csr> {
         }
         Ok(Csr { m, n, rowptr: a.a as u64, colind: a.b as u64, vals: a.vals as u64, it, base, _temps: vec![] })
     };
-    let (major, minor, m, n, temps) = match (a.format, transpose) {
+    let (src, it, m, n) = match (a.format, transpose) {
         (FORMAT_CSR, false) => return direct(rows, cols, a.a_type, a.b_type),
         (FORMAT_CSC, true) => return direct(cols, rows, a.a_type, a.b_type),
         (FORMAT_CSR, true) | (FORMAT_CSC, false) => {
-            // entries (row r, column c) of the compressed form; the result's major is the other index
-            let (nmaj_src, m, n) = if a.format == FORMAT_CSR { (rows, cols, rows) } else { (cols, rows, cols) };
-            let src_major = expand_rows(nmaj_src, nnz, a.a as u64, it_of(a.a_type)?, base, 0)?;
-            let src_minor = to_i32(nnz, a.b as u64, it_of(a.b_type)?, base)?;
-            (src_minor.0, src_major.0, m, n, vec![src_major, src_minor])
+            // the compressed form's rows hold the entries of the result's columns
+            let (nsrc, m, n) = if a.format == FORMAT_CSR { (rows, cols, rows) } else { (cols, rows, cols) };
+            let it = it_of(a.a_type)?;
+            if it_of(a.b_type)? != it {
+                return Err(fail("offsets and indices of different types", CUSPARSE_STATUS_NOT_SUPPORTED));
+            }
+            (Src::Rows { nsrc, ptr: a.a as u64, ind: a.b as u64 }, it, m, n)
         }
         (FORMAT_COO, t) => {
             let it = it_of(a.a_type)?;
-            let r = to_i32(nnz, a.a as u64, it, base)?;
-            let c = to_i32(nnz, a.b as u64, it, base)?;
+            let (r, c) = (a.a as u64, a.b as u64);
             if t {
-                (c.0, r.0, cols, rows, vec![r, c])
+                (Src::Coo { major: c, minor: r }, it, cols, rows)
             } else {
-                (r.0, c.0, rows, cols, vec![r, c])
+                (Src::Coo { major: r, minor: c }, it, rows, cols)
             }
         }
         _ => return Err(fail(format!("format {}", a.format), CUSPARSE_STATUS_NOT_SUPPORTED)),
     };
-    let (rp, ci, v) = counting_sort(nnz, m, major, minor, a.vals as u64, vt, true)?;
-    let mut t = temps;
+    let (rp, ci, v) = (tmp((m as u64 + 1) * 4)?, tmp(nnz as u64 * 4)?, tmp(nnz as u64 * vt.size())?);
+    if nnz == 0 || m == 0 {
+        set_i32(m + 1, 0, rp.0)?;
+    } else {
+        sort_into(nnz, m, src, it, base, a.vals as u64, vt, true, &Sorted { ptr: rp.0, minor: ci.0, vals: v.0 }, 0)?;
+    }
     let (rowptr, colind, vals) = (rp.0, ci.0, v.0);
-    t.extend([rp, ci, v]);
+    let t = vec![rp, ci, v];
     Ok(Csr { m, n, rowptr, colind, vals, it: "i32", base: 0, _temps: t })
 }
 
@@ -1020,14 +1043,16 @@ entry! {
         if nnz == 0 {
             return set_i32(n + 1, base, colptr as u64);
         }
-        let rows = expand_rows(m, nnz, rowptr as u64, "i32", base, 0)?;
-        let cols = to_i32(nnz, colind as u64, "i32", base)?;
-        let (cp, ri, cv) = counting_sort(nnz, n, cols.0, rows.0, vals as u64, vt, copy)?;
-        shift_i32(n + 1, cp.0, base, colptr as u64, false)?;
-        shift_i32(nnz, ri.0, base, rowind as u64, false)?;
-        if copy {
-            // the values as words
-            shift_i32(n32(nnz as i64 * vt.size() as i64 / 4)?, cv.0, 0, cscvals as u64, false)?;
+        if m == 0 || n == 0 {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        // the offsets are counted from 0 in place when the base is 0
+        let cp = if base == 0 { None } else { Some(tmp((n as u64 + 1) * 4)?) };
+        let out = Sorted { ptr: cp.as_ref().map_or(colptr as u64, |t| t.0), minor: rowind as u64, vals: cscvals as u64 };
+        let src = Src::Rows { nsrc: m, ptr: rowptr as u64, ind: colind as u64 };
+        sort_into(nnz, n, src, "i32", base, vals as u64, vt, copy, &out, base)?;
+        if let Some(cp) = cp {
+            shift_i32(n + 1, cp.0, base, colptr as u64, false)?;
         }
         Ok(())
     }

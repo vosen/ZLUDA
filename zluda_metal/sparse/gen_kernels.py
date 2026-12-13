@@ -313,16 +313,43 @@ def scan():
 
 
 def fill(v, it):
-    """entry p goes to position cursor[major[p]]++ : minor_out = minor[p] - base, vals_out = vals[p] (if copy)"""
-    k = Kernel("fill_%s_%s" % (v, it), [("nnz", "i32"), ("major", buf("i32")), ("minor", buf(it)), ("base", "i32"),
+    """entry p goes to position cursor[major[p] - base]++ : minor_out = minor[p] - base, vals_out = vals[p] (if copy)"""
+    k = Kernel("fill_%s_%s" % (v, it), [("nnz", "i32"), ("major", buf(it)), ("minor", buf(it)), ("base", "i32"),
                                         ("vals", vbuf(v)), ("copy", "i32"), ("cursor", buf("i32")),
                                         ("minor_out", buf("i32")), ("vals_out", vbuf(v))])
     e = V(k, v)
+    cp = k.cmpi("ne", "copy", 0)
     with k.grid_loop("nnz") as p:
-        key = k.load("major", p)
+        key = k.sub(idx(k, "major", p, it), "base")
         pos = k.atomic("addi", k.const(1, "i32"), "cursor", key)
         k.store(k.sub(idx(k, "minor", p, it), "base"), "minor_out", pos)
-        with k.if_(k.cmpi("ne", "copy", 0)):
+        with k.if_(cp):
+            e.store(e.load("vals", p), "vals_out", pos)
+            k.yield_()
+    return k.text()
+
+
+def tfill(v, it):
+    """the transpose of compressed rows r < nsrc: entry p goes to position cursor[ind[p] - base]++ with
+    minor_out = r + obase and vals_out = vals[p] (if copy); one thread an entry, its row the last one whose offset is
+    <= p, by `steps` >= log2(nsrc) halvings of [0, nsrc)"""
+    k = Kernel("tfill_%s_%s" % (v, it), [("nnz", "i32"), ("nsrc", "i32"), ("steps", "i32"), ("ptr", buf(it)),
+                                         ("ind", buf(it)), ("base", "i32"), ("obase", "i32"), ("vals", vbuf(v)),
+                                         ("copy", "i32"), ("cursor", buf("i32")), ("minor_out", buf("i32")),
+                                         ("vals_out", vbuf(v))])
+    e = V(k, v)
+    cp = k.cmpi("ne", "copy", 0)
+    with k.grid_loop("nnz") as p:
+        key = k.sub(idx(k, "ind", p, it), "base")
+        pb = k.add(p, "base")
+        with k.for_(0, "steps", 1, [k.const(0, "i32"), "nsrc"]) as (_, (lo, hi)):
+            mid = k.add(lo, k.shru(k.sub(hi, lo), 1))
+            le = k.cmpi("sle", idx(k, "ptr", mid, it), pb)
+            k.yield_(k.select(le, mid, lo), k.select(le, hi, mid))
+        r = k._last_for.results[0]
+        pos = k.atomic("addi", k.const(1, "i32"), "cursor", key)
+        k.store(k.add(r, "obase"), "minor_out", pos)
+        with k.if_(cp):
             e.store(e.load("vals", p), "vals_out", pos)
             k.yield_()
     return k.text()
@@ -478,7 +505,7 @@ def main():
     for v in VTYPES:
         funcs += [scale(v), sortseg(v), dense_count(v)]
         for it in ITYPES:
-            funcs += [csrmv(v, it), csrmm(v, it), fill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it),
+            funcs += [csrmv(v, it), csrmm(v, it), fill(v, it), tfill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it),
                       spvv(v, it), csr2dense(v, it), dense2csr(v, it)]
     print(module("zluda_sparse", funcs))
 

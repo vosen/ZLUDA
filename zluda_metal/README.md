@@ -304,7 +304,10 @@ capture; handle, plan and descriptor calls still work.
   `Scatter`, `SpVV`, `SparseToDense`, `DenseToSparse` (CSR), `Xcoo2csr`, `Xcsr2coo`, `Csr2cscEx2`, and the
   descriptors (CSR, CSC, COO; 32 / 64-bit indices; zero- or one-based; s / d / c / z values; const forms).
   Products run on CSR (a SIMD group per row for SpMV); other formats and transposes are converted on the device
-  by a counting sort (atomic counts, a scan by SIMD-group shuffles, a fill and a per-row sort).
+  by a counting sort in four launches: atomic counts straight from the source indices, a scan by SIMD-group
+  shuffles that leaves each row's start where the fill's cursor for it lies (so the cursors end as the offsets),
+  a fill (a thread per entry; compressed sources find the entry's row by binary search) and a per-row sort, which
+  keeps every result the same bits from call to call.
 * **cuSOLVER** dense (`src/solver.rs`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
   syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
   `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on

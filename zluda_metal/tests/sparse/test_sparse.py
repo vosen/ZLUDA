@@ -192,6 +192,37 @@ def spmv_indices(s):
 
 
 @case
+def spmv_transpose_repeat(s):
+    """op(A) = T of a CSR matrix and N of a CSC one sort the entries by column: a dense row and a dense column among
+    sparse ones, 64-bit 1-based indices; the result is the same bits on every call"""
+    a = rmat(700, 300, 0.01, np.float32).tolil()
+    a[5, :] = rng.standard_normal(300).astype(np.float32)
+    a[:, 7] = rng.standard_normal((700, 1)).astype(np.float32)
+    a = a.tocsr()
+    x = rvec(700, np.float32)
+    want = a.T.astype(np.float64) @ x.astype(np.float64)
+    for fmt, op, aa in (("csr", OPT, a), ("csc", OPN, a.T.tocsr())):
+        A = make_spmat(s, fmt, aa, I64, 1, R32F)
+        rows, cols = (300, 700)
+        px, py = s.dev(x), s.dev(np.zeros(rows, np.float32))
+        dx, dy = c_void_p(), c_void_p()
+        s.ok(s.l.cusparseCreateDnVec(ctypes.byref(dx), cols, px, R32F), "dnvec")
+        s.ok(s.l.cusparseCreateDnVec(ctypes.byref(dy), rows, py, R32F), "dnvec")
+        _, alp = scal(R32F, 1.0)
+        _, bep = scal(R32F, 0.0)
+        got = []
+        for _ in range(3):
+            s.ok(s.l.cusparseSpMV(s.h, op, alp, A, dx, bep, dy, R32F, 0, None), "cusparseSpMV")
+            got.append(s.get(py, np.float32, rows).copy())
+        s.l.cusparseDestroySpMat(A)
+        s.l.cusparseDestroyDnVec(dx)
+        s.l.cusparseDestroyDnVec(dy)
+        assert all(np.array_equal(got[0], g) for g in got[1:]), fmt
+        e = rel(got[0], want)
+        assert e < tol(R32F), "%s: relative error %g" % (fmt, e)
+
+
+@case
 def spmv_beta_zero(s):
     spmv_case(s, "csr", R32F, I32, 0, OPN, 30, 30, alpha=2.0, beta=0.0, nan_y=True)
 
@@ -404,8 +435,8 @@ def conversions(s):
 @case
 def transpose_sizes(s):
     """Csr2cscEx2 counts and scans the column pointers: column counts around the scan's SIMD-group (32) and block
-    (1024) sizes, an empty matrix and one dense column"""
-    for m, n, d in ((5, 1, 0.5), (7, 31, 0.3), (7, 32, 0.3), (7, 33, 0.3), (3, 1023, 0.2), (3, 1024, 0.2),
+    (1024) sizes, one row, an empty matrix and one dense column"""
+    for m, n, d in ((1, 50, 0.5), (5, 1, 0.5), (7, 31, 0.3), (7, 32, 0.3), (7, 33, 0.3), (3, 1023, 0.2), (3, 1024, 0.2),
                     (3, 1025, 0.2), (4, 2049, 0.1), (2, 5000, 0.05), (6, 40, 0.0), (300, 3, 1.0)):
         a = rmat(m, n, d, np.float32)
         nnz = a.nnz
