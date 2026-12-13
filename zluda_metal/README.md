@@ -256,6 +256,9 @@ Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py`
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
   on the store; c2c 1009 x1 46.8 -> 32.4 us, five launches to one). `ZLUDA_FFT_NO_BLUE_SMIX=1` turns it off,
   `ZLUDA_FFT_BLUE_SMIX_MIN=M` uses it for every M from M up to the workgroup's buffer
+* real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
+  post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
+  launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
 * not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms
 
 ### cuSPARSE (`src/sparse.rs`)

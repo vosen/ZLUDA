@@ -796,6 +796,12 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                 }
             };
             let tw = p.axes[0].tw.0;
+            // the m points in one {pre}fft_smix pass: rpost / rpre fused into its store / load
+            // ({pre}fft_smix_rp / _rq), one launch fewer
+            let fuse = match &zp[..] {
+                [q @ (_, -3, ..)] if std::env::var_os("ZLUDA_FFT_NO_RPACK_FUSE").is_none() => Some(*q),
+                _ => None,
+            };
             if in_mode == 1 {
                 let mut cur = if dense(&zl, zdims) {
                     idata
@@ -806,15 +812,21 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                     ])?;
                     ts[0].0
                 };
-                for q in &zp {
-                    let dst = free(cur);
-                    zpass(q, cur, dst)?;
+                let hout = dense(hl, hdims);
+                if let Some(q) = fuse {
+                    let dst = if hp.is_empty() && hout { odata } else { free(cur) };
+                    run_pass_v(pre, e == 8, &q, zt, cur, dst, &sgn, Some("_rp"), &[Arg::Addr(tw)])?;
+                    cur = dst;
+                } else {
+                    for q in &zp {
+                        let dst = free(cur);
+                        zpass(q, cur, dst)?;
+                        cur = dst;
+                    }
+                    let dst = if hp.is_empty() && hout { odata } else { free(cur) };
+                    launch(&format!("{pre}fft_rpost"), ht as u64, &[i32v(ht), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
                     cur = dst;
                 }
-                let hout = dense(hl, hdims);
-                let dst = if hp.is_empty() && hout { odata } else { free(cur) };
-                launch(&format!("{pre}fft_rpost"), ht as u64, &[i32v(ht), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
-                cur = dst;
                 for (k, q) in hp.iter().enumerate() {
                     let dst = if k + 1 == hp.len() && hout { odata } else { free(cur) };
                     run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
@@ -842,11 +854,17 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                 run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
                 cur = dst;
             }
-            let dst = free(cur);
-            launch(&format!("{pre}fft_rpre"), zt as u64, &[i32v(zt), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
-            cur = dst;
             let zout = dense(&zl, zdims);
-            for (k, q) in zp.iter().enumerate() {
+            if let Some(q) = fuse {
+                let dst = if zout { odata } else { free(cur) };
+                run_pass_v(pre, e == 8, &q, zt, cur, dst, &sgn, Some("_rq"), &[Arg::Addr(tw)])?;
+                cur = dst;
+            } else {
+                let dst = free(cur);
+                launch(&format!("{pre}fft_rpre"), zt as u64, &[i32v(zt), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
+                cur = dst;
+            }
+            for (k, q) in zp.iter().enumerate().filter(|_| fuse.is_none()) {
                 let dst = if k + 1 == zp.len() && zout { odata } else { free(cur) };
                 zpass(q, cur, dst)?;
                 cur = dst;
