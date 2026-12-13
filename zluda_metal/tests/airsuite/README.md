@@ -183,7 +183,9 @@ any other result fails the run. `--update-expected` records the current results.
   listed in its `EXCLUDED` table, with the reason, and are not counted. Forms whose effect the text does not give
   (`UNSPECIFIED`, empty now) would stay counted as not covered and be listed with the reason; where the text leaves
   part of a form open, the cases choose operands that make that part moot instead (the `.cta_group::2` split of A
-  and B, the bit order of `.decompress::lut::b`'s indices). A set named by a chain of qualifiers (`.sem.sco =
+  and B, the bit order of `.decompress::lut::b`'s indices, and the scale shape of `.block32` / `.block16` at K = 128,
+  which Table 68 gives as M x 4 / M x 8 and the text calls an alias of `.scale_vec::2X` / `::4X`, M x 2 / M x 4: those
+  cases give every factor of a row of scale_A, and of a column of scale_B, the same value). A set named by a chain of qualifiers (`.sem.sco =
   { .relaxed.sys }`) is one set; a value may itself be a chain (`.async.global` of fence's `.proxykind`), and a
   template need not have operands (`fence{.sem}.scope;`). Optional sub-qualifiers (`.shared{::cta}`) and optional
   alternatives (`madc{.hi,.lo}`) are sets of their own, three misprints of the syntax blocks are read as meant

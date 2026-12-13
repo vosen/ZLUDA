@@ -179,6 +179,10 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
         sv = alias
     nf = factors(kind, sv, Kl)
     blk = Kl // nf
+    # K = 128 with .block32 (or no qualifier) / .block16: Table 68 gives M x 4 / M x 8 factors, but the text calls
+    # these aliases of .scale_vec::2X / ::4X ("when ... K = 64 or 128"), M x 2 / M x 4. Every factor of a row of
+    # scale_A (and of a column of scale_B) is then the same, so that both readings give the same result
+    uniform_sf = kind not in F8 and Kl == 128 and sv in (None, "block32", "block16")
     if sp:
         pairs = NB[at] == 4 and kind not in F8 and not v1
         pats = [0b0100, 0b1000, 0b1100, 0b1001, 0b1101, 0b0110, 0b1110]
@@ -213,6 +217,9 @@ def case(G, rng, idx, kind, sv, st, at, bt, K, n, areg, km_a, km_b, z_a, z_b, ne
             B = [[rng.choice([v for v in MM.VALS[bt] if v > 0]) for _ in range(n)] for _ in range(Kl)]
         SA = [[rng.choice(svals) for _ in range(nf)] for _ in range(M)]
         SB = [[rng.choice(svals) for _ in range(n)] for _ in range(nf)]
+        if uniform_sf:
+            SA = [[row[0]] * nf for row in SA]
+            SB = [list(SB[0]) for _ in range(nf)]
         C = [[rng.choice(MM.CVALS) for _ in range(n)] for _ in range(M)]
         ok = True
         D = [[0] * n for _ in range(M)]
