@@ -1,5 +1,5 @@
 .version 8.0
-.target sm_90
+.target sm_90a
 .address_size 64
 
 // instructions without an effect on the program's results: griddepcontrol (no dependent launch here),

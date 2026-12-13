@@ -16,6 +16,7 @@ run with
 import argparse
 import os
 import random
+import re
 import struct
 import sys
 from fractions import Fraction
@@ -154,12 +155,14 @@ def kernel(instr, ins, outs, version="8.0", target="sm_80", extra_regs=""):
     params.append("    .param .u32 p_n")
     regs = ["    .reg .pred %guard;", "    .reg .u32 %i, %n, %tmp, %t0, %t1;", "    .reg .u64 %off, %ptr;"]
     body = []
+    # sm_1x has no generic addressing (cvta requires sm_20, 9.7.10.6): the parameters hold global addresses
+    to_global = [] if re.match(r"sm_1\d$", target) else ["    cvta.to.global.u64 %ptr, %ptr;"]
     for k, t in enumerate(ins):
         nm = IN_NAMES[k]
         regs.append("    .reg .%s %%%s;" % (reg_type(t), nm))
         sz = size(t)
         body.append("    ld.param.u64 %%ptr, [p_%s];" % nm)
-        body.append("    cvta.to.global.u64 %ptr, %ptr;")
+        body += to_global
         body.append("    mad.wide.u32 %%ptr, %%i, %d, %%ptr;" % sz)
         if t == "pred":
             body.append("    ld.global.u32 %tmp, [%ptr];")
@@ -173,7 +176,7 @@ def kernel(instr, ins, outs, version="8.0", target="sm_80", extra_regs=""):
     for k, t in enumerate(outs):
         bt, st = out_store(t)
         body.append("    ld.param.u64 %%ptr, [p_d%d];" % k)
-        body.append("    cvta.to.global.u64 %ptr, %ptr;")
+        body += to_global
         body.append("    mad.wide.u32 %%ptr, %%i, %d, %%ptr;" % (R.width(bt) // 8))
         if t == "pred":
             body.append("    selp.u32 %%tmp, 1, 0, %%d%d;" % k)

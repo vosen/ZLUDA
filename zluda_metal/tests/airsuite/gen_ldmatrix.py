@@ -92,7 +92,9 @@ def ld_case(G, rng, shape, num, trans, sp, fmt):
     if shape == "m8n8":
         tgt, types, nreg = "sm_80", ".b16", n
     elif fmt == "s4":
-        tgt, types, nreg = "sm_90a", ".s8.s4", n
+        # 9.7.16.5.15 Target ISA Notes: .s8.s4 on sm_90a and sm_100f or higher, but .s8.s4 is .m8n16's only and
+        # .m8n16 is not on sm_90a; sm_100f meets both Notes
+        tgt, types, nreg = "sm_100f", ".s8.s4", n
     else:
         tgt = "sm_100f"
         types = ".b8" if fmt == "b8" else ".b8x16." + fmt

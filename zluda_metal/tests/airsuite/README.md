@@ -191,6 +191,24 @@ any other result fails the run. `--update-expected` records the current results.
   silently. A set of
   sub-qualifiers (`.collector::buffer_a::op` with `::buffer_a = { ::a }`, `::op = { ::fill, ... }`) is expanded into
   each of its values. `python3 synqual.py --list` prints what no case uses.
+* `featcov.py` measures coverage against the rows of the ISA's "PTX ISA Notes" / "Target ISA Notes" (`isa94_forms.json`:
+  each row an instruction form, a pattern over qualifiers, types and operands, with the PTX ISA version and targets
+  that introduced it). Rows that are not forms of the syntax (a Note naming another form's qualifier, a set's name)
+  are listed in `NOT_FORMS` with the reason and not counted; a pattern naming a qualifier set (`op_restrict`) matches
+  its values, and ld's `[a].unified` counts as the `.unified` qualifier. All 799 current forms are covered.
+  `python3 featcov.py --targets` checks every case's `.version` and `.target` against every row its instructions
+  match, with the rules of 11.1.2: a plain `sm_N` feature is in every later target, an `a` feature on that target
+  only, an `f` feature on the `f` and `a` targets of the same family (Table 70) from that target on, and the target
+  string itself must exist at the module's version. `run.py` runs it after generating and stops if a case fails it.
+  What it changed in the cases: the cvt forms with `.pzo`, `.scaled::n1::ue8m0`, `.ue5m3x2` or `.rz` to an FP8 / FP6 /
+  FP4 pair, the mixed `.f16x2` / `.bf16x2` / `.f32x2` add / sub / mul / fma, set with packed integer types and
+  `applypriority.async.bulk` are on sm_107f; `ldmatrix.m8n16.s8.s4` on sm_100f (the Notes give `.s8.s4` sm_90a, but
+  `.m8n16` not); `tcgen05.shift` on an `a` target; mad.f32 without a rounding modifier, which "is required ... for
+  sm_20 and higher targets", on `.target sm_13` (PTX ISA 2.3, no `cvta`: sm_1x has no generic addresses); the
+  altfp NaN checks without `set.u8x4` (sm_107f's, where the altfp forms, sm_100a / sm_103a's, are not); the
+  tcgen05.mma rcommit cases with `.kind::tf32` instead of `.kind::i8` (sm_100a / sm_110a only); and the block-scaled
+  cases that need an sm_107 feature take the `.block16` / `.block32` alias of their `.scale_vec::NX` (which "requires
+  sm_100a"), or are not made where Table 68 has none (K = 96, 128): no target allows both.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
   only computes the longer `.expect` lists. They cover:
   - special registers in 3-D grids and vector memory access

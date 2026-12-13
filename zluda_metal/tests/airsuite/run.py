@@ -180,6 +180,11 @@ def main():
     if gen.returncode != 0:
         print("gen.py failed\n" + gen.stdout[-1000:] + gen.stderr[-2000:])
         sys.exit(2)
+    # every case's .version / .target must admit its instruction forms (the PTX / Target ISA Notes)
+    tg = subprocess.run([sys.executable, os.path.join(HERE, "featcov.py"), "--targets"], capture_output=True, text=True)
+    if tg.returncode != 0:
+        print("featcov.py --targets: cases whose .version / .target the ISA Notes do not allow\n" + tg.stdout[-4000:])
+        sys.exit(2)
     if not (LLVM_DIS and LLVM_AS) and not a.no_air:
         print("llvm-dis and llvm-as (LLVM 18) are needed for the AIR checks (or --no-air)")
         sys.exit(2)

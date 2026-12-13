@@ -333,7 +333,10 @@ def red_vals(t, op, rng, n):
             v = Fraction(rng.getrandbits(mb + 1) | 1, 1 << mb) * Fraction(2) ** e
             if rng.random() < 0.5:
                 v = -v
-            out.append(R.round_frac(v, t)[0])
+            x = R.round_frac(v, t)[0]
+            if op in ("min", "max") and x & ((1 << (R.width(t) - 1)) - 1) == 0:
+                x |= 1  # rounded to a zero: the smallest subnormal of its sign instead
+            out.append(x)
         elif op in ("inc", "dec"):
             out.append(rng.choice([0, 1, 2, 5, 100, rng.getrandbits(8), rng.getrandbits(32)]))
         else:

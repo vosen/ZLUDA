@@ -873,7 +873,8 @@ def build_rcommit(G, rng):
     "an arrive-on operation on the barrier upon completion of read of A matrix from shared memory"; the case waits on
     it, overwrites A's shared memory, and then the result must be the original A's"""
     idx = 6000
-    for kind, dt, at, bt, K in (("f16", "f32", "f16", "f16", 16), ("i8", "s32", "s8", "s8", 32),
+    # .kind::i8 is sm_100a / sm_110a's only (9.7.18.10.10.1 Target ISA Notes), so not with the sm_107f commit
+    for kind, dt, at, bt, K in (("f16", "f32", "f16", "f16", 16), ("tf32", "f32", "tf32", "tf32", 8),
                                 ("f8f6f4", "f32", "e5m2", "e4m3", 32)):
         for i, rc in enumerate(RCOMMIT):
             km_a = i % 2 == 0

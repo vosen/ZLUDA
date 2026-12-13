@@ -96,12 +96,18 @@ def instructions(text):
         mods = [p for p in rest if p not in TY]
         tys = [p for p in rest if p in TY]
         ops = split_top(m.group(2).replace("\n", " "))
+        # ld's address operand [a].unified (9.7.10.8 syntax): the table names it as a qualifier
+        mods += [o.rsplit(".", 1)[1] for o in ops if re.search(r"\]\s*\.unified$", o)]
         yield base, mods, tys, ops
 
 
 # ------------------------------------------------------------------------------------------------ row patterns
+# a pattern term that names a qualifier set (the syntax's name of it) matches the set's values
+SET_NAMES = {"op_restrict": ("mbarrier_init",)}  # 9.7.15.4: .op_restrict = { .mbarrier_init }
+
+
 def pre(m, a):
-    return m == a or m.startswith(a + "::")
+    return m == a or m.startswith(a + "::") or m in SET_NAMES.get(a, ())
 
 
 def seq(names, groups):
@@ -195,7 +201,6 @@ NOT_FORMS = {
                             "L1::evict_last/L1::no_allocate"):
         "cp.async.bulk.prefetch.tensor has L2 qualifiers only (9.7.10.28.5.7 syntax)",
     ("9.7.10.28.5.7", "cp", "p=async m=bulk m=prefetch m=tensor m=override_attribute"): _SETNAME % ".override_attribute",
-    ("9.7.15.4", "fence", "m=op_restrict"): _SETNAME % ".op_restrict",
     ("9.7.15.4", "membar", "m=cluster"): _MEMBAR,
     ("9.7.15.4", "membar", "m=op_restrict"): _MEMBAR,
     ("9.7.15.4", "membar", "m=tensormap::generic"): _MEMBAR,
@@ -214,11 +219,115 @@ NOT_FORMS = {
 }
 
 
+
+# ------------------------------------------------------------------------------------------------ .version / .target
+# 11.1.2: "Target string sm_N introduced in PTX ISA version V" (version x10); compute_N is a synonym of sm_N
+TARGET_SINCE = {"10": 10, "11": 10, "12": 12, "13": 12, "20": 20, "30": 30, "35": 31, "32": 40, "50": 40, "37": 41,
+                "52": 41, "53": 42, "60": 50, "61": 50, "62": 50, "70": 60, "72": 61, "75": 63, "80": 70, "86": 71,
+                "87": 74, "88": 90, "89": 78, "90": 78, "90a": 80, "100": 86, "100f": 88, "100a": 86, "101": 86,
+                "101f": 88, "101a": 86, "103": 88, "103f": 88, "103a": 88, "107": 94, "107f": 94, "107a": 94,
+                "110": 90, "110f": 90, "110a": 90, "120": 87, "120f": 88, "120a": 87, "121": 88, "121f": 88,
+                "121a": 88}
+# Table 70: architecture families (sm_101 was renamed sm_110 and is of the sm_11x family)
+FAMILY = {100: "10x", 103: "10x", 107: "10x", 110: "11x", 101: "11x", 120: "12x", 121: "12x"}
+
+
+def module_target(text):
+    """(version x10, target number, suffix '' / 'a' / 'f', target string) of a module, or None"""
+    t = strip_comments(text)
+    v = re.search(r"^\s*\.version\s+(\d+)\.(\d+)", t, re.M)
+    g = re.search(r"^\s*\.target\s+([^\n;]+)", t, re.M)
+    if not v or not g:
+        return None
+    arch = next((x.strip() for x in g.group(1).split(",") if re.match(r"\s*(sm|compute)_\d", x)), None)
+    m = re.match(r"(?:sm|compute)_(\d+)([af]?)$", arch or "")
+    if not m:
+        return None
+    return int(v.group(1)) * 10 + int(v.group(2)), int(m.group(1)), m.group(2), arch
+
+
+def target_meets(req, num, suf):
+    """11.1.2: a plain sm_N feature is in every later target (onion model); an "a" feature is in sm_Na only; an
+    "f" feature is in the f- and a-targets of sm_N and later devices of the same family"""
+    if req.startswith("<"):  # a form of targets below sm_N only (mad.f32 without rounding, shfl / vote without .sync)
+        return num < int(req[1:])
+    m = re.match(r"(\d+)([af]?)$", req)
+    n, rs = int(m.group(1)), m.group(2)
+    if n == 0:
+        return True
+    if rs == "":
+        return num >= n
+    if rs == "a":
+        return suf == "a" and num == n
+    return suf in ("a", "f") and num >= n and FAMILY.get(num) is not None and FAMILY.get(num) == FAMILY.get(n)
+
+
+def row_meets(alts, ver, num, suf):
+    """a row's alternatives "V:T|V:T": some alternative holds; a "-V:" alternative is a form removed at V"""
+    for alt in alts.split("|"):
+        v, t = alt.split(":")
+        if v.startswith("-"):
+            if ver < int(v[1:]):
+                return True
+            continue
+        if ver >= int(v or 0) and target_meets(t or "0", num, suf):
+            return True
+    return False
+
+
+def check_targets(rows, verbose):
+    """every instruction of every case against the rows it matches, and the module's target string against its
+    .version; returns the number of violations"""
+    by_op = collections.defaultdict(list)
+    for op, pat, alts, sec in rows:
+        if (sec, op, pat) not in NOT_FORMS:
+            by_op[op].append((pat, alts, sec))
+    bad, files, reasons = 0, 0, collections.Counter()
+    for root, _, fs in os.walk(CASES):
+        for fn in sorted(fs):
+            if not fn.endswith(".ptx"):
+                continue
+            p = os.path.join(root, fn)
+            text = open(p).read()
+            mt = module_target(text)
+            rel = os.path.relpath(p, CASES)
+            files += 1
+            if mt is None:
+                print("%s: no .version / .target sm_N" % rel)
+                bad += 1
+                continue
+            ver, num, suf, arch = mt
+            key = arch.split("_", 1)[1]
+            if TARGET_SINCE.get(key) is None or ver < TARGET_SINCE[key]:
+                print("%s: .target %s needs PTX ISA %s (module is %d.%d)"
+                      % (rel, arch, "?" if key not in TARGET_SINCE else "%d.%d" % divmod(TARGET_SINCE[key], 10),
+                         ver // 10, ver % 10))
+                bad += 1
+            seen = set()
+            for ins in instructions(text):
+                for pat, alts, sec in by_op.get(ins[0], []):
+                    if (pat, alts, sec) in seen or not matches(pat, ins) or row_meets(alts, ver, num, suf):
+                        continue
+                    seen.add((pat, alts, sec))
+                    bad += 1
+                    reasons[(sec, ins[0], pat, alts)] += 1
+                    if verbose or reasons[(sec, ins[0], pat, alts)] <= 3:
+                        print("%s: %s.%s (%s %s %s) needs %s; module is %d.%d %s"
+                              % (rel, ins[0], ".".join(ins[1] + ins[2]), sec, ins[0], pat, alts, ver // 10, ver % 10,
+                                 arch))
+    print("modules checked: %d, .version / .target violations: %d" % (files, bad))
+    for (sec, op, pat, alts), n in reasons.most_common():
+        print("    %5d  %-10s %-10s %-50s %s" % (n, sec, op, pat, alts))
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-v", action="store_true")
     ap.add_argument("--import", dest="imp")
     ap.add_argument("--strict", action="store_true", help="exit status 1 if a current form is uncovered")
+    ap.add_argument("--targets", action="store_true",
+                    help="check each case's .version / .target against the PTX / Target ISA Notes of its forms")
     a = ap.parse_args()
     if a.imp:
         rows = import_sail(a.imp)
@@ -228,6 +337,8 @@ def main():
         print("%d rows written to %s" % (len(rows), TABLE))
         return 0
     rows = json.load(open(TABLE))["rows"]
+    if a.targets:
+        return 1 if check_targets(rows, a.v) else 0
     forms = collections.OrderedDict()
     for op, pat, alts, sec in rows:
         key = (op, pat, sec)

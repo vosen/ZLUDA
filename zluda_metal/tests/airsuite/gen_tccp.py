@@ -178,7 +178,14 @@ def case(G, rng, cg, op, z, fmt, alloc, commit, idx, rs=False):
     waiters = list(range(ncta)) if mcast else [0]
     mask = (1 << ncta) - 1
     words = size // 4
-    tgt = "sm_107f" if rs else "sm_100f" if excl else "sm_100a"
+    # Target ISA Notes: tcgen05.shift on a-targets only (9.7.18.9.3); commit's .sync_restrict and
+    # .multicast::cluster::32b on sm_107f or higher in the family (9.7.18.12.1); alloc's .exclusive on sm_100f or
+    # higher (9.7.18.7.1), which the a-targets of the family meet too
+    n107 = rs or commit.endswith("::32b")
+    if op == "shift":
+        tgt = "sm_107a" if n107 else "sm_100a"
+    else:
+        tgt = "sm_107f" if n107 else "sm_100f" if excl else "sm_100a"
     out = [".version " + VER, ".target " + tgt, ".address_size 64", ""]
     out += [".visible .entry t(.param .u64 p_img, .param .u64 p_out)"]
     if cg == 2:

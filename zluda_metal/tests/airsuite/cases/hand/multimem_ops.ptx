@@ -1,5 +1,5 @@
 .version 8.6
-.target sm_90a
+.target sm_100a
 .address_size 64
 // multimem.ld_reduce / st / red on a window over three buffers (the harness directive .multimem: an address of the
 // window stands for the same offset in each buffer).  ld_reduce: integer add (wrapping), min / max (signed), and / or

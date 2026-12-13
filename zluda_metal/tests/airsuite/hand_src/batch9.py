@@ -274,7 +274,7 @@ SKIP:
 rows = []
 for t in range(64):
     rows.append((t * t + 3) & M32)
-write("misc_hints", hdr("sm_90", "8.0") + r"""
+write("misc_hints", hdr("sm_90a", "8.0") + r"""
 // instructions without an effect on the program's results: griddepcontrol (no dependent launch here),
 // nanosleep (an immediate and a register: a delay in [0, 2t]), setmaxnreg (.inc / .dec, with a count the kernel's
 // .maxnreg allows) and pmevent; the computation around them is unchanged. %globaltimer does not go backwards across
@@ -461,7 +461,7 @@ for cta in range(2):
     other = cta ^ 1
     for t in range(64):
         rows += [other * 5000 + t * 3, 64, 1]
-write("cluster_async", hdr("sm_90", "8.0") + r"""
+write("cluster_async", hdr("sm_90", "8.1") + r"""
 // asynchronous writes into the other CTA of a cluster of 2, completed through its mbarrier: each CTA's mbarrier
 // expects one arrival and 512 bytes (mbarrier.arrive.expect_tx by thread 0, after fence.mbarrier_init and a cluster
 // barrier); every thread of the other CTA stores one word with st.async and adds 1 to a counter with red.async, each

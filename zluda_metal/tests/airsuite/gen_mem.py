@@ -773,7 +773,7 @@ def build_addr(G, rng):
 
 # --------------------------------------------------------------------------------------------- hints, st.bulk
 def copy_case(G, fam, name, desc, spec, pre, rng, extra_regs=(), module="", params=None, launch_extra=(), nb=16,
-              mid=()):
+              mid=(), target=TGT):
     """the thread's nb bytes of A copied to D with plain loads and stores around the hint instructions pre (before
     the loads; %pg = the bytes' .global address, %pa = their generic address, lbuf = a .local copy) and mid"""
     data = bytes(rng.getrandbits(8) for _ in range(N * nb))
@@ -783,7 +783,7 @@ def copy_case(G, fam, name, desc, spec, pre, rng, extra_regs=(), module="", para
     params = params or [".param .u64 p_d", ".param .u64 p_a"]
     emit(G, fam, name, desc, spec, body, [".local .align 16 .b8 lbuf[%d];" % nb] + list(extra_regs),
          [("D", "u32", N * nb // 4), ("A", "u32", words(data, 4))], ["D", "A"] + list(launch_extra),
-         [("D", "u32", words(data, 4))], module=module, params=params,
+         [("D", "u32", words(data, 4))], module=module, params=params, target=target,
          how="the expected values are the input bytes: the hints do not change them")
 
 
@@ -812,7 +812,8 @@ def build_hints(G, rng):
                "applypriority.async.bulk.global.bulk_group.L2::evict_normal [%pg], 128;",
                "applypriority.async.bulk.bulk_group.L2::evict_normal [%pa], 128;",
                "cp.async.bulk.commit_group;", "cp.async.bulk.wait_group.read 0;", "cp.async.bulk.wait_group 0;",
-               "cp.async.bulk.wait_group.sync_restrict::proxy::async 0;"], rng)
+               "cp.async.bulk.wait_group.sync_restrict::proxy::async 0;"], rng,
+              target="sm_107f")  # applypriority.async.bulk: sm_107f or higher in the family (9.7.10.18)
     # createpolicy: every form and priority, each policy used by an ld.global.L2::cache_hint of the thread's bytes
     spec = "9.7.10.21 Data Movement and Conversion Instructions: createpolicy"
     prim = ["L2::evict_last", "L2::evict_normal", "L2::evict_first", "L2::evict_unchanged"]

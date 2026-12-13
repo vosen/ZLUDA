@@ -470,7 +470,7 @@ ld = lambda dst, tm, x, y: ("    cp.async.bulk.tensor.2d.shared::cluster.global.
                             % (dst, tm, x, y))
 write("tensor_tile_copies", r"""
 .version 8.6
-.target sm_90
+.target sm_90a
 .address_size 64
 // tensor copies through tensor maps (2-D f32 tensor 10 x 7, row pitch 40 bytes, box 4 x 3, no swizzle): three tile
 // loads to shared memory completing on an mbarrier (expect_tx 144 bytes: at (0, 0), and at (8, 5) and (-2, -1), partly
@@ -737,7 +737,7 @@ for i in range(3):
 mmld = lambda ty, d, off, extra="": "    multimem.ld_reduce.relaxed.sys.global.%s %s, [%%mm+%d];%s" % (ty, d, off, extra)
 write("multimem_ops", r"""
 .version 8.6
-.target sm_90a
+.target sm_100a
 .address_size 64
 // multimem.ld_reduce / st / red on a window over three buffers (the harness directive .multimem: an address of the
 // window stands for the same offset in each buffer).  ld_reduce: integer add (wrapping), min / max (signed), and / or
