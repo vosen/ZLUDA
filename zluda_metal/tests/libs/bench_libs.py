@@ -157,6 +157,8 @@ def cases():
         out.append(("spmm %dx%dx%d d=%g" % (m, n, k, density), run))
 
     spmm(1000, 16, 1000, 1e-2)
+    spmm(2000, 32, 2000, 8e-3)
+    spmm(4000, 64, 4000, 4e-3)
 
     def csr2csc(m, n, density):
         def run(b):
