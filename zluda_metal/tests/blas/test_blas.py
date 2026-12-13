@@ -1213,6 +1213,86 @@ def entry_points_64(b):
     return max(errs), tol(np.float32, 64)
 
 
+@case
+def strided_batched_ex_and_trsm_batched(b):
+    """GemmStridedBatchedEx (f32, and f16 inputs into an f32 C; A transposed, padded leading dimensions, strides
+    beyond the matrices) and {S,D}trsmBatched (pointer arrays, left lower and right upper)"""
+    e, batch = 0.0, 3
+    for at, ct, dt in ((0, 0, np.float32), (2, 0, np.float16)):
+        m, n, k = 21, 17, 40
+        lda, ldb, ldc = k + 3, k + 1, m + 2
+        sa, sb, sc = lda * m + 5, ldb * n + 7, ldc * n + 3
+        A = rng.standard_normal(sa * batch).astype(dt)
+        B = rng.standard_normal(sb * batch).astype(dt)
+        C = rng.standard_normal(sc * batch).astype(np.float32)
+        pa, pb = b.dev(A)[0], b.dev(B)[0]
+        pc, c0 = b.dev(C)
+        al, be = ptr(0.75, ctypes.c_float), ptr(-0.5, ctypes.c_float)
+        b.call("cublasGemmStridedBatchedEx", b.h, T, N, m, n, k, al[0], c_void_p(pa), at, lda, c_int64(sa),
+               c_void_p(pb), at, ldb, c_int64(sb), be[0], c_void_p(pc), ct, ldc, c_int64(sc), batch, 68, 0)
+        got = b.get(pc, c0).astype(np.float64)
+        want = C.astype(np.float64)
+        for q in range(batch):
+            Aq = A[q * sa:q * sa + lda * m].reshape(m, lda)[:, :k].astype(np.float64)  # op(A) = A^T: m x k
+            Bq = B[q * sb:q * sb + ldb * n].reshape(n, ldb)[:, :k].astype(np.float64).T
+            Cq = want[q * sc:q * sc + ldc * n].reshape(n, ldc)
+            Cq[:, :m] = (0.75 * (Aq @ Bq) - 0.5 * Cq[:, :m].T).T
+        e = max(e, rel(got, want) / (1e2 if dt == np.float16 else 1))
+    for name, dt in (("S", np.float32), ("D", np.float64)):
+        for side, uplo, m, n in ((LEFT, LOWER, 20, 5), (RIGHT, UPPER, 6, 18)):
+            na = m if side == LEFT else n
+            mats = []
+            for _ in range(batch):
+                Am = np.tril(rng.standard_normal((na, na))) if uplo == LOWER else np.triu(rng.standard_normal((na, na)))
+                Am += np.eye(na) * (na + 2)
+                mats.append((Am.astype(dt), rng.standard_normal((m, n)).astype(dt)))
+            devs = [(b.dev(np.asfortranarray(Am).T.copy())[0], b.dev(np.asfortranarray(Bm).T.copy())) for Am, Bm in mats]
+            pa = b.dev(np.array([d[0] for d in devs], np.uint64))[0]
+            pb = b.dev(np.array([d[1][0] for d in devs], np.uint64))[0]
+            al = ptr(2.0, ctype(dt))
+            b.call("cublas%strsmBatched" % name, b.h, side, uplo, N, 0, m, n, al[0], c_void_p(pa), na, c_void_p(pb), m,
+                   batch)
+            for (Am, Bm), d in zip(mats, devs):
+                X = b.get(d[1][0], d[1][1]).T.astype(np.float64)
+                A64 = Am.astype(np.float64)
+                back = A64 @ X if side == LEFT else X @ A64
+                e = max(e, rel(back, 2.0 * Bm.astype(np.float64)))
+    return e, 1e-4
+
+
+@case
+def host_copies_and_handle_settings(b):
+    """Set/GetMatrixAsync and Set/GetVectorAsync (strided, padded), SetWorkspace, Set/GetMathMode and the status
+    strings"""
+    rows, cols, lda, ldb = 7, 5, 9, 8
+    host = rng.standard_normal((cols, lda)).astype(np.float64)
+    dev, d0 = b.dev(np.zeros((cols, ldb), np.float64))
+    b.call("cublasSetMatrixAsync", rows, cols, 8, c_void_p(host.ctypes.data), lda, c_void_p(dev), ldb, None)
+    got = b.get(dev, d0)
+    ok = np.array_equal(got[:, :rows], host[:, :rows]) and np.all(got[:, rows:] == 0)
+    back = np.zeros((cols, lda), np.float64)
+    b.call("cublasGetMatrixAsync", rows, cols, 8, c_void_p(dev), ldb, c_void_p(back.ctypes.data), lda, None)
+    ok = ok and np.array_equal(back[:, :rows], host[:, :rows]) and np.all(back[:, rows:] == 0)
+    x = rng.standard_normal(12).astype(np.float32)
+    dv, v0 = b.dev(np.zeros(18, np.float32))
+    b.call("cublasSetVectorAsync", 6, 4, c_void_p(x.ctypes.data), 2, c_void_p(dv), 3, None)
+    ok = ok and np.array_equal(b.get(dv, v0)[::3], x[::2])
+    y = np.zeros(6, np.float32)
+    b.call("cublasGetVectorAsync", 6, 4, c_void_p(dv), 3, c_void_p(y.ctypes.data), 1, None)
+    ok = ok and np.array_equal(y, x[::2])
+    ws, _ = b.dev(np.zeros(1024, np.uint8))
+    b.call("cublasSetWorkspace_v2", b.h, c_void_p(ws), ctypes.c_size_t(1024))
+    mode = c_int(-1)
+    b.call("cublasSetMathMode", b.h, 1)
+    b.call("cublasGetMathMode", b.h, ctypes.byref(mode))
+    ok = ok and mode.value == 1
+    b.call("cublasSetMathMode", b.h, 0)
+    b.l.cublasGetStatusString.restype = ctypes.c_char_p
+    b.l.cublasGetStatusName.restype = ctypes.c_char_p
+    ok = ok and b.l.cublasGetStatusName(7) == b"CUBLAS_STATUS_INVALID_VALUE" and b.l.cublasGetStatusString(0)
+    return (0.0 if ok else 1.0), 0.5
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
