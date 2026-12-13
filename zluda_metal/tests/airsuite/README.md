@@ -199,7 +199,9 @@ any other result fails the run. `--update-expected` records the current results.
   `python3 featcov.py --targets` checks every case's `.version` and `.target` against every row its instructions
   match, with the rules of 11.1.2: a plain `sm_N` feature is in every later target, an `a` feature on that target
   only, an `f` feature on the `f` and `a` targets of the same family (Table 70) from that target on, and the target
-  string itself must exist at the module's version. `run.py` runs it after generating and stops if a case fails it.
+  string itself must exist at the module's version. The special registers (chapter 10), the directives (chapter 11)
+  and the variable attributes (5.4.8) are checked the same way, from a table of their Notes (`OTHER_REQS`).
+  `run.py` runs it after generating and stops if a case fails it.
   What it changed in the cases: the cvt forms with `.pzo`, `.scaled::n1::ue8m0`, `.ue5m3x2` or `.rz` to an FP8 / FP6 /
   FP4 pair, the mixed `.f16x2` / `.bf16x2` / `.f32x2` add / sub / mul / fma, set with packed integer types and
   `applypriority.async.bulk` are on sm_107f; `ldmatrix.m8n16.s8.s4` on sm_100f (the Notes give `.s8.s4` sm_90a, but
@@ -208,7 +210,8 @@ any other result fails the run. `--update-expected` records the current results.
   altfp NaN checks without `set.u8x4` (sm_107f's, where the altfp forms, sm_100a / sm_103a's, are not); the
   tcgen05.mma rcommit cases with `.kind::tf32` instead of `.kind::i8` (sm_100a / sm_110a only); and the block-scaled
   cases that need an sm_107 feature take the `.block16` / `.block32` alias of their `.scale_vec::NX` (which "requires
-  sm_100a"), or are not made where Table 68 has none (K = 96, 128): no target allows both.
+  sm_100a"), or are not made where Table 68 has none (K = 96, 128): no target allows both; `sreg_smem_sizes` (which
+  reads `%aggr_smem_size`) is PTX ISA 8.1, sm_90.
 * `cases/hand/` holds whole programs, written by hand. Their sources are in `hand_src/batch*.py`, where Python
   only computes the longer `.expect` lists. They cover:
   - special registers in 3-D grids and vector memory access

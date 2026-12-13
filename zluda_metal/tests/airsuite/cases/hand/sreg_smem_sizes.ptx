@@ -1,5 +1,5 @@
-.version 8.0
-.target sm_80
+.version 8.1
+.target sm_90
 .address_size 64
 
 // %dynamic_smem_size: the launch's dynamic shared memory; %total_smem_size: the static and dynamic shared memory "in

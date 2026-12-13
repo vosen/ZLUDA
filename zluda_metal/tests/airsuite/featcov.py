@@ -19,6 +19,9 @@ only below a version) are reported apart. The pattern terms are those of ptx_isa
     python3 featcov.py                 # summary by section and the uncovered forms
     python3 featcov.py -v              # also the covered forms with a case each
     python3 featcov.py --import ../../../../PTX-formalization/sail/ptx/ptx_isa_table.sail
+    python3 featcov.py --targets       # every case's .version / .target against the Notes of its forms, special
+                                       # registers, directives and attributes (11.1.2's target rules); status 1 if
+                                       # one does not allow them
 """
 import argparse
 import collections
@@ -232,6 +235,40 @@ TARGET_SINCE = {"10": 10, "11": 10, "12": 12, "13": 12, "20": 20, "30": 30, "35"
 FAMILY = {100: "10x", 103: "10x", 107: "10x", 110: "11x", 101: "11x", 120: "12x", 121: "12x"}
 
 
+# Special registers (chapter 10), directives (chapter 11) and variable attributes (5.4.8) by their PTX ISA Notes and
+# Target ISA Notes: (pattern over the module text, version x10, target, section). Those of PTX ISA 1.0 on every
+# target are left out.
+_D = r"(?:^|[\s{;])"
+OTHER_REQS = [(r"%laneid\b", 13, "0", "10.3"), (r"%warpid\b", 13, "0", "10.4"), (r"%nwarpid\b", 20, "20", "10.5"),
+              (r"%smid\b", 13, "0", "10.8"), (r"%nsmid\b", 20, "20", "10.9"),
+              (r"%is_explicit_cluster\b", 78, "90", "10.11"),
+              (r"%(?:n?clusterid|cluster_n?ctaid|cluster_n?ctarank)\b", 78, "90", "10.12-10.17"),
+              (r"%lanemask_(?:eq|le|lt|ge|gt)\b", 20, "20", "10.18-10.22"), (r"%clock_hi\b", 50, "20", "10.23"),
+              (r"%clock64\b", 20, "20", "10.24"), (r"%pm[0-3]\b", 13, "0", "10.25"), (r"%pm[4-7]\b", 30, "20", "10.25"),
+              (r"%pm[0-7]_64\b", 40, "50", "10.26"), (r"%envreg\d", 21, "0", "10.27"),
+              (r"%globaltimer(?:_lo|_hi)?\b", 31, "30", "10.28"), (r"%reserved_smem_offset_\w+", 76, "80", "10.29"),
+              (r"%total_smem_size\b", 41, "20", "10.30"), (r"%aggr_smem_size\b", 81, "90", "10.31"),
+              (r"%dynamic_smem_size\b", 41, "20", "10.32"), (r"%current_graph_exec\b", 80, "50", "10.33"),
+              (r"%perctamemory(?:offset|size)\b", 94, "80", "10.34-10.35"),
+              (r"%locality_domain_(?:id|supplemental_sm)\b", 95, "100", "10.36-10.37"),
+              (_D + r"\.address_size\b", 23, "0", "11.1.3"), (_D + r"\.metadata_section\b", 95, "0", "11.2.1"),
+              (_D + r"\.alias\b", 63, "30", "11.3.3"), (_D + r"\.branchtargets\b", 21, "20", "11.4.1"),
+              (_D + r"\.calltargets\b", 21, "20", "11.4.2"), (_D + r"\.callprototype\b", 21, "20", "11.4.3"),
+              (_D + r"\.maxnreg\b", 13, "0", "11.5.1"), (_D + r"\.maxntid\b", 13, "0", "11.5.2"),
+              (_D + r"\.reqntid\b", 21, "0", "11.5.3"), (_D + r"\.minnctapersm\b", 20, "0", "11.5.4"),
+              (_D + r"\.maxnctapersm\b", 13, "0", "11.5.5"), (_D + r"\.noreturn\b", 64, "30", "11.5.6"),
+              (_D + r"\.pragma\b", 20, "0", "11.5.7"), (_D + r"\.abi_preserve(?:_control)?\b", 90, "80", "11.5.8-9"),
+              (_D + r"\.minperctamemory\b", 94, "80", "11.5.10"), (_D + r"\.section\b", 20, "0", "11.6.2"),
+              (_D + r"\.loc_intermediate\b", 94, "0", "11.6.5"),
+              (_D + r"\.nv_intermediate_source_section\b", 94, "0", "11.6.6"), (_D + r"\.weak\b", 31, "0", "11.7.3"),
+              (_D + r"\.common\b", 50, "20", "11.7.4"),
+              (_D + r"\.(?:reqnctapercluster|explicitcluster|maxclusterrank)\b", 78, "90", "11.8"),
+              (_D + r"\.blocksareclusters\b", 90, "90", "11.9.1"), (_D + r"\.language\b", 93, "0", "11.9.2"),
+              (_D + r"\.attribute\s*\(", 40, "0", "5.4.8"), (r"\.attribute\s*\(\s*\.managed\b", 40, "30", "5.4.8"),
+              (r"\.attribute\s*\(\s*\.unified\b", 40, "90", "5.4.8"),
+              (r"\.func\s+\.attribute\b", 80, "90", "11.3.2 (function attributes)")]
+
+
 def module_target(text):
     """(version x10, target number, suffix '' / 'a' / 'f', target string) of a module, or None"""
     t = strip_comments(text)
@@ -303,6 +340,13 @@ def check_targets(rows, verbose):
                       % (rel, arch, "?" if key not in TARGET_SINCE else "%d.%d" % divmod(TARGET_SINCE[key], 10),
                          ver // 10, ver % 10))
                 bad += 1
+            body = strip_comments(text)
+            for pat, v, t, sec in OTHER_REQS:
+                if re.search(pat, body, re.M) and not (ver >= v and target_meets(t, num, suf)):
+                    bad += 1
+                    reasons[(sec, pat, "", "%d:%s" % (v, t))] += 1
+                    print("%s: %s (%s) needs %d:%s; module is %d.%d %s" % (rel, pat, sec, v, t, ver // 10, ver % 10,
+                                                                         arch))
             seen = set()
             for ins in instructions(text):
                 for pat, alts, sec in by_op.get(ins[0], []):

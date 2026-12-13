@@ -519,7 +519,8 @@ READ:
 """, lst([0xFFFFFFFF] * 128, "0x%X"))
 
 # ------------------------------------------------------------------------------------------------ shared memory sizes
-write("sreg_smem_sizes", hdr("sm_80", "8.0") + r"""
+# %aggr_smem_size: PTX ISA 8.1, sm_90 (10.31)
+write("sreg_smem_sizes", hdr("sm_90", "8.1") + r"""
 // %dynamic_smem_size: the launch's dynamic shared memory; %total_smem_size: the static and dynamic shared memory "in
 // multiples of shared memory allocation unit size" (128 bytes for sm_8x, sm_9x, sm_10x); %aggr_smem_size: that and
 // "the size of shared memory region which is reserved"; %reserved_smem_offset_begin / _end the region,
