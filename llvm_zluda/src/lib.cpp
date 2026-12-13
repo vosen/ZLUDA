@@ -282,7 +282,8 @@ bool LLVMZludaParseCommandLineOptions(int argc, const char *const *argv,
     return result;
 }
 
-#ifdef ZLUDA_NO_LLD
+#include <llvm/Config/llvm-config.h>
+#if defined(ZLUDA_NO_LLD) && LLVM_VERSION_MAJOR < 23 /* LLVM 23 has its own */
 // Backports of LLVM-C entry points that the emitter uses but which are not
 // present in older (system) LLVM releases. They are approximations that are
 // good enough for targets which do not consume the denormal attributes.

@@ -1,29 +1,35 @@
 //! cuFFT on the AGX backend (ZLUDA_METAL_BACKEND=agx): the cufft* entry points of libcufft, exported from this
-//! library (a `libcufft.so.11` link to libzluda_metal.so serves applications linked with cuFFT). Written from the
-//! documented cuFFT API (every declaration here is our own).
+//! library (a `libcufft.so.11` link to libzluda_metal.so serves applications linked with cuFFT).
 //!
-//! The device code is MLIR (fft/gen_kernels.py, compiled like cuBLAS's, src/mlirlib.rs). A transform runs as:
-//! gather (the user's layout: strides, distances, embeddings; real, complex or Hermitian half-spectrum data) into a
-//! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13;
-//! the largest power of two by max_radix) along each dimension, ping-ponging between two work buffers, and scatter
-//! into the user's output; lengths beyond threadgroup memory in plans of few elements run as four steps (Four: two
-//! sets of shorter transforms in threadgroup memory around a twiddle and transpose). Lengths with a
-//! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms of an
-//! even last length n are complex transforms of length n / 2 of the reals in pairs, split into the n / 2 + 1
-//! outputs (C2R: merged from them) by one kernel (exec_half); odd lengths are complex transforms of the real data
-//! (R2C keeps the first n/2 + 1 outputs of the last dimension; C2R rebuilds the full Hermitian spectrum first). Twiddle factors and Bluestein's tables are computed on the host in double
-//! precision when the plan is made. Transforms are not normalized (as cuFFT). Execution is synchronous; the stream
-//! of a plan is recorded only.
+//! The device code is MLIR (fft/gen_kernels.py, the GPU dialect) compiled by the LLVM fork's MLIR like cuBLAS's
+//! (src/blas.rs): GPU -> AIR -> an AGX object. A transform is a chain of mixed-radix Stockham passes
+//! (`{s,d}fft_bfly{2,3,4,5,7,8,16}`, one thread per butterfly, or `{s,d}fft_stage` for other radices; one launch
+//! per radix of each axis, axes last to first) over contiguous complex buffers, any length (radices 2, 3, 4, 5, 7,
+//! ... and any larger prime as one pass). A contiguous power-of-two axis of up to 4096 (f32) / 2048 (f64) points is
+//! one launch instead (`{s,d}fft_small*`: tiles of transforms in threadgroup memory, every pass between
+//! barriers); a longer one up to that squared, n = n1 n2, is two (n1 strided n2-point transforms, then the
+//! twiddles and n2 n1-point transforms stored transposed; tiles of adjacent columns keep the accesses contiguous).
+//! Other contiguous lengths of radices 2, 3, 4, 5, 7 and 8 up to 2048 (f32) / 1024 (f64) are one launch of
+//! `{s,d}fft_smix` (two threadgroup buffers, one pass each way between barriers). 1D R2C / C2R of a power-of-two
+//! length read and write the user's layouts directly (`{s,d}fft_small_{r,i}*`). A contiguous axis with a prime
+//! factor of at least 200 uses Bluestein's algorithm: the chirp, a power-of-two convolution through the kernels
+//! above and the chirp again (`{s,d}fft_bs_{pre,mul,post}`). The user's layout (cufftPlanMany's embed,
+//! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
+//! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
+//! (exp(-2 pi i k / n), computed in f64 on the host) are made once per plan. Results are unnormalized, as
+//! cuFFT's. Launches are synchronous, after the work queued on the context's streams (`cuda::library_sync`).
+//!
+//! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
+//! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
+//! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::agx::Arg;
-use crate::mlirlib::{f32a, f64a, grid1, i32a, ptr, trace, DevLib, Fault, Tmp};
+use crate::agx::{self, Arg};
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_longlong, c_void};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 pub type cufftResult = c_int;
-pub type cufftHandle = c_int;
 pub const CUFFT_SUCCESS: cufftResult = 0;
 pub const CUFFT_INVALID_PLAN: cufftResult = 1;
 pub const CUFFT_ALLOC_FAILED: cufftResult = 2;
@@ -36,95 +42,188 @@ pub const CUFFT_INVALID_SIZE: cufftResult = 8;
 pub const CUFFT_NOT_SUPPORTED: cufftResult = 16;
 
 // cufftType
-const CUFFT_R2C: c_int = 0x2a;
-const CUFFT_C2R: c_int = 0x2c;
-const CUFFT_C2C: c_int = 0x29;
-const CUFFT_D2Z: c_int = 0x6a;
-const CUFFT_Z2D: c_int = 0x6c;
-const CUFFT_Z2Z: c_int = 0x69;
-const CUFFT_FORWARD: c_int = -1;
-const CUFFT_INVERSE: c_int = 1;
+pub const CUFFT_R2C: c_int = 0x2a;
+pub const CUFFT_C2R: c_int = 0x2c;
+pub const CUFFT_C2C: c_int = 0x29;
+pub const CUFFT_D2Z: c_int = 0x6a;
+pub const CUFFT_Z2D: c_int = 0x6c;
+pub const CUFFT_Z2Z: c_int = 0x69;
 
-static LIB: DevLib = DevLib::new("cuFFT", include_bytes!(concat!(env!("OUT_DIR"), "/zluda_fft.agx.o")));
+pub const CUFFT_FORWARD: c_int = -1;
+pub const CUFFT_INVERSE: c_int = 1;
 
-type R<T = ()> = Result<T, cufftResult>;
+pub type cufftHandle = c_int;
+
+type R = Result<(), cufftResult>;
+
+fn status(r: R) -> cufftResult {
+    match r {
+        Ok(()) => CUFFT_SUCCESS,
+        Err(e) => e,
+    }
+}
 
 fn fail(msg: impl std::fmt::Display, st: cufftResult) -> cufftResult {
-    trace("fft", &msg);
-    if st == CUFFT_EXEC_FAILED {
+    if std::env::var_os("ZLUDA_FFT_TRACE").is_some() || st == CUFFT_EXEC_FAILED {
         eprintln!("[zluda fft] {msg}");
     }
     st
 }
 
+/// The kernels (fft/zluda_fft.agx.o), loaded once
+fn library() -> Result<&'static agx::Library, cufftResult> {
+    static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
+    LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_fft.agx.o"))))
+        .as_ref()
+        .map_err(|e| fail(format!("cannot load the FFT kernels: {e}"), CUFFT_SETUP_FAILED))
+}
+
+fn kernel(name: &str) -> Result<agx::Kernel, cufftResult> {
+    static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
+    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(k) = c.lock().unwrap().get(name) {
+        return Ok(k.clone());
+    }
+    let k = library()?.kernel(name).map_err(|e| fail(e, CUFFT_INTERNAL_ERROR))?;
+    c.lock().unwrap().insert(name.to_string(), k.clone());
+    Ok(k)
+}
+
+const BLOCK: u32 = 256;
+
+/// One thread per element (the kernels loop over the rest)
 fn launch(name: &str, total: u64, args: &[Arg]) -> R {
-    match LIB.launch(name, [grid1(total, 256), 1, 1], [256, 1, 1], args) {
-        Ok(()) => Ok(()),
-        Err(Fault::Sticky) => Err(CUFFT_EXEC_FAILED),
-        Err(Fault::Launch(e)) => Err(fail(e, CUFFT_EXEC_FAILED)),
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    if crate::cuda::current_sticky() != 0 {
+        return Err(CUFFT_EXEC_FAILED);
+    }
+    let grid = total.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
+    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
+        0 => Ok(()),
+        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    C2C,
-    R2C,
-    C2R,
+fn env_i64(name: &str, d: i64) -> i64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// One transform axis: a chain of Stockham passes, or Bluestein's algorithm over a power-of-two chain
-struct Chain {
-    n: u32,
-    radices: Vec<u32>,
-    /// w_n^m, m < n (complex, the plan's precision)
-    tw: Tmp,
-    /// for the in-place one-launch kernel (lengths only it takes): where its passes leave frequency k (i32)
-    rev: Option<Tmp>,
+/// points per workgroup {s,d}fft_small aims for on short contiguous transforms (512 since the "_m" kernels: 256 x 1024
+/// 28.3 -> 22.8 us, 65536 x 4 52.9 -> 42.0, 64 x 64 x 64 84.6 -> 67.6; 256 slower)
+fn tile_points() -> i64 {
+    env_i64("ZLUDA_FFT_TILE_POINTS", 512)
 }
 
-struct Bluestein {
-    n: u32,
-    m: u32,
-    chain: Chain,
-    /// exp(-pi i k^2 / n), k < n
-    chirp: Tmp,
-    /// DFT_m of the conjugate chirp, wrapped
-    bft: Tmp,
+/// transforms per workgroup (adjacent columns) on the halves of a split axis of n-point transforms: about
+/// tile_points() points, at least 4 columns from n = 1024 (simulated: 65536 = 256 x 256 best at 4, 262144 at 2,
+/// 2^20 at 4)
+fn tile_cols(n: i64) -> i64 {
+    env_i64("ZLUDA_FFT_TILE_COLS", (tile_points() / n).max(if n >= 1024 { 4 } else { 1 }))
 }
 
-/// A four-step transform of length n = n1 n2 (lengths beyond one workgroup's threadgroup memory): the n1-point
-/// transforms along j1 of element j1 n2 + j2 (inner n2, `a`), the twiddles w_n^(k1 j2) with a transpose
-/// ({p}fft_twt), then the n2-point transforms along j2 (inner n1, `b`), which leave frequency k1 + n1 k2 in place:
-/// three launches in threadgroup memory instead of a pass per radix over the whole GPU
-struct Four {
-    n1: u32,
-    n2: u32,
-    a: Chain,
-    b: Chain,
-    /// w_n^m, m < n
-    tw: Tmp,
+/// threads per workgroup of {s,d}fft_smix at most
+fn mix_block() -> i64 {
+    env_i64("ZLUDA_FFT_MIX_BLOCK", 256)
 }
 
-#[derive(Clone, Copy)]
-enum Stage {
-    /// a Stockham pass of radix r of axis `axis` (ns: the product of the radices before it)
-    Pass { axis: usize, r: u32, ns: u32, inner: u32, ntr: u32 },
-    /// Bluestein's convolution along axis `axis`
-    Blu { axis: usize, inner: u32, ntr: u32 },
-    /// every pass of axis `axis` in one launch, in threadgroup memory ({p}fft_smem); part: the chain (0), or a
-    /// four-step axis's first (1) or second (2)
-    Smem { axis: usize, part: u8, inner: u32, ntr: u32 },
-    /// a four-step axis's twiddles and transpose over `total` elements
-    Twt { axis: usize, inner: u32, total: u64 },
+/// A launch of `grid` workgroups of `block` threads
+fn launch_block(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    if crate::cuda::current_sticky() != 0 {
+        return Err(CUFFT_EXEC_FAILED);
+    }
+    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0)) {
+        0 => Ok(()),
+        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
+    }
 }
 
-enum Axis {
-    Chain(Chain),
-    Bluestein(Bluestein),
-    Four(Four),
+fn i32v(v: i64) -> Arg<'static> {
+    Arg::Value((v as i32).to_le_bytes().to_vec())
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+/// A device buffer, freed on drop
+struct Tmp(u64);
+impl Tmp {
+    fn new(bytes: u64) -> Result<Tmp, cufftResult> {
+        agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUFFT_ALLOC_FAILED)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        agx::free(self.0);
+    }
+}
+
+unsafe fn upload(bytes: &[u8]) -> Result<Tmp, cufftResult> {
+    let t = Tmp::new(bytes.len() as u64)?;
+    let (p, n) = agx::host_pointer(t.0).ok_or(CUFFT_INTERNAL_ERROR)?;
+    if (n as usize) < bytes.len() {
+        return Err(CUFFT_INTERNAL_ERROR);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    Ok(t)
+}
+
+/// The radices of one axis: prime factors, twos paired into fours (one pass instead of two, the same work)
+fn radices(mut n: i64) -> Vec<i64> {
+    let mut f = Vec::new();
+    while n % 16 == 0 {
+        f.push(16);
+        n /= 16;
+    }
+    if n % 8 == 0 {
+        f.push(8);
+        n /= 8;
+    }
+    if n % 4 == 0 {
+        f.push(4);
+        n /= 4;
+    }
+    if n % 2 == 0 {
+        f.push(2);
+        n /= 2;
+    }
+    let mut p = 3;
+    while p * p <= n {
+        while n % p == 0 {
+            f.push(p);
+            n /= p;
+        }
+        p += 2;
+    }
+    if n > 1 {
+        f.push(n);
+    }
+    f
+}
+
+/// radices() at most 8 (those of {s,d}fft_smix): 8s first, then 4, 2 and the odd primes
+fn radices_mix(mut n: i64) -> Vec<i64> {
+    let mut f = Vec::new();
+    while n % 8 == 0 {
+        f.push(8);
+        n /= 8;
+    }
+    if n % 4 == 0 {
+        f.push(4);
+        n /= 4;
+    }
+    if n % 2 == 0 {
+        f.push(2);
+        n /= 2;
+    }
+    let mut odd = radices(n);
+    f.append(&mut odd);
+    f
+}
+
+/// A user layout (cufftPlanMany): element (i0, i1, i2) of transform b at b * dist + ((i0 * e1 + i1) * e2 + i2) * stride
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     stride: i64,
     dist: i64,
@@ -132,164 +231,54 @@ struct Layout {
     e2: i64,
 }
 
-struct Plan {
-    kind: Kind,
-    double: bool,
-    /// logical dimensions, padded in front to three (n0, n1, n2)
-    dims: [u32; 3],
-    batch: u32,
-    /// the advanced layout, if given (cufftPlanMany with embeddings)
-    advanced: Option<(Layout, Layout)>,
-    axes: Vec<(usize, Axis)>,
-    work: [Tmp; 2],
-    /// Bluestein's scratch, 2 x the largest transforms x m
-    scratch: Option<[Tmp; 2]>,
-    /// real transforms of an even last length n2: the last axis is a complex transform of length n2 / 2 of the
-    /// reals taken in pairs; this is w^k = exp(-2 pi i k / n2), k <= n2 / 2, for splitting its result
-    half: Option<Tmp>,
-    stream: *mut c_void,
-}
-unsafe impl Send for Plan {}
-unsafe impl Sync for Plan {}
-
-struct Slot {
-    plan: Option<Arc<Mutex<Plan>>>,
-    auto_alloc: bool,
-    stream: *mut c_void,
-}
-unsafe impl Send for Slot {}
-
-fn plans() -> &'static Mutex<HashMap<cufftHandle, Slot>> {
-    static P: OnceLock<Mutex<HashMap<cufftHandle, Slot>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
+struct Axis {
+    n: i64,
+    s: i64,
+    tw: Tmp,
+    /// a long power-of-two axis split n = n1 n2 ({pre}fft_small twice): n2 and the n1- and n2-point tables
+    split: Option<(i64, Tmp, Tmp)>,
+    /// a contiguous axis with a large prime factor: Bluestein's algorithm
+    blue: Option<Box<Blue>>,
 }
 
-fn next_handle() -> cufftHandle {
-    static N: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
-    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// Bluestein's algorithm for an axis of length n: the chirp c[j] = exp(-i pi j^2 / n), M >= 2 n - 1 (a power of
+/// two), the spectra (divided by M) of the convolution kernel b (conj(c) forward, c inverse) wrapped to M, and the
+/// M-point axis whose passes run the convolution
+struct Blue {
+    m: i64,
+    chirp: Tmp,
+    bf: Tmp,
+    bi: Tmp,
+    ax: Axis,
 }
 
-// ------------------------------------------------------------------------------------------- host-side tables
-
-/// exp(-2 pi i e / n), exact at multiples of a quarter turn
-fn root(e: u64, n: u64) -> (f64, f64) {
-    let e = e % n;
-    if (4 * e) % n == 0 {
-        return [(1.0, 0.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 1.0)][(4 * e / n) as usize];
-    }
-    // the angle reduced to (-pi, pi]
-    let (e, sign) = if 2 * e > n { (n - e, -1.0) } else { (e, 1.0) };
-    let a = -2.0 * std::f64::consts::PI * e as f64 / n as f64;
-    (a.cos(), sign * a.sin())
-}
-
-fn to_device(v: &[(f64, f64)], double: bool) -> Result<Tmp, String> {
-    if double {
-        let f: Vec<f64> = v.iter().flat_map(|&(a, b)| [a, b]).collect();
-        Tmp::with(&f)
-    } else {
-        let f: Vec<f32> = v.iter().flat_map(|&(a, b)| [a as f32, b as f32]).collect();
-        Tmp::with(&f)
-    }
-}
-
-/// The radices of n's Stockham passes, or None if n has a prime factor above 13
-fn factor(n: u32) -> Option<Vec<u32>> {
-    factor_max(n, 16)
-}
-
-/// factor with power-of-two radices up to `lim`
-fn factor_max(mut n: u32, lim: u32) -> Option<Vec<u32>> {
-    let mut r = vec![];
-    for p in [16, 8, 4, 2, 3, 5, 7, 11, 13] {
-        if p > lim && p.is_power_of_two() {
-            continue;
-        }
+/// The largest prime factor of n
+fn largest_prime(mut n: i64) -> i64 {
+    let mut best = 1;
+    let mut p = 2;
+    while p * p <= n {
         while n % p == 0 {
-            r.push(p);
+            best = p;
             n /= p;
         }
+        p += 1;
     }
-    (n == 1).then_some(r)
+    if n > 1 { n } else { best }
 }
 
-/// The largest power-of-two radix for a length (simulated M2 Max): f64 (emulated) butterflies beyond radix 2 cost
-/// more than the passes they save (z2z 4096: 1170 us with radix 16, 190 us with 4, 134 us with 2); in threadgroup
-/// memory, f32 radix 8 (more threads per transform: c2c 256 16.0 -> 11.9 us, 256 x 128 25.9 -> 19.0 us); f32 passes
-/// over the whole GPU radix 16 (c2c 4096: 32.5 us, 36.3 us with radix 8). ZLUDA_FFT_MAX_RADIX overrides.
-fn max_radix(n: u32, double: bool) -> u32 {
-    if let Some(v) = std::env::var("ZLUDA_FFT_MAX_RADIX").ok().and_then(|v| v.parse().ok()) {
-        return v;
-    }
-    match (double, n <= SMEM_MAX[0]) {
-        (true, _) => 2,
-        (false, true) => 8,
-        (false, false) => 16,
-    }
+/// Contiguous axes whose largest prime factor is at least this use Bluestein's algorithm (simulated crossover
+/// against {pre}fft_dftp: 293 x 32 40.5 us Bluestein vs 39.8; 271 x 32 40.3 vs 37.4; 211 x 32 37.5 vs 29.1;
+/// 1031 x 8 52.6 vs 207.7 for the per-output stage)
+/// The same for a composite length (its large prime's pass reads at a stride: 514 x 16 44.7 us Bluestein vs 48.7)
+fn blue_min_p_composite() -> i64 {
+    env_i64("ZLUDA_FFT_BLUE_MIN_PC", 200)
 }
 
-fn chain(n: u32, double: bool) -> Result<Chain, String> {
-    let radices = factor_max(n, max_radix(n, double)).ok_or("length with a large prime factor")?;
-    let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
-    let ip = n > SMEM_MAX[double as usize] && n <= SMEM_IP_MAX[double as usize];
-    let rev = if ip { Some(Tmp::with(&digit_reversal(n, &radices))?) } else { None };
-    Ok(Chain { n, radices, tw: to_device(&tw, double)?, rev })
+fn blue_min_p() -> i64 {
+    env_i64("ZLUDA_FFT_BLUE_MIN_P", 300)
 }
 
-/// n = n1 n2 for a four-step transform (Four), n1 <= n2 as close as they come, both within threadgroup memory: lengths
-/// beyond the one-launch kernels (f32 2048, f64 2048 in place) when the plan holds at most FOUR_MAX_TOTAL elements
-/// (`total`). Simulated M2 Max, four steps against the passes over the whole GPU: z2z 4096 93 / 134 us; c2c 4096
-/// 25.3 / 32.5, 16384 28.1 / 42.9; but with more transforms the passes win (their threads fill the GPU): c2c 4096
-/// x 16 42.6 / 31.5, x 128 210 / 90; z2z 4096 x 32 626 / 306. ZLUDA_FFT_FOUR=0 / 1 turns it off / on for every
-/// length that splits.
-fn four_split(n: u32, double: bool, total: u64) -> Option<(u32, u32)> {
-    let max = SMEM_MAX[double as usize];
-    let on = match std::env::var("ZLUDA_FFT_FOUR").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => n > [SMEM_MAX[0], SMEM_IP_MAX[1]][double as usize] && total <= FOUR_MAX_TOTAL,
-    };
-    if !on || n > max * max {
-        return None;
-    }
-    let mut n1 = (n as f64).sqrt() as u32;
-    while n1 >= 4 {
-        let n2 = n / n1;
-        // both chains in threadgroup memory (Plan::smem_ok)
-        let ok = |l: u32| factor_max(l, max_radix(l, double)).is_some_and(|r| (2..=12).contains(&r.len()));
-        if n % n1 == 0 && n2 <= max && ok(n1) && ok(n2) {
-            return Some((n1, n2));
-        }
-        n1 -= 1;
-    }
-    None
-}
-
-/// The most elements (every transform of a plan) for which four_split chooses four steps
-const FOUR_MAX_TOTAL: u64 = 16384;
-
-/// The longest transform in threadgroup memory (32 KB): f32, f64; {p}fft_smem (two buffers)
-const SMEM_MAX: [u32; 2] = [2048, 1024];
-/// {p}fft_smem_ip (one buffer, in place): f64 only (for f32 the passes over the whole GPU are faster)
-const SMEM_IP_MAX: [u32; 2] = [0, 2048];
-
-/// {p}fft_smem_ip's in-place decimation in frequency leaves frequency k = o_1 + R_1 (o_2 + R_2 (...)) at
-/// o_1 n / R_1 + o_2 n / (R_1 R_2) + ...
-fn digit_reversal(n: u32, radices: &[u32]) -> Vec<i32> {
-    (0..n)
-        .map(|k| {
-            let (mut pos, mut rem, mut l) = (0, k, n);
-            for &r in radices {
-                l /= r;
-                pos += (rem % r) * l;
-                rem /= r;
-            }
-            pos as i32
-        })
-        .collect()
-}
-
-/// An in-place radix-2 FFT on the host (Bluestein's kernel at plan time), forward
+/// An in-place radix-2 FFT (exp(-2 pi i j k / n)) of a power-of-two length, in f64 on the host
 fn host_fft(a: &mut [(f64, f64)]) {
     let n = a.len();
     let mut j = 0;
@@ -306,531 +295,1141 @@ fn host_fft(a: &mut [(f64, f64)]) {
     }
     let mut len = 2;
     while len <= n {
-        for s in (0..n).step_by(len) {
+        for start in (0..n).step_by(len) {
             for k in 0..len / 2 {
-                let w = root(k as u64, len as u64);
-                let (ur, ui) = a[s + k];
-                let (vr0, vi0) = a[s + k + len / 2];
-                let (vr, vi) = (vr0 * w.0 - vi0 * w.1, vr0 * w.1 + vi0 * w.0);
-                a[s + k] = (ur + vr, ui + vi);
-                a[s + k + len / 2] = (ur - vr, ui - vi);
+                let ang = -2.0 * std::f64::consts::PI * (k as f64) / (len as f64);
+                let (sn, cs) = ang.sin_cos();
+                let (ur, ui) = a[start + k];
+                let (vr, vi) = a[start + k + len / 2];
+                let (tr, ti) = (vr * cs - vi * sn, vr * sn + vi * cs);
+                a[start + k] = (ur + tr, ui + ti);
+                a[start + k + len / 2] = (ur - tr, ui - ti);
             }
         }
         len <<= 1;
     }
 }
 
-/// The transform of length n of a plan of `total` elements
-fn axis(n: u32, double: bool, total: u64) -> Result<Axis, String> {
-    if factor(n).is_some() {
-        if let Some((n1, n2)) = four_split(n, double, total) {
-            let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
-            let (a, b) = (chain(n1, double)?, chain(n2, double)?);
-            return Ok(Axis::Four(Four { n1, n2, a, b, tw: to_device(&tw, double)? }));
-        }
-        return chain(n, double).map(Axis::Chain);
-    }
-    let m = (2 * n as u64 - 1).next_power_of_two() as u32;
-    // chirp c_k = exp(-pi i k^2 / n) = w_{2n}^(k^2 mod 2n)
-    let c: Vec<(f64, f64)> = (0..n as u64).map(|k| root((k * k) % (2 * n as u64), 2 * n as u64)).collect();
-    let mut b = vec![(0.0, 0.0); m as usize];
-    for k in 0..n as usize {
-        let v = (c[k].0, -c[k].1);
-        b[k] = v;
-        if k > 0 {
-            b[m as usize - k] = v;
+unsafe fn upload_c(v: &[(f64, f64)], double: bool) -> Result<Tmp, cufftResult> {
+    let mut b = Vec::with_capacity(v.len() * if double { 16 } else { 8 });
+    for &(r, i) in v {
+        if double {
+            b.extend_from_slice(&r.to_le_bytes());
+            b.extend_from_slice(&i.to_le_bytes());
+        } else {
+            b.extend_from_slice(&(r as f32).to_le_bytes());
+            b.extend_from_slice(&(i as f32).to_le_bytes());
         }
     }
-    host_fft(&mut b);
-    Ok(Axis::Bluestein(Bluestein {
-        n,
-        m,
-        chain: chain(m, double)?,
-        chirp: to_device(&c, double)?,
-        bft: to_device(&b, double)?,
-    }))
+    upload(&b)
 }
 
-// ---------------------------------------------------------------------------------------------- plan creation
-
-fn kind_of(t: c_int) -> R<(Kind, bool)> {
-    Ok(match t {
-        CUFFT_C2C => (Kind::C2C, false),
-        CUFFT_R2C => (Kind::R2C, false),
-        CUFFT_C2R => (Kind::C2R, false),
-        CUFFT_Z2Z => (Kind::C2C, true),
-        CUFFT_D2Z => (Kind::R2C, true),
-        CUFFT_Z2D => (Kind::C2R, true),
-        _ => return Err(CUFFT_INVALID_TYPE),
-    })
-}
-
-/// Work bytes of a plan: two complex work buffers of the whole batch (and Bluestein's scratch)
-fn work_bytes(dims: [u32; 3], batch: u32, double: bool) -> u64 {
-    let vol = dims.iter().map(|&d| d as u64).product::<u64>() * batch as u64;
-    let cb = if double { 16 } else { 8 };
-    let mut b = 2 * vol * cb;
-    for &d in &dims {
-        if d > 1 && factor(d).is_none() {
-            let m = (2 * d as u64 - 1).next_power_of_two();
-            b += 2 * vol / d as u64 * m * cb;
-        }
-    }
-    b
-}
-
-unsafe fn make(
-    rank: c_int,
-    n: &[i64],
-    inembed: Option<&[i64]>,
-    istride: i64,
-    idist: i64,
-    onembed: Option<&[i64]>,
-    ostride: i64,
-    odist: i64,
-    ty: c_int,
-    batch: i64,
-) -> R<Plan> {
-    let (kind, double) = kind_of(ty)?;
-    if !(1..=3).contains(&rank) || batch < 1 {
-        return Err(CUFFT_INVALID_SIZE);
-    }
-    if n.iter().any(|&d| d < 1) {
-        return Err(CUFFT_INVALID_SIZE);
-    }
-    let mut dims = [1u32; 3];
-    for (i, &d) in n.iter().enumerate() {
-        dims[3 - rank as usize + i] = u32::try_from(d).map_err(|_| CUFFT_INVALID_SIZE)?;
-    }
-    // indices are 32-bit in the kernels: the batch's interleaved elements below 2^31
-    let vol = dims.iter().map(|&d| d as u64).product::<u64>();
-    if vol * batch as u64 * 2 >= 1 << 31 {
-        return Err(fail("transform too large", CUFFT_INVALID_SIZE));
-    }
-    let batch = batch as u32;
-    let advanced = match (inembed, onembed) {
-        (Some(ie), Some(oe)) => {
-            let pad = |e: &[i64]| {
-                let mut p = [1i64; 3];
-                for (i, &v) in e.iter().enumerate() {
-                    p[3 - rank as usize + i] = v;
-                }
-                p
-            };
-            let (ip, op) = (pad(ie), pad(oe));
-            if istride < 1 || ostride < 1 || idist < 0 || odist < 0 {
-                return Err(CUFFT_INVALID_VALUE);
-            }
-            Some((
-                Layout { stride: istride, dist: idist, e1: ip[1], e2: ip[2] },
-                Layout { stride: ostride, dist: odist, e1: op[1], e2: op[2] },
-            ))
-        }
-        _ => None,
-    };
-    if !crate::backend::use_agx() {
-        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
-    }
-    LIB.load().map_err(|e| fail(e, CUFFT_SETUP_FAILED))?;
-    let mut axes = vec![];
-    let mut scratch_elems = 0u64;
-    let halved = kind != Kind::C2C && dims[2] % 2 == 0 && std::env::var_os("ZLUDA_FFT_NO_HALF").is_none();
-    let half = if halved {
-        let tw: Vec<(f64, f64)> = (0..=dims[2] as u64 / 2).map(|k| root(k, dims[2] as u64)).collect();
-        Some(to_device(&tw, double).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?)
+/// An axis of length len and stride s: its twiddles, a split of a long power of two, Bluestein for a contiguous
+/// one with a large prime factor
+unsafe fn make_axis(len: i64, s: i64, double: bool) -> Result<Axis, cufftResult> {
+    let m = small_max(double);
+    let split = if s == 1 && len > contig_max(double) && len >= 256 && len <= m * m && len & (len - 1) == 0 {
+        let n2 = split_n2(len);
+        Some((n2, twiddles(len / n2, double)?, twiddles(n2, double)?))
+    } else if let (true, Some(n2)) = (!double && s == 1 && len > small_max(double) / 2 && len & (len - 1) != 0
+        && len % 16 != 0 && std::env::var_os("ZLUDA_FFT_NO_MIX_SPLIT").is_none(), mix_split_n2(len, double))
+    {
+        // single precision, radices 2..8, too long for one sfft_smix: sfft_smix_c over the n1-point columns, then
+        // sfft_smix_t over the n2-point rows, two launches instead of one per radix (c2c 3000 x 16 33.4 -> 28.3 us;
+        // c2c 6561 x 16 64.9 -> 54.1 us; double slower, z2z 6561 x 8 274.5 -> 377.6: the software arithmetic of
+        // smix's index work). Not when 16 divides len: the radix-16 passes win there (c2c 6000 x 16 43.0 us, split
+        // 46.7 with 1024-point tiles, 50.6 with 2048, 60.3 with 512)
+        Some((n2, twiddles(len / n2, double)?, twiddles(n2, double)?))
     } else {
         None
     };
-    for a in (0..3).rev() {
-        let len = if a == 2 && halved { dims[2] / 2 } else { dims[a] };
-        if len > 1 {
-            let total = if halved { vol / 2 } else { vol } * batch as u64;
-            let ax = axis(len, double, total).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?;
-            if let Axis::Bluestein(b) = &ax {
-                scratch_elems = scratch_elems.max(vol * batch as u64 / b.n as u64 * b.m as u64);
+    let blue = if s == 1 && len >= 8 && largest_prime(len) >= if largest_prime(len) == len { blue_min_p() } else { blue_min_p_composite() } && 2 * len - 1 <= m * m {
+        let n = len;
+        let bm = ((2 * n - 1) as u64).next_power_of_two() as i64;
+        let chirp: Vec<(f64, f64)> = (0..n)
+            .map(|j| {
+                let k = ((j as i128 * j as i128) % (2 * n as i128)) as f64;
+                let (sn, cs) = (std::f64::consts::PI * k / n as f64).sin_cos();
+                (cs, -sn)
+            })
+            .collect();
+        let spectrum = |conj: bool| -> Vec<(f64, f64)> {
+            let mut b = vec![(0.0, 0.0); bm as usize];
+            for j in 0..n as usize {
+                let (r, i) = chirp[j];
+                let v = if conj { (r, -i) } else { (r, i) };
+                b[j] = v;
+                if j > 0 {
+                    b[bm as usize - j] = v;
+                }
             }
-            axes.push((a, ax));
-        }
-    }
-    let cb = if double { 16 } else { 8 };
-    if scratch_elems * 2 >= 1 << 31 {
-        return Err(fail("Bluestein transform too large", CUFFT_INVALID_SIZE));
-    }
-    let alloc = |b: u64| Tmp::new(b).map_err(|e| fail(e, CUFFT_ALLOC_FAILED));
-    let work = [alloc(vol * batch as u64 * cb)?, alloc(vol * batch as u64 * cb)?];
-    let scratch = if scratch_elems > 0 { Some([alloc(scratch_elems * cb)?, alloc(scratch_elems * cb)?]) } else { None };
-    Ok(Plan { kind, double, dims, batch, advanced, axes, work, scratch, half, stream: std::ptr::null_mut() })
+            host_fft(&mut b);
+            b.iter().map(|&(r, i)| (r / bm as f64, i / bm as f64)).collect()
+        };
+        Some(Box::new(Blue {
+            m: bm,
+            chirp: upload_c(&chirp, double)?,
+            bf: upload_c(&spectrum(true), double)?,
+            bi: upload_c(&spectrum(false), double)?,
+            ax: make_axis(bm, 1, double)?,
+        }))
+    } else {
+        None
+    };
+    Ok(Axis { n: len, s, tw: twiddles(len, double)?, split, blue })
 }
 
-// ---------------------------------------------------------------------------------------------------- execution
+/// Points of {s,d}fft_small's threadgroup memory (a workgroup's transforms together)
+fn small_max(double: bool) -> i64 {
+    if double { 2048 } else { 4096 }
+}
+
+/// Points of the "_m" copies of {s,d}fft_small (fft/gen_kernels.py MED): a tile of at most this many points runs
+/// in them, more workgroups a core (threadgroup memory: 64 KB a core)
+fn small_med() -> i64 {
+    env_i64("ZLUDA_FFT_MED", 1024)
+}
+
+/// "_m" where a tile of `points` fits {s,d}fft_small's smaller threadgroup buffers
+fn med_suffix(points: i64) -> &'static str {
+    if points <= small_med() { "_m" } else { "" }
+}
+
+/// The longest contiguous power-of-two axis transformed whole by {s,d}fft_small (longer ones split)
+fn contig_max(double: bool) -> i64 {
+    env_i64("ZLUDA_FFT_CONTIG_MAX", small_max(double)).min(small_max(double))
+}
+
+/// The packed radices of an n-point {pre}fft_smix pass (radices_mix, for double each 8 as 4 x 2 where that keeps six
+/// passes and no 7: see axis_passes), or None where n has another radix or more than six passes
+fn mix_rad(n: i64, double: bool) -> Option<i64> {
+    let mut rs = radices_mix(n);
+    if double && !rs.contains(&7) && std::env::var_os("ZLUDA_FFT_SMIX_D8").is_none() {
+        let n8 = rs.iter().filter(|&&r| r == 8).count();
+        if rs.len() + n8 <= 6 {
+            let mut t: Vec<i64> = Vec::new();
+            for &r in &rs {
+                if r == 8 { t.push(4); t.push(2); } else { t.push(r); }
+            }
+            rs = t;
+        }
+    }
+    if n < 2 || rs.len() > 6 || !rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r)) {
+        return None;
+    }
+    Some(rs.iter().rev().fold(0i64, |acc, &r| (acc << 5) | r) | ((rs.len() as i64) << 32))
+}
+
+/// n2 of a long axis of radices 2..8 (not a power of two) split n = n1 n2 over {pre}fft_smix_c / _t: both halves
+/// within {pre}fft_smix (half the threadgroup memory, six passes at most), the most even such split
+fn mix_split_n2(n: i64, double: bool) -> Option<i64> {
+    let h = small_max(double) / 2;
+    (2..=h).filter(|&d| n % d == 0 && n / d <= h && mix_rad(d, double).is_some() && mix_rad(n / d, double).is_some())
+        .min_by_key(|&d| (d.max(n / d), d))
+}
+
+
+/// A power-of-two axis of half the threadgroup memory (f32: 2048 points) through {pre}fft_smix (radix-8 passes)
+/// instead of {pre}fft_small, which holds the whole buffer a workgroup (simulated: c2c 2048 x 512 162.5 -> 123.9 us,
+/// 2048 x 2048 1226.9 -> 966.1, 64 x 2048 x 8 235.8 -> 195.9, 2048 x 64 x 8 223.7 -> 195.5; 1024 points slower,
+/// 1024 x 1024 94.6 -> 125.5). A real transform of that length takes the packed path (n / 2 = 1024 points): r2c
+/// 2048 x 512 147.0 -> 75.6 us, c2r 149.1 -> 75.2, r2c 64 x 2048 x 8 184.6 -> 114.7; 4096 points as well (r2c 4096
+/// x 64 35.6 -> 33.2, c2r 36.1 -> 32.8), not 1024 (r2c 1024 x 256 27.8 -> 28.9, 256 x 1024 19.5 -> 26.7).
+/// Double too at 2048 points (d2z 2048 x 64 217.8 -> 123.0 us, z2d 218.2 -> 121.6: dfft_small_m on 1024), its complex axis staying in
+/// dfft_small (z2z 2048 x 64 221.6 us; split 291.5).
+/// ZLUDA_FFT_SMIX_2048=0 disables
+fn smix_pow2(n: i64, double: bool) -> bool {
+    !double && n == small_max(double) / 2 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")
+}
+
+/// n2 of a long axis n = n1 n2 split over {s,d}fft_small
+fn split_n2(n: i64) -> i64 {
+    1i64 << n.trailing_zeros().div_ceil(2)
+}
+
+/// The largest power of two <= v
+fn pow2_floor(v: i64) -> i64 {
+    1i64 << (63 - v.max(1).leading_zeros())
+}
+
+pub struct Plan {
+    kind: c_int,
+    /// the logical dimensions, three of them (leading 1s for lower ranks)
+    dims: [i64; 3],
+    batch: i64,
+    /// the layouts given (None: cuFFT's default, chosen at execution for in-place real transforms)
+    inl: Option<Layout>,
+    outl: Option<Layout>,
+    axes: Vec<Axis>,
+    /// a real transform of even length n = 2 m on its last axis: the m-point complex axis its pairs are transformed
+    /// over ({pre}fft_rpost / _rpre)
+    rhalf: Option<Axis>,
+    stream: *mut c_void,
+    work: u64,
+    auto_alloc: bool,
+}
+
+unsafe impl Send for Plan {}
+
+fn plans() -> &'static Mutex<HashMap<cufftHandle, Box<Plan>>> {
+    static P: OnceLock<Mutex<HashMap<cufftHandle, Box<Plan>>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_handle() -> cufftHandle {
+    static N: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_double(kind: c_int) -> bool {
+    matches!(kind, CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
+}
+
+/// The argument errors of the estimate / size queries: a size or batch below 1, an unknown transform type
+/// A status as a result
+fn ok(r: cufftResult) -> R {
+    if r == CUFFT_SUCCESS { Ok(()) } else { Err(r) }
+}
+
+fn estimate_args(dims: &[i64], kind: c_int, batch: i64) -> Result<(), cufftResult> {
+    if dims.iter().any(|&d| d < 1) || batch < 1 {
+        return Err(CUFFT_INVALID_SIZE);
+    }
+    if !kind_ok(kind) {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    Ok(())
+}
+
+fn kind_ok(kind: c_int) -> bool {
+    matches!(kind, CUFFT_R2C | CUFFT_C2R | CUFFT_C2C | CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
+}
 
 impl Plan {
-    fn p(&self) -> &'static str {
-        if self.double {
-            "z"
+    fn elem(&self) -> u64 {
+        if is_double(self.kind) {
+            8
         } else {
-            "c"
+            4
         }
     }
-    fn real(&self, v: f64) -> Arg<'static> {
-        if self.double {
-            f64a(v)
+    fn vol(&self) -> i64 {
+        self.dims.iter().product()
+    }
+    fn total(&self) -> i64 {
+        self.vol() * self.batch
+    }
+    /// The bytes of the contiguous complex work buffers execution allocates
+    fn work_size(&self) -> u64 {
+        2 * self.total() as u64 * 2 * self.elem()
+    }
+    fn prefix(&self) -> &'static str {
+        if is_double(self.kind) {
+            "d"
         } else {
-            f32a(v as f32)
+            "s"
         }
     }
+}
 
-    /// The stages of a transform, in order: every Stockham pass of every axis (last axis first), and Bluestein's
-    /// convolution as one stage for an axis whose length has a large prime factor
-    fn stages(&self) -> Vec<Stage> {
-        self.stages_in(self.dims, |_| true)
+/// cuFFT's default layouts: the real side's last axis is padded to 2 (n / 2 + 1) reals for in-place transforms
+fn default_layout(dims: [i64; 3], half: bool, padded_real: bool) -> Layout {
+    let mut last = dims[2];
+    if half {
+        last = dims[2] / 2 + 1;
+    } else if padded_real {
+        last = 2 * (dims[2] / 2 + 1);
     }
+    Layout { stride: 1, dist: dims[0] * dims[1] * last, e1: dims[1], e2: last }
+}
 
-    /// The stages of the axes `pick` accepts over data of dimensions `dims` (the plan's, or with the last one
-    /// halved for real transforms)
-    fn stages_in(&self, dims: [u32; 3], pick: impl Fn(usize) -> bool) -> Vec<Stage> {
-        let total: u64 = dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
-        let mut out = vec![];
-        for (ai, (a, ax)) in self.axes.iter().enumerate() {
-            if !pick(*a) {
-                continue;
-            }
-            let inner: u32 = dims[a + 1..].iter().product();
-            let strided_smem = |c: &Chain| {
-                let ntr = (total / c.n as u64) as u32;
-                ntr <= 128 || self.group(c, inner, ntr) >= 4
-            };
-            match ax {
-                // contiguous axes; strided ones of up to 128 transforms or of 4 or more neighbours per workgroup
-                // (simulated 2D 128 x 128, the strided axis: about 20 us in passes, 18.6 us a transform per
-                // workgroup, 12.5 us four)
-                Axis::Chain(c) if (inner == 1 || strided_smem(c)) && self.smem_ok(c) => {
-                    out.push(Stage::Smem { axis: ai, part: 0, inner, ntr: (total / c.n as u64) as u32 })
-                }
-                Axis::Four(f) => {
-                    let (n1, n2) = (f.n1 as u64, f.n2 as u64);
-                    out.push(Stage::Smem { axis: ai, part: 1, inner: inner * f.n2, ntr: (total / n1) as u32 });
-                    out.push(Stage::Twt { axis: ai, inner, total });
-                    out.push(Stage::Smem { axis: ai, part: 2, inner: inner * f.n1, ntr: (total / n2) as u32 });
-                }
-                Axis::Chain(c) => {
-                    let ntr = (total / c.n as u64) as u32;
-                    let mut ns = 1;
-                    for &r in &c.radices {
-                        out.push(Stage::Pass { axis: ai, r, ns, inner, ntr });
-                        ns *= r;
-                    }
-                }
-                Axis::Bluestein(b) => out.push(Stage::Blu { axis: ai, inner, ntr: (total / b.n as u64) as u32 }),
-            }
-        }
-        out
+unsafe fn make_plan(
+    kind: c_int,
+    rank: c_int,
+    n: *const c_int,
+    inembed: *const c_longlong,
+    istride: i64,
+    idist: i64,
+    onembed: *const c_longlong,
+    ostride: i64,
+    odist: i64,
+    batch: i64,
+    nembed_i32: (*const c_int, *const c_int),
+) -> Result<Plan, cufftResult> {
+    if !kind_ok(kind) {
+        return Err(CUFFT_INVALID_TYPE);
     }
-
-    /// whether a chain runs in one launch in threadgroup memory (32 KB): lengths up to 2048 (f32) / 1024 (f64), f64
-    /// up to 2048 in place, at least two passes (one pass is as fast as a plain pass, which uses more threads)
-    fn smem_ok(&self, c: &Chain) -> bool {
-        (c.n <= SMEM_MAX[self.double as usize] || c.rev.is_some())
-            && (2..=12).contains(&c.radices.len())
-            && std::env::var_os("ZLUDA_FFT_NO_SMEM").is_none()
+    if !(1..=3).contains(&rank) || n.is_null() || batch < 1 {
+        return Err(CUFFT_INVALID_VALUE);
     }
-
-    /// how many neighbouring transforms of a strided axis {p}fft_smemg takes per workgroup: a power of two dividing
-    /// inner, within threadgroup memory, leaving at least 32 workgroups (simulated 2D 128 x 128, the strided axis:
-    /// 18.6 us one transform per workgroup, 12.5 with 2 or 4, 14.9 with 8, 19.2 with 16); 1 for contiguous axes and
-    /// in place. ZLUDA_FFT_SMEM_G caps it.
-    fn group(&self, c: &Chain, inner: u32, ntr: u32) -> u32 {
-        if inner <= 1 || c.rev.is_some() {
-            return 1;
+    let r = rank as usize;
+    let mut dims = [1i64; 3];
+    for k in 0..r {
+        let v = *n.add(k) as i64;
+        if v < 1 {
+            return Err(CUFFT_INVALID_SIZE);
         }
-        let cap = std::env::var("ZLUDA_FFT_SMEM_G").ok().and_then(|v| v.parse().ok()).unwrap_or(16u32);
-        let mut g = 1;
-        while 2 * g <= cap && 2 * g * c.n <= SMEM_MAX[self.double as usize] && inner % (2 * g) == 0
-            && ntr / (2 * g) >= 32
-        {
-            g *= 2;
-        }
-        g
+        dims[3 - r + k] = v;
     }
+    if dims.iter().product::<i64>() * batch > i32::MAX as i64 / 4 {
+        return Err(CUFFT_INVALID_SIZE);
+    }
+    let embed = |p64: *const c_longlong, p32: *const c_int, k: usize| -> i64 {
+        if !p64.is_null() {
+            *p64.add(k)
+        } else {
+            *p32.add(k) as i64
+        }
+    };
+    let layout = |p64: *const c_longlong, p32: *const c_int, stride: i64, dist: i64| -> Option<Layout> {
+        if p64.is_null() && p32.is_null() {
+            return None;
+        }
+        // the embed of each axis but the first; lower ranks are the last axes
+        let mut e = [1i64; 3];
+        for k in 1..r {
+            e[3 - r + k] = embed(p64, p32, k);
+        }
+        Some(Layout { stride, dist, e1: e[1], e2: e[2] })
+    };
+    let inl = layout(inembed, nembed_i32.0, istride, idist);
+    let outl = layout(onembed, nembed_i32.1, ostride, odist);
+    let double = is_double(kind);
+    let mut axes = Vec::new();
+    let mut s = 1;
+    for k in (0..3).rev() {
+        let len = dims[k];
+        if len > 1 {
+            axes.push(make_axis(len, s, double)?);
+        }
+        s *= len;
+    }
+    let rhalf = if kind != CUFFT_C2C && kind != CUFFT_Z2Z && dims[2] % 2 == 0 && dims[2] >= 4 {
+        Some(make_axis(dims[2] / 2, 1, double)?)
+    } else {
+        None
+    };
+    Ok(Plan {
+        kind,
+        dims,
+        batch,
+        inl,
+        outl,
+        axes,
+        rhalf,
+        stream: std::ptr::null_mut(),
+        work: 0,
+        auto_alloc: true,
+    })
+}
 
-    /// every pass of `c` over `ntr` transforms of x into y, `group` transforms per workgroup
-    fn smem(&self, c: &Chain, inner: u32, ntr: u32, sgn: f64, x: u64, y: u64) -> R {
-        let mut rad = [0i32; 2];
-        for (q, &r) in c.radices.iter().enumerate() {
-            rad[q / 6] |= (r as i32) << (5 * (q % 6));
+/// exp(-2 pi i k / n), k < n, interleaved
+unsafe fn twiddles(n: i64, double: bool) -> Result<Tmp, cufftResult> {
+    let mut b = Vec::with_capacity(n as usize * if double { 16 } else { 8 });
+    for k in 0..n {
+        // the angle reduced to the first octant's accuracy: k / n in [0, 1) exactly as a fraction
+        let a = -2.0 * std::f64::consts::PI * (k as f64) / (n as f64);
+        let (s, c) = a.sin_cos();
+        if double {
+            b.extend_from_slice(&c.to_le_bytes());
+            b.extend_from_slice(&s.to_le_bytes());
+        } else {
+            b.extend_from_slice(&(c as f32).to_le_bytes());
+            b.extend_from_slice(&(s as f32).to_le_bytes());
         }
-        // threads: the butterflies of the pass with the most (the smallest radix), in SIMD groups, at most 256
-        let g = self.group(c, inner, ntr);
-        let minr = *c.radices.iter().min().unwrap_or(&2);
-        let threads = (g * c.n / minr).clamp(32, 256).div_ceil(32) * 32;
-        let grid = (ntr / g).clamp(1, 65535);
-        let mut args = vec![i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32)];
-        if g > 1 {
-            args.push(i32a(g.trailing_zeros() as i32));
-        }
-        args.extend([
-            self.real(sgn), i32a(c.radices.len() as i32), i32a(rad[0]), i32a(rad[1]), ptr(x), ptr(y), ptr(c.tw.0),
-        ]);
-        let name = match &c.rev {
-            Some(rev) => {
-                args.push(ptr(rev.0));
-                format!("{}fft_smem_ip", self.p())
-            }
-            None if g > 1 => format!("{}fft_smemg", self.p()),
-            None => format!("{}fft_smem", self.p()),
+    }
+    upload(&b)
+}
+
+fn contiguous_complex(l: &Layout, dims: [i64; 3]) -> bool {
+    l.stride == 1 && l.e1 == dims[1] && l.e2 == dims[2] && l.dist == dims.iter().product::<i64>()
+}
+
+unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_int]) -> R {
+    let g = plans().lock().unwrap();
+    let p = g.get(&plan).ok_or(CUFFT_INVALID_PLAN)?;
+    if !want.contains(&p.kind) {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    if dir != CUFFT_FORWARD && dir != CUFFT_INVERSE {
+        return Err(CUFFT_INVALID_VALUE);
+    }
+    if idata == 0 || odata == 0 {
+        return Err(CUFFT_INVALID_VALUE);
+    }
+    let pre = p.prefix();
+    let e = p.elem();
+    let dims = p.dims;
+    let total = p.total();
+    let in_place = idata == odata;
+    let (in_mode, out_mode, dir) = match p.kind {
+        CUFFT_R2C | CUFFT_D2Z => (1, 2, CUFFT_FORWARD),
+        CUFFT_C2R | CUFFT_Z2D => (2, 1, CUFFT_INVERSE),
+        _ => (0, 0, dir),
+    };
+    let inl = p.inl.unwrap_or_else(|| default_layout(dims, in_mode == 2, in_mode == 1 && in_place));
+    let outl = p.outl.unwrap_or_else(|| default_layout(dims, out_mode == 2, out_mode == 1 && in_place));
+    // R2C / D2Z whose last axis is a power of two that fits threadgroup memory: that axis in one launch reading the
+    // real input and storing the half spectrum ({pre}fft_small_r*), the other axes as complex passes over the
+    // n / 2 + 1 columns only, in the default half layout (no gather / scatter). C2R / Z2D the other way round: the
+    // other axes over the half spectrum, then the last one with the conjugates mirrored and the real parts out
+    // ({pre}fft_small_i*). With one axis the user's strides and distances are used directly; with more, rows at a
+    // fixed pitch (the default and padded layouts).
+    if in_mode != 0 && !p.axes.is_empty() && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
+        let a = &p.axes[0];
+        let n = a.n;
+        let h = n / 2 + 1;
+        // (real side, half side): (row pitch, element stride)
+        let (rl, hl) = if in_mode == 1 { (&inl, &outl) } else { (&outl, &inl) };
+        let rows_ok = |l: &Layout| l.stride == 1 && l.e1 == dims[1] && l.dist == dims[0] * dims[1] * l.e2;
+        let lay = if p.axes.len() == 1 {
+            Some(((rl.dist, rl.stride), (hl.dist, hl.stride)))
+        } else if rows_ok(rl) && rows_ok(hl) && hl.e2 == h && a.n == dims[2] {
+            Some(((rl.e2, 1), (h, 1)))
+        } else {
+            None
         };
-        match LIB.launch(&name, [grid, 1, 1], [threads, 1, 1], &args) {
-            Ok(()) => Ok(()),
-            Err(Fault::Sticky) => Err(CUFFT_EXEC_FAILED),
-            Err(Fault::Launch(e)) => Err(fail(e, CUFFT_EXEC_FAILED)),
+        if let (true, Some(((rd, rs), (hd, hs)))) = (a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8)
+            && !(n >= 2048 && std::env::var("ZLUDA_FFT_SMIX_2048").as_deref() != Ok("0")), lay) {
+            let sg: f64 = if in_mode == 2 { -1.0 } else { 1.0 };
+            let sgn: Vec<u8> = if e == 8 { sg.to_le_bytes().to_vec() } else { (sg as f32).to_le_bytes().to_vec() };
+            let rows = total / n;
+            let htotal = rows * h;
+            // the other axes over the half spectrum, planned as complex axes at their half-spectrum stride (a
+            // power-of-two length: one {pre}fft_small_c(g) launch, 256 x 256: 31.0 -> 22.7 us, 1024 x 64 35.7 -> 24.3)
+            let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() && std::env::var_os("ZLUDA_FFT_NO_CG").is_none();
+            let mut hp: Vec<Pass> = Vec::new();
+            for (i, b) in p.axes.iter().enumerate().skip(1) {
+                let hs = b.s / n * h;
+                hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                    |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
+            }
+            let last_axis = |x: u64, y: u64| -> R {
+                let v = if in_mode == 2 { "i" } else { "r" };
+                let c = pow2_floor((small_max(e == 8) / n).min(rows & -rows).min((tile_points() / n).max(1)));
+                let bfl = c * n / 4;
+                let (block, kk) = if c == 1 && bfl > 512 {
+                    (bfl as u32, "_1")
+                } else if bfl > 512 {
+                    ((bfl / 2) as u32, "_k2")
+                } else {
+                    (bfl as u32, "")
+                };
+                let lg = n.trailing_zeros() as i64;
+                let grid = ((rows / c) as u64).clamp(1, 1 << 16) as u32;
+                let ((d, e1), (t2, e2)) = if in_mode == 1 { ((rd, rs), (hd, hs)) } else { ((hd, hs), (rd, rs)) };
+                launch_block(&format!("{pre}fft_small_{v}{kk}{}", med_suffix(c * n)), grid, block, &[
+                    i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(x), Arg::Addr(y), Arg::Addr(a.tw.0),
+                    Arg::Value(sgn.clone()), i32v(1), i32v(d), i32v(0), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(a.tw.0),
+                    i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
+                ])
+            };
+            let half_pass = |q: &Pass, x: u64, y: u64| -> R { run_pass(pre, e == 8, q, htotal, x, y, &sgn) };
+            let hbytes = (htotal * 2 * e as i64) as u64;
+            if in_mode == 1 {
+                // passes alternate the output and one work buffer, ending in the output
+                let t0 = Tmp::new(if hp.is_empty() { 16 } else { hbytes })?;
+                let mut cur = if hp.len() % 2 == 0 { odata } else { t0.0 };
+                last_axis(idata, cur)?;
+                for q in &hp {
+                    let dst = if cur == odata { t0.0 } else { odata };
+                    half_pass(q, cur, dst)?;
+                    cur = dst;
+                }
+                return Ok(());
+            }
+            // C2R: the half spectrum's passes into work buffers (the input is left as it is), then the last axis
+            if hp.is_empty() {
+                return last_axis(idata, odata);
+            }
+            let ts = [Tmp::new(hbytes)?, Tmp::new(hbytes)?];
+            let mut cur = idata;
+            for q in &hp {
+                let dst = if cur == ts[0].0 { ts[1].0 } else { ts[0].0 };
+                half_pass(q, cur, dst)?;
+                cur = dst;
+            }
+            return last_axis(cur, odata);
         }
     }
-
-    fn pass(&self, c: &Chain, r: u32, ns: u32, inner: u32, ntr: u32, sgn: f64, x: u64, y: u64) -> R {
-        launch(&format!("{}fft_r{r}", self.p()), ntr as u64 * (c.n / r) as u64, &[
-            i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), i32a(ns as i32), self.real(sgn), ptr(x), ptr(y),
-            ptr(c.tw.0),
-        ])
-    }
-
-    /// Runs one stage from `src` into `dst` (different buffers)
-    fn run_stage(&self, st: &Stage, sgn: f64, src: u64, dst: u64) -> R {
-        match *st {
-            Stage::Pass { axis, r, ns, inner, ntr } => match &self.axes[axis].1 {
-                Axis::Chain(c) => self.pass(c, r, ns, inner, ntr, sgn, src, dst),
-                _ => Err(CUFFT_INTERNAL_ERROR),
-            },
-            Stage::Smem { axis, part, inner, ntr } => match (&self.axes[axis].1, part) {
-                (Axis::Chain(c), 0) => self.smem(c, inner, ntr, sgn, src, dst),
-                (Axis::Four(f), 1) => self.smem(&f.a, inner, ntr, sgn, src, dst),
-                (Axis::Four(f), 2) => self.smem(&f.b, inner, ntr, sgn, src, dst),
-                _ => Err(CUFFT_INTERNAL_ERROR),
-            },
-            Stage::Twt { axis, inner, total } => {
-                let Axis::Four(f) = &self.axes[axis].1 else { return Err(CUFFT_INTERNAL_ERROR) };
-                launch(&format!("{}fft_twt", self.p()), total, &[
-                    i32a(f.n1 as i32), i32a(f.n2 as i32), i32a(inner as i32), i32a(total as i32), self.real(sgn),
-                    ptr(src), ptr(dst), ptr(f.tw.0),
-                ])
+    // R2C / D2Z (C2R / Z2D) of an even last axis n = 2 m otherwise: the real pairs as m complex points, the m-point
+    // transform, then {pre}fft_rpost to the half spectrum (before it, {pre}fft_rpre from the half spectrum) and the
+    // other axes over the n / 2 + 1 columns only, instead of the n-point complex transform of the gathered reals
+    // and every axis over all n columns
+    if let (true, Some(rh)) = (in_mode != 0 && std::env::var_os("ZLUDA_FFT_NO_RPACK").is_none(), &p.rhalf) {
+        let n = dims[2];
+        let (m, h) = (n / 2, n / 2 + 1);
+        let (rl, hl) = if in_mode == 1 { (&inl, &outl) } else { (&outl, &inl) };
+        let flat = dims[0] * dims[1] == 1;
+        if rl.stride == 1 && (p.batch == 1 || rl.dist % 2 == 0) && (flat || rl.e2 % 2 == 0) {
+            let zl = Layout { stride: 1, dist: rl.dist / 2, e1: rl.e1, e2: if flat { m } else { rl.e2 / 2 } };
+            let zdims = [dims[0], dims[1], m];
+            let hdims = [dims[0], dims[1], h];
+            // contiguous rows of `d` points (the embeds of a single transform's absent axes ignored)
+            let dense = |l: &Layout, d: [i64; 3]| {
+                let v = d.iter().product::<i64>();
+                l.stride == 1 && (flat || l.e2 == d[2] && (dims[0] == 1 || l.e1 == d[1])) && (p.batch == 1 || l.dist == v)
+            };
+            let rows = total / n;
+            let (zt, ht) = (rows * m, rows * h);
+            let bytes = (zt.max(ht) * 2 * e as i64) as u64;
+            let ts = [Tmp::new(bytes)?, Tmp::new(bytes)?];
+            let free = |c: u64| if c == ts[0].0 { ts[1].0 } else { ts[0].0 };
+            let sgn: Vec<u8> = if e == 8 {
+                (if in_mode == 2 { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
+            } else {
+                (if in_mode == 2 { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+            };
+            let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+            let zp = axis_passes(rh, 0, e == 8, small_ok);
+            let mut hp: Vec<Pass> = Vec::new();
+            for (i, b) in p.axes.iter().enumerate().skip(1) {
+                let hs = b.s / n * h;
+                hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                    |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
             }
-            Stage::Blu { axis, inner, ntr } => {
-                let Axis::Bluestein(b) = &self.axes[axis].1 else { return Err(CUFFT_INTERNAL_ERROR) };
-                let s = self.scratch.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
-                let p = self.p();
-                let (n, m) = (b.n as i32, b.m as i32);
-                launch(&format!("{p}blu_pre"), ntr as u64 * b.m as u64, &[
-                    i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), ptr(src), ptr(b.chirp.0),
-                    ptr(s[0].0),
+            let zpass = |q: &Pass, x: u64, y: u64| -> R {
+                if q.1 == -4 {
+                    run_blue(pre, e == 8, rh.blue.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?, m, zt, x, y, &sgn, in_mode == 2)
+                } else {
+                    run_pass(pre, e == 8, q, zt, x, y, &sgn)
+                }
+            };
+            let tw = p.axes[0].tw.0;
+            // the m points in one {pre}fft_smix pass: rpost / rpre fused into its store / load
+            // ({pre}fft_smix_rp / _rq), one launch fewer
+            let fuse = match &zp[..] {
+                [q @ (_, -3, ..)] if std::env::var_os("ZLUDA_FFT_NO_RPACK_FUSE").is_none() => Some(*q),
+                _ => None,
+            };
+            if in_mode == 1 {
+                let mut cur = if dense(&zl, zdims) {
+                    idata
+                } else {
+                    launch(&format!("{pre}fft_gather"), zt as u64, &[
+                        i32v(zt), i32v(zdims[0]), i32v(zdims[1]), i32v(zdims[2]), Arg::Addr(idata), i32v(1),
+                        i32v(zl.dist), i32v(zl.e1), i32v(zl.e2), i32v(0), Arg::Addr(ts[0].0),
+                    ])?;
+                    ts[0].0
+                };
+                let hout = dense(hl, hdims);
+                if let Some(q) = fuse {
+                    let dst = if hp.is_empty() && hout { odata } else { free(cur) };
+                    run_pass_v(pre, e == 8, &q, zt, cur, dst, &sgn, Some("_rp"), &[Arg::Addr(tw)])?;
+                    cur = dst;
+                } else {
+                    for q in &zp {
+                        let dst = free(cur);
+                        zpass(q, cur, dst)?;
+                        cur = dst;
+                    }
+                    let dst = if hp.is_empty() && hout { odata } else { free(cur) };
+                    launch(&format!("{pre}fft_rpost"), ht as u64, &[i32v(ht), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
+                    cur = dst;
+                }
+                for (k, q) in hp.iter().enumerate() {
+                    let dst = if k + 1 == hp.len() && hout { odata } else { free(cur) };
+                    run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                    cur = dst;
+                }
+                if cur != odata {
+                    launch(&format!("{pre}fft_scatter"), ht as u64, &[
+                        i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                        i32v(hl.stride), i32v(hl.dist), i32v(hl.e1), i32v(if flat { h } else { hl.e2 }), i32v(0),
+                    ])?;
+                }
+                return Ok(());
+            }
+            let mut cur = if dense(hl, hdims) {
+                idata
+            } else {
+                launch(&format!("{pre}fft_gather"), ht as u64, &[
+                    i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(idata), i32v(hl.stride),
+                    i32v(hl.dist), i32v(hl.e1), i32v(if flat { h } else { hl.e2 }), i32v(0), Arg::Addr(ts[0].0),
                 ])?;
-                // the power-of-two convolution: forward, pointwise product with B, forward of the conjugate
-                let (mut x, mut y) = (s[0].0, s[1].0);
-                for round in 0..2 {
-                    if self.smem_ok(&b.chain) {
-                        self.smem(&b.chain, 1, ntr, 1.0, x, y)?;
-                        std::mem::swap(&mut x, &mut y);
-                    } else {
-                        let mut ns = 1;
-                        for &r in &b.chain.radices {
-                            self.pass(&b.chain, r, ns, 1, ntr, 1.0, x, y)?;
-                            std::mem::swap(&mut x, &mut y);
-                            ns *= r;
-                        }
-                    }
-                    if round == 0 {
-                        launch(&format!("{p}blu_mul"), ntr as u64 * b.m as u64, &[
-                            i32a(m), i32a((ntr as u64 * b.m as u64) as i32), ptr(x), ptr(b.bft.0),
-                        ])?;
-                    }
-                }
-                launch(&format!("{p}blu_post"), ntr as u64 * b.n as u64, &[
-                    i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), self.real(1.0 / m as f64),
-                    ptr(x), ptr(b.chirp.0), ptr(dst),
-                ])
-            }
-        }
-    }
-
-    /// Runs the stages from `src` to `dst` through the work buffers (a stage never writes `src`): `src` may be the
-    /// user's input and `dst` the user's output, or both a work buffer; with no stage (every length 1) `src` is
-    /// copied by the caller. Returns where the result is.
-    fn run_stages(&self, stages: &[Stage], sgn: f64, src: u64, dst: Option<u64>) -> R<u64> {
-        let w = [self.work[0].0, self.work[1].0];
-        let mut cur = src;
-        for (i, st) in stages.iter().enumerate() {
-            let next = match dst {
-                Some(d) if i + 1 == stages.len() => d,
-                // the work buffer that is not the current one
-                _ => {
-                    if cur == w[0] {
-                        w[1]
-                    } else {
-                        w[0]
-                    }
-                }
+                ts[0].0
             };
-            self.run_stage(st, sgn, cur, next)?;
-            cur = next;
-        }
-        Ok(cur)
-    }
-
-    /// The default (basic) layouts of the input and the output, in elements of their types
-    fn basic(&self, in_place: bool) -> (Layout, Layout) {
-        let [n0, n1, n2] = self.dims.map(|d| d as i64);
-        let half = n2 / 2 + 1;
-        let full = Layout { stride: 1, dist: n0 * n1 * n2, e1: n1, e2: n2 };
-        let hermitian = Layout { stride: 1, dist: n0 * n1 * half, e1: n1, e2: half };
-        let real = if in_place { Layout { stride: 1, dist: n0 * n1 * 2 * half, e1: n1, e2: 2 * half } } else { full };
-        match self.kind {
-            Kind::C2C => (full, full),
-            Kind::R2C => (real, hermitian),
-            Kind::C2R => (hermitian, real),
-        }
-    }
-
-    unsafe fn exec(&self, input: u64, output: u64, direction: c_int) -> R {
-        if input == 0 || output == 0 {
-            return Err(CUFFT_INVALID_VALUE);
-        }
-        let (il, ol) = self.advanced.unwrap_or_else(|| self.basic(input == output));
-        let [n0, n1, n2] = self.dims.map(|d| d as i32);
-        let p = self.p();
-        let (gmode, smode) = match self.kind {
-            Kind::C2C => (0, 0),
-            Kind::R2C => (1, 1),
-            Kind::C2R => (2, 2),
-        };
-        let total = self.dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
-        let sgn = if direction == CUFFT_INVERSE { -1.0 } else { 1.0 };
-        let stages = self.stages();
-        // contiguous complex data: the first stage reads the input and the last writes the output (no copies); an
-        // in-place transform of one stage still goes through a work buffer
-        let (full, _) = self.basic(false);
-        let w = [self.work[0].0, self.work[1].0];
-        let user = |a: u64| w.contains(&a);
-        if self.kind == Kind::C2C && il == full && ol == full && !stages.is_empty() && !user(input) && !user(output)
-            && (input != output || stages.len() > 1)
-        {
-            self.run_stages(&stages, sgn, input, Some(output))?;
+            for q in &hp {
+                let dst = free(cur);
+                run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                cur = dst;
+            }
+            let zout = dense(&zl, zdims);
+            if let Some(q) = fuse {
+                let dst = if zout { odata } else { free(cur) };
+                run_pass_v(pre, e == 8, &q, zt, cur, dst, &sgn, Some("_rq"), &[Arg::Addr(tw)])?;
+                cur = dst;
+            } else {
+                let dst = free(cur);
+                launch(&format!("{pre}fft_rpre"), zt as u64, &[i32v(zt), i32v(m), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw)])?;
+                cur = dst;
+            }
+            for (k, q) in zp.iter().enumerate().filter(|_| fuse.is_none()) {
+                let dst = if k + 1 == zp.len() && zout { odata } else { free(cur) };
+                zpass(q, cur, dst)?;
+                cur = dst;
+            }
+            if cur != odata {
+                launch(&format!("{pre}fft_scatter"), zt as u64, &[
+                    i32v(zt), i32v(zdims[0]), i32v(zdims[1]), i32v(zdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                    i32v(1), i32v(zl.dist), i32v(zl.e1), i32v(zl.e2), i32v(0),
+                ])?;
+            }
             return Ok(());
         }
-        let i32c = |v: i64| i32::try_from(v).map_err(|_| CUFFT_INVALID_SIZE);
-        if let Some(tw) = &self.half {
-            return self.exec_half(tw.0, input, output, il, ol);
-        }
-        launch(&format!("{p}fft_gather"), total, &[
-            i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(gmode), ptr(input), i32a(i32c(il.stride)?),
-            i32a(i32c(il.dist)?), i32a(i32c(il.e1)?), i32a(i32c(il.e2)?), ptr(self.work[0].0),
-        ])?;
-        let res = self.run_stages(&stages, sgn, self.work[0].0, None)?;
-        launch(&format!("{p}fft_scatter"), total, &[
-            i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(smode), ptr(res), ptr(output),
-            i32a(i32c(ol.stride)?), i32a(i32c(ol.dist)?), i32a(i32c(ol.e1)?), i32a(i32c(ol.e2)?),
-        ])
     }
-}
-
-impl Plan {
-    /// A real transform with an even last length n2 = 2h. R2C: the reals in pairs as h complex values, the last
-    /// axis's length-h transform, the split into the n2 / 2 + 1 outputs (fft_rpost), then the other axes over the
-    /// half spectrum. C2R: the other axes' inverses over the half spectrum, the merge into h values (fft_rpre),
-    /// the last axis's inverse, the pairs out as reals.
-    unsafe fn exec_half(&self, tw: u64, input: u64, output: u64, il: Layout, ol: Layout) -> R {
-        let p = self.p();
-        let [n0, n1, n2] = self.dims;
-        let h = n2 / 2;
-        let rows = n0 as u64 * n1 as u64 * self.batch as u64;
-        let w = [self.work[0].0, self.work[1].0];
-        let other = |b: u64| if b == w[0] { w[1] } else { w[0] };
-        let i32c = |v: i64| i32::try_from(v).map_err(|_| CUFFT_INVALID_SIZE);
-        let lay = |l: Layout| -> R<[Arg<'static>; 4]> {
-            Ok([i32a(i32c(l.stride)?), i32a(i32c(l.dist)?), i32a(i32c(l.e1)?), i32a(i32c(l.e2)?)])
+    // R2C / D2Z (C2R / Z2D) of more than one axis otherwise (an odd last axis, or a layout the packed path does not
+    // take): the last axis over all n columns, its half spectrum kept (rows of n / 2 + 1), then the other axes over
+    // those columns only, instead of every axis over all n (C2R: the other axes first, then each row's mirrored half,
+    // conjugated along the last axis only, and the last axis)
+    if in_mode != 0 && p.axes.len() > 1 && dims[2] > 1 && p.axes[0].s == 1 && p.axes[0].n == dims[2]
+        && std::env::var_os("ZLUDA_FFT_NO_HALFAX").is_none()
+    {
+        let n = dims[2];
+        let h = n / 2 + 1;
+        let rows = total / n;
+        let ht = rows * h;
+        let hdims = [dims[0], dims[1], h];
+        let hl = if in_mode == 1 { &outl } else { &inl };
+        let dense = |l: &Layout| {
+            l.stride == 1 && l.e2 == h && (dims[0] == 1 || l.e1 == dims[1]) && (p.batch == 1 || l.dist == dims[0] * dims[1] * h)
         };
-        let (last, rest) = (|a: usize| a == 2, |a: usize| a != 2);
-        let (dh, dh1) = ([n0, n1, h], [n0, n1, h + 1]);
-        let dims = |d: [u32; 3]| vec![i32a(d[0] as i32), i32a(d[1] as i32), i32a(d[2] as i32), i32a(self.batch as i32)];
-        // contiguous user data is used in place of a work buffer (the reals in pairs are the packed complex values),
-        // unless the transform is in place
-        let vol = |d: [u32; 3]| d.iter().map(|&x| x as i64).product::<i64>();
-        let real = Layout { stride: 1, dist: vol(self.dims), e1: n1 as i64, e2: n2 as i64 };
-        let herm = Layout { stride: 1, dist: vol(dh1), e1: n1 as i64, e2: h as i64 + 1 };
-        let user = |a: u64| w.contains(&a);
-        let apart = input != output && !user(input) && !user(output);
-        if self.kind == Kind::R2C {
-            let (rest_st, last_st) = (self.stages_in(dh1, rest), self.stages_in(dh, last));
-            let src = if apart && il == real {
-                input
-            } else {
-                let [a, b, c, d] = lay(il)?;
-                let mut args = dims(dh);
-                args.extend([i32a(3), ptr(input), a, b, c, d, ptr(w[0])]);
-                launch(&format!("{p}fft_gather"), rows * h as u64, &args)?;
-                w[0]
-            };
-            let z = self.run_stages(&last_st, 1.0, src, None)?;
-            let direct = apart && ol == herm;
-            let y = if direct && rest_st.is_empty() { output } else if user(z) { other(z) } else { w[0] };
-            launch(&format!("{p}fft_rpost"), rows * (h as u64 + 1), &[
-                i32a(h as i32), i32a(rows as i32), ptr(z), ptr(y), ptr(tw),
-            ])?;
-            if y == output {
-                return Ok(());
-            }
-            if direct {
-                self.run_stages(&rest_st, 1.0, y, Some(output))?;
-                return Ok(());
-            }
-            let res = self.run_stages(&rest_st, 1.0, y, None)?;
-            let [a, b, c, d] = lay(ol)?;
-            let mut args = dims(dh1);
-            args.extend([i32a(0), ptr(res), ptr(output), a, b, c, d]);
-            launch(&format!("{p}fft_scatter"), rows * (h as u64 + 1), &args)
+        let cbytes = total as u64 * 2 * e;
+        let ts = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
+        let free = |c: u64| if c == ts[0].0 { ts[1].0 } else { ts[0].0 };
+        let sgn: Vec<u8> = if e == 8 {
+            (if in_mode == 2 { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
         } else {
-            let (rest_st, last_st) = (self.stages_in(dh1, rest), self.stages_in(dh, last));
-            let src = if apart && il == herm {
-                input
+            (if in_mode == 2 { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+        };
+        let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+        let a0 = axis_passes(&p.axes[0], 0, e == 8, small_ok);
+        let mut hp: Vec<Pass> = Vec::new();
+        for (i, b) in p.axes.iter().enumerate().skip(1) {
+            let hs = b.s / n * h;
+            hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
+        }
+        let pass0 = |q: &Pass, x: u64, y: u64| -> R {
+            if q.1 == -4 {
+                let b = p.axes[0].blue.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
+                run_blue(pre, e == 8, b, n, total, x, y, &sgn, in_mode == 2)
             } else {
-                let [a, b, c, d] = lay(il)?;
-                let mut args = dims(dh1);
-                args.extend([i32a(0), ptr(input), a, b, c, d, ptr(w[0])]);
-                launch(&format!("{p}fft_gather"), rows * (h as u64 + 1), &args)?;
-                w[0]
-            };
-            let x = self.run_stages(&rest_st, -1.0, src, None)?;
-            let direct = apart && ol == real;
-            let y = if direct && last_st.is_empty() { output } else if user(x) { other(x) } else { w[0] };
-            launch(&format!("{p}fft_rpre"), rows * h as u64, &[
-                i32a(h as i32), i32a(rows as i32), ptr(x), ptr(y), ptr(tw),
+                run_pass(pre, e == 8, q, total, x, y, &sgn)
+            }
+        };
+        // rows of n points <-> rows of h: mode 2 (the half: indices up to n / 2; gather: the rest the conjugates of
+        // their mirrors in the row)
+        let rows_args = |x: u64, y: u64, gather: bool| -> Vec<Arg<'static>> {
+            let mut v = vec![i32v(total), i32v(1), i32v(1), i32v(n), Arg::Addr(x)];
+            if gather {
+                v.extend([i32v(1), i32v(h), i32v(1), i32v(1), i32v(2), Arg::Addr(y)]);
+            } else {
+                v.extend([Arg::Addr(y), i32v(1), i32v(h), i32v(1), i32v(1), i32v(2)]);
+            }
+            v
+        };
+        if in_mode == 1 {
+            launch(&format!("{pre}fft_gather"), total as u64, &[
+                i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(idata), i32v(inl.stride),
+                i32v(inl.dist), i32v(inl.e1), i32v(inl.e2), i32v(1), Arg::Addr(ts[0].0),
             ])?;
-            if y == output {
-                return Ok(());
+            let mut cur = ts[0].0;
+            for q in &a0 {
+                let dst = free(cur);
+                pass0(q, cur, dst)?;
+                cur = dst;
             }
-            if direct {
-                self.run_stages(&last_st, -1.0, y, Some(output))?;
-                return Ok(());
+            let dst = free(cur);
+            launch(&format!("{pre}fft_scatter"), total as u64, &rows_args(cur, dst, false))?;
+            cur = dst;
+            let hout = dense(hl);
+            for (k, q) in hp.iter().enumerate() {
+                let dst = if k + 1 == hp.len() && hout { odata } else { free(cur) };
+                run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+                cur = dst;
             }
-            let res = self.run_stages(&last_st, -1.0, y, None)?;
-            let [a, b, c, d] = lay(ol)?;
-            let mut args = dims(dh);
-            args.extend([i32a(3), ptr(res), ptr(output), a, b, c, d]);
-            launch(&format!("{p}fft_scatter"), rows * h as u64, &args)
+            if cur != odata {
+                launch(&format!("{pre}fft_scatter"), ht as u64, &[
+                    i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(cur), Arg::Addr(odata),
+                    i32v(hl.stride), i32v(hl.dist), i32v(hl.e1), i32v(hl.e2), i32v(0),
+                ])?;
+            }
+            return Ok(());
+        }
+        let mut cur = if dense(hl) {
+            idata
+        } else {
+            launch(&format!("{pre}fft_gather"), ht as u64, &[
+                i32v(ht), i32v(hdims[0]), i32v(hdims[1]), i32v(hdims[2]), Arg::Addr(idata), i32v(hl.stride),
+                i32v(hl.dist), i32v(hl.e1), i32v(hl.e2), i32v(0), Arg::Addr(ts[0].0),
+            ])?;
+            ts[0].0
+        };
+        for q in &hp {
+            let dst = free(cur);
+            run_pass(pre, e == 8, q, ht, cur, dst, &sgn)?;
+            cur = dst;
+        }
+        let dst = free(cur);
+        launch(&format!("{pre}fft_gather"), total as u64, &rows_args(cur, dst, true))?;
+        cur = dst;
+        for q in &a0 {
+            let dst = free(cur);
+            pass0(q, cur, dst)?;
+            cur = dst;
+        }
+        return launch(&format!("{pre}fft_scatter"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(cur), Arg::Addr(odata),
+            i32v(outl.stride), i32v(outl.dist), i32v(outl.e1), i32v(outl.e2), i32v(1),
+        ]);
+    }
+    let cbytes = total as u64 * 2 * e;
+    let tmps = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
+    let sgn: Vec<u8> = if e == 8 {
+        (if dir == CUFFT_INVERSE { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
+    } else {
+        (if dir == CUFFT_INVERSE { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+    };
+
+    // the source of the first pass: the user's data when it is contiguous complex, else a gathered copy
+    let mut cur = if in_mode == 0 && contiguous_complex(&inl, dims) {
+        idata
+    } else {
+        launch(&format!("{pre}fft_gather"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(idata), i32v(inl.stride),
+            i32v(inl.dist), i32v(inl.e1), i32v(inl.e2), i32v(in_mode), Arg::Addr(tmps[0].0),
+        ])?;
+        tmps[0].0
+    };
+    let direct_out = out_mode == 0 && contiguous_complex(&outl, dims);
+    let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+    // (length, radix, Ns, stride, twiddles, second table): radix 0 = {pre}fft_small on a whole contiguous axis;
+    // -1 / -2 = the two halves of a split long axis (Ns = n2)
+    let mut passes: Vec<Pass> = Vec::new();
+    let mut i = 0;
+    while i < p.axes.len() {
+        let a = &p.axes[i];
+        // the contiguous axis and the next one, both powers of two whose planes fit threadgroup memory: one
+        // {pre}fft_small2 launch (radix -8; Ns = the second axis's length, the second table its twiddles)
+        if let Some(b) = p.axes.get(i + 1).filter(|b| small_ok && small2_ok(a, b, e == 8)) {
+            passes.push((a.n * b.n, -8, b.n, 1, a.tw.0, b.tw.0));
+            i += 2;
+            continue;
+        }
+        passes.extend(axis_passes(a, i, e == 8, small_ok));
+        i += 1;
+    }
+    // all axes of length 1: a copy (radix 1). A pass in place goes to a work buffer, scattered back below.
+    let one = if passes.is_empty() { Some(twiddles(1, e == 8)?) } else { None };
+    if passes.is_empty() {
+        passes.push((1, 1, 1, 1, 0, 0));
+    }
+    let n_passes = passes.len();
+    for (k, &(n, r, ns, s, tw, tw2)) in passes.iter().enumerate() {
+        let last = k + 1 == n_passes;
+        let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
+        let dst = if last && direct_out && odata != cur { odata } else { free };
+        let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
+        if r == -4 {
+            let b = p.axes[ns as usize].blue.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
+            run_blue(&pre, e == 8, b, n, total, cur, dst, &sgn, dir == CUFFT_INVERSE)?;
+        } else {
+            run_pass(&pre, e == 8, &(n, r, ns, s, tw, tw2), total, cur, dst, &sgn)?;
+        }
+        cur = dst;
+    }
+    if cur != odata {
+        let mode = out_mode;
+        launch(&format!("{pre}fft_scatter"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(cur), Arg::Addr(odata),
+            i32v(outl.stride), i32v(outl.dist), i32v(outl.e1), i32v(outl.e2), i32v(mode),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Axes a (contiguous) and b (the next, at stride a.n) transformed as planes in one {pre}fft_small2 launch
+fn small2_ok(a: &Axis, b: &Axis, double: bool) -> bool {
+    let p2 = |x: &Axis| x.n >= 4 && x.n & (x.n - 1) == 0 && x.blue.is_none() && x.split.is_none();
+    // one butterfly a thread: at most 2048 points (512 threads); two a thread (spills) measured slower than two
+    // launches (64 x 64: 35.5 us against 22.2)
+    a.s == 1 && b.s == a.n && p2(a) && p2(b) && a.n * b.n <= small_max(double).min(2048)
+        && std::env::var_os("ZLUDA_FFT_NO_2D").is_none()
+}
+
+/// A pass of an axis: (length, radix, Ns, stride, twiddles, second table). Radix 0 = {pre}fft_small on a whole
+/// contiguous axis; -1 / -2 = the two halves of a split long axis (Ns = n2); -3 = {pre}fft_smix (Ns: the packed
+/// radices); -4 = Bluestein's algorithm (Ns: the axis's index in the plan); others a Stockham pass of that radix.
+type Pass = (i64, i64, i64, i64, u64, u64);
+
+/// The passes of one axis
+fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> {
+    let mut passes = Vec::new();
+    if a.blue.is_some() && small_ok {
+        passes.push((a.n, -4, idx as i64, 1, a.tw.0, 0));
+        return passes;
+    }
+    if small_ok && a.s == 1 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double) && !smix_pow2(a.n, double) {
+        passes.push((a.n, 0, 1, 1, a.tw.0, 0));
+        return passes;
+    }
+    // a strided power-of-two axis in one launch: tiles of adjacent columns in threadgroup memory
+    // ({pre}fft_small_c; {pre}fft_small_cg for a stride not a power of two, e.g. the n / 2 + 1 columns of a
+    // multi-dimensional R2C: 256 x 256 31.0 -> 22.7 us; radix -5 here, Ns = the stride)
+    if small_ok && a.s > 1 && (a.s & (a.s - 1) == 0 || std::env::var_os("ZLUDA_FFT_NO_CG").is_none()) && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double)
+        && !smix_pow2(a.n, double)
+        && std::env::var_os("ZLUDA_FFT_NO_COLS").is_none()
+    {
+        passes.push((a.n, -5, a.s, a.s, a.tw.0, 0));
+        return passes;
+    }
+    // any other length of radices 2, 3, 4, 5, 7, 8 (at most 6) within half the threadgroup memory: one launch of
+    // {pre}fft_smix
+    let mut rs = radices_mix(a.n);
+    // double with no radix-7 factor: each 8 as 4 x 2 when that keeps six passes at most, so {pre}fft_smix5 (radices
+    // up to 5) runs instead of the full kernel (104 vs 128 GPRs, 0.33 vs 0.80 MB): z2z 1000 x 64 724.7 -> 202.6 us, 360 x 64
+    // 335.8 -> 154.3, 200 x 64 321.0 -> 144.8, 40 x 256 269.2 -> 114.8 (ZLUDA_FFT_SMIX_D8 keeps the 8s)
+    if double && !rs.contains(&7) && std::env::var_os("ZLUDA_FFT_SMIX_D8").is_none() {
+        let n8 = rs.iter().filter(|&&r| r == 8).count();
+        if rs.len() + n8 <= 6 {
+            let mut t: Vec<i64> = Vec::new();
+            for &r in &rs {
+                if r == 8 { t.push(4); t.push(2); } else { t.push(r); }
+            }
+            rs = t;
         }
     }
+    // (a strided axis too: element l of transform b at (b / s) n s + b % s + l s; 100 x 128 R2C 26.0 -> 21.8 us, C2C 360 x 64 32.1 -> 23.7)
+    // (also a contiguous axis under 8 points of two radices, one launch instead of one a radix: 6 x 8192 12.0 -> 10.3
+    // us; not one radix, 4 x 16384 6.8 -> 11.4, 5 x 5 x 5 x 64 16.1 -> 32.8, nor strided, 3 x 256 x 64 17.4 -> 20.4)
+    if small_ok && (a.s == 1 || std::env::var_os("ZLUDA_FFT_NO_SMIX_S").is_none()) && (a.n >= 8 || a.s == 1 && rs.len() > 1)
+        && a.n <= small_max(double) / 2 && rs.len() <= 6
+        && rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r))
+    {
+        let packed = rs.iter().rev().fold(0i64, |acc, &r| (acc << 5) | r);
+        passes.push((a.n, -3, packed | ((rs.len() as i64) << 32), a.s, a.tw.0, 0));
+        return passes;
+    }
+    if let (true, Some((n2, t1, t2))) = (small_ok && a.n & (a.n - 1) != 0, &a.split) {
+        passes.push((a.n, -6, *n2, 1, t1.0, a.tw.0));
+        passes.push((a.n, -7, *n2, 1, t2.0, 0));
+        return passes;
+    }
+    if let (true, Some((n2, t1, t2))) = (small_ok && std::env::var_os("ZLUDA_FFT_NO_SPLIT").is_none(), &a.split) {
+        passes.push((a.n, -1, *n2, 1, t2.0, 0));
+        passes.push((a.n, -2, *n2, 1, t1.0, a.tw.0));
+        return passes;
+    }
+    let mut ns = 1;
+    // a large prime factor (no butterfly kernel) first: Ns = 1 there, so {pre}fft_dftp's conjugate pairs apply
+    let mut rs = radices(a.n);
+    if rs.len() > 1 && *rs.last().unwrap() > 16 && std::env::var_os("ZLUDA_FFT_NO_PRIME_FIRST").is_none() {
+        rs.rotate_right(1);
+    }
+    for r in rs {
+        passes.push((a.n, r, ns, a.s, a.tw.0, 0));
+        ns *= r;
+    }
+    passes
 }
 
-// --------------------------------------------------------------------------------------------------- entry points
+/// Bluestein's algorithm on rows of n contiguous points (total / n rows) from `cur` to `dst`: the chirp and zero
+/// padding to M, the M-point transform, the kernel's spectrum, the inverse M-point transform, the chirp
+unsafe fn run_blue(pre: &str, double: bool, b: &Blue, n: i64, total: i64, cur: u64, dst: u64, sgn: &[u8], inv: bool) -> R {
+    let e = if double { 8 } else { 4 };
+    let m = b.m;
+    let mt = total / n * m;
+    let passes = axis_passes(&b.ax, 0, double, true);
+    // M in one {pre}fft_small pass or a split one: the chirp products and the kernel's spectrum fused into the
+    // loads and stores of the first and last passes ({pre}fft_small_bf / _bi; _cbf, _tbm and _tbi): 1009 x 64
+    // 73.6 -> 50.8 us, two launches instead of five
+    // M in one {pre}fft_smix: the whole convolution in one launch ({pre}fft_smix_bs: the chirp products, both
+    // transforms and the kernel's spectrum in threadgroup memory)
+    let forced = match (m <= small_max(double) / 2, env_i64("ZLUDA_FFT_BLUE_SMIX_MIN", i64::MAX), mix_rad(m, double)) {
+        (true, lo, Some(rad)) if m >= lo => Some((m, -3, rad, 1, b.ax.tw.0, 0)),
+        _ => None,
+    };
+    // (not double by default: one software-f64 workgroup a row, z2z 509 x1 598.6 us against 190.7 for the fused
+    // dfft_small launches; dfft_smix itself is slower than dfft_small, 1024 x1 284.1 against 86.8)
+    let one = match &passes[..] {
+        [q @ (_, -3, ..)] if !double => Some(*q),
+        _ => forced,
+    };
+    if let (Some(q), None) = (one, std::env::var_os("ZLUDA_FFT_NO_BLUE_SMIX")) {
+        let spec = if inv { b.bi.0 } else { b.bf.0 };
+        let extra = [i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec)];
+        return run_pass_v(pre, double, &q, mt, cur, dst, &fwd_sgn(double), Some("_bs"), &extra);
+    }
+    let fused: Option<[&[Option<&str>]; 2]> = match passes[..] {
+        [(_, 0, ..)] => Some([&[Some("_bf")], &[Some("_bi")]]),
+        [(_, -1, ..), (_, -2, ..)] => Some([&[Some("_cbf"), Some("_tbm")], &[None, Some("_tbi")]]),
+        _ => None,
+    };
+    if let (Some(fv), None) = (fused, std::env::var_os("ZLUDA_FFT_NO_BLUE_FUSE")) {
+        let w = [Tmp::new((mt * 2 * e) as u64)?, Tmp::new((mt * 2 * e) as u64)?];
+        let spec = if inv { b.bi.0 } else { b.bf.0 };
+        let extra = [i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec)];
+        let mut at = cur;
+        let last = 2 * passes.len() - 1;
+        let mut k = 0;
+        for (vs, s2) in [(fv[0], fwd_sgn(double)), (fv[1], inv_sgn(double))] {
+            for (q, v) in passes.iter().zip(vs) {
+                let to = if k == last { dst } else if at == w[0].0 { w[1].0 } else { w[0].0 };
+                run_pass_v(pre, double, q, mt, at, to, &s2, *v, if v.is_some() { &extra } else { &[] })?;
+                at = to;
+                k += 1;
+            }
+        }
+        return Ok(());
+    }
+    let w = [Tmp::new((mt * 2 * e) as u64)?, Tmp::new((mt * 2 * e) as u64)?];
+    launch(&format!("{pre}fft_bs_pre"), mt as u64, &[
+        i32v(mt), i32v(n), i32v(m), Arg::Addr(cur), Arg::Addr(w[0].0), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()),
+    ])?;
+    let mut at = w[0].0;
+    for q in &passes {
+        let to = if at == w[0].0 { w[1].0 } else { w[0].0 };
+        run_pass(pre, double, q, mt, at, to, &fwd_sgn(double))?;
+        at = to;
+    }
+    launch(&format!("{pre}fft_bs_mul"), mt as u64, &[
+        i32v(mt), i32v(m), Arg::Addr(at), Arg::Addr(if inv { b.bi.0 } else { b.bf.0 }),
+    ])?;
+    for q in &passes {
+        let to = if at == w[0].0 { w[1].0 } else { w[0].0 };
+        run_pass(pre, double, q, mt, at, to, &inv_sgn(double))?;
+        at = to;
+    }
+    launch(&format!("{pre}fft_bs_post"), total as u64, &[
+        i32v(total), i32v(n), i32v(m), Arg::Addr(at), Arg::Addr(dst), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()),
+    ])
+}
 
-fn status(r: R) -> cufftResult {
-    match r {
-        Ok(()) => CUFFT_SUCCESS,
-        Err(e) => e,
+fn fwd_sgn(double: bool) -> Vec<u8> {
+    if double { 1.0f64.to_le_bytes().to_vec() } else { 1.0f32.to_le_bytes().to_vec() }
+}
+
+fn inv_sgn(double: bool) -> Vec<u8> {
+    if double { (-1.0f64).to_le_bytes().to_vec() } else { (-1.0f32).to_le_bytes().to_vec() }
+}
+
+/// Runs one pass over `total` complex elements from `cur` to `dst`
+unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst: u64, sgn: &[u8]) -> R {
+    run_pass_v(pre, double, q, total, cur, dst, sgn, None, &[])
+}
+
+/// run_pass with {pre}fft_small's variant replaced (`fv`, a Bluestein one taking the `extra` arguments)
+unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst: u64, sgn: &[u8], fv: Option<&str>, extra: &[Arg]) -> R {
+    let &(n, r, ns, s, tw, tw2) = q;
+    let sgn = sgn.to_vec();
+    if r == -3 {
+        let nt = total / n;
+        // contiguous short transforms: C per workgroup (a power of two dividing the count; C n within the buffer
+        // about ZLUDA_FFT_MIX_CT (512) threads): 75 x 256 22.3 -> 11.0 us, 12 x 1024 37.5 -> 8.4)
+        let rmin0 = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
+        // (512, one transform above 512 points: 360 x 256 31.8 -> 20.3 us, 120 x 512 27.3 -> 14.9, 100 x 1024
+        // 28.7 -> 19.6; 1000 and 768 points slower at two per workgroup, 16.4 -> 19.4 and 16.0 -> 18.7)
+        let ct = env_i64("ZLUDA_FFT_MIX_CT", if n > 512 { 1 } else { 512 });
+        // strided: C adjacent columns ({pre}fft_smix_s; ZLUDA_FFT_MIX_S_CT points, default as contiguous)
+        let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) }
+            else { ((small_max(double) / 2) / n).min(env_i64("ZLUDA_FFT_MIX_S_CT", ct) * rmin0 / n).min(pow2_floor(s)).max(1) };
+        // above 512 points, two per workgroup once there are at least ZLUDA_FFT_MIX_PAIR (128) transforms: 1000 x 128
+        // 26.5 -> 23.6 us, 1000 x 256 45.0 -> 40.7, 768 x 256 42.0 -> 34.8, 600 x 256 36.4 -> 30.5 (64 or fewer slower,
+        // 1000 x 64 16.5 -> 19.3)
+        let cap = if s == 1 && n > 512 && nt >= env_i64("ZLUDA_FFT_MIX_PAIR", 128) { cap.max(((small_max(double) / 2) / n).min(2)) } else { cap };
+        // double: at most ZLUDA_FFT_MIX_DPTS (256) points a workgroup, more workgroups for its long software arithmetic:
+        // z2z 40 x 256 114.8 -> 109.3 us, 200 x 64 144.8 -> 139.4, 360 x 64 154.3 -> 150.7
+        let cap = if double { cap.min((env_i64("ZLUDA_FFT_MIX_DPTS", 256) / n).max(1)) } else { cap };
+        let cap = env_i64("ZLUDA_FFT_MIX_C", cap).max(1);
+        let c = pow2_floor(cap.min(nt & -nt));
+        // threads: about the largest pass's butterflies (n / smallest radix), at most mix_block()
+        let rmin = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
+        let block = ((c * n / rmin + 31) / 32 * 32).clamp(32, mix_block()) as u32;
+        let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
+        // radices all <= 5: {pre}fft_smix5 (fewer registers)
+        let v5 = (0..(ns >> 32)).all(|i| (ns >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
+        let mode = match fv { Some(v) => v, None if s > 1 && c > 1 => "_s", None => "" };
+        let mut args = vec![
+            i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
+            Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
+        ];
+        args.extend(extra.iter().map(|a| match a {
+            Arg::Bytes(b) => Arg::Bytes(b),
+            Arg::Addr(x) => Arg::Addr(*x),
+            Arg::Value(v) => Arg::Value(v.clone()),
+        }));
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, mode), grid, block, &args)?;
+        return Ok(());
+    }
+    // the halves of a mixed-radix split (n = n1 n2, ns = n2): -6 the n1-point columns (stride n2, times the n-point
+    // twiddles on the store), -7 the n2-point rows (stored transposed)
+    if r == -6 || r == -7 {
+        let n2 = ns;
+        let n1 = n / n2;
+        let (len, sv) = if r == -6 { (n1, n2) } else { (n2, n1) };
+        let rad = mix_rad(len, double).ok_or(CUFFT_EXEC_FAILED)?;
+        let ntr = total / len;
+        // about ZLUDA_FFT_MIX_SPLIT_PTS (1024) points a workgroup (3000 x 16: 256 44.6 us, 512 33.1, 1024 28.3, 2048 36.1)
+        let c = pow2_floor((small_max(double) / 2 / len).min((env_i64("ZLUDA_FFT_MIX_SPLIT_PTS", 1024) / len).max(1)).min(ntr & -ntr).max(1));
+        let rmin = (0..(rad >> 32)).map(|i| (rad >> (5 * i)) & 31).min().unwrap_or(2);
+        let block = ((c * len / rmin + 31) / 32 * 32).clamp(32, mix_block()) as u32;
+        let grid = ((ntr / c) as u64).clamp(1, 1 << 16) as u32;
+        let v5 = (0..(rad >> 32)).all(|i| (rad >> (5 * i)) & 31 <= 5) && std::env::var_os("ZLUDA_FFT_NO_SMIX5").is_none();
+        let mut args = vec![
+            i32v(total), i32v(len), i32v(rad >> 32), i32v(rad & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
+            Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(sv), i32v(n),
+        ];
+        if r == -6 {
+            args.push(Arg::Addr(tw2));
+        }
+        launch_block(&format!("{pre}fft_smix{}{}", if v5 { "5" } else { "" }, if r == -6 { "_c" } else { "_t" }), grid, block, &args)?;
+        return Ok(());
+    }
+    // two axes as planes of n = nA nB points (Ns = nB; tables tw, tw2): C planes a workgroup, C n / 4 threads
+    if r == -8 {
+        let (nb, na) = (ns, n / ns);
+        let c = pow2_floor((small_max(double) / n).min((total / n) & -(total / n)).min((tile_points() / n).max(1)));
+        let block = (c * n / 4) as u32;
+        let grid = ((total / n / c) as u64).clamp(1, 1 << 16) as u32;
+        launch_block(&format!("{pre}fft_small2{}", med_suffix(c * n)), grid, block, &[
+            i32v(total), i32v(na.trailing_zeros() as i64), i32v(nb.trailing_zeros() as i64), Arg::Addr(cur),
+            Arg::Addr(dst), Arg::Addr(tw), Arg::Addr(tw2), Arg::Value(sgn.to_vec()), i32v(c),
+            i32v(c.trailing_zeros() as i64),
+        ])?;
+        return Ok(());
+    }
+    if r <= 0 {
+        let sm = small_max(double);
+        let (n2, n1) = (ns, n / ns);
+        // (variant, transform length, S, D, T1, E1, T2, E2, transforms per workgroup)
+        let (var, len, sv, d, t1, e1, t2, e2, c) = match r {
+            0 => {
+                let nt = total / n;
+                let c = pow2_floor((sm / n).min(nt & -nt).min((tile_points() / n).max(1)));
+                ("", n, 1, n, 0, 1, 0, 1, c)
+            }
+            -1 => ("_c", n2, n1, n, 1, n1, 1, n1, pow2_floor((sm / n2).min(n1).min(tile_cols(n2)))),
+            // (at least ZLUDA_FFT_COL_WG (32) workgroups, 1 = off: the 33 columns of a 1024 x 64 R2C 29.9 -> 24.3 us at one per tile, C2C 2048 x 16 30.8 -> 25.2)
+            -5 => ("_c", n, ns, n * ns, 1, ns, 1, ns,
+                   pow2_floor((sm / n).min(ns).min(tile_cols(n)).min((total / n / env_i64("ZLUDA_FFT_COL_WG", 32).max(1)).max(1)))),
+            _ => ("_t", n1, n2, n, n1, 1, 1, n2, pow2_floor((sm / n1).min(n2).min(tile_cols(n1)))),
+        };
+        let tw2 = if tw2 == 0 { tw } else { tw2 };
+        let lg = len.trailing_zeros() as i64;
+        // c len / 4 radix-4 butterflies: two per thread above 512 (occupancy at the kernel's registers)
+        let bfl = c * len / 4;
+        // (a single transform with fewer registers: up to 1024 threads)
+        let (block, kk) = if c == 1 && var.is_empty() && bfl > 512 {
+            (bfl as u32, "_1")
+        } else if bfl > 512 {
+            ((bfl / 2) as u32, "_k2")
+        } else {
+            (bfl as u32, "")
+        };
+        // a stride not a power of two: general (b / S, b % S) and a partial last tile
+        let g = if r == -5 && ns & (ns - 1) != 0 { "g" } else { "" };
+        let grid = ((total / len + c - 1) / c).clamp(1, 1 << 16) as u32;
+        let mut args = vec![
+            i32v(total), i32v(len), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
+            Arg::Value(sgn.clone()), i32v(sv), i32v(d), i32v(t1), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(tw2),
+            i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(sv.trailing_zeros() as i64),
+        ];
+        args.extend(extra.iter().map(|a| match a {
+            Arg::Bytes(b) => Arg::Bytes(b),
+            Arg::Addr(x) => Arg::Addr(*x),
+            Arg::Value(v) => Arg::Value(v.clone()),
+        }));
+        launch_block(&format!("{pre}fft_small{}{g}{kk}{}", fv.unwrap_or(var), med_suffix(c * len)), grid, block, &args)?;
+        return Ok(());
+    }
+    // radix 2, 3, 4, 5, 7, 8 or 16: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
+    let (name, threads) = match r {
+        2 | 3 | 4 | 5 | 7 | 8 | 16 => (format!("{pre}fft_bfly{r}"), total / r),
+        // a first pass of odd radix (a prime length's DFT): outputs t and r - t from one thread ({pre}fft_dftp)
+        _ if ns == 1 && r % 2 == 1 && std::env::var_os("ZLUDA_FFT_NO_DFTP").is_none() => {
+            (format!("{pre}fft_dftp"), total / r * ((r + 1) / 2))
+        }
+        _ => (format!("{pre}fft_stage"), total),
+    };
+    launch(&name, threads as u64, &[
+        i32v(total), i32v(n), i32v(r), i32v(ns), i32v(s), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
+        Arg::Value(sgn.clone()),
+    ])?;
+    Ok(())
+}
+
+fn with_plan<T>(plan: cufftHandle, f: impl FnOnce(&mut Plan) -> T) -> Result<T, cufftResult> {
+    let mut g = plans().lock().unwrap();
+    let p = g.get_mut(&plan).ok_or(CUFFT_INVALID_PLAN)?;
+    Ok(f(p))
+}
+
+/// Replaces the plan of a handle (cufftCreate's empty one, or a made one)
+unsafe fn install(handle: cufftHandle, p: Plan, work: *mut usize) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    library()?;
+    if !work.is_null() {
+        *work = p.work_size() as usize;
+    }
+    let mut g = plans().lock().unwrap();
+    let slot = g.get_mut(&handle).ok_or(CUFFT_INVALID_PLAN)?;
+    let stream = slot.stream;
+    **slot = p;
+    slot.stream = stream;
+    Ok(())
+}
+
+fn empty_plan() -> Plan {
+    Plan {
+        kind: 0,
+        dims: [1; 3],
+        batch: 0,
+        inl: None,
+        outl: None,
+        axes: Vec::new(),
+        rhalf: None,
+        stream: std::ptr::null_mut(),
+        work: 0,
+        auto_alloc: true,
     }
 }
+
+unsafe fn create() -> Result<cufftHandle, cufftResult> {
+    let h = next_handle();
+    plans().lock().unwrap().insert(h, Box::new(empty_plan()));
+    Ok(h)
+}
+
+unsafe fn plan_nd(handle: cufftHandle, dims: &[c_int], kind: c_int, batch: c_int, work: *mut usize) -> R {
+    let p = make_plan(kind, dims.len() as c_int, dims.as_ptr(), std::ptr::null(), 1, 0, std::ptr::null(), 1, 0,
+                      batch as i64, (std::ptr::null(), std::ptr::null()))?;
+    install(handle, p, work)
+}
+
+unsafe fn plan_many(handle: cufftHandle, rank: c_int, n: *const c_int, inembed: (*const c_longlong, *const c_int),
+                    istride: i64, idist: i64, onembed: (*const c_longlong, *const c_int), ostride: i64, odist: i64,
+                    kind: c_int, batch: i64, work: *mut usize) -> R {
+    let p = make_plan(kind, rank, n, inembed.0, istride, idist, onembed.0, ostride, odist, batch,
+                      (inembed.1, onembed.1))?;
+    install(handle, p, work)
+}
+
+/// The work size of a plan without making it (the buffers execution allocates)
+fn estimate(dims: &[i64], kind: c_int, batch: i64) -> usize {
+    let e = if is_double(kind) { 8 } else { 4 };
+    (2 * dims.iter().product::<i64>() * batch.max(1) * 2 * e) as usize
+}
+
+// ================================================================================================= entry points
 
 macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
         pub unsafe extern "system" fn $name($($a: $t),*) -> cufftResult {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
             if !crate::cuda::library_sync(stringify!($name)) {
                 return CUFFT_NOT_SUPPORTED;
             }
@@ -839,214 +1438,215 @@ macro_rules! entry {
     )*};
 }
 
-fn get(h: cufftHandle) -> R<Arc<Mutex<Plan>>> {
-    plans().lock().unwrap().get(&h).and_then(|s| s.plan.clone()).ok_or(CUFFT_INVALID_PLAN)
-}
-
-/// Makes the plan of an existing handle (cufftCreate'd), writing its work size
-unsafe fn make_into(h: cufftHandle, plan: R<Plan>, work: *mut usize) -> R {
-    let mut map = plans().lock().unwrap();
-    let slot = map.get_mut(&h).ok_or(CUFFT_INVALID_PLAN)?;
-    if slot.plan.is_some() {
-        // a handle is planned once (cuFFT: CUFFT_INVALID_PLAN for a second make)
-        return Err(CUFFT_INVALID_PLAN);
-    }
-    let mut p = plan?;
-    p.stream = slot.stream;
-    if !work.is_null() {
-        *work = work_bytes(p.dims, p.batch, p.double) as usize;
-    }
-    slot.plan = Some(Arc::new(Mutex::new(p)));
-    Ok(())
-}
-
-unsafe fn create(h: *mut cufftHandle) -> R {
-    if h.is_null() {
-        return Err(CUFFT_INVALID_VALUE);
-    }
-    let id = next_handle();
-    plans().lock().unwrap().insert(id, Slot { plan: None, auto_alloc: true, stream: std::ptr::null_mut() });
-    *h = id;
-    Ok(())
-}
-
-/// cufftPlan*: create a handle and make its plan (no handle on failure)
-unsafe fn plan_new(h: *mut cufftHandle, plan: R<Plan>) -> R {
-    if h.is_null() {
-        return Err(CUFFT_INVALID_VALUE);
-    }
-    let p = plan?;
-    create(h)?;
-    make_into(*h, Ok(p), std::ptr::null_mut())
-}
-
-unsafe fn arr(p: *const c_int, rank: c_int) -> Option<Vec<i64>> {
-    if p.is_null() || !(1..=3).contains(&rank) {
-        return None;
-    }
-    Some((0..rank as usize).map(|i| *p.add(i) as i64).collect())
-}
-
-unsafe fn arr64(p: *const c_longlong, rank: c_int) -> Option<Vec<i64>> {
-    if p.is_null() || !(1..=3).contains(&rank) {
-        return None;
-    }
-    Some((0..rank as usize).map(|i| *p.add(i)).collect())
-}
-
-unsafe fn many(
-    rank: c_int,
-    n: Option<Vec<i64>>,
-    inembed: Option<Vec<i64>>,
-    istride: i64,
-    idist: i64,
-    onembed: Option<Vec<i64>>,
-    ostride: i64,
-    odist: i64,
-    ty: c_int,
-    batch: i64,
-) -> R<Plan> {
-    let n = n.ok_or(CUFFT_INVALID_VALUE)?;
-    make(rank, &n, inembed.as_deref(), istride, idist, onembed.as_deref(), ostride, odist, ty, batch)
-}
-
-fn estimate(rank: usize, n: &[i64], ty: c_int, batch: i64, size: *mut usize) -> R {
-    let (_, double) = kind_of(ty)?;
-    if size.is_null() {
-        return Err(CUFFT_INVALID_VALUE);
-    }
-    if n.iter().any(|&d| d < 1 || d > u32::MAX as i64) || batch < 1 || rank == 0 {
-        return Err(CUFFT_INVALID_SIZE);
-    }
-    let mut dims = [1u32; 3];
-    for (i, &d) in n.iter().enumerate() {
-        dims[3 - rank + i] = d as u32;
-    }
-    unsafe { *size = work_bytes(dims, batch.min(u32::MAX as i64) as u32, double) as usize };
-    Ok(())
-}
-
-unsafe fn exec(h: cufftHandle, input: *mut c_void, output: *mut c_void, dir: c_int, kinds: (Kind, bool)) -> R {
-    let p = get(h)?;
-    let p = p.lock().unwrap();
-    if (p.kind, p.double) != kinds {
-        return Err(CUFFT_INVALID_TYPE);
-    }
-    if p.kind == Kind::C2C && dir != CUFFT_FORWARD && dir != CUFFT_INVERSE {
-        return Err(CUFFT_INVALID_VALUE);
-    }
-    p.exec(input as u64, output as u64, dir)
-}
-
 entry! {
-    fn cufftCreate(handle: *mut cufftHandle) {
-        create(handle)
+    fn cufftCreate(plan: *mut cufftHandle) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *plan = create()?;
+        Ok(())
     }
     fn cufftDestroy(plan: cufftHandle) {
         plans().lock().unwrap().remove(&plan).map(|_| ()).ok_or(CUFFT_INVALID_PLAN)
     }
-    fn cufftPlan1d(plan: *mut cufftHandle, nx: c_int, ty: c_int, batch: c_int) {
-        plan_new(plan, make(1, &[nx as i64], None, 1, 0, None, 1, 0, ty, batch as i64))
+    fn cufftPlan1d(plan: *mut cufftHandle, nx: c_int, kind: c_int, batch: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx], kind, batch, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
     }
-    fn cufftPlan2d(plan: *mut cufftHandle, nx: c_int, ny: c_int, ty: c_int) {
-        plan_new(plan, make(2, &[nx as i64, ny as i64], None, 1, 0, None, 1, 0, ty, 1))
+    fn cufftPlan2d(plan: *mut cufftHandle, nx: c_int, ny: c_int, kind: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx, ny], kind, 1, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
     }
-    fn cufftPlan3d(plan: *mut cufftHandle, nx: c_int, ny: c_int, nz: c_int, ty: c_int) {
-        plan_new(plan, make(3, &[nx as i64, ny as i64, nz as i64], None, 1, 0, None, 1, 0, ty, 1))
+    fn cufftPlan3d(plan: *mut cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx, ny, nz], kind, 1, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
     }
     fn cufftPlanMany(plan: *mut cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
-                     idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, ty: c_int, batch: c_int) {
-        plan_new(plan, many(rank, arr(n, rank), arr(inembed, rank), istride as i64, idist as i64, arr(onembed, rank),
-                            ostride as i64, odist as i64, ty, batch as i64))
+                     idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_many(h, rank, n, (std::ptr::null(), inembed), istride as i64, idist as i64,
+                        (std::ptr::null(), onembed), ostride as i64, odist as i64, kind, batch as i64,
+                        std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
     }
-    fn cufftMakePlan1d(plan: cufftHandle, nx: c_int, ty: c_int, batch: c_int, work: *mut usize) {
-        make_into(plan, make(1, &[nx as i64], None, 1, 0, None, 1, 0, ty, batch as i64), work)
+    fn cufftMakePlan1d(plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx], kind, batch, work)
     }
-    fn cufftMakePlan2d(plan: cufftHandle, nx: c_int, ny: c_int, ty: c_int, work: *mut usize) {
-        make_into(plan, make(2, &[nx as i64, ny as i64], None, 1, 0, None, 1, 0, ty, 1), work)
+    fn cufftMakePlan2d(plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx, ny], kind, 1, work)
     }
-    fn cufftMakePlan3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, ty: c_int, work: *mut usize) {
-        make_into(plan, make(3, &[nx as i64, ny as i64, nz as i64], None, 1, 0, None, 1, 0, ty, 1), work)
+    fn cufftMakePlan3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx, ny, nz], kind, 1, work)
     }
     fn cufftMakePlanMany(plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
-                         idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, ty: c_int, batch: c_int,
+                         idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int,
                          work: *mut usize) {
-        make_into(plan, many(rank, arr(n, rank), arr(inembed, rank), istride as i64, idist as i64,
-                             arr(onembed, rank), ostride as i64, odist as i64, ty, batch as i64), work)
+        plan_many(plan, rank, n, (std::ptr::null(), inembed), istride as i64, idist as i64,
+                  (std::ptr::null(), onembed), ostride as i64, odist as i64, kind, batch as i64, work)
     }
     fn cufftMakePlanMany64(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
                            istride: c_longlong, idist: c_longlong, onembed: *mut c_longlong, ostride: c_longlong,
-                           odist: c_longlong, ty: c_int, batch: c_longlong, work: *mut usize) {
-        make_into(plan, many(rank, arr64(n, rank), arr64(inembed, rank), istride, idist, arr64(onembed, rank),
-                             ostride, odist, ty, batch), work)
+                           odist: c_longlong, kind: c_int, batch: c_longlong, work: *mut usize) {
+        if n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let mut n32 = [0 as c_int; 3];
+        for k in 0..rank as usize {
+            let v = *n.add(k);
+            if v < 1 || v > i32::MAX as i64 {
+                return Err(CUFFT_INVALID_SIZE);
+            }
+            n32[k] = v as c_int;
+        }
+        plan_many(plan, rank, n32.as_ptr(), (inembed, std::ptr::null()), istride, idist, (onembed, std::ptr::null()),
+                  ostride, odist, kind, batch, work)
     }
-    fn cufftEstimate1d(nx: c_int, ty: c_int, batch: c_int, work: *mut usize) {
-        estimate(1, &[nx as i64], ty, batch as i64, work)
-    }
-    fn cufftEstimate2d(nx: c_int, ny: c_int, ty: c_int, work: *mut usize) {
-        estimate(2, &[nx as i64, ny as i64], ty, 1, work)
-    }
-    fn cufftEstimate3d(nx: c_int, ny: c_int, nz: c_int, ty: c_int, work: *mut usize) {
-        estimate(3, &[nx as i64, ny as i64, nz as i64], ty, 1, work)
-    }
-    fn cufftEstimateMany(rank: c_int, n: *mut c_int, _inembed: *mut c_int, _istride: c_int, _idist: c_int,
-                         _onembed: *mut c_int, _ostride: c_int, _odist: c_int, ty: c_int, batch: c_int, work: *mut usize) {
-        let n = arr(n, rank).ok_or(CUFFT_INVALID_VALUE)?;
-        estimate(rank as usize, &n, ty, batch as i64, work)
-    }
-    fn cufftGetSize1d(plan: cufftHandle, nx: c_int, ty: c_int, batch: c_int, work: *mut usize) {
-        get_slot(plan)?;
-        estimate(1, &[nx as i64], ty, batch as i64, work)
-    }
-    fn cufftGetSize2d(plan: cufftHandle, nx: c_int, ny: c_int, ty: c_int, work: *mut usize) {
-        get_slot(plan)?;
-        estimate(2, &[nx as i64, ny as i64], ty, 1, work)
-    }
-    fn cufftGetSize3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, ty: c_int, work: *mut usize) {
-        get_slot(plan)?;
-        estimate(3, &[nx as i64, ny as i64, nz as i64], ty, 1, work)
-    }
-    fn cufftGetSizeMany(plan: cufftHandle, rank: c_int, n: *mut c_int, _inembed: *mut c_int, _istride: c_int,
-                        _idist: c_int, _onembed: *mut c_int, _ostride: c_int, _odist: c_int, ty: c_int, batch: c_int,
-                        work: *mut usize) {
-        get_slot(plan)?;
-        let n = arr(n, rank).ok_or(CUFFT_INVALID_VALUE)?;
-        estimate(rank as usize, &n, ty, batch as i64, work)
-    }
-    fn cufftGetSizeMany64(plan: cufftHandle, rank: c_int, n: *mut c_longlong, _inembed: *mut c_longlong,
-                          _istride: c_longlong, _idist: c_longlong, _onembed: *mut c_longlong, _ostride: c_longlong,
-                          _odist: c_longlong, ty: c_int, batch: c_longlong, work: *mut usize) {
-        get_slot(plan)?;
-        let n = arr64(n, rank).ok_or(CUFFT_INVALID_VALUE)?;
-        estimate(rank as usize, &n, ty, batch, work)
-    }
-    fn cufftGetSize(plan: cufftHandle, work: *mut usize) {
-        let p = get(plan)?;
-        let p = p.lock().unwrap();
+    fn cufftEstimate1d(nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
         if work.is_null() {
             return Err(CUFFT_INVALID_VALUE);
         }
-        *work = work_bytes(p.dims, p.batch, p.double) as usize;
+        estimate_args(&[nx as i64], kind, batch as i64)?;
+        *work = estimate(&[nx as i64], kind, batch as i64);
         Ok(())
     }
-    fn cufftSetWorkArea(plan: cufftHandle, _area: *mut c_void) {
-        // the plan keeps its own work buffers
-        get_slot(plan)
+    fn cufftEstimate2d(nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        estimate_args(&[nx as i64, ny as i64], kind, 1)?;
+        *work = estimate(&[nx as i64, ny as i64], kind, 1);
+        Ok(())
+    }
+    fn cufftEstimate3d(nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        estimate_args(&[nx as i64, ny as i64, nz as i64], kind, 1)?;
+        *work = estimate(&[nx as i64, ny as i64, nz as i64], kind, 1);
+        Ok(())
+    }
+    fn cufftEstimateMany(rank: c_int, n: *mut c_int, _inembed: *mut c_int, _istride: c_int, _idist: c_int,
+                         _onembed: *mut c_int, _ostride: c_int, _odist: c_int, kind: c_int, batch: c_int,
+                         work: *mut usize) {
+        if work.is_null() || n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let dims: Vec<i64> = (0..rank as usize).map(|k| *n.add(k) as i64).collect();
+        estimate_args(&dims, kind, batch as i64)?;
+        *work = estimate(&dims, kind, batch as i64);
+        Ok(())
+    }
+    fn cufftGetSize1d(plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate1d(nx, kind, batch, work))
+    }
+    fn cufftGetSize2d(plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate2d(nx, ny, kind, work))
+    }
+    fn cufftGetSize3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        ok(cufftEstimate3d(nx, ny, nz, kind, work))
+    }
+    fn cufftGetSizeMany(plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
+                        idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int,
+                        work: *mut usize) {
+        with_plan(plan, |_| ())?;
+        match cufftEstimateMany(rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftGetSizeMany64(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
+                          istride: c_longlong, idist: c_longlong, onembed: *mut c_longlong, ostride: c_longlong,
+                          odist: c_longlong, kind: c_int, batch: c_longlong, work: *mut usize) {
+        // the 32-bit form's estimate (sizes, strides and distances beyond 2^31 are not supported)
+        with_plan(plan, |_| ())?;
+        if n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let i32of = |v: i64| if (0..=i32::MAX as i64).contains(&v) { Ok(v as c_int) } else { Err(CUFFT_INVALID_SIZE) };
+        let mut dims = [[0 as c_int; 3]; 3];
+        for k in 0..rank as usize {
+            dims[0][k] = i32of(*n.add(k))?;
+            if !inembed.is_null() {
+                dims[1][k] = i32of(*inembed.add(k))?;
+            }
+            if !onembed.is_null() {
+                dims[2][k] = i32of(*onembed.add(k))?;
+            }
+        }
+        let emb = |p: *mut c_longlong, i: usize, d: &mut [[c_int; 3]; 3]| if p.is_null() { std::ptr::null_mut() } else { d[i].as_mut_ptr() };
+        let (ie, oe) = (emb(inembed, 1, &mut dims), emb(onembed, 2, &mut dims));
+        match cufftEstimateMany(rank, dims[0].as_mut_ptr(), ie, i32of(istride)?, i32of(idist)?, oe, i32of(ostride)?,
+                                i32of(odist)?, kind, i32of(batch)?, work) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftGetSize(plan: cufftHandle, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *work = with_plan(plan, |p| p.work_size())? as usize;
+        Ok(())
+    }
+    fn cufftSetWorkArea(plan: cufftHandle, area: *mut c_void) {
+        // execution allocates its own buffers: the area is recorded only
+        with_plan(plan, |p| p.work = area as u64)
     }
     fn cufftSetAutoAllocation(plan: cufftHandle, auto: c_int) {
-        let mut map = plans().lock().unwrap();
-        let s = map.get_mut(&plan).ok_or(CUFFT_INVALID_PLAN)?;
-        s.auto_alloc = auto != 0;
-        Ok(())
+        with_plan(plan, |p| p.auto_alloc = auto != 0)
     }
     fn cufftSetStream(plan: cufftHandle, stream: *mut c_void) {
-        let mut map = plans().lock().unwrap();
-        let s = map.get_mut(&plan).ok_or(CUFFT_INVALID_PLAN)?;
-        s.stream = stream;
-        if let Some(p) = &s.plan {
-            p.lock().unwrap().stream = stream;
-        }
-        Ok(())
+        with_plan(plan, |p| p.stream = stream)
     }
     fn cufftGetVersion(version: *mut c_int) {
         if version.is_null() {
@@ -1055,78 +1655,49 @@ entry! {
         *version = 11200;
         Ok(())
     }
-    fn cufftGetProperty(ty: c_int, value: *mut c_int) {
+    fn cufftGetProperty(kind: c_int, value: *mut c_int) {
         if value.is_null() {
             return Err(CUFFT_INVALID_VALUE);
         }
-        *value = match ty {
+        // MAJOR_VERSION, MINOR_VERSION, PATCH_LEVEL
+        *value = match kind {
             0 => 11,
             1 => 2,
             2 => 0,
-            _ => return Err(CUFFT_INVALID_TYPE),
+            _ => return Err(CUFFT_INVALID_VALUE),
         };
         Ok(())
     }
     fn cufftExecC2C(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void, direction: c_int) {
-        exec(plan, idata, odata, direction, (Kind::C2C, false))
+        exec(plan, idata as u64, odata as u64, direction, &[CUFFT_C2C])
     }
     fn cufftExecZ2Z(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void, direction: c_int) {
-        exec(plan, idata, odata, direction, (Kind::C2C, true))
+        exec(plan, idata as u64, odata as u64, direction, &[CUFFT_Z2Z])
     }
     fn cufftExecR2C(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
-        exec(plan, idata, odata, CUFFT_FORWARD, (Kind::R2C, false))
+        exec(plan, idata as u64, odata as u64, CUFFT_FORWARD, &[CUFFT_R2C])
     }
     fn cufftExecD2Z(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
-        exec(plan, idata, odata, CUFFT_FORWARD, (Kind::R2C, true))
+        exec(plan, idata as u64, odata as u64, CUFFT_FORWARD, &[CUFFT_D2Z])
     }
     fn cufftExecC2R(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
-        exec(plan, idata, odata, CUFFT_INVERSE, (Kind::C2R, false))
+        exec(plan, idata as u64, odata as u64, CUFFT_INVERSE, &[CUFFT_C2R])
     }
     fn cufftExecZ2D(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
-        exec(plan, idata, odata, CUFFT_INVERSE, (Kind::C2R, true))
+        exec(plan, idata as u64, odata as u64, CUFFT_INVERSE, &[CUFFT_Z2D])
     }
-}
-
-fn get_slot(h: cufftHandle) -> R {
-    plans().lock().unwrap().contains_key(&h).then_some(()).ok_or(CUFFT_INVALID_PLAN)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn digit_reversal_is_a_permutation() {
-        for n in [1u32, 2, 16, 360, 4096, 2310] {
-            let r = factor(n).unwrap();
-            let mut p = digit_reversal(n, &r);
-            assert_eq!(p[1.min(n as usize - 1)], if n > 1 { (n / r[0]) as i32 } else { 0 });
-            p.sort();
-            assert!(p.iter().enumerate().all(|(i, &v)| v == i as i32), "n = {n}");
-        }
-    }
+    use super::radices;
 
     #[test]
     fn factors() {
-        assert_eq!(factor(256), Some(vec![16, 16]));
-        assert_eq!(factor(360), Some(vec![8, 3, 3, 5]));
-        assert_eq!(factor(17), None);
-    }
-
-    #[test]
-    fn host_fft_matches_dft() {
-        let n = 16;
-        let x: Vec<(f64, f64)> = (0..n).map(|i| ((i as f64).sin(), (i as f64 * 0.3).cos())).collect();
-        let mut y = x.clone();
-        host_fft(&mut y);
-        for k in 0..n {
-            let mut s = (0.0, 0.0);
-            for (j, v) in x.iter().enumerate() {
-                let w = root((j * k) as u64, n as u64);
-                s.0 += v.0 * w.0 - v.1 * w.1;
-                s.1 += v.0 * w.1 + v.1 * w.0;
-            }
-            assert!((s.0 - y[k].0).abs() < 1e-12 && (s.1 - y[k].1).abs() < 1e-12);
-        }
+        assert_eq!(radices(1024), vec![16, 16, 4]);
+        assert_eq!(radices(2048), vec![16, 16, 8]);
+        assert_eq!(radices(360), vec![8, 3, 3, 5]);
+        assert_eq!(radices(1009), vec![1009]);
+        assert_eq!(radices(1), Vec::<i64>::new());
     }
 }

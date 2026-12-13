@@ -310,7 +310,18 @@ pub(super) fn tensor_operands<'i>(
     };
     let zero = || Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(0)));
     let (mut a, mut b) = (Vec::new(), Vec::new());
-    if attr {
+    // .override::global_dim without the strides: [{dims}, {coords}] at every rank, the coordinates as given (the
+    // formal model's tmOperand; the ISA leaves non-zero coordinates undefined here, so both readings agree)
+    let dims_only = attr && !has(m, "override::global_dim_stride") && rest.len() == 2;
+    if dims_only {
+        let [ds, cs] = rest else { return Err("override::global_dim operands".into()) };
+        a = vec_items(cs);
+        b = vec_items(ds);
+        if b.len() > 5 {
+            return Err("override::global_dim operands".into());
+        }
+        b.resize(6, zero());
+    } else if attr {
         // the coordinates are zero (otherwise undefined): A carries the lower strides
         let (ds, ls, up) = match rest {
             [ds, _cs] if n == 1 => (ds, None, None),
@@ -337,7 +348,7 @@ pub(super) fn tensor_operands<'i>(
     }
     a.resize(8, zero());
     b.push(mask.map(|x| vec_items(x).remove(0)).unwrap_or_else(zero));
-    let ctrl = ctrl | ((ga as u64) << 11) | ((attr as u64) << 10) | (n << 12);
+    let ctrl = ctrl | ((ga as u64) << 11) | ((attr as u64) << 10) | (n << 12) | ((dims_only as u64) << 15);
     b.push(Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(ctrl))));
     Ok((g, ast::ParsedOperand::VecPack(a), ast::ParsedOperand::VecPack(b)))
 }

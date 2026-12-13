@@ -1,33 +1,34 @@
-//! cuBLASLt (the matmul API) on the AGX backend: the cublasLt* entry points, exported from this library (a
-//! `libcublasLt.so.12` link to libzluda_metal.so serves applications linked with it). Written from the documented
-//! cuBLASLt API (every declaration here is our own).
+//! cuBLASLt on the AGX backend (ZLUDA_METAL_BACKEND=agx): the cublasLt* entry points of libcublasLt, exported from
+//! this library (a `libcublasLt.so.12` link to libzluda_metal.so serves applications linked with cuBLASLt).
 //!
-//! cublasLtMatmul computes D = alpha op(A) op(B) + beta C with cuBLAS's GemmEx kernels (src/blas.rs): f32, f64,
-//! f16 and bf16 (f16 / bf16 outputs, or f32 output from f16 / bf16 inputs), column- or row-major layouts in any
-//! mix (a row-major matrix is the transpose of a column-major one, so every case is one column-major GEMM), strided
-//! batches (a batch count of 1 with stride 0 broadcasts A or B), host or device alpha / beta. The epilogues
-//! DEFAULT, RELU, BIAS, RELU_BIAS, GELU and GELU_BIAS (GELU's tanh form) run on D after the GEMM, one kernel
-//! (blas/gen_kernels.py lt_epi_*, which also copies C into D when they differ). The other epilogues (auxiliary outputs, gradients), the tiled int8 orders and
-//! FP8 scaling answer CUBLAS_STATUS_NOT_SUPPORTED. Algorithms: one, reported by cublasLtMatmulAlgoGetHeuristic;
-//! the workspace is not used.
+//! cublasLtMatmul runs on cuBLAS's GEMM kernels (src/blas.rs: blas/gen_kernels.py's MLIR, GPU -> AIR -> AGX): D =
+//! epilogue(alpha op(A) op(B) + beta C). Row-major layouts are the column-major transposes (a row-major D computes
+//! D^T = op(B)^T op(A)^T), C is copied to D first when they differ, and the epilogue (bias, ReLU, GELU) is one more
+//! kernel over D (blas/gen_kernels.py's lt_epilogue_*). Heuristics return one algorithm with no workspace.
+//!
+//! Implemented (README, cuBLASLt): handle, version; matmul descriptors (compute and scale type, pointer mode,
+//! transposes, epilogues DEFAULT / RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS with the bias pointer and batch
+//! stride), matrix layouts (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
+//! preferences, AlgoGetHeuristic, Matmul for f32, f64, and f16 / bf16 data with f32 accumulation (C / D in the data
+//! type or f32).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::blas;
-use crate::mlirlib::trace;
-use std::collections::HashMap;
-use std::os::raw::{c_char, c_int, c_void};
+use crate::agx::{self, Arg};
+use crate::blas::{fail, gemm_launch, i32v, launch, R};
+use crate::blas::{cublasStatus_t, CUBLAS_STATUS_INVALID_VALUE, CUBLAS_STATUS_NOT_SUPPORTED, CUBLAS_STATUS_SUCCESS};
+use std::os::raw::{c_int, c_void};
 
-type St = c_int;
-const SUCCESS: St = 0;
-const NOT_INITIALIZED: St = 1;
-const INVALID_VALUE: St = 7;
-const NOT_SUPPORTED: St = 15;
-type R<T = ()> = Result<T, St>;
+const CUBLAS_STATUS_NOT_INITIALIZED: cublasStatus_t = 1;
 
-const CUDA_R_32F: u32 = 0;
-const CUDA_R_64F: u32 = 1;
-const CUDA_R_16F: u32 = 2;
-const CUDA_R_16BF: u32 = 14;
+// cudaDataType_t
+const R_32F: u32 = 0;
+const R_64F: u32 = 1;
+const R_16F: u32 = 2;
+const R_16BF: u32 = 14;
+
+// cublasLtOrder_t
+const ORDER_COL: i32 = 0;
+const ORDER_ROW: i32 = 1;
 
 // cublasLtMatmulDescAttributes_t
 const DESC_COMPUTE_TYPE: c_int = 0;
@@ -49,9 +50,6 @@ const LAYOUT_LD: c_int = 4;
 const LAYOUT_BATCH_COUNT: c_int = 5;
 const LAYOUT_STRIDED_BATCH_OFFSET: c_int = 6;
 
-const ORDER_COL: i32 = 0;
-const ORDER_ROW: i32 = 1;
-
 // cublasLtEpilogue_t
 const EPI_DEFAULT: u32 = 1;
 const EPI_RELU: u32 = 2;
@@ -60,463 +58,486 @@ const EPI_RELU_BIAS: u32 = 6;
 const EPI_GELU: u32 = 32;
 const EPI_GELU_BIAS: u32 = 36;
 
-pub struct Handle {
-    blas: Box<blas::Handle>,
+const OP_N: i32 = 0;
+
+type Status = cublasStatus_t;
+
+fn status(r: R) -> Status {
+    match r {
+        Ok(()) => CUBLAS_STATUS_SUCCESS,
+        Err(e) => e,
+    }
 }
+
+pub struct Handle;
 pub type cublasLtHandle_t = *mut Handle;
 
-/// A descriptor: its attributes as set (bytes), with the values cublasLtMatmul reads
-#[derive(Default)]
-pub struct Attrs(HashMap<c_int, Vec<u8>>);
-pub type cublasLtMatmulDesc_t = *mut Attrs;
-pub type cublasLtMatrixLayout_t = *mut Attrs;
-pub type cublasLtMatmulPreference_t = *mut Attrs;
-
-impl Attrs {
-    fn get<T: Copy + Default>(&self, a: c_int) -> T {
-        match self.0.get(&a) {
-            Some(b) if b.len() >= std::mem::size_of::<T>() => unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) },
-            Some(b) => {
-                // a narrower value than T (e.g. an int32 where u64 is read): zero-extended
-                let mut v = T::default();
-                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), &mut v as *mut T as *mut u8, b.len()) };
-                v
-            }
-            None => T::default(),
-        }
-    }
-    fn set<T: Copy>(&mut self, a: c_int, v: T) {
-        let b = unsafe { std::slice::from_raw_parts(&v as *const T as *const u8, std::mem::size_of::<T>()) };
-        self.0.insert(a, b.to_vec());
-    }
+#[derive(Clone)]
+pub struct MatmulDesc {
+    compute: i32,
+    scale: u32,
+    pointer_mode: i32,
+    ta: i32,
+    tb: i32,
+    epilogue: u32,
+    bias: u64,
+    bias_stride: i64,
 }
+pub type cublasLtMatmulDesc_t = *mut MatmulDesc;
 
-#[repr(C)]
-pub struct cublasLtMatmulAlgo_t {
-    data: [u64; 8],
+#[derive(Clone, Copy)]
+pub struct Layout {
+    ty: u32,
+    order: i32,
+    rows: u64,
+    cols: u64,
+    ld: i64,
+    batch: i32,
+    stride: i64,
 }
+pub type cublasLtMatrixLayout_t = *mut Layout;
 
+pub struct Preference {
+    workspace: u64,
+}
+pub type cublasLtMatmulPreference_t = *mut Preference;
+
+/// cublasLtMatmulHeuristicResult_t
 #[repr(C)]
-pub struct cublasLtMatmulHeuristicResult_t {
-    algo: cublasLtMatmulAlgo_t,
+pub struct HeuristicResult {
+    algo: [u64; 8],
     workspace_size: usize,
-    state: St,
+    state: Status,
     waves_count: f32,
     reserved: [c_int; 4],
 }
 
-unsafe fn obj<'a>(p: *mut Attrs) -> R<&'a mut Attrs> {
-    p.as_mut().ok_or(INVALID_VALUE)
+/// Reads an attribute value of up to 8 bytes (integers of their size, little-endian)
+unsafe fn read_attr(buf: *const c_void, size: usize) -> Result<i64, Status> {
+    if buf.is_null() {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    Ok(match size {
+        1 => *(buf as *const i8) as i64,
+        2 => *(buf as *const i16) as i64,
+        4 => std::ptr::read_unaligned(buf as *const i32) as i64,
+        8 => std::ptr::read_unaligned(buf as *const i64),
+        _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+    })
 }
 
-fn elem_size(t: u32) -> R<usize> {
-    match t {
-        CUDA_R_32F => Ok(4),
-        CUDA_R_64F => Ok(8),
-        CUDA_R_16F | CUDA_R_16BF => Ok(2),
-        _ => Err(NOT_SUPPORTED),
+unsafe fn write_attr(buf: *mut c_void, size: usize, written: *mut usize, v: i64, width: usize) -> R {
+    if !written.is_null() {
+        *written = width;
     }
-}
-
-/// A matrix layout as cublasLtMatmul uses it
-struct Mat {
-    ty: u32,
-    rows: i64,
-    cols: i64,
-    ld: i64,
-    row: bool,
-    batch: i32,
-    stride: i64,
-}
-
-unsafe fn layout(p: cublasLtMatrixLayout_t) -> R<Mat> {
-    let a = obj(p)?;
-    let order: i32 = a.get(LAYOUT_ORDER);
-    if order != ORDER_COL && order != ORDER_ROW {
-        trace("cublasLt", format!("matrix order {order}"));
-        return Err(NOT_SUPPORTED);
-    }
-    let m = Mat {
-        ty: a.get(LAYOUT_TYPE),
-        rows: a.get(LAYOUT_ROWS),
-        cols: a.get(LAYOUT_COLS),
-        ld: a.get(LAYOUT_LD),
-        row: order == ORDER_ROW,
-        batch: a.get::<i32>(LAYOUT_BATCH_COUNT).max(1),
-        stride: a.get(LAYOUT_STRIDED_BATCH_OFFSET),
-    };
-    // the leading dimension spans a column (column-major) or a row (row-major)
-    if m.rows < 0 || m.cols < 0 || m.ld < (if m.row { m.cols } else { m.rows }).max(1) {
-        return Err(INVALID_VALUE);
-    }
-    Ok(m)
-}
-
-fn flip(op: c_int) -> c_int {
-    if op == 0 {
-        1
-    } else {
-        0
-    }
-}
-
-/// (rows, cols) of op(X)
-fn op_dims(m: &Mat, op: c_int) -> (i64, i64) {
-    if op == 0 {
-        (m.rows, m.cols)
-    } else {
-        (m.cols, m.rows)
-    }
-}
-
-fn i32of(v: i64) -> R<c_int> {
-    c_int::try_from(v).map_err(|_| NOT_SUPPORTED)
-}
-
-unsafe fn matmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const c_void, a: *const c_void,
-                 ad: cublasLtMatrixLayout_t, b: *const c_void, bd: cublasLtMatrixLayout_t, beta: *const c_void,
-                 c: *const c_void, cd: cublasLtMatrixLayout_t, d: *mut c_void, dd: cublasLtMatrixLayout_t) -> R {
-    let h = h.as_mut().ok_or(NOT_INITIALIZED)?;
-    let ds = obj(desc)?;
-    let (am, bm, cm, dm) = (layout(ad)?, layout(bd)?, layout(cd)?, layout(dd)?);
-    let (opa, opb): (c_int, c_int) = (ds.get(DESC_TRANSA), ds.get(DESC_TRANSB));
-    let opc: c_int = ds.get(DESC_TRANSC);
-    let epi: u32 = match ds.0.get(&DESC_EPILOGUE) {
-        Some(_) => ds.get(DESC_EPILOGUE),
-        None => EPI_DEFAULT,
-    };
-    if !matches!(epi, EPI_DEFAULT | EPI_RELU | EPI_BIAS | EPI_RELU_BIAS | EPI_GELU | EPI_GELU_BIAS) {
-        trace("cublasLt", format!("epilogue {epi}"));
-        return Err(NOT_SUPPORTED);
-    }
-    // conjugation is a transpose for real types
-    let (opa, opb) = (if opa == 2 { 1 } else { opa }, if opb == 2 { 1 } else { opb });
-    if !matches!(opa, 0 | 1) || !matches!(opb, 0 | 1) || opc != 0 {
-        return Err(INVALID_VALUE);
-    }
-    let (m, k) = op_dims(&am, opa);
-    let (kb, n) = op_dims(&bm, opb);
-    if k != kb || (dm.rows, dm.cols) != (m, n) || (cm.rows, cm.cols) != (m, n) || cm.ty != dm.ty || cm.row != dm.row {
-        return Err(INVALID_VALUE);
-    }
-    let batch = dm.batch;
-    for x in [&am, &bm, &cm] {
-        if x.batch != batch && x.batch != 1 {
-            return Err(INVALID_VALUE);
-        }
-    }
-    let stride = |x: &Mat| if x.batch == 1 && batch > 1 { 0 } else { x.stride };
-    elem_size(dm.ty)?;
-    // C into D first when they differ (the GEMM then accumulates in D)
-    let pointer_mode: i32 = ds.get(DESC_POINTER_MODE);
-    if pointer_mode > 1 {
-        return Err(NOT_SUPPORTED);
-    }
-    let bh = &mut *h.blas as *mut blas::Handle;
-    blas::cublasSetPointerMode_v2(bh, pointer_mode);
-    let kty = match dm.ty {
-        CUDA_R_32F => "f32",
-        CUDA_R_64F => "f64",
-        CUDA_R_16F => "f16",
-        CUDA_R_16BF => "bf16",
-        _ => return Err(NOT_SUPPORTED),
-    };
-    // the storage of D (and C): inner x outer, column-major
-    let (inner, outer) = if dm.row { (n, m) } else { (m, n) };
-    let (ii, io, bt) = (i32of(inner)?, i32of(outer)?, batch);
-    if c as u64 != d as u64 && m > 0 && n > 0 {
-        blas::lt_epi_launch(kty, ii, io, 8, c as u64, i32of(cm.ld)?, i32of(stride(&cm))?, d as u64, i32of(dm.ld)?,
-                            i32of(dm.stride)?, d as u64, 0, bt)?;
-    }
-    let compute: c_int = ds.get(DESC_COMPUTE_TYPE);
-    let ab_type = am.ty;
-    if bm.ty != ab_type {
-        return Err(NOT_SUPPORTED);
-    }
-    // one column-major GEMM: storage S = X (column-major) or X^T (row-major)
-    let st = if dm.row {
-        // S_D = D^T = op(B)^T op(A)^T
-        let ob = if bm.row { opb } else { flip(opb) };
-        let oa = if am.row { opa } else { flip(opa) };
-        blas::cublasGemmStridedBatchedEx(bh, ob, oa, i32of(n)?, i32of(m)?, i32of(k)?, alpha, b, ab_type as c_int,
-                                         i32of(bm.ld)?, stride(&bm), a, ab_type as c_int, i32of(am.ld)?, stride(&am),
-                                         beta, d, dm.ty as c_int, i32of(dm.ld)?, dm.stride, batch, compute, -1)
-    } else {
-        let oa = if am.row { flip(opa) } else { opa };
-        let ob = if bm.row { flip(opb) } else { opb };
-        blas::cublasGemmStridedBatchedEx(bh, oa, ob, i32of(m)?, i32of(n)?, i32of(k)?, alpha, a, ab_type as c_int,
-                                         i32of(am.ld)?, stride(&am), b, ab_type as c_int, i32of(bm.ld)?, stride(&bm),
-                                         beta, d, dm.ty as c_int, i32of(dm.ld)?, dm.stride, batch, compute, -1)
-    };
-    if st != SUCCESS {
-        return Err(st);
-    }
-    if epi == EPI_DEFAULT || m == 0 || n == 0 {
+    if size == 0 && buf.is_null() {
         return Ok(());
     }
-    // the epilogue over D: bias (one value per row of D, the type of D), then the activation
-    let bias = if matches!(epi, EPI_BIAS | EPI_RELU_BIAS | EPI_GELU_BIAS) {
-        let p: u64 = ds.get(DESC_BIAS_POINTER);
-        if p == 0 {
-            return Err(INVALID_VALUE);
-        }
-        Some((p, ds.get::<i64>(DESC_BIAS_BATCH_STRIDE)))
-    } else {
-        None
-    };
-    let mode = match epi {
-        EPI_RELU => 1,
-        EPI_GELU => 2,
-        EPI_BIAS => 4,
-        EPI_RELU_BIAS => 5,
-        _ => 6, // GELU_BIAS
-    } | if dm.row { 16 } else { 0 };
-    let (bp, bs) = bias.unwrap_or((d as u64, 0));
-    blas::lt_epi_launch(kty, ii, io, mode, d as u64, 0, 0, d as u64, i32of(dm.ld)?, i32of(dm.stride)?, bp, i32of(bs)?, bt)
-        
+    if buf.is_null() || size < width {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    match width {
+        4 => std::ptr::write_unaligned(buf as *mut i32, v as i32),
+        _ => std::ptr::write_unaligned(buf as *mut i64, v),
+    }
+    Ok(())
 }
+
+fn flip(op: i32) -> i32 {
+    if op == OP_N {
+        1
+    } else {
+        OP_N
+    }
+}
+
+/// The operation on the stored (column-major) matrix: a row-major matrix is stored as its transpose
+fn stored_op(op: i32, order: i32) -> i32 {
+    if order == ORDER_ROW {
+        flip(op)
+    } else {
+        op
+    }
+}
+
+fn type_name(t: u32) -> Option<&'static str> {
+    match t {
+        R_32F => Some("f32"),
+        R_64F => Some("f64"),
+        R_16F => Some("f16"),
+        R_16BF => Some("bf16"),
+        _ => None,
+    }
+}
+
+fn elem_size(t: u32) -> u64 {
+    match t {
+        R_64F => 8,
+        R_32F => 4,
+        _ => 2,
+    }
+}
+
+unsafe fn half_to_f32(h: u16) -> f32 {
+    let s = ((h >> 15) as u32) << 31;
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as u32;
+    let bits = if e == 0 {
+        if m == 0 {
+            s
+        } else {
+            return f32::from_bits(s) + (if s != 0 { -1.0 } else { 1.0 }) * (m as f32) * 2f32.powi(-24);
+        }
+    } else if e == 31 {
+        s | 0x7f80_0000 | (m << 13)
+    } else {
+        s | (((e - 15 + 127) as u32) << 23) | (m << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// alpha / beta as the GEMM kernels take them: f64 for f64 data, else f32
+unsafe fn scale_bytes(desc: &MatmulDesc, p: *const c_void, f64_gemm: bool) -> Result<Vec<u8>, Status> {
+    if p.is_null() {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let size = elem_size(desc.scale) as usize;
+    let mut raw = vec![0u8; size];
+    if desc.pointer_mode == 1 {
+        let (hp, n) = agx::host_pointer(p as u64).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        if (n as usize) < size {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        std::ptr::copy_nonoverlapping(hp, raw.as_mut_ptr(), size);
+    } else {
+        std::ptr::copy_nonoverlapping(p as *const u8, raw.as_mut_ptr(), size);
+    }
+    let v: f64 = match desc.scale {
+        R_64F => f64::from_le_bytes(raw[..8].try_into().unwrap()),
+        R_32F => f32::from_le_bytes(raw[..4].try_into().unwrap()) as f64,
+        R_16F => half_to_f32(u16::from_le_bytes([raw[0], raw[1]])) as f64,
+        R_16BF => f32::from_bits((u16::from_le_bytes([raw[0], raw[1]]) as u32) << 16) as f64,
+        _ => return Err(CUBLAS_STATUS_NOT_SUPPORTED),
+    };
+    Ok(if f64_gemm { v.to_le_bytes().to_vec() } else { (v as f32).to_le_bytes().to_vec() })
+}
+
+fn batch_stride(l: &Layout) -> i64 {
+    if l.batch <= 1 {
+        0
+    } else {
+        l.stride
+    }
+}
+
+/// The epilogue kernel over D's stored m x n matrices (or the copy src -> D, mode 0)
+unsafe fn epilogue(t: &str, m: i64, n: i64, batch: i32, src: (u64, i64, i64, i64), dst: (u64, i64, i64, i64),
+                   mode: i32, bias: u64, baxis: i32, bstride: i64) -> R {
+    let total = m * n * batch as i64;
+    if total == 0 {
+        return Ok(());
+    }
+    if total > i32::MAX as i64 {
+        return Err(fail("cublasLt: matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    let grid = (total as u64).div_ceil(256).clamp(1, 1 << 16) as u32;
+    let bias = if bias == 0 { dst.0 } else { bias };
+    launch(&format!("lt_epilogue_{t}"), [grid, 1, 1], [256, 1, 1], &[
+        i32v(total as i32), i32v(m as i32), i32v(n as i32), Arg::Addr(src.0), i32v(src.1 as i32), i32v(src.2 as i32),
+        i32v(src.3 as i32), Arg::Addr(dst.0), i32v(dst.1 as i32), i32v(dst.2 as i32), i32v(dst.3 as i32), i32v(mode),
+        Arg::Addr(bias), i32v(baxis), i32v(bstride as i32),
+    ])
+}
+
+unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b: u64, bl: &Layout, beta: *const c_void,
+                 c: u64, cl: &Layout, d: u64, dl: &Layout) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    // the kernel of the data types: (GEMM, D's element type)
+    let name = match (al.ty, bl.ty, cl.ty, dl.ty) {
+        (R_32F, R_32F, R_32F, R_32F) => "sgemm",
+        (R_64F, R_64F, R_64F, R_64F) => "dgemm",
+        (R_16F, R_16F, R_16F, R_16F) => "gemm_f16_f16",
+        (R_16F, R_16F, R_32F, R_32F) => "gemm_f16_f32",
+        (R_16BF, R_16BF, R_16BF, R_16BF) => "gemm_bf16_bf16",
+        (R_16BF, R_16BF, R_32F, R_32F) => "gemm_bf16_f32",
+        _ => {
+            return Err(fail(format!("cublasLtMatmul: data types A {} B {} C {} D {} are not supported", al.ty, bl.ty,
+                                    cl.ty, dl.ty), CUBLAS_STATUS_NOT_SUPPORTED))
+        }
+    };
+    let dt = type_name(dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
+    if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let (m, n) = (dl.rows as i64, dl.cols as i64);
+    let k = if desc.ta == OP_N { al.cols as i64 } else { al.rows as i64 };
+    let a_ok = if desc.ta == OP_N { al.rows as i64 == m } else { al.cols as i64 == m };
+    let b_ok = if desc.tb == OP_N { bl.rows as i64 == k && bl.cols as i64 == n } else { bl.cols as i64 == k && bl.rows as i64 == n };
+    if !a_ok || !b_ok {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let batch = dl.batch.max(1);
+    for l in [al, bl, cl] {
+        if l.batch > 1 && l.batch != batch {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+    }
+    let (mode, has_bias) = match desc.epilogue {
+        EPI_DEFAULT => (0, false),
+        EPI_RELU => (1, false),
+        EPI_BIAS => (2, true),
+        EPI_RELU_BIAS => (3, true),
+        EPI_GELU => (4, false),
+        EPI_GELU_BIAS => (6, true),
+        e => return Err(fail(format!("cublasLtMatmul: epilogue {e} is not supported"), CUBLAS_STATUS_NOT_SUPPORTED)),
+    };
+    if has_bias && desc.bias == 0 {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let f64g = name == "dgemm";
+    let (alb, beb) = (scale_bytes(desc, alpha, f64g)?, scale_bytes(desc, beta, f64g)?);
+    let beta_zero = beb.iter().all(|&x| x == 0) || (!f64g && f32::from_le_bytes(beb[..4].try_into().unwrap()) == 0.0);
+    // D's stored (column-major) shape, and the operands of the column-major GEMM
+    let row = dl.order == ORDER_ROW;
+    let (gm, gn) = if row { (n, m) } else { (m, n) };
+    let (p0, l0, op0, p1, l1, op1) = if row {
+        (b, bl, stored_op(flip(desc.tb), bl.order), a, al, stored_op(flip(desc.ta), al.order))
+    } else {
+        (a, al, stored_op(desc.ta, al.order), b, bl, stored_op(desc.tb, bl.order))
+    };
+    if [l0.order, l1.order, dl.order].iter().any(|o| *o != ORDER_COL && *o != ORDER_ROW) {
+        return Err(fail("cublasLtMatmul: only the COL and ROW orders are supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    let big = |v: i64| v > i32::MAX as i64;
+    if [gm, gn, k, l0.ld, l1.ld, dl.ld, cl.ld].iter().any(|v| big(*v)) {
+        return Err(fail("cublasLt: dimensions beyond 2^31 are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    // C -> D when beta reads it from another matrix
+    if !beta_zero && c != d {
+        epilogue(dt, gm, gn, batch, (c, 1, cl.ld, batch_stride(cl)), (d, 1, dl.ld, batch_stride(dl)), 0, 0, 0, 0)?;
+    }
+    if k == 0 {
+        // alpha op(A) op(B) is empty: D = beta C (with beta 1 the copy above; other betas are not supported)
+        if !beta_zero && beb != 1f32.to_le_bytes().to_vec() && beb != 1f64.to_le_bytes().to_vec() {
+            return Err(fail("cublasLtMatmul: k = 0 with beta other than 0 and 1", CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        if beta_zero {
+            let z = vec![0u8; (gm * gn) as usize * elem_size(dl.ty) as usize];
+            for bi in 0..batch as i64 {
+                for j in 0..gn {
+                    let (hp, _) = agx::host_pointer(d + ((bi * batch_stride(dl) + j * dl.ld) as u64) * elem_size(dl.ty))
+                        .ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+                    std::ptr::copy_nonoverlapping(z.as_ptr(), hp, gm as usize * elem_size(dl.ty) as usize);
+                }
+            }
+        }
+    } else {
+        gemm_launch(name, op0, op1, gm as c_int, gn as c_int, k as c_int, alb, p0, l0.ld as c_int, batch_stride(l0),
+                    p1, l1.ld as c_int, batch_stride(l1), beb, d, dl.ld as c_int, batch_stride(dl), batch)?;
+    }
+    if mode != 0 {
+        // the bias is per row of D: a column index of the stored transpose of a row-major D
+        epilogue(dt, gm, gn, batch, (d, 1, dl.ld, batch_stride(dl)), (d, 1, dl.ld, batch_stride(dl)), mode, desc.bias,
+                 row as i32, desc.bias_stride)?;
+    }
+    Ok(())
+}
+
+// ================================================================================================= entry points
 
 macro_rules! entry {
     ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
         #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> St {
+        pub unsafe extern "system" fn $name($($a: $t),*) -> Status {
+            // the work already queued on the context's streams comes first (stream order); refused during a capture
             if !crate::cuda::library_sync(stringify!($name)) {
-                return NOT_SUPPORTED;
+                return crate::blas::CUBLAS_STATUS_NOT_SUPPORTED;
             }
-            match (|| -> R { $body })() {
-                Ok(()) => SUCCESS,
-                Err(e) => e,
-            }
+            status((|| -> R { $body })())
         }
     )*};
 }
 
-unsafe fn create(p: *mut *mut Attrs, a: Attrs) -> R {
-    if p.is_null() {
-        return Err(INVALID_VALUE);
-    }
-    *p = Box::into_raw(Box::new(a));
-    Ok(())
-}
-
-unsafe fn destroy(p: *mut Attrs) -> R {
-    if !p.is_null() {
-        drop(Box::from_raw(p));
-    }
-    Ok(())
-}
-
-unsafe fn set_attr(p: *mut Attrs, attr: c_int, buf: *const c_void, size: usize) -> R {
-    let a = obj(p)?;
-    if buf.is_null() || size == 0 || size > 64 {
-        return Err(INVALID_VALUE);
-    }
-    a.0.insert(attr, std::slice::from_raw_parts(buf as *const u8, size).to_vec());
-    Ok(())
-}
-
-unsafe fn get_attr(p: *mut Attrs, attr: c_int, buf: *mut c_void, size: usize, written: *mut usize) -> R {
-    let a = obj(p)?;
-    let v = a.0.get(&attr).cloned().unwrap_or_else(|| vec![0; 4]);
-    if size == 0 {
-        // the size the attribute needs
-        if written.is_null() {
-            return Err(INVALID_VALUE);
-        }
-        *written = v.len();
-        return Ok(());
-    }
-    if buf.is_null() || size < v.len() {
-        return Err(INVALID_VALUE);
-    }
-    std::ptr::copy_nonoverlapping(v.as_ptr(), buf as *mut u8, v.len());
-    if !written.is_null() {
-        *written = v.len();
-    }
-    Ok(())
-}
-
 entry! {
-    fn cublasLtCreate(handle: *mut cublasLtHandle_t) {
-        if handle.is_null() {
-            return Err(INVALID_VALUE);
+    fn cublasLtCreate(h: *mut cublasLtHandle_t) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
-        blas::LIB.load().map_err(|e| {
-            trace("cublasLt", e);
-            NOT_INITIALIZED
-        })?;
-        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()) }));
+        if !crate::backend::use_agx() {
+            return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        crate::blas::library()?;
+        *h = Box::into_raw(Box::new(Handle));
         Ok(())
     }
-    fn cublasLtDestroy(handle: cublasLtHandle_t) {
-        if handle.is_null() {
-            return Err(NOT_INITIALIZED);
+    fn cublasLtDestroy(h: cublasLtHandle_t) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
         }
-        drop(Box::from_raw(handle));
+        drop(Box::from_raw(h));
         Ok(())
     }
-    fn cublasLtMatmulDescCreate(desc: *mut cublasLtMatmulDesc_t, compute: c_int, scale: u32) {
-        let mut a = Attrs::default();
-        a.set(DESC_COMPUTE_TYPE, compute);
-        a.set(DESC_SCALE_TYPE, scale);
-        a.set(DESC_TRANSA, 0i32);
-        a.set(DESC_TRANSB, 0i32);
-        a.set(DESC_EPILOGUE, EPI_DEFAULT);
-        create(desc, a)
+    fn cublasLtMatmulDescCreate(d: *mut cublasLtMatmulDesc_t, compute: c_int, scale: u32) {
+        if d.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        *d = Box::into_raw(Box::new(MatmulDesc { compute, scale, pointer_mode: 0, ta: OP_N, tb: OP_N,
+                                                  epilogue: EPI_DEFAULT, bias: 0, bias_stride: 0 }));
+        Ok(())
     }
-    fn cublasLtMatmulDescDestroy(desc: cublasLtMatmulDesc_t) { destroy(desc) }
-    fn cublasLtMatmulDescSetAttribute(desc: cublasLtMatmulDesc_t, attr: c_int, buf: *const c_void, size: usize) {
-        set_attr(desc, attr, buf, size)
+    fn cublasLtMatmulDescDestroy(d: cublasLtMatmulDesc_t) {
+        if !d.is_null() {
+            drop(Box::from_raw(d));
+        }
+        Ok(())
     }
-    fn cublasLtMatmulDescGetAttribute(desc: cublasLtMatmulDesc_t, attr: c_int, buf: *mut c_void, size: usize,
+    fn cublasLtMatmulDescSetAttribute(d: cublasLtMatmulDesc_t, attr: c_int, buf: *const c_void, size: usize) {
+        let d = d.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let v = read_attr(buf, size)?;
+        match attr {
+            DESC_COMPUTE_TYPE => d.compute = v as i32,
+            DESC_SCALE_TYPE => d.scale = v as u32,
+            DESC_POINTER_MODE => d.pointer_mode = v as i32,
+            DESC_TRANSA => d.ta = v as i32,
+            DESC_TRANSB => d.tb = v as i32,
+            DESC_TRANSC => {
+                if v != OP_N as i64 {
+                    return Err(CUBLAS_STATUS_NOT_SUPPORTED);
+                }
+            }
+            DESC_EPILOGUE => d.epilogue = v as u32,
+            DESC_BIAS_POINTER => d.bias = v as u64,
+            DESC_BIAS_BATCH_STRIDE => d.bias_stride = v,
+            // other attributes (fill mode, scale pointers of fp8, ...): accepted, without effect
+            _ => {}
+        }
+        Ok(())
+    }
+    fn cublasLtMatmulDescGetAttribute(d: cublasLtMatmulDesc_t, attr: c_int, buf: *mut c_void, size: usize,
                                       written: *mut usize) {
-        get_attr(desc, attr, buf, size, written)
+        let d = d.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let (v, w) = match attr {
+            DESC_COMPUTE_TYPE => (d.compute as i64, 4),
+            DESC_SCALE_TYPE => (d.scale as i64, 4),
+            DESC_POINTER_MODE => (d.pointer_mode as i64, 4),
+            DESC_TRANSA => (d.ta as i64, 4),
+            DESC_TRANSB => (d.tb as i64, 4),
+            DESC_TRANSC => (0, 4),
+            DESC_EPILOGUE => (d.epilogue as i64, 4),
+            DESC_BIAS_POINTER => (d.bias as i64, 8),
+            DESC_BIAS_BATCH_STRIDE => (d.bias_stride, 8),
+            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        };
+        write_attr(buf, size, written, v, w)
     }
-    fn cublasLtMatrixLayoutCreate(layout: *mut cublasLtMatrixLayout_t, ty: u32, rows: u64, cols: u64, ld: i64) {
-        let mut a = Attrs::default();
-        a.set(LAYOUT_TYPE, ty);
-        a.set(LAYOUT_ORDER, ORDER_COL);
-        a.set(LAYOUT_ROWS, rows);
-        a.set(LAYOUT_COLS, cols);
-        a.set(LAYOUT_LD, ld);
-        a.set(LAYOUT_BATCH_COUNT, 1i32);
-        a.set(LAYOUT_STRIDED_BATCH_OFFSET, 0i64);
-        create(layout, a)
+    fn cublasLtMatrixLayoutCreate(l: *mut cublasLtMatrixLayout_t, ty: u32, rows: u64, cols: u64, ld: i64) {
+        if l.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        if type_name(ty).is_none() {
+            return Err(CUBLAS_STATUS_NOT_SUPPORTED);
+        }
+        *l = Box::into_raw(Box::new(Layout { ty, order: ORDER_COL, rows, cols, ld, batch: 1, stride: 0 }));
+        Ok(())
     }
-    fn cublasLtMatrixLayoutDestroy(layout: cublasLtMatrixLayout_t) { destroy(layout) }
-    fn cublasLtMatrixLayoutSetAttribute(layout: cublasLtMatrixLayout_t, attr: c_int, buf: *const c_void, size: usize) {
-        set_attr(layout, attr, buf, size)
+    fn cublasLtMatrixLayoutDestroy(l: cublasLtMatrixLayout_t) {
+        if !l.is_null() {
+            drop(Box::from_raw(l));
+        }
+        Ok(())
     }
-    fn cublasLtMatrixLayoutGetAttribute(layout: cublasLtMatrixLayout_t, attr: c_int, buf: *mut c_void, size: usize,
+    fn cublasLtMatrixLayoutSetAttribute(l: cublasLtMatrixLayout_t, attr: c_int, buf: *const c_void, size: usize) {
+        let l = l.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let v = read_attr(buf, size)?;
+        match attr {
+            LAYOUT_TYPE => l.ty = v as u32,
+            LAYOUT_ORDER => l.order = v as i32,
+            LAYOUT_ROWS => l.rows = v as u64,
+            LAYOUT_COLS => l.cols = v as u64,
+            LAYOUT_LD => l.ld = v,
+            LAYOUT_BATCH_COUNT => l.batch = v as i32,
+            LAYOUT_STRIDED_BATCH_OFFSET => l.stride = v,
+            _ => return Err(CUBLAS_STATUS_NOT_SUPPORTED),
+        }
+        Ok(())
+    }
+    fn cublasLtMatrixLayoutGetAttribute(l: cublasLtMatrixLayout_t, attr: c_int, buf: *mut c_void, size: usize,
                                         written: *mut usize) {
-        get_attr(layout, attr, buf, size, written)
+        let l = l.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let (v, w) = match attr {
+            LAYOUT_TYPE => (l.ty as i64, 4),
+            LAYOUT_ORDER => (l.order as i64, 4),
+            LAYOUT_ROWS => (l.rows as i64, 8),
+            LAYOUT_COLS => (l.cols as i64, 8),
+            LAYOUT_LD => (l.ld, 8),
+            LAYOUT_BATCH_COUNT => (l.batch as i64, 4),
+            LAYOUT_STRIDED_BATCH_OFFSET => (l.stride, 8),
+            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        };
+        write_attr(buf, size, written, v, w)
     }
-    fn cublasLtMatmulPreferenceCreate(pref: *mut cublasLtMatmulPreference_t) { create(pref, Attrs::default()) }
-    fn cublasLtMatmulPreferenceDestroy(pref: cublasLtMatmulPreference_t) { destroy(pref) }
-    fn cublasLtMatmulPreferenceSetAttribute(pref: cublasLtMatmulPreference_t, attr: c_int, buf: *const c_void,
+    fn cublasLtMatmulPreferenceCreate(p: *mut cublasLtMatmulPreference_t) {
+        if p.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        *p = Box::into_raw(Box::new(Preference { workspace: 0 }));
+        Ok(())
+    }
+    fn cublasLtMatmulPreferenceDestroy(p: cublasLtMatmulPreference_t) {
+        if !p.is_null() {
+            drop(Box::from_raw(p));
+        }
+        Ok(())
+    }
+    fn cublasLtMatmulPreferenceSetAttribute(p: cublasLtMatmulPreference_t, attr: c_int, buf: *const c_void,
                                             size: usize) {
-        set_attr(pref, attr, buf, size)
+        let p = p.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let v = read_attr(buf, size)?;
+        // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES; the others (search mode, alignments, ...) without effect
+        if attr == 1 {
+            p.workspace = v as u64;
+        }
+        Ok(())
     }
-    fn cublasLtMatmulPreferenceGetAttribute(pref: cublasLtMatmulPreference_t, attr: c_int, buf: *mut c_void,
-                                            size: usize, written: *mut usize) {
-        get_attr(pref, attr, buf, size, written)
-    }
-    fn cublasLtMatmulAlgoGetHeuristic(handle: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t,
+    fn cublasLtMatmulAlgoGetHeuristic(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t,
                                       b: cublasLtMatrixLayout_t, c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
                                       _pref: cublasLtMatmulPreference_t, requested: c_int,
-                                      results: *mut cublasLtMatmulHeuristicResult_t, count: *mut c_int) {
-        if handle.is_null() {
-            return Err(NOT_INITIALIZED);
+                                      results: *mut HeuristicResult, count: *mut c_int) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
         }
-        if requested <= 0 || results.is_null() || count.is_null() {
-            return Err(INVALID_VALUE);
+        if desc.is_null() || a.is_null() || b.is_null() || c.is_null() || d.is_null() || requested < 1
+            || results.is_null() || count.is_null()
+        {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
-        obj(desc)?;
-        for l in [a, b, c, d] {
-            layout(l)?;
-        }
-        *results = cublasLtMatmulHeuristicResult_t {
-            algo: cublasLtMatmulAlgo_t { data: [0; 8] },
-            workspace_size: 0,
-            state: SUCCESS,
-            waves_count: 1.0,
-            reserved: [0; 4],
-        };
+        *results = HeuristicResult { algo: [0; 8], workspace_size: 0, state: CUBLAS_STATUS_SUCCESS, waves_count: 1.0,
+                                     reserved: [0; 4] };
         *count = 1;
         Ok(())
     }
-    fn cublasLtMatmul(handle: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const c_void, a: *const c_void,
-                      ad: cublasLtMatrixLayout_t, b: *const c_void, bd: cublasLtMatrixLayout_t, beta: *const c_void,
-                      c: *const c_void, cd: cublasLtMatrixLayout_t, d: *mut c_void, dd: cublasLtMatrixLayout_t,
-                      _algo: *const cublasLtMatmulAlgo_t, _workspace: *mut c_void, _size: usize, _stream: *mut c_void) {
-        matmul(handle, desc, alpha, a, ad, b, bd, beta, c, cd, d, dd)
+    fn cublasLtMatmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const c_void, a: *const c_void,
+                      al: cublasLtMatrixLayout_t, b: *const c_void, bl: cublasLtMatrixLayout_t, beta: *const c_void,
+                      c: *const c_void, cl: cublasLtMatrixLayout_t, d: *mut c_void, dl: cublasLtMatrixLayout_t,
+                      _algo: *const c_void, _workspace: *mut c_void, _ws: usize, _stream: *mut c_void) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        let desc = desc.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let (al, bl, cl, dl) = (al.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?, bl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?,
+                                cl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?, dl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?);
+        matmul(desc, alpha, a as u64, al, b as u64, bl, beta, c as u64, cl, d as u64, dl)
     }
-    fn cublasLtLoggerSetLevel(_level: c_int) { Ok(()) }
-    fn cublasLtLoggerSetMask(_mask: c_int) { Ok(()) }
-    fn cublasLtLoggerForceDisable() { Ok(()) }
-    fn cublasLtLoggerSetCallback(_cb: *mut c_void) { Ok(()) }
-    fn cublasLtLoggerSetFile(_file: *mut c_void) { Ok(()) }
-    fn cublasLtLoggerOpenFile(_path: *const c_char) { Ok(()) }
 }
 
-/// cublasLtGetVersion: 12.4.0, as cublasGetVersion reports
 #[no_mangle]
-pub extern "system" fn cublasLtGetVersion() -> usize {
+pub unsafe extern "system" fn cublasLtGetVersion() -> usize {
     120400
 }
 
 #[no_mangle]
-pub extern "system" fn cublasLtGetCudartVersion() -> usize {
-    12080
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cublasLtGetStatusName(st: St) -> *const c_char {
-    blas::cublasGetStatusName(st)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cublasLtGetStatusString(st: St) -> *const c_char {
-    blas::cublasGetStatusString(st)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::blas::half_to_f32;
-
-    // Round-to-nearest-even f32 -> IEEE binary16 (test-only reference).
-    fn f32_to_half(x: f32) -> u16 {
-        let b = x.to_bits();
-        let s = ((b >> 16) & 0x8000) as u16;
-        let e = ((b >> 23) & 0xff) as i32;
-        let m = b & 0x7f_ffff;
-        if e == 0xff {
-            return s | 0x7c00 | if m != 0 { 0x200 } else { 0 };
-        }
-        let e16 = e - 127 + 15;
-        if e16 >= 31 {
-            return s | 0x7c00;
-        }
-        if e16 <= 0 {
-            if e16 < -10 {
-                return s;
-            }
-            let mm = m | 0x80_0000;
-            let shift = (14 - e16) as u32;
-            let mut h = mm >> shift;
-            let rem = mm & ((1 << shift) - 1);
-            let half = 1 << (shift - 1);
-            if rem > half || (rem == half && h & 1 == 1) {
-                h += 1;
-            }
-            return s | h as u16;
-        }
-        let mut h = ((e16 as u32) << 10) | (m >> 13);
-        let rem = m & 0x1fff;
-        if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
-            h += 1;
-        }
-        s | h as u16
-    }
-
-    // Round-to-nearest-even f32 -> bfloat16 (test-only reference).
-    fn f32_to_bf16(x: f32) -> u16 {
-        let b = x.to_bits();
-        if x.is_nan() {
-            return ((b >> 16) | 0x40) as u16;
-        }
-        ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
-    }
-
-    #[test]
-    fn half_round_trip() {
-        for &x in &[0.0f32, 1.0, -2.5, 65504.0, 6.1e-5, 5.96e-8, 0.1, 1e6] {
-            let h = f32_to_half(x);
-            let y = half_to_f32(h);
-            let rel = if x.abs() > 1e5 { 0.0 } else { (y - x).abs() / x.abs().max(6e-8) };
-            assert!(x.abs() > 65504.0 && y.is_infinite() || rel < 1e-3, "{x} -> {h:#x} -> {y}");
-        }
-        assert_eq!(f32_to_half(1.0), 0x3c00);
-        assert_eq!(f32_to_bf16(1.0), 0x3f80);
-    }
+pub unsafe extern "system" fn cublasLtGetCudartVersion() -> usize {
+    12040
 }

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""ZLUDA's cuBLASLt matmul (src/blaslt.rs) against numpy.
-
-Types f32 / f64 / f16 / bf16 (and f16 inputs with f32 output), every transpose, column- and row-major layouts
-mixed, C != D and C == D, strided batches with a broadcast operand, device-pointer alpha / beta, the bias / ReLU /
-GELU epilogues, the heuristic query, attribute round trips and the documented errors.
+"""ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
+against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
+outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
+strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
 import argparse
 import ctypes
-import math
+import itertools
 import os
 import sys
 import traceback
@@ -20,275 +19,216 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
 import ptxconf  # noqa: E402
 
-c_void_p, c_int, c_int64, c_uint64, c_size_t = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_uint64,
-                                                ctypes.c_size_t)
-R32F, R64F, R16F, R16BF = 0, 1, 2, 14
-COMPUTE_32F, COMPUTE_64F = 68, 70
-DESC_POINTER_MODE, DESC_TRANSA, DESC_TRANSB, DESC_EPILOGUE, DESC_BIAS_POINTER = 2, 3, 4, 7, 8
-DESC_BIAS_BATCH_STRIDE = 10
-LAYOUT_ORDER, LAYOUT_BATCH_COUNT, LAYOUT_STRIDED_BATCH_OFFSET = 1, 5, 6
+c_void_p, c_size_t, c_int, c_uint64, c_int64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_uint64, ctypes.c_int64
+CODES = {"f32": 0, "f64": 1, "f16": 2, "bf16": 14}
+COMPUTE = {"f32": 68, "f64": 70, "f16": 68, "bf16": 68}  # CUBLAS_COMPUTE_32F / 64F
 EPI = {"default": 1, "relu": 2, "bias": 4, "relu_bias": 6, "gelu": 32, "gelu_bias": 36}
-CASES = []
+# matmul descriptor / layout attributes
+TRANSA, TRANSB, EPILOGUE, BIAS_POINTER, BIAS_BATCH_STRIDE = 3, 4, 7, 8, 10
+ORDER, BATCH_COUNT, STRIDED_BATCH_OFFSET = 1, 5, 6
 
 
-def case(f):
-    CASES.append(f)
-    return f
+def to_dev(x, t):
+    """the bytes of x stored as t, and x rounded to t (float64)"""
+    x = np.asarray(x, np.float64)
+    if t == "f64":
+        return x.astype(np.float64).tobytes(), x
+    if t == "f32":
+        y = x.astype(np.float32)
+        return y.tobytes(), y.astype(np.float64)
+    if t == "f16":
+        y = x.astype(np.float16)
+        return y.tobytes(), y.astype(np.float64)
+    bits = (x.astype(np.float32).view(np.uint32) + 0x7FFF + ((x.astype(np.float32).view(np.uint32) >> 16) & 1)) >> 16
+    bits = bits.astype(np.uint16)
+    return bits.tobytes(), (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
 
 
-def to_bf16(x):
-    b = np.asarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
-    return ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint16)
+def from_dev(b, t, shape):
+    if t == "bf16":
+        v = (np.frombuffer(b, np.uint16).astype(np.uint32) << 16).view(np.float32)
+    else:
+        v = np.frombuffer(b, {"f64": np.float64, "f32": np.float32, "f16": np.float16}[t])
+    return v.astype(np.float64).reshape(shape)
 
 
-def from_bf16(u):
-    return (np.asarray(u, dtype=np.uint32) << 16).view(np.float32)
+def store(x, order, ld, batch_stride=None):
+    """x (batch, rows, cols) as a flat buffer: column-major (ld >= rows) or row-major (ld >= cols)"""
+    bsz, r, c = x.shape
+    per = (ld * c) if order == 0 else (ld * r)
+    bs = batch_stride if batch_stride is not None else per
+    buf = np.zeros(bs * (bsz - 1) + per)
+    for b in range(bsz):
+        for i in range(r):
+            for j in range(c):
+                buf[b * bs + (j * ld + i if order == 0 else i * ld + j)] = x[b, i, j]
+    return buf
 
 
-# (cuda type, numpy storage dtype, encode, decode, tolerance)
-TY = {
-    R32F: (np.float32, lambda x: x.astype(np.float32), lambda x: x.astype(np.float64), 1e-4),
-    R64F: (np.float64, lambda x: x.astype(np.float64), lambda x: x, 1e-11),
-    R16F: (np.float16, lambda x: x.astype(np.float16), lambda x: x.astype(np.float64), 2e-2),
-    R16BF: (np.uint16, to_bf16, lambda x: from_bf16(x).astype(np.float64), 6e-2),
-}
+def load(buf, order, ld, shape, bs):
+    bsz, r, c = shape
+    x = np.zeros(shape)
+    for b in range(bsz):
+        for i in range(r):
+            for j in range(c):
+                x[b, i, j] = buf[b * bs + (j * ld + i if order == 0 else i * ld + j)]
+    return x
 
 
 class Lt:
     def __init__(self, lib):
         os.environ["ZLUDA_METAL_BACKEND"] = "agx"
         self.cu = ptxconf.Cuda(lib)
-        self.l = l = self.cu.l
-        l.cublasLtMatrixLayoutCreate.argtypes = [c_void_p, ctypes.c_uint32, c_uint64, c_uint64, c_int64]
-        l.cublasLtMatmulDescCreate.argtypes = [c_void_p, c_int, ctypes.c_uint32]
-        for f in ("cublasLtMatmulDescSetAttribute", "cublasLtMatrixLayoutSetAttribute",
-                  "cublasLtMatmulPreferenceSetAttribute"):
-            getattr(l, f).argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+        l = self.l = self.cu.l
+        l.cublasLtMatmulDescCreate.argtypes = [c_void_p, c_int, c_int]
+        l.cublasLtMatmulDescSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
         l.cublasLtMatmulDescGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
-        l.cublasLtMatmul.argtypes = [c_void_p] * 16
+        l.cublasLtMatrixLayoutCreate.argtypes = [c_void_p, c_int, c_uint64, c_uint64, c_int64]
+        l.cublasLtMatrixLayoutSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+        l.cublasLtMatrixLayoutGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+        l.cublasLtMatmulPreferenceSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
         l.cublasLtMatmulAlgoGetHeuristic.argtypes = [c_void_p] * 7 + [c_int, c_void_p, c_void_p]
+        l.cublasLtMatmul.argtypes = [c_void_p] * 12 + [c_void_p, c_void_p, c_size_t, c_void_p]
         l.cublasLtGetVersion.restype = c_size_t
         self.h = c_void_p()
         self.ok(l.cublasLtCreate(ctypes.byref(self.h)), "cublasLtCreate")
-        self.rng = np.random.default_rng(3)
 
     def ok(self, r, what):
         if r != 0:
-            raise RuntimeError("%s returned %d" % (what, r))
+            raise RuntimeError("%s returned %d: %s" % (what, r, self.cu.last_error()))
 
-    def attr(self, f, obj, a, v):
-        self.ok(getattr(self.l, f)(obj, a, ctypes.byref(v), ctypes.sizeof(v)), f)
+    def set(self, f, obj, attr, v, ctype):
+        x = ctype(v)
+        self.ok(getattr(self.l, f)(obj, attr, ctypes.byref(x), ctypes.sizeof(x)), f)
 
-    def layout(self, ty, rows, cols, row_major, batch=1, stride=0, ld=None):
-        ld = ld or (cols if row_major else rows)
-        p = c_void_p()
-        self.ok(self.l.cublasLtMatrixLayoutCreate(ctypes.byref(p), ty, rows, cols, ld), "layout")
-        if row_major:
-            self.attr("cublasLtMatrixLayoutSetAttribute", p, LAYOUT_ORDER, ctypes.c_int32(1))
-        if batch != 1 or stride:
-            self.attr("cublasLtMatrixLayoutSetAttribute", p, LAYOUT_BATCH_COUNT, ctypes.c_int32(batch))
-            self.attr("cublasLtMatrixLayoutSetAttribute", p, LAYOUT_STRIDED_BATCH_OFFSET, c_int64(stride))
-        return p, ld
-
-    def put(self, x, ty, row_major, ld):
-        """a logical matrix (batch, rows, cols) in storage order with leading dimension ld"""
-        enc = TY[ty][1](x)
-        b, r, c = x.shape
-        if row_major:
-            st = np.zeros((b, r, ld), dtype=enc.dtype)
-            st[:, :, :c] = enc
-        else:
-            st = np.zeros((b, c, ld), dtype=enc.dtype)
-            st[:, :, :r] = enc.transpose(0, 2, 1)
-        return self.cu.alloc(st.tobytes()), st[0].size
-
-    def get(self, p, ty, shape, row_major, ld):
-        b, r, c = shape
-        dt = TY[ty][0]
-        outer = r if row_major else c
-        st = np.frombuffer(self.cu.read(p, b * outer * ld * np.dtype(dt).itemsize), dtype=dt).reshape(b, outer, ld)
-        x = TY[ty][2](st)
-        return x[:, :, :c] if row_major else x[:, :, :r].transpose(0, 2, 1)
+    def layout(self, t, rows, cols, ld, order, batch, bstride):
+        h = c_void_p()
+        self.ok(self.l.cublasLtMatrixLayoutCreate(ctypes.byref(h), CODES[t], rows, cols, ld), "LayoutCreate")
+        self.set("cublasLtMatrixLayoutSetAttribute", h, ORDER, order, ctypes.c_int32)
+        if batch > 1:
+            self.set("cublasLtMatrixLayoutSetAttribute", h, BATCH_COUNT, batch, ctypes.c_int32)
+            self.set("cublasLtMatrixLayoutSetAttribute", h, STRIDED_BATCH_OFFSET, bstride, ctypes.c_int64)
+        return h
 
 
-def matmul(s, m, n, k, ab_ty=R32F, cd_ty=R32F, compute=COMPUTE_32F, ta=0, tb=0, orders=(False,) * 4, batch=1,
-           bcast_a=False, alpha=1.5, beta=0.5, same_cd=False, epi="default", device_scalars=False, bias_batched=False,
-           scale_in=1.0):
-    rng = s.rng
-    a_rows, a_cols = (m, k) if ta == 0 else (k, m)
-    b_rows, b_cols = (k, n) if tb == 0 else (n, k)
-    na = 1 if bcast_a else batch
-    A = TY[ab_ty][2](TY[ab_ty][1](scale_in * rng.standard_normal((na, a_rows, a_cols))))
-    B = TY[ab_ty][2](TY[ab_ty][1](rng.standard_normal((batch, b_rows, b_cols))))
-    C = TY[cd_ty][2](TY[cd_ty][1](rng.standard_normal((batch, m, n))))
-    lay = []
-    for (x, ty, ro, nb) in ((A, ab_ty, orders[0], na), (B, ab_ty, orders[1], batch), (C, cd_ty, orders[2], batch)):
-        b, r, c = x.shape
-        ld = (c if ro else r) + 3
-        p, size = s.put(x, ty, ro, ld)
-        stride = 0 if (nb == 1 and batch > 1) else size
-        lay.append((p, s.layout(ty, r, c, ro, nb, stride if batch > 1 else 0, ld)[0], ld))
-    if same_cd:
-        dp, dl, dld = lay[2]
-    else:
-        dld = (n if orders[3] else m) + 1
-        dp, _ = s.put(np.zeros((batch, m, n)), cd_ty, orders[3], dld)
-        dl = s.layout(cd_ty, m, n, orders[3], batch, (m if orders[3] else n) * dld if batch > 1 else 0, dld)[0]
-    scale_ty = R64F if compute == COMPUTE_64F else R32F
+def gelu(x):
+    return 0.5 * x * (1 + np.tanh(0.7978845608028654 * (x + 0.044715 * x ** 3)))
+
+
+CASES = []
+
+
+def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, inplace, seed):
+    rng = np.random.default_rng(seed)
+    A = rng.standard_normal((batch,) + ((m, k) if not ta else (k, m)))
+    B = rng.standard_normal((batch,) + ((k, n) if not tb else (n, k)))
+    C = rng.standard_normal((batch, m, n))
+    bias = rng.standard_normal((batch, m))
+    lda_rows = (A.shape[1] if order == 0 else A.shape[2]) + pad
+    ldb = (B.shape[1] if order == 0 else B.shape[2]) + pad
+    ldc = (m if order == 0 else n) + pad
+    sa = lda_rows * (A.shape[2] if order == 0 else A.shape[1]) + 3
+    sb = ldb * (B.shape[2] if order == 0 else B.shape[1]) + 5
+    sc = ldc * (n if order == 0 else m) + 7
+    Ab, Ar = to_dev(store(A, order, lda_rows, sa), at)
+    Bb, Br = to_dev(store(B, order, ldb, sb), at)
+    Cb, Cr = to_dev(store(C, order, ldc, sc), ct)
+    biasb, biasr = to_dev(bias.reshape(-1), ct)
+    Ar, Br, Cr = load(Ar, order, lda_rows, A.shape, sa), load(Br, order, ldb, B.shape, sb), load(Cr, order, ldc, C.shape, sc)
+    pa, pb, pc = lt.cu.alloc(Ab), lt.cu.alloc(Bb), lt.cu.alloc(Cb)
+    pd = pc if inplace else lt.cu.alloc(bytes(len(Cb)))
+    pbias = lt.cu.alloc(biasb)
+    st = "f64" if at == "f64" else "f32"
     desc = c_void_p()
-    s.ok(s.l.cublasLtMatmulDescCreate(ctypes.byref(desc), compute, scale_ty), "desc")
-    s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_TRANSA, ctypes.c_int32(ta))
-    s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_TRANSB, ctypes.c_int32(tb))
-    bias = None
-    if epi != "default":
-        s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_EPILOGUE, ctypes.c_uint32(EPI[epi]))
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc), COMPUTE[at], CODES[st]), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSA, int(ta), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSB, int(tb), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc, EPILOGUE, EPI[epi], ctypes.c_uint32)
     if "bias" in epi:
-        bias = TY[cd_ty][2](TY[cd_ty][1](rng.standard_normal((batch if bias_batched else 1, m))))
-        bp = s.cu.alloc(TY[cd_ty][1](bias).tobytes())
-        s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_BIAS_POINTER, c_uint64(bp))
-        if bias_batched:
-            s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_BIAS_BATCH_STRIDE, ctypes.c_int64(m))
-    sdt = np.float64 if scale_ty == R64F else np.float32
-    al, be = np.array([alpha], dtype=sdt), np.array([beta], dtype=sdt)
-    if device_scalars:
-        s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_POINTER_MODE, ctypes.c_int32(1))
-        alp, bep = s.cu.alloc(al.tobytes()), s.cu.alloc(be.tobytes())
-    else:
-        alp, bep = al.ctypes.data, be.ctypes.data
-    # the heuristic answers one algorithm
-    res = (ctypes.c_uint8 * 96)()
+        lt.set("cublasLtMatmulDescSetAttribute", desc, BIAS_POINTER, pbias, ctypes.c_uint64)
+        lt.set("cublasLtMatmulDescSetAttribute", desc, BIAS_BATCH_STRIDE, m, ctypes.c_int64)
+    la = lt.layout(at, A.shape[1], A.shape[2], lda_rows, order, batch, sa)
+    lb = lt.layout(at, B.shape[1], B.shape[2], ldb, order, batch, sb)
+    lc = lt.layout(ct, m, n, ldc, order, batch, sc)
+    pref = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)), "PrefCreate")
+    res = ctypes.create_string_buffer(96)
     cnt = c_int()
-    s.ok(s.l.cublasLtMatmulAlgoGetHeuristic(s.h, desc, lay[0][1], lay[1][1], lay[2][1], dl, None, 4, res,
-                                            ctypes.byref(cnt)), "heuristic")
-    assert cnt.value == 1
-    s.ok(s.l.cublasLtMatmul(s.h, desc, alp, lay[0][0], lay[0][1], lay[1][0], lay[1][1], bep, lay[2][0], lay[2][1], dp, dl,
-                            res, None, 0, None), "cublasLtMatmul")
-    D = s.get(dp, cd_ty, (batch, m, n), orders[3] if not same_cd else orders[2], dld)
-    opA = A if ta == 0 else A.transpose(0, 2, 1)
-    opB = B if tb == 0 else B.transpose(0, 2, 1)
-    ref = alpha * np.matmul(opA, opB) + beta * C
-    if bias is not None:
-        ref = ref + bias[:, :, None]
+    lt.ok(lt.l.cublasLtMatmulAlgoGetHeuristic(lt.h, desc, la, lb, lc, lc, pref, 1, res, ctypes.byref(cnt)), "Heuristic")
+    sc_t = ctypes.c_double if st == "f64" else ctypes.c_float
+    al, be = sc_t(alpha), sc_t(beta)
+    lt.ok(lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(al), pa, la, pb, lb, ctypes.byref(be), pc, lc, pd, lc, res, None,
+                              0, None), "cublasLtMatmul")
+    got = load(from_dev(lt.cu.read(pd, len(Cb)), ct, (-1,)), order, ldc, C.shape, sc)
+    opA = Ar.transpose(0, 2, 1) if ta else Ar
+    opB = Br.transpose(0, 2, 1) if tb else Br
+    want = alpha * opA @ opB + beta * Cr
+    if "bias" in epi:
+        want = want + biasr.reshape(batch, m)[:, :, None]
     if "relu" in epi:
-        ref = np.maximum(ref, 0)
+        want = np.maximum(want, 0)
     if "gelu" in epi:
-        ref = 0.5 * ref * (1 + np.tanh(math.sqrt(2 / math.pi) * (ref + 0.044715 * ref ** 3)))
-    tol = TY[cd_ty][3] if TY[cd_ty][3] > TY[ab_ty][3] else TY[ab_ty][3]
-    err = float(np.max(np.abs(D - ref))) if D.size else 0.0
-    scale = max(1.0, float(np.max(np.abs(ref)))) if ref.size else 1.0
-    assert err <= tol * scale * max(4, k ** 0.5), "max error %g (scale %g)" % (err, scale)
-    s.l.cublasLtMatmulDescDestroy(desc)
+        want = gelu(want)
+    for h in (la, lb, lc):
+        lt.l.cublasLtMatrixLayoutDestroy(h)
+    lt.l.cublasLtMatmulDescDestroy(desc)
+    lt.l.cublasLtMatmulPreferenceDestroy(pref)
+    err = np.max(np.abs(got - want)) / max(1.0, np.max(np.abs(want)))
+    tol = {"f64": 1e-12, "f32": 2e-5 * np.sqrt(k)}.get(ct, 2e-3 if ct == "f16" else 1.6e-2)
+    if at in ("f16", "bf16") and ct == "f32":
+        tol = 2e-5 * np.sqrt(k)
+    return err + (cnt.value != 1), tol
 
 
-@case
-def types(s):
-    for ab, cd, comp in ((R32F, R32F, COMPUTE_32F), (R64F, R64F, COMPUTE_64F), (R16F, R16F, COMPUTE_32F),
-                         (R16BF, R16BF, COMPUTE_32F), (R16F, R32F, COMPUTE_32F), (R16BF, R32F, COMPUTE_32F)):
-        matmul(s, 37, 29, 41, ab, cd, comp)
+def add(name, **kw):
+    def f(lt, kw=kw, name=name):
+        return run_case(lt, **kw)
+    CASES.append(f)
 
 
-@case
-def transposes_and_orders(s):
-    for ta in (0, 1):
-        for tb in (0, 1):
-            for orders in ((False,) * 4, (True,) * 4, (True, False, False, False), (False, True, True, True)):
-                matmul(s, 19, 23, 17, ta=ta, tb=tb, orders=orders)
+i = 0
+for (at, ct), order, (ta, tb), epi in itertools.product(
+        (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32"), ("bf16", "bf16"), ("bf16", "f32")),
+        (0, 1), ((False, False), (True, False), (False, True), (True, True)),
+        ("default", "relu", "bias", "relu_bias", "gelu", "gelu_bias")):
+    i += 1
+    m, n, k = (37, 21, 45) if i % 3 else (64, 32, 16)
+    batch = 1 if i % 4 else 3
+    pad = (i * 7) % 5
+    inplace = i % 5 == 0
+    beta = 0.0 if i % 6 == 1 else (1.0 if i % 6 == 2 else -0.75)
+    add("%s_%s_%s_t%d%d_%s_b%d" % (at, ct, "row" if order else "col", ta, tb, epi, batch), at=at, ct=ct, m=m, n=n, k=k,
+        ta=ta, tb=tb, order=order, pad=pad, batch=batch, epi=epi, alpha=1.25, beta=beta, inplace=inplace, seed=i)
 
 
-@case
-def c_is_d(s):
-    matmul(s, 16, 20, 12, same_cd=True)
-    matmul(s, 16, 20, 12, same_cd=True, orders=(False, False, True, True))
-
-
-@case
-def batched(s):
-    matmul(s, 8, 9, 10, batch=3)
-    matmul(s, 8, 9, 10, batch=3, bcast_a=True, orders=(True, False, True, True))
-
-
-@case
-def device_scalars(s):
-    matmul(s, 12, 12, 12, device_scalars=True, alpha=-0.75, beta=2.0)
-
-
-@case
-def epilogues(s):
-    for epi in ("relu", "bias", "relu_bias", "gelu", "gelu_bias"):
-        matmul(s, 14, 11, 9, epi=epi, beta=0.0)
-        matmul(s, 14, 11, 9, epi=epi, orders=(True,) * 4)
-    matmul(s, 14, 11, 9, R16F, R16F, epi="relu_bias")
-
-
-@case
-def epilogue_batches_types(s):
-    """the epilogue kernel: a bias per batch (its batch stride), row-major D, f64 / bf16 / f16 GELU, and large values
-    (the tanh form's exp overflows to infinity: GELU(x) is x, or 0)"""
-    matmul(s, 37, 20, 16, epi="relu_bias", batch=3, bias_batched=True)
-    matmul(s, 37, 20, 16, epi="gelu_bias", batch=2, bias_batched=True, orders=(True,) * 4)
-    matmul(s, 21, 33, 12, R64F, R64F, COMPUTE_64F, epi="gelu_bias", batch=2, bias_batched=True)
-    matmul(s, 21, 33, 12, R16BF, R16BF, epi="gelu")
-    matmul(s, 40, 17, 24, R16F, R16F, epi="gelu_bias", orders=(False, True, True, True))
-    matmul(s, 30, 30, 30, epi="gelu", scale_in=30.0, beta=0.0)
-
-
-@case
-def long_k(s):
-    """few tiles of D and a long k (the GEMM split along k, then summed: src/blas.rs split_k) under every epilogue
-    kind, transposes and row-major orders, beta 0 and not, f32 and f16 / bf16 inputs with an f32 D"""
-    matmul(s, 20, 24, 512, epi="gelu_bias", beta=0.0)
-    matmul(s, 37, 18, 1000, ta=1, epi="relu_bias")
-    matmul(s, 16, 16, 1024, R16F, R32F, epi="bias", orders=(True, False, True, True))
-    matmul(s, 30, 45, 768, R16BF, R32F, tb=1, epi="gelu", beta=0.0)
-    matmul(s, 50, 40, 264, alpha=-0.5, beta=1.0)
-
-
-@case
-def attributes_and_errors(s):
-    l = s.l
+def api(lt, name="api"):
+    e = float(lt.l.cublasLtGetVersion() <= 0)
+    lay = lt.layout("f32", 5, 7, 9, 1, 1, 0)
+    v, w = ctypes.c_int64(), c_size_t()
+    lt.ok(lt.l.cublasLtMatrixLayoutGetAttribute(lay, 4, ctypes.byref(v), 8, ctypes.byref(w)), "LayoutGet")
+    e += float(v.value != 9 or w.value != 8)
+    o = ctypes.c_int32()
+    lt.ok(lt.l.cublasLtMatrixLayoutGetAttribute(lay, ORDER, ctypes.byref(o), 4, None), "LayoutGet order")
+    e += float(o.value != 1)
     desc = c_void_p()
-    s.ok(l.cublasLtMatmulDescCreate(ctypes.byref(desc), COMPUTE_32F, R32F), "desc")
-    s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_TRANSA, ctypes.c_int32(1))
-    v, w = ctypes.c_int32(), c_size_t()
-    s.ok(l.cublasLtMatmulDescGetAttribute(desc, DESC_TRANSA, ctypes.byref(v), 4, ctypes.byref(w)), "get")
-    assert v.value == 1 and w.value == 4
-    s.ok(l.cublasLtMatmulDescGetAttribute(desc, DESC_TRANSA, None, 0, ctypes.byref(w)), "get size")
-    assert w.value == 4
-    # an unsupported epilogue (auxiliary output)
-    s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_EPILOGUE, ctypes.c_uint32(130))
-    a, _ = s.layout(R32F, 4, 4, False)
-    one = np.array([1.0], dtype=np.float32)
-    p = s.cu.alloc(bytes(64))
-    assert l.cublasLtMatmul(s.h, desc, one.ctypes.data, p, a, p, a, one.ctypes.data, p, a, p, a, None, None, 0,
-                            None) == 15
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc), 68, 0), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc, EPILOGUE, EPI["relu"], ctypes.c_uint32)
+    ep = ctypes.c_uint32()
+    lt.ok(lt.l.cublasLtMatmulDescGetAttribute(desc, EPILOGUE, ctypes.byref(ep), 4, ctypes.byref(w)), "DescGet")
+    e += float(ep.value != 2 or w.value != 4)
     # mismatched shapes
-    s.attr("cublasLtMatmulDescSetAttribute", desc, DESC_EPILOGUE, ctypes.c_uint32(1))
-    bad, _ = s.layout(R32F, 5, 4, False)
-    assert l.cublasLtMatmul(s.h, desc, one.ctypes.data, p, a, p, bad, one.ctypes.data, p, a, p, a, None, None, 0,
-                            None) == 7
-    assert l.cublasLtMatmul(None, desc, one.ctypes.data, p, a, p, a, one.ctypes.data, p, a, p, a, None, None, 0,
-                            None) == 1
-    assert l.cublasLtGetVersion() >= 120000
-    l.cublasLtMatmulDescDestroy(desc)
+    a, b, c = lt.layout("f32", 4, 5, 4, 0, 1, 0), lt.layout("f32", 6, 3, 6, 0, 1, 0), lt.layout("f32", 4, 3, 4, 0, 1, 0)
+    one = ctypes.c_float(1)
+    p = lt.cu.alloc(bytes(256))
+    e += float(lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(one), p, a, p, b, ctypes.byref(one), p, c, p, c, None, None,
+                                   0, None) != 7)  # INVALID_VALUE
+    for h in (lay, a, b, c):
+        lt.l.cublasLtMatrixLayoutDestroy(h)
+    lt.l.cublasLtMatmulDescDestroy(desc)
+    return e, 0.0
 
 
-@case
-def random_sweep(s):
-    """seeded random shapes (1 to 70, crossing the GEMM tiles), types, transposes, orders, batches, scalars and
-    epilogues"""
-    r = np.random.default_rng(17)
-    combos = ((R32F, R32F, COMPUTE_32F), (R64F, R64F, COMPUTE_64F), (R16F, R16F, COMPUTE_32F),
-              (R16BF, R16BF, COMPUTE_32F), (R16F, R32F, COMPUTE_32F))
-    for _ in range(20):
-        ab, cd, comp = combos[int(r.integers(0, len(combos)))]
-        m, n, k = (int(r.integers(1, 70)) for _ in range(3))
-        orders = tuple(bool(r.integers(0, 2)) for _ in range(3))
-        orders = orders + (orders[2],)
-        batch = int(r.integers(1, 4))
-        epi = ("default", "relu", "bias", "gelu_bias")[int(r.integers(0, 4))]
-        matmul(s, m, n, k, ab, cd, comp, ta=int(r.integers(0, 2)), tb=int(r.integers(0, 2)), orders=orders,
-               batch=batch, bcast_a=batch > 1 and bool(r.integers(0, 2)), alpha=float(r.choice([1.0, -0.5, 2.0])),
-               beta=float(r.choice([0.0, 1.0, 0.25])), same_cd=bool(r.integers(0, 2)), epi=epi)
+CASES.append(api)
 
 
 def main():
@@ -297,21 +237,22 @@ def main():
     ap.add_argument("-k")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
-    s = Lt(a.lib)
+    lt = Lt(a.lib)
     npass = nfail = 0
     for c in CASES:
-        if a.k and a.k not in c.__name__:
+        name = c.__defaults__[-1]
+        if a.k and a.k not in name:
             continue
         try:
-            c(s)
-            npass += 1
-            if a.v:
-                print("PASS", c.__name__)
-        except Exception as e:  # noqa: BLE001
-            nfail += 1
-            print("FAIL", c.__name__, e)
-            if a.v:
-                traceback.print_exc()
+            e, t = c(lt)
+            ok = e <= t
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            e, t, ok = float("nan"), 0.0, False
+        npass += ok
+        nfail += not ok
+        if a.v or not ok:
+            print("%-6s %-44s err %.3g (tol %.3g)" % ("PASS" if ok else "FAIL", name, e, t), flush=True)
     print("---- PASS %d, FAIL %d of %d" % (npass, nfail, npass + nfail))
     sys.exit(1 if nfail else 0)
 

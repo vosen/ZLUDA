@@ -634,20 +634,42 @@
         uint32_t c = ctrl & ~C_FTZ;
         if (c == (T_F32 | T_F16 << 5)) // cvt.f32.f16
         {
-            uint16_t h = (uint16_t)a;
-            if ((h & 0x7C00) == 0x7C00 && (h & 0x3FF))
+            // (the NaN test on the converted value: one float comparison, where the half's bits took two
+            // masks and two integer comparisons; a half NaN converts to a float NaN, nothing else does)
+            float f = (float)__builtin_bit_cast(_Float16, (uint16_t)a);
+            *r = f != f ? 0x7FFFFFFFu : __builtin_bit_cast(uint32_t, f);
+            return true;
+        }
+        if (c == (T_F32 | T_BF16 << 5)) // cvt.f32.bf16
+        {
+            // the bf16 bits are the float's upper half (subnormals stay subnormal: .ftz flushes them to a
+            // zero of their sign), a NaN the canonical one
+            uint32_t u = (uint32_t)(uint16_t)a << 16;
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u)
                 *r = 0x7FFFFFFF;
             else
-                *r = __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, h));
+                *r = ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0) ? (u & 0x80000000u) : u;
             return true;
         }
         if (c == (T_F16 | T_F32 << 5)) // cvt.rn.f16.f32
         {
+            // (the NaN test as a float comparison: x != x, one instruction)
+            float x = __builtin_bit_cast(float, (uint32_t)a);
+            *r = x != x ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)x);
+            return true;
+        }
+        if (c == (T_BF16 | T_F32 << 5)) // cvt.rn.bf16.f32
+        {
+            // bf16 has the float's exponent range: rounding to nearest even on the bits is the conversion for
+            // every finite float (subnormals to bf16 subnormals, overflow to infinity); .ftz flushes a
+            // subnormal operand to a zero of its sign first, a NaN gives the canonical one
             uint32_t u = (uint32_t)a;
-            if ((u & 0x7FFFFFFF) > 0x7F800000)
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u)
                 *r = 0x7FFF;
             else
-                *r = __builtin_bit_cast(uint16_t, (_Float16)__builtin_bit_cast(float, u));
+                *r = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
             return true;
         }
         if (c == (T_F64 | T_F32 << 5) && !(ctrl & C_FTZ)) // cvt.f64.f32
@@ -659,19 +681,202 @@
                 *r = __builtin_bit_cast(uint64_t, (double)__builtin_bit_cast(float, u));
             return true;
         }
-        if (c == (T_S32 | T_F32 << 5 | RM_RZ << 10 | C_IRND) || c == (T_U32 | T_F32 << 5 | RM_RZ << 10 | C_IRND))
+        if (((c & ~(31u | 3u << 10)) == (T_F32 << 5 | C_IRND) || (c & ~(31u | 3u << 10)) == (T_F16 << 5 | C_IRND)) &&
+            t_int(c & 31))
         {
-            // cvt.rzi.{s32,u32}.f32: truncate, saturating, NaN -> 0 (subnormals truncate to 0 either way)
-            float f = __builtin_bit_cast(float, (uint32_t)a);
-            bool sgn = (c & 31) == T_S32;
-            uint32_t v;
+            // cvt.{rni,rzi,rmi,rpi}.{s8,u8,s16,u16,s32,u32,s64,u64}.{f32,f16}: rounded to an integral float (rint, trunc,
+            // floor, ceil), then converted saturating, NaN -> 0 (64-bit destinations: 2^63, as xf2i); 8- and 16-bit
+            // results are their low bits, as xf2i's. Zeros and subnormals on the bits (the ALU may flush them): 0,
+            // except a subnormal without .ftz rounded down (negative: -1) or up (positive: 1)
+            // (a half source widened first, exactly: its subnormals are normal floats)
+            uint32_t u = ((c >> 5) & 31) == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)a)) : (uint32_t)a;
+            uint32_t rm = (c >> 10) & 3, dt = c & 31;
+            bool ez = (u & 0x7F800000u) == 0, neg = u >> 31;
+            float f = ez ? 0.0f : __builtin_bit_cast(float, u);
+            if (rm == RM_RN)
+                f = __builtin_rintf(f);
+            else if (rm == RM_RM)
+                f = __builtin_floorf(f);
+            else if (rm == RM_RP)
+                f = __builtin_ceilf(f);
+            if (ez && (u & 0x7FFFFFu) && !(ctrl & C_FTZ) && (rm == RM_RM ? neg : rm == RM_RP ? !neg : false))
+                f = neg ? -1.0f : 1.0f;
+            uint64_t v;
             if (f != f)
-                v = 0;
-            else if (sgn)
+                v = (dt == T_S64 || dt == T_U64) ? 0x8000000000000000ull : 0;
+            else if (dt == T_S8 || dt == T_S16)
+            {
+                // (f is integral or beyond the range: the bounds are exact floats)
+                float hi = dt == T_S8 ? 127.0f : 32767.0f, lo = dt == T_S8 ? -128.0f : -32768.0f;
+                uint32_t m = dt == T_S8 ? 0xFFu : 0xFFFFu;
+                v = (f >= hi ? (uint32_t)(int32_t)hi : f <= lo ? (uint32_t)(int32_t)lo : (uint32_t)(int32_t)f) & m;
+            }
+            else if (dt == T_U8 || dt == T_U16)
+            {
+                float hi = dt == T_U8 ? 255.0f : 65535.0f;
+                v = f >= hi ? (uint32_t)hi : !(f > 0.0f) ? 0u : (uint32_t)f;
+            }
+            else if (dt == T_S32)
                 v = f >= 2147483648.0f ? 0x7FFFFFFFu : f <= -2147483648.0f ? 0x80000000u : (uint32_t)(int32_t)f;
-            else
+            else if (dt == T_U32)
                 v = f >= 4294967296.0f ? 0xFFFFFFFFu : !(f > 0.0f) ? 0u : (uint32_t)f;
+            else if (dt == T_S64)
+                v = f >= 0x1p63f ? 0x7FFFFFFFFFFFFFFFull : f <= -0x1p63f ? 0x8000000000000000ull : (uint64_t)(int64_t)f;
+            else
+                v = f >= 0x1p64f ? ~0ull : !(f > 0.0f) ? 0ull : (uint64_t)f;
             *r = v;
+            return true;
+        }
+        if ((c & ~(3u << 10)) == (T_F32 | T_F32 << 5 | C_IRND))
+        {
+            // cvt.{rni,rzi,rmi,rpi}.f32.f32: rint, trunc, floor, ceil; a NaN the canonical one. Zeros and
+            // subnormals on the bits (the ALU may flush them): a zero of their sign, except a subnormal
+            // without .ftz rounded down (negative: -1) or up (positive: 1)
+            uint32_t u = (uint32_t)a, rm = (c >> 10) & 3;
+            bool ez = (u & 0x7F800000u) == 0, neg = u >> 31;
+            float f = __builtin_bit_cast(float, ez ? u & 0x80000000u : u);
+            if (rm == RM_RN) f = __builtin_rintf(f);
+            else if (rm == RM_RZ) f = __builtin_truncf(f);
+            else if (rm == RM_RM) f = __builtin_floorf(f);
+            else f = __builtin_ceilf(f);
+            if (ez && (u & 0x7FFFFFu) && !(ctrl & C_FTZ) && (rm == RM_RM ? neg : rm == RM_RP ? !neg : false))
+                f = neg ? -1.0f : 1.0f;
+            *r = f != f ? 0x7FFFFFFFu : __builtin_bit_cast(uint32_t, f);
+            return true;
+        }
+        if (c == (T_F16 | T_F32 << 5 | RM_RZ << 10) || c == (T_F16 | T_F32 << 5 | RM_RM << 10) ||
+            c == (T_F16 | T_F32 << 5 | RM_RP << 10))
+        {
+            // cvt.{rz,rm,rp}.f16.f32: rounded to nearest (exact in float), then one step on the half's bits
+            // where that went past x in the wrong direction (overflow: infinity steps to 65504). f32
+            // subnormals on the bits (the ALU may flush them): a zero of their sign, or the smallest half
+            // subnormal rounded away from zero; .ftz flushes them to the zero
+            uint32_t u = (uint32_t)a, rm = (c >> 10) & 3;
+            float x = __builtin_bit_cast(float, u);
+            uint32_t s = (u >> 16) & 0x8000u, hb;
+            if ((u & 0x7F800000u) == 0)
+                hb = s | ((u & 0x7FFFFFu) && !(ctrl & C_FTZ) && (rm == RM_RM ? s : rm == RM_RP ? !s : false) ? 1u : 0u);
+            else if (x != x)
+                hb = 0x7FFF;
+            else
+            {
+                hb = __builtin_bit_cast(uint16_t, (_Float16)x);
+                float h = (float)__builtin_bit_cast(_Float16, (uint16_t)hb);
+                bool hs = hb >> 15, hz = (hb & 0x7FFFu) == 0;
+                if (rm == RM_RZ)
+                    hb -= __builtin_fabsf(h) > __builtin_fabsf(x) ? 1u : 0u;
+                else if (rm == RM_RM ? h > x : h < x)
+                    hb = hz ? (rm == RM_RM ? 0x8001u : 0x0001u) : (hs == (rm == RM_RP)) ? hb - 1 : hb + 1;
+            }
+            *r = hb;
+            return true;
+        }
+        if (c == (T_F16 | T_F32 << 5 | C_RELU) || c == (T_F16 | T_F32 << 5 | C_SAT))
+        {
+            // cvt.rn.{relu,sat}.f16.f32 on the rounded half: .relu a negative (-0 too) to +0; .sat a negative
+            // nonzero or a NaN to +0, above 1 to 1 (-0 stays); a NaN otherwise the canonical one
+            float x = __builtin_bit_cast(float, (uint32_t)a);
+            uint32_t hb = __builtin_bit_cast(uint16_t, (_Float16)x), m = hb & 0x7FFFu;
+            if (c & C_RELU)
+                *r = x != x ? 0x7FFFu : (hb >> 15) ? 0u : hb;
+            else
+                *r = x != x ? 0u : (hb >> 15) ? (m ? 0u : hb) : m >= 0x3C00u ? 0x3C00u : hb;
+            return true;
+        }
+        if (c == (T_F16 | T_E4M3 << 5))
+        {
+            // e4m3 to f16 (unscaled), exact: a normal's exponent rebiased (7 -> 15), a subnormal m 2^-9 (m < 8)
+            // normalized, 0x7F / 0xFF the canonical NaN
+            uint32_t b = (uint32_t)a & 0xFFu, m = b & 0x7Fu, s = (b & 0x80u) << 8;
+            uint32_t p = 31 - __builtin_clz(m | 1);
+            *r = m == 0x7F ? 0x7FFFu : m >= 8 ? (s | ((m << 7) + (8u << 10))) : m ? (s | ((p + 6) << 10) | ((m << (10 - p)) & 0x3FFu)) : s;
+            return true;
+        }
+        if (c == (T_F16 | T_E5M2 << 5))
+        {
+            // e5m2 to f16 (unscaled): the half's upper byte, a NaN the canonical one
+            uint32_t b = (uint32_t)a & 0xFFu;
+            *r = (b & 0x7Fu) > 0x7Cu ? 0x7FFFu : b << 8;
+            return true;
+        }
+        if (c == (T_E4M3 | T_F32 << 5 | C_SATF) || c == (T_E5M2 | T_F32 << 5 | C_SATF) ||
+            c == (T_E4M3 | T_F16 << 5 | C_SATF) || c == (T_E5M2 | T_F16 << 5 | C_SATF))
+        {
+            // cvt.rn.satfinite.{e4m3,e5m2}: a half widened exactly first. Normal results: rounding to nearest
+            // even on the float's bits at 3 (2) mantissa bits, rebiased, saturated to the largest finite (448,
+            // 57344; infinities too); below the smallest normal (2^-6, 2^-14) the multiple of the quantum
+            // (2^-9, 2^-16) by rint, exact (a subnormal float rounds to 0 either way); a NaN 0x7F
+            bool e4 = (c & 31) == T_E4M3;
+            uint32_t u = ((c >> 5) & 31) == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)a))
+                                                  : (uint32_t)a;
+            uint32_t mag = u & 0x7FFFFFFFu, sg = (u >> 24) & 0x80u, v;
+            uint32_t sh = e4 ? 20 : 21, mx = e4 ? 0x7Eu : 0x7Bu;
+            if (mag > 0x7F800000u)
+                v = 0x7Fu;
+            else if (mag >= (e4 ? 0x3C800000u : 0x38800000u))
+            {
+                uint32_t q = ((mag + ((1u << (sh - 1)) - 1) + ((mag >> sh) & 1u)) >> sh) - (e4 ? 120u << 3 : 112u << 2);
+                v = sg | (q > mx ? mx : q);
+            }
+            else
+                v = sg | (uint32_t)__builtin_rintf(__builtin_bit_cast(float, mag) * (e4 ? 512.0f : 65536.0f));
+            *r = v;
+            return true;
+        }
+        if (c == (T_TF32 | T_F32 << 5 | RM_RNA << 10) || c == (T_TF32 | T_F32 << 5 | RM_RN << 10) ||
+            c == (T_TF32 | T_F32 << 5 | RM_RZ << 10))
+        {
+            // cvt.{rna,rn,rz}.tf32.f32: the float's bits rounded at 10 mantissa bits on the magnitude (the low 13
+            // bits cleared; overflow carries into infinity), NaN the canonical one; .ftz flushes a subnormal operand
+            uint32_t u = (uint32_t)a;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            uint32_t m = u & 0x7FFFFFFFu, rm = (c >> 10) & 7;
+            uint32_t add = rm == RM_RNA ? 0x1000u : rm == RM_RN ? 0xFFFu + ((m >> 13) & 1u) : 0u;
+            *r = m > 0x7F800000u ? 0x7FFFFFFFu : (u & 0x80000000u) | ((m + add) & ~0x1FFFu);
+            return true;
+        }
+        if (c == (T_BF16 | T_F32 << 5 | RM_RZ << 10) || c == (T_BF16 | T_F32 << 5 | RM_RM << 10) ||
+            c == (T_BF16 | T_F32 << 5 | RM_RP << 10) || c == (T_BF16 | T_F32 << 5 | C_RELU))
+        {
+            // cvt.{rz,rm,rp}.bf16.f32: the upper half, plus one on the magnitude where bits were dropped and the
+            // rounding is away from zero (rm negative, rp positive; past the largest finite: infinity);
+            // cvt.rn.relu.bf16.f32: nearest even, a negative to +0. .ftz flushes a subnormal operand first, a NaN
+            // gives the canonical one
+            uint32_t u = (uint32_t)a, rm = (c >> 10) & 3;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            bool neg = u >> 31;
+            uint32_t t;
+            if (c & C_RELU)
+                t = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+            else
+                t = (u >> 16) + (((u & 0xFFFFu) && (rm == RM_RM ? neg : rm == RM_RP ? !neg : false)) ? 1u : 0u);
+            *r = (u & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFu : ((c & C_RELU) && neg) ? 0u : t;
+            return true;
+        }
+        if ((c & ~(3u << 10)) == (T_F16 | T_F16 << 5 | C_IRND))
+        {
+            // cvt.{rni,rzi,rmi,rpi}.f16.f16: in float (every half is a normal float or zero; the integral result is
+            // a half again, exactly), NaN the canonical one
+            float f = (float)__builtin_bit_cast(_Float16, (uint16_t)a);
+            uint32_t rm = (c >> 10) & 3;
+            if (rm == RM_RN) f = __builtin_rintf(f);
+            else if (rm == RM_RZ) f = __builtin_truncf(f);
+            else if (rm == RM_RM) f = __builtin_floorf(f);
+            else f = __builtin_ceilf(f);
+            *r = f != f ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)f);
+            return true;
+        }
+        if (c == (T_F32 | T_F32 << 5 | C_SAT))
+        {
+            // cvt.sat.f32.f32: clamped to [0, 1] on the bits; a NaN and a negative nonzero give +0, -0 stays,
+            // .ftz flushes a subnormal to a zero of its sign first
+            uint32_t u = (uint32_t)a;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            uint32_t m = u & 0x7FFFFFFFu;
+            *r = m > 0x7F800000u ? 0u : (u >> 31) ? (m ? 0u : u) : m >= 0x3F800000u ? 0x3F800000u : u;
             return true;
         }
         return false;
@@ -688,6 +893,15 @@
     CVT_SCALAR_S(32, uint32_t)
     CVT_SCALAR_S(64, uint64_t)
 
+    // one element of a pair: the scalar fast paths where they apply (cvt.rn.{f16,bf16}x2.f32: cvt_fast accepts
+    // only those control words, which take no scale), else xcvt
+    static inline uint32_t cvt_pair_elem(uint64_t v, uint32_t ctrl, uint32_t scale)
+    {
+        uint64_t fr;
+        if (cvt_fast(v, ctrl, &fr))
+            return (uint32_t)fr;
+        return (uint32_t)xcvt(v, ctrl, scale, 0, 0);
+    }
     // cvt d, a, b{, scale} with a and b scalars of the source type: a in the upper element.
     // Destinations: f16x2 / bf16x2 (32 bits), x2 of an 8-bit format (16 bits), e2m1x2 (8 bits).
 #define CVT_PAIR(DN, DT, SN, ST) CVT_PAIR1(DN, DT, SN, ST, 8, uint8_t) CVT_PAIR1(DN, DT, SN, ST, 16, uint16_t)
@@ -696,8 +910,8 @@
     {                                                                                                            \
         uint32_t dt = ctrl & 31;                                                                                 \
         uint32_t w = t_ieee(dt) ? 16 : elem_bits(dt);                                                            \
-        uint32_t hi = (uint32_t)xcvt((uint64_t)a, ctrl, scale_hi(ctrl, s), 0, 0);                                \
-        uint32_t lo = (uint32_t)xcvt((uint64_t)b, ctrl, s & 255, 0, 0);                                          \
+        uint32_t hi = cvt_pair_elem((uint64_t)a, ctrl, scale_hi(ctrl, s));                                     \
+        uint32_t lo = cvt_pair_elem((uint64_t)b, ctrl, s & 255);                                                 \
         return (DT)((hi << w) | lo);                                                                             \
     }
 #define CVT_PAIR_S(SN, ST)            \
@@ -718,8 +932,11 @@
         uint32_t smask = (1u << sw) - 1;
         // ue8m0 from a pair: the lanes are read as bf16
         uint32_t ctrl2 = (dt == T_UE8M0 && st == T_F16) ? ((ctrl & ~(31u << 5)) | (T_BF16 << 5)) : ctrl;
-        uint32_t lo = (uint32_t)xcvt(a & smask, ctrl2, s & 255, 0, 0);
-        uint32_t hi = (uint32_t)xcvt((a >> sw) & smask, ctrl2, scale_hi(ctrl, s), 0, 0);
+        uint32_t slo = s & 255, shi = scale_hi(ctrl, s);
+        // unscaled lanes through the scalar fast paths (cvt.rn.f16x2.{e4m3x2,e5m2x2}: s is 127)
+        uint64_t flo, fhi;
+        uint32_t lo = (slo == 127 && cvt_fast(a & smask, ctrl2, &flo)) ? (uint32_t)flo : (uint32_t)xcvt(a & smask, ctrl2, slo, 0, 0);
+        uint32_t hi = (shi == 127 && cvt_fast((a >> sw) & smask, ctrl2, &fhi)) ? (uint32_t)fhi : (uint32_t)xcvt((a >> sw) & smask, ctrl2, shi, 0, 0);
         return (hi << dw) | lo;
     }
 #define CVT_X2(DN, DT, SN, ST) \
@@ -767,12 +984,12 @@
     uint16_t FUNC(cvt_rn_satfinite_e4m3x2_f32)(float a, float b)
     {
         uint32_t ctrl = T_E4M3 | (T_F32 << 5) | C_SATF;
-        return (uint16_t)((xcvt(__builtin_bit_cast(uint32_t, a), ctrl, 127, 0, 0) << 8) | xcvt(__builtin_bit_cast(uint32_t, b), ctrl, 127, 0, 0));
+        return (uint16_t)((cvt_pair_elem(__builtin_bit_cast(uint32_t, a), ctrl, 127) << 8) | cvt_pair_elem(__builtin_bit_cast(uint32_t, b), ctrl, 127));
     }
     uint16_t FUNC(cvt_rn_satfinite_e5m2x2_f32)(float a, float b)
     {
         uint32_t ctrl = T_E5M2 | (T_F32 << 5) | C_SATF;
-        return (uint16_t)((xcvt(__builtin_bit_cast(uint32_t, a), ctrl, 127, 0, 0) << 8) | xcvt(__builtin_bit_cast(uint32_t, b), ctrl, 127, 0, 0));
+        return (uint16_t)((cvt_pair_elem(__builtin_bit_cast(uint32_t, a), ctrl, 127) << 8) | cvt_pair_elem(__builtin_bit_cast(uint32_t, b), ctrl, 127));
     }
     uint32_t FUNC(cvt_rn_f16x2_e4m3x2)(uint16_t a) { return cvt_x2_impl(a, 127, T_F16 | (T_E4M3 << 5)); }
     uint32_t FUNC(cvt_rn_f16x2_e5m2x2)(uint16_t a) { return cvt_x2_impl(a, 127, T_F16 | (T_E5M2 << 5)); }

@@ -59,7 +59,7 @@ fn run_statement<'input>(
     statement: UnconditionalStatement,
 ) -> Result<(), TranslateError> {
     let mut visitor = FlattenArguments::new(resolver, result);
-    // a helper's vector operands take registers of other widths as its scalar operands do (relaxed rules)
+    // a helper's vector slots do not know the registers' width: the relaxed operand rules apply to their elements
     visitor.helper = matches!(statement, Statement::Instruction(ast::Instruction::Helper { .. }));
     let new_statement = statement.visit_map(&mut visitor)?;
     visitor.result.push(new_statement);
@@ -317,7 +317,8 @@ impl<'a, 'b> ast::VisitorMap<ast::ParsedOperand<SpirvWord>, SpirvWord, Translate
                 self.vec_member(vec, member, type_space, is_dst)
             }
             ast::ParsedOperand::VecPack(vecs) => {
-                self.vec_pack(vecs, type_space, is_dst, relaxed_type_check)
+                let relaxed = relaxed_type_check || self.helper;
+                self.vec_pack(vecs, type_space, is_dst, relaxed)
             }
         }
     }

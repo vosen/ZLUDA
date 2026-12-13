@@ -28,8 +28,6 @@ Everything is built and tested with clang.
 | `../ptx/lib/zluda_ptx_metal_impl.cpp` | Metal versions of the `__zluda_ptx_impl_*` helpers (sregs, shuffles, votes, bit ops, ...) compiled to bitcode by clang at build time |
 | `cpp/metal_backend.cpp` | metal-cpp runtime: buffers, libraries, pipelines, dispatch |
 | `src/cuda.rs`, `src/cuda/*.rs` | CUDA driver API exported from `libzluda_metal.so`/`.dylib` (use it as `libcuda.so.1`); see [The CUDA driver API](#the-cuda-driver-api) |
-| `src/blas.rs`, `src/blaslt.rs`, `src/fft.rs`, `src/rand.rs`, `src/sparse.rs`, `src/solver.rs`, `src/nvml.rs` | cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSPARSE, cuSOLVER and NVML; see [cuBLAS](#cublas-srcblasrs) and [The other CUDA libraries](#the-other-cuda-libraries) |
-| `mlir/`, `{blas,fft,rand,sparse,solver}/gen_kernels.py` | the libraries' device code: MLIR GPU dialect generators and the MLIR -> AIR -> AGX build |
 | `linux_shim/` | Linux test harness: an objc-compatible runtime + Foundation subset and a software `MTLDevice` that JIT-executes AIR, so the real metal-cpp code path runs on Linux |
 | `tests/` | cargo tests and the clang-only end-to-end suite |
 
@@ -49,7 +47,7 @@ asserts next to each check.
 | Memory (`memory.rs`) | `cuMemAlloc` (0 bytes: `CUDA_ERROR_INVALID_VALUE`), `cuMemGetInfo` tracks what is allocated, `cuMemAllocPitch` (512-byte pitch), 1D / 2D / 3D copies and their async forms (`cuMemcpy2D`, `cuMemcpy3D`, unified `cuMemcpy`, peer copies), `cuMemsetD8/16/32`, `cuMemsetD2D8/16/32` and async forms, bounds checked; pinned (`cuMemAllocHost`, `cuMemHostAlloc`), registered (`cuMemHostRegister`, with the documented overlap errors) and managed (`cuMemAllocManaged`, `cuMemPrefetchAsync`, `cuMemAdvise`) memory is mapped for the device at its host address (zero copy: a kernel writes the host's buffer); `cuMemHostGetDevicePointer`, `cuMemHostGetFlags`; `cuPointerGetAttribute(s)` (every attribute; unknown pointers per the documented `cuPointerGetAttributes` defaults), `cuPointerSetAttribute` (SYNC_MEMOPS); the stream ordered allocator (`cuMemAllocAsync`, `cuMemFreeAsync` in stream order, the default memory pool and its attributes) |
 | Streams and events (`stream.rs`) | streams run their work in order: in the calling thread when idle, otherwise on the stream's worker thread, so `cuLaunchHostFunc` / `cuStreamAddCallback` run asynchronously and `cuStreamQuery` / `cuEventQuery` return `CUDA_ERROR_NOT_READY` while work waits behind them; the legacy default stream synchronizes with blocking streams, non-blocking ones are independent; `cuStreamWaitEvent` orders streams; priorities (clamped), flags, ids, context; `cuEventElapsedTime` measures the simulated GPU time (the AGX Performance Simulator's prediction of each kernel; kernels are timed once a timing event exists; `ZLUDA_EVENT_TIMING=wall` for host time) and returns the documented `INVALID_HANDLE` / `NOT_READY` errors |
 | Modules and functions (`cuda.rs`) | `cuModuleLoad(Data(Ex))`, `cuModuleGetFunctionCount`, `cuModuleEnumerateFunctions`, `cuModuleGetLoadingMode`; `cuFuncGetAttribute` for every attribute (registers and stack from the AGX code, PTX target version), `cuFuncSetAttribute` (dynamic shared memory opt-in, carveout, cluster hints; read-only ones rejected), `cuFuncGetName` / `GetModule` / `GetParamInfo` / `IsLoaded` |
-| Launches | grid, block and shared memory limits checked as CUDA does (the dynamic shared memory against the function's `MAX_DYNAMIC_SHARED_SIZE_BYTES`, registers against the core); the kernel's launch directives enforced (a block other than `.reqntid`'s or above `.maxntid`'s product fails, an `.explicitcluster` kernel needs cluster dimensions, a `.blocksareclusters` grid counts clusters); `cuLaunchCooperativeKernel` and `cuLaunchKernelEx`'s cooperative attribute (the grid must be co-resident by the occupancy model, and one block while the functional model runs blocks one after another, see the device runtime below: `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`), `cuLaunchKernelEx` with launch attributes |
+| Launches | grid, block and shared memory limits checked as CUDA does (the dynamic shared memory against the function's `MAX_DYNAMIC_SHARED_SIZE_BYTES`, registers against the core); the kernel's launch directives enforced (a block other than `.reqntid`'s or above `.maxntid`'s product fails, an `.explicitcluster` kernel needs cluster dimensions, a `.blocksareclusters` grid counts clusters); `cuLaunchCooperativeKernel` and `cuLaunchKernelEx`'s cooperative attribute (the grid must be co-resident by the occupancy model, and one block while the functional model runs blocks one after another, see the device runtime below: `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`), `cuLaunchKernelEx` with launch attributes; a launch whose shared memory (static and dynamic) exceeds the GPU's threadgroup memory (32 KiB on Apple GPUs, 64 KiB in the AGX model) runs the kernel recompiled with its shared memory in per-CTA device memory (barriers then order device memory; slower, cached per dynamic size; `ZLUDA_NO_SHARED_SPILL=1` reports `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` instead) |
 | Occupancy (`occupancy.rs`) | `cuOccupancyMaxActiveBlocksPerMultiprocessor(WithFlags)`, `cuOccupancyMaxPotentialBlockSize(WithFlags)` (with the block-size-to-shared-memory callback), `cuOccupancyAvailableDynamicSMemPerBlock`, from the simulator's occupancy model (registers, threads, shared memory) |
 | Library API (`library.rs`) | CUDA 12's context-independent `cuLibraryLoadData` / `LoadFromFile` / `Unload` / `GetKernel` / `GetModule` / `GetGlobal` / `GetKernelCount` / `EnumerateKernels`, `cuKernelGetFunction` / `GetAttribute` / `SetAttribute` / `GetName` / `GetLibrary` / `GetParamInfo`; a `CUkernel` launches directly; `cuLink*` with one PTX input |
 | Graphs (`graph.rs`) | explicit graphs (kernel, memcpy, memset, host, empty, event record / wait nodes, dependencies, node and edge queries, clone), stream capture (`cuStreamBeginCapture` in the three modes, fork / join through events, `cuStreamIsCapturing`, `cuStreamGetCaptureInfo` v1-v3, the documented invalidation errors: synchronizing a capturing stream, unsafe calls in global mode, implicit legacy-stream dependencies, unjoined forks, isolation), `cuGraphInstantiate*`, `cuGraphLaunch` (nodes in a topological order on the stream) |
@@ -220,10 +218,9 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
 The library also exports cuBLAS's entry points (an application linked with cuBLAS uses it through a
 `libcublas.so.12` link to `libzluda_metal.so`), on the AGX backend. Its device code is written in MLIR's GPU
 dialect (`blas/gen_kernels.py`) and compiled by the LLVM fork's MLIR, GPU -> AIR -> AGX object
-(`mlir/build.sh`, shared by every library: `convert-gpu-to-air`, `gpu-module-to-binary` with
-`#air.target<chip = "agx-g14c">`); build.rs runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or
-`../../llvm-project/build/bin/mlir-opt`, a build with `-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the
-checked-in `blas/zluda_blas.agx.o`.
+(`blas/build.sh`: `convert-gpu-to-air`, `gpu-module-to-binary` with `#air.target<chip = "agx-g14c">`); build.rs
+runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/bin/mlir-opt`, a build with
+`-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the checked-in `blas/zluda_blas.agx.o`.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
@@ -237,9 +234,103 @@ checked-in `blas/zluda_blas.agx.o`.
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
-* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
-  matrices beyond 2^31 elements
+* not implemented (not exported): the batched LU / QR / least-squares routines, cublasLt; matrices beyond 2^31
+  elements
+
+### cuFFT (`src/fft.rs`)
+
+cuFFT's entry points (through a `libcufft.so.11` link), the same way: MLIR device code (`fft/gen_kernels.py`,
+`fft/build.sh`, checked-in `fft/zluda_fft.agx.o`). A transform is a chain of mixed-radix Stockham passes, one
+launch per radix of each axis (any length: radix 4 and 2 for the powers of two, every other prime factor as one
+pass), over contiguous complex buffers; layout kernels move the user's data (cufftPlanMany's embed / stride /
+distance, real input or output, the half spectrum) to and from them, and are skipped for contiguous complex data.
+Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py` checks it against numpy.fft
+(205 cases).
+
+* `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
+  Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
+* `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
+  ranks 1 to 3, batches
+* contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
+  points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
+  (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
+  on the store; c2c 1009 x1 46.8 -> 32.4 us, five launches to one). `ZLUDA_FFT_NO_BLUE_SMIX=1` turns it off,
+  `ZLUDA_FFT_BLUE_SMIX_MIN=M` uses it for every M from M up to the workgroup's buffer
+* real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
+  post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
+  launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
+* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms
+
+### cuSPARSE (`src/sparse.rs`)
+
+cuSPARSE's generic API (through a `libcusparse.so.12` link): MLIR device code (`sparse/gen_kernels.py`,
+`sparse/build.sh`, checked-in `sparse/zluda_sparse.agx.o`). SpMV and SpMM run on a CSR view of op(A): the user's
+arrays for CSR with 32-bit indices and op N, otherwise a CSR structure of op(A) built from the index arrays (a
+counting sort; the values are reached through its permutation). Each row is summed in order: deterministic
+results. `tests/sparse/test_sparse.py` checks it against numpy (410 cases), `tests/sparse/test_sparse_api.py` (18
+cases, from the dreamy-clarke line) the complex types, sparse vectors and conversions against scipy.
+
+* handle, stream, pointer mode, version, `GetProperty`, error names; the legacy matrix descriptor (`Create/
+  DestroyMatDescr`, `SetMatType/FillMode/DiagType/IndexBase`)
+* `CreateCsr CreateCsc CreateCoo` (and `Const` forms; 32- and 64-bit indices, base 0 and 1), `DestroySpMat
+  SpMatGetSize SpMatGetFormat SpMatGetIndexBase SpMatGet/SetValues SpMatGet/SetAttribute CsrGet CooGet
+  Csr/Csc/CooSetPointers`, dense vectors and matrices (row and column order, `DnVecGet DnMatGet`), sparse vectors
+  (`Create(Const)SpVec DestroySpVec SpVecGet SpVecGet/SetValues`)
+* `SpMV SpMM` with `_bufferSize` and `_preprocess`: f32 and f64 (the tuned kernels above), complex f32 and f64 (one
+  thread per element of the result, `sparse/gen_extra.py`'s `{c,z}csrmm`; SpMV as one column); every op(A) and op(B)
+* sparse vectors (`sparse/gen_extra.py`, all four value types): `Axpby Gather Scatter SpVV` (one partial sum per
+  workgroup, added on the host in order)
+* conversions: `Xcoo2csr Xcsr2coo`; `Csr2cscEx2` as a counting sort (count, a one-workgroup scan, a fill and a
+  per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
+  `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
+  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
+* not implemented: mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, DenseToSparse to CSC / COO, the rest of the
+  legacy (pre-12) API
+
+### cuBLASLt (`src/blaslt.rs`)
+
+cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM kernels: D = epilogue(alpha op(A)
+op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
+differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
+in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
+`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases).
+
+* `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
+  scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
+  GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
+  `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
+* data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
+  RELU_BIAS, GELU, GELU_BIAS
+* not implemented: fp8 / int8 / complex data, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
+  matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
+
+### cuRAND (`src/rand.rs`)
+
+cuRAND's host API (through a `libcurand.so.10` link): MLIR device code (`rand/gen_kernels.py`, `rand/build.sh`,
+checked-in `rand/zluda_rand.agx.o`). Every pseudo-random generator type is Philox4x32-10, the published
+counter-based generator (Salmon et al., SC 2011; checked against Random123's known answer): value v of a stream is
+a word of block v / 4 (v / 2 for doubles) under the key, so any offset is reached directly, and each call
+continues the stream as cuRAND's. The key is the seed for PHILOX4_32_10 and the seed with a constant of the type
+mixed in for the others (DEFAULT is XORWOW, as in cuRAND), so the types give different streams. The sequences are
+this library's own (cuRAND's API and distributions, not NVIDIA's bit patterns). Host generators run the same
+algorithm on the CPU with the same results. Poisson values (`rand/gen_extra.py`) draw from their own substreams of
+the key (counter words 2 and 3 nonzero): inversion of a host-tabulated CDF (a binary search) for lambda < 12,
+otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Quasi-random: Sobol 32 / 64
+and their scrambled forms, up to 20000 dimensions, with direction numbers from our own primitive polynomials and
+initial values; normals from Sobol points by the inverse normal CDF (f32: Wichura's AS 241 PPND7; f64: Newton's
+method on erfc); 32-bit points a SIMD group at a time (the group's first point from its Gray code's bits by an XOR
+reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol host generators run the device
+kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
+dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
+bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
+moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets (13 cases).
+
+* `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
+  SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
+* `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
+  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
+  Box-Muller)
+* not implemented: the device API (curand_kernel.h)
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
@@ -247,17 +338,11 @@ onto the kernels:
 
 * GEMMs with a float or half C (`Sgemm`, `Hgemm`, f16 / bf16 `GemmEx`) run on AGX's SIMD-group matrix multiply
   (`air.simdgroup_matrix_*`: one SIMD group per 16 x 16 or, when that still gives 256 of them, 32 x 32 tile of an
-  f32 C, k in steps of 8, two at a time for 16 x 16 tiles: both steps' chunks are loaded before the first product,
-  so their memory waits overlap; alpha and beta as products with alpha I / beta I). Shapes the tiles do not divide
-  and an f16 / bf16 C run on the kernel's epilogue form, in one launch without copies: 8 x 8 chunks of op(A) and
-  op(B) across the matrices' edges are gathered with bounds checks (zeros beyond), and the tile goes through
-  threadgroup memory to C (bounds checked, beta C added and converted there). Every shape from 16 x 16 x 8 up uses
-  the matrix hardware; smaller ones and doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread).
-  `ZLUDA_BLAS_NO_MMA=1` forces it, `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
-  A GEMM of few tiles (under 64 of 16 x 16) with a long k (a multiple of 8, 24 steps or more) and an f32 C is
-  split along k: up to 16 parts in one batched launch into scratch, then their sum (`ksum_f32`); each tile's steps
-  wait on memory one after another, so few tiles leave the GPU idle (simulated, 16 x 16 x 1024: 55 us in one
-  launch, 11 us split). `ZLUDA_BLAS_SPLIT_K=0` turns it off.
+  f32 C, k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes the tiles do not divide run on
+  zero-padded copies of op(A), op(B) and C (`pad_*` kernels), an f16 / bf16 C on an f32 copy (`cvt_*`), so every
+  shape from 16 x 16 x 8 up (and, for padded copies, 2^17 multiply-adds) uses the matrix hardware; smaller ones and
+  doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread). `ZLUDA_BLAS_NO_MMA=1` forces it,
+  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.
@@ -266,24 +351,18 @@ onto the kernels:
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
   tbmv, tpmv, symm, trmm; packed rank updates (spr, spr2, hpr, hpr2) update a dense copy and write the triangle
-  back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
-* trsv / tbsv / tpsv / trsm: systems of at most 32 unknowns (the blocked factorizations' trsm) are solved in
-  registers, a SIMD group per right-hand side (trsm: B's columns, or rows on the right): lane l loads its unknown
-  and its row of the triangle at once, then 32 unrolled steps, each solved unknown broadcast by a shuffle. Longer
-  systems take a workgroup per right-hand side (`trsvb`): blocks of 32 solved that way by the SIMD group owning
-  them, into threadgroup memory, while the other threads load their rows of the block; then each thread updates
-  its unknowns after the block (one barrier a block). Both are blocked on the host: diagonal blocks by `trsvb`, the
-  rest updated by a gemv (trsv) or GEMM (trsm) after each, so the triangle is read by every core, not one
-  workgroup's (blocks of 256; trsm with 32 or more right-hand sides 128 up to 256 unknowns, else 64). Simulated:
-  strsv 1000 138 us (was 6130 us, a SIMD group stepping through every unknown), strsm 256 x 256 80 us (was 108,
-  blocks of 32), 512 x 512 205 us (was 261).
+  back packed (the kernel's packed output); syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
+* trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
+  owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory).
+  Systems of at most 32 unknowns (the factorizations' trsm) run `trsv32`: each lane's row loaded once, branch-free,
+  and scaled by its diagonal's inverse, so a step is one shuffle and one fma; the simulator charges a launch each
+  line of code it runs (getrf 64 80.5 -> 68.4 us, potrf 64 64.8 -> 45.2; `ZLUDA_BLAS_NO_TRSV32=1` turns it off).
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation. The
   complex level 2 / 3 routines are built as the real ones on a complex form of the elementwise kernel (`cgeam`:
   also Hermitian expansion, the mirrored triangle conjugated and the diagonal taken as real, and herk's real
-  diagonal), the complex GEMM / GEMV and, for trsv / trsm, a solve kernel for diagonal blocks of 32 (`ctrsv`: as
-  trsv32, a SIMD group per right-hand side, rows in registers, unknowns broadcast by shuffles) with GEMM / GEMV
-  updates of the rest. Hermitian rank updates write the diagonal's
-  imaginary part as 0 (reference BLAS).
+  diagonal), the complex GEMM / GEMV and, for trsv / trsm, a solve kernel for diagonal blocks of 32 (`ctrsv`: a
+  SIMD group per right-hand side, rows in registers, unknowns broadcast by shuffles) with GEMM / GEMV updates of
+  the rest. Hermitian rank updates write the diagonal's imaginary part as 0 (reference BLAS).
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):
 
@@ -303,69 +382,53 @@ numpy (transposes, leading dimensions, negative increments, batches, both pointe
 argument errors). The kernels' object is 376 KB (49 kernels; the f64 ones are most of it: emulated doubles); it
 loads in 0.3 ms (kernels' code is copied out when first used).
 
-### The other CUDA libraries
+### cuSOLVER (`src/solver.rs`)
 
-Like cuBLAS, these are exported from `libzluda_metal.so` and serve applications linked with NVIDIA's libraries
-through links named after them: `libcublasLt.so.12`, `libcufft.so.11`, `libcurand.so.10`, `libcusparse.so.12`,
-`libcusolver.so.11`, `libnvidia-ml.so.1`. They are written from the libraries' documented APIs and published
-algorithms (no NVIDIA header or binary is used), and run on the AGX backend (`ZLUDA_METAL_BACKEND=agx`). Device
-code is MLIR GPU dialect written by each library's `gen_kernels.py` (on `mlir/mlirgen.py`, a small SSA emitter)
-and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse,solver}/zluda_*.agx.o` when there
-is no `mlir-opt`; `build.rs` compiles a library again only when its generated MLIR or `mlir-opt` changed). Calls
-are synchronous: each first waits for the work already submitted to the context's streams (a busy stream queues
-copies and kernels), so it sees them in stream order (`tests/libs/test_stream_order.py`); streams are recorded.
-Calls are not captured into graphs: one that works on device data during a stream capture of the calling thread
-(or a global one) returns the library's `NOT_SUPPORTED` status (cuRAND: `LAUNCH_FAILURE`) and invalidates the
-capture; handle, plan and descriptor calls still work.
-`ZLUDA_LIB_TRACE=1` prints why a call failed.
+cuSOLVER's dense API (through a `libcusolver.so.11` link), on cuBLAS's kernels and its own panel kernels (MLIR, `solver/gen_kernels.py` on `mlir/mlirgen.py`, `solver/build.sh`, checked-in `solver/zluda_solver.agx.o`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
+syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
+`bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
+them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
+of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
+holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
+device memory, taller QR panels column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
+the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
+cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
+row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
+reduction (31 shuffles) and builds T as it goes (f32). The LU kernel never moves a row: each thread keeps its
+row and its position after the swaps and stores the row there at the end; a panel of one SIMD group takes the
+pivot row by shuffles, a taller one with one barrier per column (each group's candidate row into threadgroup
+memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel has no branch and no masks
+per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
+block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+(V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
+cuBLAS's level-1/2 kernels instead.
+orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
+identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
+host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
+on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
+A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
+round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
+width); a matrix of 4096 rows or more, a workgroup per column pair. syevd
+works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
+eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
+on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
+64-bit `Xgesvd`.
+`tests/solver/test_solver.py` (numpy / scipy references).
 
-* **cuBLASLt** (`src/blaslt.rs`): `cublasLtMatmul` with its descriptors, layouts, preferences and
-  `MatmulAlgoGetHeuristic` (one algorithm), on cuBLAS's GemmEx kernels: f32, f64, f16 and bf16 (f16 / bf16 or f32
-  output), column- and row-major layouts in any mix (each case is one column-major GEMM), strided batches with
-  broadcast operands, host or device scalars, and the `DEFAULT`, `RELU`, `BIAS`, `RELU_BIAS`, `GELU`, `GELU_BIAS`
-  epilogues (one kernel over D after the GEMM, `lt_epi_*`; C is copied into D by the same kernel). Not supported: auxiliary-output and gradient epilogues,
-  the tiled int8 orders, FP8.
-* **cuFFT** (`src/fft.rs`, `fft/gen_kernels.py`): plans `Plan1d/2d/3d/Many`, `MakePlan*` (and `Many64`),
-  `Estimate*`, `GetSize*`, work areas; `ExecC2C/Z2Z/R2C/D2Z/C2R/Z2D` in place or out of place, batched, advanced
-  layouts (`inembed` / `onembed`, strides, distances). Each axis is a chain of Stockham autosort passes of radix 16,
-  8, 4, 2, 3, 5, 7, 11 or 13 (a thread per butterfly, twiddles from a table computed in f64 on the host, exact at
-  quarter turns; power-of-two radices up to 16 for f32 passes over the whole GPU, 8 in threadgroup memory, 2 for
-  f64, whose emulated butterflies cost more than the passes they save; `ZLUDA_FFT_MAX_RADIX` overrides); other
-  prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
-  A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
-  transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass); so does a strided one of up to 128
-  transforms, or of more as 2 to 16 neighbouring transforms per workgroup (each row read and written as one run,
-  at least 32 workgroups; `ZLUDA_FFT_SMEM_G` caps the count); f64 up to 2048 points in place there
-  (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
-  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Longer axes (n = n1
-  n2, both within threadgroup memory) of plans of at most 16384 elements run as four steps: the n1-point transforms
-  with stride n2, a twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in
-  natural order (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; c2c 4096 32.5 -> 25.3 us,
-  16384 42.9 -> 28.1 us; z2z 4096 x 4, at the limit, 136.2 -> 115.6 us). With more transforms the passes fill the GPU and win (c2c 4096 x 16: 31.5 against 42.6
-  us). `ZLUDA_FFT_FOUR=0` / `1` turns it off / on for every length that splits. Contiguous C2C data is read and written
-  in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
-  The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
-  transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the
-  reverse; imaginary parts of the DC and Nyquist bins are ignored), reading and writing contiguous user data
-  directly (`ZLUDA_FFT_NO_HALF=1`: as below); odd lengths gather to complex, transform and scatter the half.
-* **cuRAND** host API (`src/rand.rs`, `rand/gen_kernels.py`): generators (device and host), seeds, offsets,
-  orderings, `Generate`, `GenerateLongLong`, uniform, normal, log-normal (f32 / f64) and Poisson. Every
-  pseudo-random type is our own Philox4x32-10 stream (counter-based, so offsets skip exactly; the streams are
-  not NVIDIA's, so values differ from cuRAND's); normals by Box-Muller, Poisson by inversion (lambda < 12: a
-  binary search of the CDF, tabulated on the host) or PTRS, in f32 (lambda as two f32 words; the acceptance test
-  in a form without cancellation), each element's loop ending when it has its value. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
-  from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF
-  (f32: Wichura's AS 241 PPND7 rational approximations; f64: Newton's method on erfc).
-  Sobol 32 points come a SIMD group at a time: the group's first point from its Gray code's bits (one direction
-  number per lane, an XOR reduction), the others by the Gray code's one-bit steps (an XOR scan over the lanes).
-* **cuSPARSE** generic API (`src/sparse.rs`, `sparse/gen_kernels.py`): `SpMV`, `SpMM`, `Axpby`, `Gather`,
-  `Scatter`, `SpVV`, `SparseToDense`, `DenseToSparse` (CSR), `Xcoo2csr`, `Xcsr2coo`, `Csr2cscEx2`, and the
-  descriptors (CSR, CSC, COO; 32 / 64-bit indices; zero- or one-based; s / d / c / z values; const forms).
-  Products run on CSR (a SIMD group per row for SpMV); other formats and transposes are converted on the device
-  by a counting sort in four launches: atomic counts straight from the source indices, a scan by SIMD-group
-  shuffles that leaves each row's start where the fill's cursor for it lies (so the cursors end as the offsets),
-  a fill (a thread per entry; compressed sources find the entry's row by binary search) and a per-row sort, which
-  keeps every result the same bits from call to call.
+### NVML (`src/nvml.rs`)
+
+Exported from this library for a `libnvidia-ml.so.1` link, written from the documented NVML API: init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
+memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
+(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
+
+### Stream order of the libraries
+
+The library calls run their kernels at once on the calling thread. Each call that works on device data first waits for the work already submitted to the current context's streams, so it sees it in stream order. During a stream capture by the calling thread (or a global one) such a call is refused with the library's NOT_SUPPORTED status (cuRAND: LAUNCH_FAILURE) and the capture is invalidated; handle, plan and descriptor calls still work (`tests/libs/test_stream_order.py`).
+
+### cuSOLVER kernels in this tree
+
+The cuSOLVER kernels (`solver/gen_kernels.py`, `solver/zluda_solver.agx.o`) are the dreamy-clarke line's:
+
 * **cuSOLVER** dense (`src/solver.rs`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
   syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
   `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
@@ -406,9 +469,6 @@ capture; handle, plan and descriptor calls still work.
   factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
   residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
   implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
-* **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
-  memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
-  (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`.
 
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
 --lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
@@ -474,6 +534,14 @@ buffers the host owns, found through module variables (`__zluda_devrt_printf`, `
 
 `tests/device/test_device.py` checks all of it (`kernels.cu`, compiled by clang alone to `kernels.ptx`; `--regen`).
 
+### tinygrad
+
+tinygrad's CUDA backend runs on ZLUDA with its own PTX renderer (`DEV=CUDA:PTX`: no NVRTC, no NVIDIA library):
+`tests/tinygrad/ops_vs_cpu.py` compares matmul, conv2d, softmax, layernorm, attention, half matmul, reductions,
+cumsum, pooling, gather and elementwise math with tinygrad's CPU device. It maps CPU buffers for the device
+(`cuMemHostRegister`, on Metal a no-copy buffer at its own GPU address, which `cuMemHostGetDevicePointer` returns)
+and orders streams with `cuStreamWaitValue32` / `cuStreamWriteValue32`.
+
 ### Floating point modes (`ZLUDA_FP_MODE`)
 
 | Mode | Behavior |
@@ -519,18 +587,35 @@ ZLUDA_AGX_AIR2AGX=../../llvm-project/build/bin/llvm-air2agx \
 
 ## Limitations / status
 
-* **Not yet validated on Apple hardware.** Everything above is tested on Linux
-  through the shim. The AIR follows the conventions observable in Metal
-  bitcode, but Apple's AIR reader may require an older bitcode flavour (Metal
-  toolchains historically consumed typed-pointer, LLVM-5-era bitcode, as the
-  open-source Metal.jl project handles with a bitcode downgrader), and the
-  `.metallib` header/tag values come from public reverse-engineering notes.
-  Expect that loading on a real device needs adjustments in `metallib.cpp`
-  and possibly a downgrade step after `air_lower.cpp`.
-* No fp64 (Metal has none): such kernels are rejected with a clear error.
-* Textures/surfaces, cooperative groups beyond warps and one-block grids, tensor core
-  (`mma`, `ldmatrix`) instructions and cubin/fatbin images are not supported;
-  modules must be loaded as PTX text.
+* **Apple hardware.** `ZLUDA_METAL_BACKEND=air` runs kernels on a real Apple GPU (tested on an M2 Max)
+  through an AIR execution service (`src/remote.rs`). Metal's AIR reader needs the bitcode flavour of the AIR
+  writer in our LLVM fork (`llc -march=air -air-output=air -air-prelowered`, found as `llc-air` on `PATH` or
+  through `ZLUDA_METAL_AIR_WRITER`), which also legalizes what Metal's compiler does not take: `switch`,
+  `fneg`, `freeze`, bfloat arithmetic (computed in float) and doubles. The end-to-end suite (`tests/e2e`)
+  passes on the GPU and on the Linux shim; the PTX conformance corpus has not yet been rerun in full on the GPU.
+* **Doubles** are emulated in software on Apple GPUs (the writer's soft-f64, bit-exact, `.rn/.rz/.rm/.rp`
+  included): correct but slow. The CUDA math library's single-precision functions do not use doubles
+  (`cudart/libdevice`, checked by `tests/float_only_check.sh`), except the Bessel, gamma, `erfinv`/`erfcinv`,
+  `erfcx` and `normcdf` families.
+* **64-bit atomics** (Metal's are 32-bit) take a lock from a 1024-entry table hashed by address: correct, not
+  lock-free, and not atomic with respect to 32-bit atomics on the same word.
+* **Threadgroup memory** is undefined at launch on Metal, as `.shared` is in CUDA. The helper library's own
+  state in it (mbarrier table, named barriers) is zeroed at kernel entry. `ZLUDA_SW_POISON_TG=1` makes the shim
+  fill threadgroup memory with garbage, to catch kernels that rely on zeroed shared memory before they reach a GPU.
+* **mbarrier** `try_wait` gives up (returns false, which PTX allows) after 4096 polls without any mbarrier
+  progress, so a kernel waiting on a phase that never completes ends instead of hanging the GPU.
+* **Matrix instructions** (`mma`, `ldmatrix`, `wgmma`, `tcgen05`) are emulated by the helper library with exact
+  arithmetic, not mapped to Apple's SIMD-group matrix hardware yet: correct but slow. Two common forms take
+  direct paths: `mma.sync.m16n8k32.row.col.s32` with `s8` / `u8` operands (integer dot products, exact, in every
+  mode) and, in the fast modes, `mma.sync.m16n8k8` / `m16n8k16` `.row.col` with `f16` / `bf16` operands and `f32`
+  (or for `f16`, `f16`) accumulators (binary32 sums with compensated rounding, within a few ulp; about 34x faster
+  than the exact path in the AGX simulator on `agx-bench/cuda/hgemm_mma.cu`). In the fast modes every other float
+  `mma` / `wgmma` / `tcgen05.mma` form (without `.satfinite`) sums its exact products in binary32 the same way
+  instead of the exact multi-word accumulator (`matrix.inc` `mxd_fast`; the helper library reads the mode from
+  `__zluda_fp_fast`, which `air_lower.cpp` replaces by a constant after linking). `tests/ptxconf/extra/gen_mma_i8.py` checks the integer path. `wgmma`/`tcgen05` use
+  per-CTA global memory allocated by the launch (3.7 MB per CTA for tensor memory).
+* Textures and surfaces work through both the driver and the runtime API (sampled in software); cubin/fatbin
+  images are not supported: modules must be loaded as PTX text.
 * Kernels of different streams do not run concurrently (the device executes one kernel at a time).
 * AGX pipeline, texture code size: texture fetches are the helper library's software sampler
   (`ptx/lib/metal_impl/texture.inc`, the formalization's filtering computed in emulated binary64), inlined at
@@ -538,5 +623,5 @@ ZLUDA_AGX_AIR2AGX=../../llvm-project/build/bin/llvm-air2agx \
   `tex-mip.ptx`, 35 fetches in one kernel, becomes 7.4 MB of AGX IR and takes 10 s at -O3 (8.3 MB and 21 s before each fetch read its descriptor words once and each sample its level's first texel once, 10.8 MB and 24 s before its descriptor and texel reads stopped being volatile; 3.3 MB and 2.5 s in fast mode, whose sampler computes in binary32) (too large for
   `opt_check.py --per-pass`, which prints the module after every pass). Ways out: outlined sampler calls once
   leaf calls are validated on hardware, or a binary32 / hardware-sampler path for fast mode.
-* On the software device, warp-level operations inside divergent code where
-  only part of a SIMD group participates can deadlock.
+* The software device runs every thread on its own host thread: a SIMD-group operation completes once no lane
+  of the group is running, with the lanes waiting at the same call site (`linux_shim/sw_exec.cpp`).

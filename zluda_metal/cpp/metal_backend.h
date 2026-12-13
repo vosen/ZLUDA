@@ -25,6 +25,10 @@ void zmtl_free_string(char *s);
 // Device memory: Metal buffers with shared storage, addressed by their GPU address
 int zmtl_mem_alloc(uint64_t size, uint64_t *gpu_address, char **error);
 int zmtl_mem_free(uint64_t gpu_address);
+// host memory the device reaches (cuMemHostRegister / cuMemHostAlloc): a no-copy buffer over the pages of
+// [host, host + size); *gpu_address is the device address of `host`. Unregistered by any device address inside it.
+int zmtl_register_host(void *host, uint64_t size, uint64_t *gpu_address, char **error);
+int zmtl_unregister_host(uint64_t gpu_address);
 // Host pointer for a device address (inside any live allocation), or null
 void *zmtl_host_pointer(uint64_t gpu_address, uint64_t *bytes_left);
 // Allocation containing `gpu_address`
@@ -41,10 +45,9 @@ int zmtl_kernel_create(ZmtlLibrary *lib, const char *name, ZmtlKernel **kernel, 
                        uint64_t *static_shared, char **error);
 void zmtl_kernel_destroy(ZmtlKernel *kernel);
 
-// Enqueues one dispatch. `params` is the packed CUDA parameter buffer. `percta`, when not 0, is the device address
-// (inside an allocation) bound at buffer(1): the kernel's per-CTA global memory.
+// Enqueues one dispatch. `params` is the packed CUDA parameter buffer.
 int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uint32_t block[3], const void *params,
-                size_t params_size, uint32_t dynamic_shared, uint64_t percta, char **error);
+                size_t params_size, uint32_t dynamic_shared, char **error);
 
 #ifdef __cplusplus
 }

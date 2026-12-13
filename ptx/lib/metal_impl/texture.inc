@@ -162,6 +162,7 @@
     typedef uint32_t TxU4 __attribute__((ext_vector_type(4)));
     typedef uint64_t TxH2 __attribute__((ext_vector_type(2)));
     typedef uint16_t TxS4 __attribute__((ext_vector_type(4)));
+    typedef uint16_t TxS2 __attribute__((ext_vector_type(2)));
     typedef uint32_t TxU2 __attribute__((ext_vector_type(2)));
     typedef uint64_t TxL4 __attribute__((ext_vector_type(4)));
     typedef uint64_t TxL2 __attribute__((ext_vector_type(2)));
@@ -356,6 +357,17 @@
         TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
         return TxU2{(uint32_t)r.x, (uint32_t)r.y};
     }
+    TxS4 FUNC(suld_v_16)(uint64_t b, TxU4 c, uint32_t ctrl)
+    {
+        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
+        return TxS4{(uint16_t)r.x, (uint16_t)r.y, (uint16_t)r.z, (uint16_t)r.w};
+    }
+    TxS2 FUNC(suld_v2_16)(uint64_t b, TxU4 c, uint32_t ctrl)
+    {
+        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
+        return TxS2{(uint16_t)r.x, (uint16_t)r.y};
+    }
+    uint16_t FUNC(suld_v1_16)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint16_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
     uint32_t FUNC(suld_v1_32)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint32_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
     uint64_t FUNC(suld_v1_64)(uint64_t b, TxU4 c, uint32_t ctrl) { return __zluda_ptx_impl_suld(b, c, ctrl).x; }
     TxL2 FUNC(suld_v2_64)(uint64_t b, TxU4 c, uint32_t ctrl)
@@ -364,34 +376,6 @@
         return TxL2{r.x, r.y};
     }
     TxL4 FUNC(suld_v4_64)(uint64_t b, TxU4 c, uint32_t ctrl) { return __zluda_ptx_impl_suld(b, c, ctrl); }
-    // .b8 / .b16 destinations: 8- and 16-bit registers (5.1.1), the data transfer the size of d
-    typedef uint8_t SfB2 __attribute__((ext_vector_type(2)));
-    typedef uint8_t SfB4 __attribute__((ext_vector_type(4)));
-    typedef uint16_t SfH2 __attribute__((ext_vector_type(2)));
-    typedef uint16_t SfH4 __attribute__((ext_vector_type(4)));
-    uint8_t FUNC(suld_v1_8)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint8_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
-    SfB2 FUNC(suld_v2_8)(uint64_t b, TxU4 c, uint32_t ctrl)
-    {
-        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
-        return SfB2{(uint8_t)r.x, (uint8_t)r.y};
-    }
-    SfB4 FUNC(suld_v4_8)(uint64_t b, TxU4 c, uint32_t ctrl)
-    {
-        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
-        return SfB4{(uint8_t)r.x, (uint8_t)r.y, (uint8_t)r.z, (uint8_t)r.w};
-    }
-    uint16_t FUNC(suld_v1_16)(uint64_t b, TxU4 c, uint32_t ctrl) { return (uint16_t)__zluda_ptx_impl_suld(b, c, ctrl).x; }
-    SfH2 FUNC(suld_v2_16)(uint64_t b, TxU4 c, uint32_t ctrl)
-    {
-        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
-        return SfH2{(uint16_t)r.x, (uint16_t)r.y};
-    }
-    SfH4 FUNC(suld_v4_16)(uint64_t b, TxU4 c, uint32_t ctrl)
-    {
-        TxL4 r = __zluda_ptx_impl_suld(b, c, ctrl);
-        return SfH4{(uint16_t)r.x, (uint16_t)r.y, (uint16_t)r.z, (uint16_t)r.w};
-    }
-
     static inline int chBytesOf(uint64_t f) { return f <= 3 ? 1 : f <= 8 ? 2 : 4; }
     static inline int64_t maskPow(uint64_t f) { return (int64_t)((1ull << (8 * chBytesOf(f) - ((f == 1 || f == 5) ? 1 : 0))) - 1); }
     static inline double sfClamp(double x, double lo, double hi)
@@ -452,6 +436,7 @@
     }
     void FUNC(sust_64)(uint64_t b, TxU4 c, TxL4 v, uint32_t ctrl) { sust_core(b, c, v, ctrl); }
     void FUNC(sust_32)(uint64_t b, TxU4 c, TxU4 v, uint32_t ctrl) { sust_core(b, c, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
+    void FUNC(sust_16)(uint64_t b, TxU4 c, TxS4 v, uint32_t ctrl) { sust_core(b, c, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
     static inline void sured_core(uint64_t b, TxU4 c, uint64_t v, uint32_t ctrl)
     {
         int eb = (ctrl >> 8) & 15;

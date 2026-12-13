@@ -3,56 +3,48 @@
 // Memory family: mbarrier objects, cp.async / cp.async.bulk / TMA (completed at issue: a legal schedule of the
 // asynchronous proxy), isspacep, st.bulk, ... Semantics: PTX-formalization sail/ptx/ptx_async.sail, ptx_tma.sail.
 //
-// Execution model: a CTA is one threadgroup; its SIMD groups run until they reach a barrier (the AGX simulator
-// runs them one after the other, a legal schedule). Read-modify-write sequences on the helpers' shared tables
-// are serialised over the active lanes of a SIMD group (mem_serial). Blocking waits (mbarrier.try_wait) yield
-// with threadgroup barriers until the phase completes, and time out (return False, as the model does when no
+// Execution model: a CTA is one threadgroup; its SIMD groups run concurrently (the AGX simulator in time
+// slices). Read-modify-write sequences on
+// the helpers' shared tables take a threadgroup lock (MEM_SERIAL). Blocking waits (mbarrier.try_wait) poll
+// (with a memory fence) until the phase completes, and time out (return False, as the model does when no
 // thread can make progress) after MB_TIMEOUT_ROUNDS rounds without any mbarrier state change.
 
     // ---------------------------------------------------------------- lane serialisation
-    // The lanes of a SIMD group take turns, and each holds the CTA's lock (threadgroup memory, zero at launch, the
-    // owner's thread index + 1) for its turn: SIMD groups run concurrently on a GPU (and on the Linux device), so
-    // serialising within a SIMD group alone would let two of them interleave their read-modify-write sequences. A
-    // turn inside another one (a helper calling another under MEM_SERIAL) already owns the lock.
-    static inline uint32_t mem_lane() { return __zluda_metal_thread_index_in_simdgroup(); }
-    static inline uint32_t mem_active() { return (uint32_t)air_simd_ballot(true); }
-    static SHARED_SPACE uint32_t mem_lock;
+// One lane at a time over the helpers' shared tables, across all the SIMD-groups of the CTA (they run
+// concurrently on a GPU): a threadgroup lock holding the owner's thread index + 1, taken by the lanes of a SIMD-group one
+// after another, so that no lane spins on a lock held by its own (lockstep) SIMD-group. Reentrant: helpers that hold it call others that take it (bulk copies
+// complete_tx their mbarrier). Named __zluda_cluster_*: one lock for the cluster, like the mbarrier table it guards.
+    static SHARED_SPACE uint32_t __zluda_cluster_mem_lock;
     static inline uint32_t mem_owner_id()
     {
         return 1u + __zluda_metal_thread_position_in_threadgroup(0) +
-               __zluda_metal_threads_per_threadgroup(0) * (__zluda_metal_thread_position_in_threadgroup(1) +
-                                                           __zluda_metal_threads_per_threadgroup(1) *
-                                                               __zluda_metal_thread_position_in_threadgroup(2));
+               __zluda_metal_threads_per_threadgroup(0) *
+                   (__zluda_metal_thread_position_in_threadgroup(1) +
+                    __zluda_metal_threads_per_threadgroup(1) * __zluda_metal_thread_position_in_threadgroup(2));
     }
-    static inline bool mem_lock_take()
-    {
-        uint32_t me = mem_owner_id();
-        if (__atomic_load_n(&mem_lock, __ATOMIC_ACQUIRE) == me)
-            return false;
-        uint32_t free_ = 0;
-        while (!__atomic_compare_exchange_n(&mem_lock, &free_, me, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            free_ = 0;
-        return true;
-    }
-    static inline void mem_lock_give(bool taken)
-    {
-        if (taken)
-            __atomic_store_n(&mem_lock, 0u, __ATOMIC_RELEASE);
-    }
-#define MEM_SERIAL(...)                                     \
-    {                                                       \
-        uint32_t mem_m_ = mem_active();                     \
-        uint32_t mem_me_ = mem_lane();                      \
-        while (mem_m_)                                      \
-        {                                                   \
-            if ((uint32_t)__builtin_ctz(mem_m_) == mem_me_) \
-            {                                               \
-                bool mem_taken_ = mem_lock_take();          \
-                __VA_ARGS__                                 \
-                mem_lock_give(mem_taken_);                  \
-            }                                               \
-            mem_m_ &= mem_m_ - 1;                           \
-        }                                                   \
+#define MEM_SERIAL(...)                                                                                          \
+    {                                                                                                            \
+        uint32_t mem_me_ = mem_owner_id();                                                                       \
+        bool mem_own_ = __atomic_load_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, __ATOMIC_RELAXED) == mem_me_; \
+        /* the SIMD-group's lanes one after another (a loop uniform across the group, with no cross-lane        \
+           operation: callers may be divergent): only one of its lanes ever waits for the lock, which another   \
+           SIMD-group holds, so no code motion of the compiler can make a lane spin on a lock its own (lockstep) \
+           SIMD-group holds */                                                                                   \
+        for (uint32_t mem_lane_ = 0; mem_lane_ < 32; mem_lane_++)                                               \
+        {                                                                                                        \
+            if (mem_lane_ == __zluda_ptx_impl_sreg_laneid())                                                     \
+            {                                                                                                    \
+                if (!mem_own_)                                                                                   \
+                    for (uint32_t mem_free_ = 0;                                                                 \
+                         !__atomic_compare_exchange_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, &mem_free_, \
+                                                      mem_me_, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);      \
+                         mem_free_ = 0)                                                                          \
+                        ;                                                                                        \
+                __VA_ARGS__                                                                                      \
+                if (!mem_own_)                                                                                   \
+                    __atomic_store_n((SHARED_SPACE uint32_t *)&__zluda_cluster_mem_lock, 0u, __ATOMIC_RELEASE);  \
+            }                                                                                                    \
+        }                                                                                                        \
     }
 
     // ---------------------------------------------------------------- mbarrier objects
@@ -61,8 +53,8 @@
     // helpers keep them in a table in threadgroup memory keyed by the object's threadgroup address (+1, 0 = free),
     // assumed zero at launch.
 #define MB_SLOTS 32
-#define MB_TIMEOUT_ROUNDS 24
-#define MB_POLL_IDLE (1u << 22)
+#define MB_TIMEOUT_ROUNDS 4096 // rounds without progress before try_wait gives up (each round re-reads the table: bounded, never a hang)
+#define MB_POLL_IDLE (1u << 22) // polls without a state change before try_wait gives up (SIMD groups run concurrently)
     struct MbSlot
     {
         uint32_t key;
@@ -233,7 +225,9 @@
         uint32_t limit = (ctrl & 2) ? MB_TIMEOUT_ROUNDS : 1;
         while ((uint32_t)air_simd_ballot(!done) != 0 && rounds < limit)
         {
-            air_wg_barrier(3, 1);
+            // (a memory fence, not a barrier: the waiting threads alone run this loop, often one lane of a
+            // SIMD-group, and a barrier the other lanes never reach deadlocks)
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (!done)
                 done = mb_done(a, v, ctrl, &rp);
             uint32_t e = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch;
@@ -315,6 +309,16 @@
             *(volatile SPACE mem_u64a1 *)(P) = v;                \
     }
     static inline uint64_t g_rd(uint64_t a, uint32_t n) { return MEM_RD(a, GLOBAL_SPACE); }
+    // a tensor copy's read of an element (n bytes at an n-aligned address: the tensor map's base is 16-byte aligned,
+    // its strides multiples of 16): an ordinary load, not a volatile one (which the backend makes a device-scope
+    // atomic), so that the copy's loads overlap; the copy writes no global memory meanwhile
+    static inline uint64_t g_rd_el(uint64_t a, uint32_t n)
+    {
+        return n == 1   ? (uint64_t) * (const GLOBAL_SPACE uint8_t *)(a)
+             : n == 2 ? (uint64_t) * (const GLOBAL_SPACE uint16_t *)(a)
+             : n == 4 ? (uint64_t) * (const GLOBAL_SPACE uint32_t *)(a)
+                      : *(const GLOBAL_SPACE uint64_t *)(a);
+    }
     static inline void g_wr(uint64_t a, uint32_t n, uint64_t v) MEM_WR(a, GLOBAL_SPACE)
     static inline uint64_t s_rd(volatile SHARED_SPACE uint8_t *p, uint32_t n) { return MEM_RD(p, SHARED_SPACE); }
     static inline void s_wr(volatile SHARED_SPACE uint8_t *p, uint32_t n, uint64_t v) MEM_WR(p, SHARED_SPACE)
@@ -676,6 +680,29 @@
         }
         return (int64_t)t->w[3] + acc;
     }
+    // tm_addr_t in two parts: the offset of the outer coordinates (dimensions 1 on, -1 outside the tensor), the same
+    // for a row of the box, and the element's in the row
+    static inline int64_t tm_row_t(const Tm *t, I32x8 cs, const TmIt *it)
+    {
+        int64_t acc = 0;
+        _Pragma("clang loop unroll(full)") for (uint32_t i = 1; i < 5; i++)
+        {
+            if (i >= tm_rank(t))
+                break;
+            int64_t g = (int64_t)cs[i] + it->c[i] * tm_est(t, i);
+            if (g < 0 || g >= tm_dim(t, i))
+                return -1;
+            acc += g * tm_stride(t, i);
+        }
+        return acc;
+    }
+    static inline int64_t tm_addr_row(const Tm *t, I32x8 cs, const TmIt *it, int64_t row)
+    {
+        int64_t g = (int64_t)cs[0] + it->c[0] * tm_est(t, 0);
+        if (row < 0 || g < 0 || g >= tm_dim(t, 0))
+            return -1;
+        return (int64_t)t->w[3] + row + g * tm_eb(t);
+    }
     static inline int64_t tm_addr_g(const Tm *t, I32x8 cs, int64_t e)
     {
         int64_t b0 = tm_box(t, 0);
@@ -847,6 +874,7 @@
         int64_t cnt = i2c ? tm_pix(t, inf, (int)imd) * tm_box(t, 0) : tm_count(t, g, &it);
         int64_t per = 16 / eb;
         bool hit = false;
+        int64_t row = -1;
         for (int64_t k = 0; k * 16 < cnt * (int64_t)eb; k++)
         {
             uint32_t a = A + 16 * (uint32_t)k;
@@ -855,10 +883,12 @@
             for (int64_t j = 0; j < per; j++)
             {
                 int64_t e = k * per + j;
-                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_t(t, cs, &it);
+                if (!i2c && !g && (e == 0 || it.c[0] == 0))
+                    row = tm_row_t(t, cs, &it);
+                int64_t ga = i2c ? tm_addr_i(t, cs, inf, (int)imd, e) : g ? tm_addr_g(t, cs, e) : tm_addr_row(t, cs, &it, row);
                 if (!i2c && !g)
                     tm_it_next(t, &it);
-                uint64_t v = ga < 0 ? fill : g_rd((uint64_t)ga, eb);
+                uint64_t v = ga < 0 ? fill : g_rd_el((uint64_t)ga, eb);
                 if (ga >= 0 && e < cnt && rep && !hit)
                 {
                     if (rep == 1)
@@ -929,8 +959,17 @@
                     continue;
                 uint32_t sa = tm_swizzle(md, base + (uint32_t)e * eb);
                 uint64_t v = s_rd((volatile SHARED_SPACE uint8_t *)(src + (int32_t)(sa - base)), eb);
-                if (op != 0)
-                    v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
+                // (a plain store: ordinary, element-aligned stores; the reductions keep volatile accesses, read after
+                // another lane's write in this serialized loop)
+                if (op == 0)
+                {
+                    if (eb == 1) *(GLOBAL_SPACE uint8_t *)ga = (uint8_t)v;
+                    else if (eb == 2) *(GLOBAL_SPACE uint16_t *)ga = (uint16_t)v;
+                    else if (eb == 4) *(GLOBAL_SPACE uint32_t *)ga = (uint32_t)v;
+                    else *(GLOBAL_SPACE uint64_t *)ga = v;
+                    continue;
+                }
+                v = red_elem(op, c, g_rd((uint64_t)ga, eb), v, eb);
                 g_wr((uint64_t)ga, eb, v);
             }
         }
@@ -1038,13 +1077,27 @@
             uint32_t rep = (ctrl >> 12) & 15;
             bool hit = false;
             uint64_t sa = (uint64_t)(uintptr_t)s;
-            for (uint32_t i = 0; i < n; i++)
+            if (((sa | (uint32_t)(uintptr_t)d | n) & 3) == 0)
             {
-                uint8_t v = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
-                ((volatile SHARED_SPACE uint8_t *)d)[i] = v;
-                if (rep == 1 && v == 0xFF)
-                    hit = true;
+                // (aligned, as the instruction requires: words, read with ordinary loads (a volatile load is a device
+                // atomic), so that they overlap; the copy writes no global memory)
+                for (uint32_t i = 0; i < n; i += 4)
+                {
+                    uint32_t v = *(const GLOBAL_SPACE uint32_t *)(s + i);
+                    *(volatile SHARED_SPACE uint32_t *)(d + i) = v;
+                    if (rep == 1 && ((v & 0xFFu) == 0xFFu || (v & 0xFF00u) == 0xFF00u || (v & 0xFF0000u) == 0xFF0000u ||
+                                     (v >> 24) == 0xFFu))
+                        hit = true;
+                }
             }
+            else
+                for (uint32_t i = 0; i < n; i++)
+                {
+                    uint8_t v = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
+                    ((volatile SHARED_SPACE uint8_t *)d)[i] = v;
+                    if (rep == 1 && v == 0xFF)
+                        hit = true;
+                }
             if (rep >= 2)
                 for (uint32_t c = 0; c + 16 <= n; c += 16)
                     if (rep_chunk(rep, sa + c))
@@ -1073,6 +1126,13 @@
         uint32_t op = ctrl & 15, c = (ctrl >> 4) & 15, eb = (ctrl >> 8) & 15;
         if (op == 0)
         {
+            if (glob && (mask & 0xFFFFu) == 0xFFFFu && ((dg | (uint32_t)(uintptr_t)s | n) & 3) == 0)
+            {
+                // (an aligned copy to global memory: words, ordinary stores)
+                for (uint32_t i = 0; i < n; i += 4)
+                    *(GLOBAL_SPACE uint32_t *)(dg + i) = *(volatile SHARED_SPACE uint32_t *)(s + i);
+                return;
+            }
             for (uint32_t i = 0; i < n; i++)
             {
                 if (!((mask >> (i % 16)) & 1))
@@ -1323,7 +1383,7 @@
     // the tma helpers of every form (memory.rs tensor_operands): a holds the coordinates, then the im2colInfo values
     // (with .override_attribute: the lower strides); b the sizes, the upper strides, the ctaMask, ctrl. ctrl: bits
     // 0-7 as tma_load / tma_store, 8 .cta_group::2, 9 .multicast, 10 .override_attribute, 11
-    // .override::global_address, 12-14 the rank
+    // .override::global_address, 12-14 the rank, 15 .override::global_dim without strides
     static inline void tm_override(Tm *t, uint64_t ga, I32x8 a, I32x8 b, uint32_t ctrl, I32x8 *cs)
     {
         if ((ctrl >> 11) & 1)
@@ -1335,6 +1395,9 @@
             uint32_t n = (ctrl >> 12) & 7, up = (uint32_t)b[5];
             _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 5; i++) if (i < n)
                 t->w[4 + i] = (uint32_t)b[i] & 255u;
+            // bit 15, .override::global_dim alone: the sizes only; the strides and coordinates stay
+            if ((ctrl >> 15) & 1)
+                return;
             _Pragma("clang loop unroll(full)") for (uint32_t i = 0; i < 4; i++) if (i + 1 < n)
                 t->w[9 + i] = ((uint64_t)(uint32_t)a[i] + ((uint64_t)((up >> (4 * i)) & 15u) << 32)) << 4;
             I32x8 z = {0, 0, 0, 0, 0, 0, 0, 0};

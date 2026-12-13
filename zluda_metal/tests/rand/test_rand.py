@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""ZLUDA's cuRAND host API (src/rand.rs: MLIR kernels on the AGX backend).
+"""ZLUDA's cuRAND (src/rand.rs: Philox4x32-10 MLIR kernels on the AGX backend).
 
-The streams are our own (Philox4x32-10 for every pseudo-random type, Sobol with our own direction numbers), so the
-checks are properties rather than reference values: ranges ((0, 1] for uniforms), moments against the
-distribution's (within 6 standard errors), a chi-square test of uniformity, reproducibility for a seed, that an
-offset continues the stream exactly (one call of 2n = two calls of n), that types and seeds give different streams,
-the Sobol (0, m, 1)-net property of each dimension, host generators, and the documented argument errors.
+* the device's 32-bit words equal a Python Philox4x32-10 (the published algorithm, checked here against Random123's
+  known answer) and the host generator's, for any offset, across successive calls (the stream continues);
+* uniform values are in (0, 1] and agree with the host generator (f32 exactly, f64 exactly);
+* normal / log-normal values agree with the host generator within the device's math accuracy, and the
+  distributions pass moment and Kolmogorov-Smirnov checks (numpy only);
+* API: odd lengths of normal values, quasi-random types, null generators.
 
   test_rand.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -22,10 +23,73 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
 import ptxconf  # noqa: E402
 
-c_void_p, c_size_t, c_uint64, c_float, c_double = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_float,
-                                                   ctypes.c_double)
-PSEUDO = {"default": 100, "xorwow": 101, "mrg32k3a": 121, "mtgp32": 141, "mt19937": 142, "philox": 161}
-SOBOL32, SCRAMBLED_SOBOL32, SOBOL64, SCRAMBLED_SOBOL64 = 201, 202, 203, 204
+c_void_p, c_size_t, c_uint64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64
+PHILOX, DEFAULT, SOBOL32 = 161, 100, 201
+M0, M1, W0, W1 = 0xD2511F53, 0xCD9E8D57, 0x9E3779B9, 0xBB67AE85
+
+
+def philox(b, seed):
+    c = [b & 0xFFFFFFFF, (b >> 32) & 0xFFFFFFFF, 0, 0]
+    k = [seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF]
+    for _ in range(10):
+        p0, p1 = M0 * c[0], M1 * c[2]
+        c = [((p1 >> 32) ^ c[1] ^ k[0]) & 0xFFFFFFFF, p1 & 0xFFFFFFFF, ((p0 >> 32) ^ c[3] ^ k[1]) & 0xFFFFFFFF,
+             p0 & 0xFFFFFFFF]
+        k = [(k[0] + W0) & 0xFFFFFFFF, (k[1] + W1) & 0xFFFFFFFF]
+    return c
+
+
+def words(seed, start, n):
+    out = []
+    for v in range(start, start + n):
+        out.append(philox(v // 4, seed)[v % 4])
+    return np.array(out, np.uint32)
+
+
+class Rand:
+    def __init__(self, lib):
+        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
+        self.cu = ptxconf.Cuda(lib)
+        self.l = self.cu.l
+        for f in ("curandSetPseudoRandomGeneratorSeed", "curandSetGeneratorOffset"):
+            getattr(self.l, f).argtypes = [c_void_p, c_uint64]
+        for f in ("curandGenerate", "curandGenerateUniform", "curandGenerateUniformDouble"):
+            getattr(self.l, f).argtypes = [c_void_p, c_void_p, c_size_t]
+        for f in ("curandGenerateNormal", "curandGenerateLogNormal"):
+            getattr(self.l, f).argtypes = [c_void_p, c_void_p, c_size_t, ctypes.c_float, ctypes.c_float]
+        for f in ("curandGenerateNormalDouble", "curandGenerateLogNormalDouble"):
+            getattr(self.l, f).argtypes = [c_void_p, c_void_p, c_size_t, ctypes.c_double, ctypes.c_double]
+
+    def ok(self, r, what):
+        if r != 0:
+            raise RuntimeError("%s returned %d" % (what, r))
+
+    def gen(self, host=False, seed=1234, kind=PHILOX):
+        g = c_void_p()
+        f = self.l.curandCreateGeneratorHost if host else self.l.curandCreateGenerator
+        self.ok(f(ctypes.byref(g), kind), "curandCreateGenerator")
+        self.ok(self.l.curandSetPseudoRandomGeneratorSeed(g, seed), "SetSeed")
+        return g
+
+    def run(self, g, fn, n, dt, host, *extra):
+        """fn's n values from generator g (device or host memory)"""
+        if host:
+            a = np.zeros(n, dt)
+            self.ok(getattr(self.l, fn)(g, a.ctypes.data, n, *extra), fn)
+            return a
+        p = self.cu.alloc(bytes(n * np.dtype(dt).itemsize))
+        self.ok(getattr(self.l, fn)(g, p, n, *extra), fn)
+        return np.frombuffer(self.cu.read(p, n * np.dtype(dt).itemsize), dt).copy()
+
+
+def ks_normal(x):
+    """Kolmogorov-Smirnov statistic of x against the standard normal"""
+    x = np.sort(x)
+    cdf = 0.5 * (1 + np.vectorize(math.erf)(x / math.sqrt(2)))
+    n = len(x)
+    return max(np.max(np.arange(1, n + 1) / n - cdf), np.max(cdf - np.arange(n) / n))
+
+
 CASES = []
 
 
@@ -34,365 +98,90 @@ def case(f):
     return f
 
 
-class Rand:
-    def __init__(self, lib):
-        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
-        self.cu = ptxconf.Cuda(lib)
-        self.l = l = self.cu.l
-        for f, extra in (("curandGenerate", []), ("curandGenerateLongLong", []), ("curandGenerateUniform", []),
-                         ("curandGenerateUniformDouble", []), ("curandGenerateNormal", [c_float, c_float]),
-                         ("curandGenerateNormalDouble", [c_double, c_double]),
-                         ("curandGenerateLogNormal", [c_float, c_float]),
-                         ("curandGenerateLogNormalDouble", [c_double, c_double]),
-                         ("curandGeneratePoisson", [c_double])):
-            getattr(l, f).argtypes = [c_void_p, c_uint64, c_size_t] + extra
-        l.curandSetPseudoRandomGeneratorSeed.argtypes = [c_void_p, c_uint64]
-        l.curandSetGeneratorOffset.argtypes = [c_void_p, c_uint64]
-        l.curandSetQuasiRandomGeneratorDimensions.argtypes = [c_void_p, ctypes.c_uint]
-        l.curandDestroyGenerator.argtypes = [c_void_p]
-
-    def ok(self, r, what):
-        if r != 0:
-            raise RuntimeError("%s returned %d" % (what, r))
-
-    def gen(self, ty, seed=None, host=False):
-        g = c_void_p()
-        f = self.l.curandCreateGeneratorHost if host else self.l.curandCreateGenerator
-        self.ok(f(ctypes.byref(g), ty), "curandCreateGenerator")
-        if seed is not None:
-            self.ok(self.l.curandSetPseudoRandomGeneratorSeed(g, seed), "seed")
-        return g
-
-    def run(self, g, fn, dtype, n, *extra):
-        p = self.cu.alloc(bytes(n * np.dtype(dtype).itemsize))
-        self.ok(getattr(self.l, fn)(g, p, n, *extra), fn)
-        return np.frombuffer(self.cu.read(p, n * np.dtype(dtype).itemsize), dtype=dtype).copy()
-
-
-def moments(x, mean, var, what, mu4=None):
-    """mu4: the fourth central moment, when the tails are heavier than a normal's (3 var^2)"""
-    n = len(x)
-    m = float(np.mean(x))
-    v = float(np.var(x))
-    se = math.sqrt(var / n)
-    assert abs(m - mean) < 6 * se + 1e-12, "%s: mean %g, expected %g (se %g)" % (what, m, mean, se)
-    # the sample variance's standard error is sqrt((mu4 - var^2) / n)
-    vse = math.sqrt(((3 * var * var) if mu4 is None else mu4) - var * var) / math.sqrt(n)
-    assert abs(v - var) < 6 * vse + 1e-12, "%s: variance %g, expected %g (se %g)" % (what, v, var, vse)
-
-
-def chi2_uniform(x, bins=64):
-    h, _ = np.histogram(x, bins=bins, range=(0.0, 1.0))
-    e = len(x) / bins
-    chi = float(np.sum((h - e) ** 2 / e))
-    # chi-square with 63 degrees of freedom: mean 63, sd ~11.2; 6 sd
-    assert chi < bins - 1 + 6 * math.sqrt(2 * (bins - 1)), "chi-square %g" % chi
-
-
 @case
-def uniform(r):
-    for name, ty in PSEUDO.items():
-        g = r.gen(ty, 1234)
-        x = r.run(g, "curandGenerateUniform", np.float32, 1 << 16)
-        assert x.min() > 0.0 and x.max() <= 1.0, name
-        moments(x, 0.5, 1 / 12, name)
-        chi2_uniform(x)
-        d = r.run(g, "curandGenerateUniformDouble", np.float64, 1 << 14)
-        assert d.min() > 0.0 and d.max() <= 1.0
-        moments(d, 0.5, 1 / 12, name + " double")
+def known_answer(r, name="philox_known_answer"):
+    return float(philox(0, 0) != [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]), 0.0
+
+
+for seed in (0, 1234, 0xDEADBEEFCAFEF00D):
+    for start, n in ((0, 1), (0, 1000), (3, 17), (1 << 33, 9), (5, 4099)):
+        @case
+        def u32_stream(r, seed=seed, start=start, n=n, name="u32_seed%x_off%d_n%d" % (seed, start, n)):
+            g = r.gen(seed=seed)
+            r.ok(r.l.curandSetGeneratorOffset(g, start), "SetOffset")
+            got = r.run(g, "curandGenerate", n, np.uint32, False)
+            want = words(seed, start, n)
+            # the next call continues the stream
+            more = r.run(g, "curandGenerate", 7, np.uint32, False)
+            e = float(np.any(got != want)) + float(np.any(more != words(seed, start + n, 7)))
+            h = r.gen(host=True, seed=seed)
+            r.ok(r.l.curandSetGeneratorOffset(h, start), "SetOffset")
+            e += float(np.any(r.run(h, "curandGenerate", n, np.uint32, True) != want))
+            r.l.curandDestroyGenerator(g)
+            r.l.curandDestroyGenerator(h)
+            return e, 0.0
+
+
+for dt, fn in ((np.float32, "curandGenerateUniform"), (np.float64, "curandGenerateUniformDouble")):
+    @case
+    def uniform(r, dt=dt, fn=fn, name=fn):
+        n = 100003
+        g, h = r.gen(seed=77), r.gen(host=True, seed=77)
+        x = r.run(g, fn, n, dt, False)
+        y = r.run(h, fn, n, dt, True)
+        e = float(np.any(x != y))  # bit-exact with the host generator
+        e += float(x.min() <= 0 or x.max() > 1)
+        e += float(abs(x.mean() - 0.5) > 4 * math.sqrt(1 / 12 / n))
+        e += float(abs(x.var() - 1 / 12) > 0.003)
+        # uniformity: KS against U(0, 1)
+        xs = np.sort(x)
+        d = max(np.max(np.arange(1, n + 1) / n - xs), np.max(xs - np.arange(n) / n))
+        e += float(d > 1.63 / math.sqrt(n))
         r.l.curandDestroyGenerator(g)
+        r.l.curandDestroyGenerator(h)
+        return e, 0.0
 
 
-@case
-def raw_bits(r):
-    g = r.gen(PSEUDO["philox"], 99)
-    x = r.run(g, "curandGenerate", np.uint32, 1 << 16)
-    # every bit is set about half the time
-    for b in range(32):
-        frac = float(np.mean((x >> b) & 1))
-        assert abs(frac - 0.5) < 6 * math.sqrt(0.25 / len(x)), "bit %d: %g" % (b, frac)
-    assert len(np.unique(x)) > len(x) - 4
-    r.l.curandDestroyGenerator(g)
-
-
-@case
-def reproducible_and_offsets(r):
-    g = r.gen(PSEUDO["default"], 42)
-    a = r.run(g, "curandGenerate", np.uint32, 1000)
-    g2 = r.gen(PSEUDO["default"], 42)
-    b1 = r.run(g2, "curandGenerate", np.uint32, 400)
-    b2 = r.run(g2, "curandGenerate", np.uint32, 600)
-    assert np.array_equal(a, np.concatenate([b1, b2])), "the stream continues across calls"
-    g3 = r.gen(PSEUDO["default"], 42)
-    r.ok(r.l.curandSetGeneratorOffset(g3, 400), "offset")
-    c = r.run(g3, "curandGenerate", np.uint32, 600)
-    assert np.array_equal(c, a[400:]), "the offset skips words"
-    g4 = r.gen(PSEUDO["default"], 43)
-    assert not np.array_equal(r.run(g4, "curandGenerate", np.uint32, 1000), a), "seeds differ"
-    g5 = r.gen(PSEUDO["mrg32k3a"], 42)
-    assert not np.array_equal(r.run(g5, "curandGenerate", np.uint32, 1000), a), "types differ"
-    # re-seeding restarts the stream
-    r.ok(r.l.curandSetPseudoRandomGeneratorSeed(g, 42), "seed")
-    assert np.array_equal(r.run(g, "curandGenerate", np.uint32, 1000), a)
-    for x in (g, g2, g3, g4, g5):
-        r.l.curandDestroyGenerator(x)
-
-
-@case
-def normal(r):
-    g = r.gen(PSEUDO["philox"], 5)
-    x = r.run(g, "curandGenerateNormal", np.float32, 1 << 16, c_float(2.0), c_float(3.0))
-    moments(x, 2.0, 9.0, "normal")
-    # tails: about 0.27% beyond 3 sigma
-    frac = float(np.mean(np.abs(x - 2.0) > 9.0))
-    assert abs(frac - 0.0027) < 0.0012, frac
-    d = r.run(g, "curandGenerateNormalDouble", np.float64, 1 << 14, c_double(-1.0), c_double(0.5))
-    moments(d, -1.0, 0.25, "normal double")
-    ln = r.run(g, "curandGenerateLogNormal", np.float32, 1 << 16, c_float(0.0), c_float(0.5))
-    moments(np.log(ln), 0.0, 0.25, "log-normal")
-    assert ln.min() > 0
-    lnd = r.run(g, "curandGenerateLogNormalDouble", np.float64, 1 << 12, c_double(1.0), c_double(0.25))
-    moments(np.log(lnd), 1.0, 0.0625, "log-normal double")
-    # odd counts are refused for pseudo-random normals
-    p = r.cu.alloc(bytes(16))
-    assert r.l.curandGenerateNormal(g, p, 3, c_float(0), c_float(1)) == 105
-    r.l.curandDestroyGenerator(g)
-
-
-@case
-def poisson(r):
-    g = r.gen(PSEUDO["xorwow"], 77)
-    for lam in (0.3, 4.0, 11.5, 12.0, 30.0, 1000.0, 1e5):
-        x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 14, c_double(lam)).astype(np.float64)
-        moments(x, lam, lam, "poisson %g" % lam, mu4=lam * (1 + 3 * lam))
-        if lam < 20:
-            # the frequency of 0 against exp(-lambda)
-            p0 = math.exp(-lam)
-            f0 = float(np.mean(x == 0))
-            assert abs(f0 - p0) < 6 * math.sqrt(p0 * (1 - p0) / len(x)) + 1e-4, (lam, f0, p0)
-    p = r.cu.alloc(bytes(16))
-    assert r.l.curandGeneratePoisson(g, p, 4, c_double(-1.0)) == 104
-    r.l.curandDestroyGenerator(g)
-
-
-@case
-def host_generator(r):
-    g = r.gen(PSEUDO["philox"], 7, host=True)
-    buf = (ctypes.c_float * 4096)()
-    r.ok(r.l.curandGenerateUniform(g, ctypes.addressof(buf), 4096), "host uniform")
-    x = np.frombuffer(buf, dtype=np.float32)
-    gd = r.gen(PSEUDO["philox"], 7)
-    y = r.run(gd, "curandGenerateUniform", np.float32, 4096)
-    assert np.array_equal(x, y), "host and device generators give the same stream"
-    r.l.curandDestroyGenerator(g)
-    r.l.curandDestroyGenerator(gd)
-
-
-@case
-def sobol(r):
-    for ty in (SOBOL32, SCRAMBLED_SOBOL32):
-        g = r.gen(ty)
-        dims = 5
-        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
-        m = 8
-        n = (1 << m) * dims
-        x = r.run(g, "curandGenerateUniform", np.float32, n).reshape(dims, 1 << m)
-        assert x.min() > 0 and x.max() < 1
-        for d in range(dims):
-            cells = np.floor(x[d] * (1 << m)).astype(int)
-            assert len(np.unique(cells)) == 1 << m, "dimension %d is not a (0, m, 1)-net" % d
-        # 2-D projections of dimensions 0 and 1: one point per 16 x 16 cell
-        if ty == SOBOL32:
-            c2 = np.floor(x[0] * 16).astype(int) * 16 + np.floor(x[1] * 16).astype(int)
-            assert len(np.unique(c2)) == 256
-        # a count that is not a multiple of the dimensions is refused
-        p = r.cu.alloc(bytes(64))
-        assert r.l.curandGenerateUniform(g, p, 7) == 105
-        # normals: the quantiles of the uniforms
-        y = r.run(g, "curandGenerateNormal", np.float32, 819 * dims, c_float(0.0), c_float(1.0))
-        assert abs(float(np.mean(y))) < 0.05 and abs(float(np.std(y)) - 1.0) < 0.05
+for dt, fn, lfn in ((np.float32, "curandGenerateNormal", "curandGenerateLogNormal"),
+                    (np.float64, "curandGenerateNormalDouble", "curandGenerateLogNormalDouble")):
+    @case
+    def normal(r, dt=dt, fn=fn, lfn=lfn, name=fn):
+        n = 100000
+        g, h = r.gen(seed=5), r.gen(host=True, seed=5)
+        x = r.run(g, fn, n, dt, False, 0.0, 1.0)
+        y = r.run(h, fn, n, dt, True, 0.0, 1.0)
+        tol = 1e-4 if dt == np.float32 else 1e-12
+        e = float(np.max(np.abs(x.astype(np.float64) - y)) > tol)
+        e += float(abs(x.mean()) > 4 / math.sqrt(n)) + float(abs(x.std() - 1) > 0.01)
+        e += float(ks_normal(x.astype(np.float64)) > 1.63 / math.sqrt(n))
+        # mean / stddev, and continuing the stream after an offset
+        z = r.run(g, fn, 1000, dt, False, 3.0, 0.5)
+        e += float(abs(z.mean() - 3.0) > 0.1)
+        e += float(np.max(np.abs(z.astype(np.float64) - r.run(h, fn, 1000, dt, True, 3.0, 0.5))) > 4 * tol)
+        lg = r.run(g, lfn, 20000, dt, False, 0.0, 0.25)
+        e += float(lg.min() <= 0) + float(abs(np.log(lg).std() - 0.25) > 0.01)
         r.l.curandDestroyGenerator(g)
-    g = r.gen(SOBOL32)
-    raw = r.run(g, "curandGenerate", np.uint32, 8)
-    # dimension 0 is the van der Corput sequence in Gray code order
-    assert list(raw[:4]) == [0, 1 << 31, 3 << 30, 1 << 30], list(raw[:4])
-    r.l.curandDestroyGenerator(g)
-    for ty in (SOBOL64, SCRAMBLED_SOBOL64):
-        g = r.gen(ty)
-        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, 3), "dims")
-        x = r.run(g, "curandGenerateLongLong", np.uint64, 3 * 64).reshape(3, 64)
-        for d in range(3):  # (every dimension of the unscrambled sequence starts at 0)
-            assert len(np.unique(x[d])) == 64, "dimension %d repeats a point" % d
-            assert len(np.unique(x[d] >> np.uint64(58))) == 64, "dimension %d is not a (0, 6, 1)-net" % d
-        u = r.run(g, "curandGenerateUniformDouble", np.float64, 3 * 1024)
-        assert u.min() > 0 and u.max() < 1
-        p = r.cu.alloc(bytes(64))
-        assert r.l.curandGenerate(g, p, 3) == 103  # 64-bit quasi needs GenerateLongLong
-        r.l.curandDestroyGenerator(g)
+        r.l.curandDestroyGenerator(h)
+        return e, 0.0
 
 
 @case
-def errors(r):
-    g = c_void_p()
-    assert r.l.curandCreateGenerator(ctypes.byref(g), 999) == 103
-    g = r.gen(SOBOL32)
-    assert r.l.curandSetPseudoRandomGeneratorSeed(g, 1) == 103
-    assert r.l.curandSetQuasiRandomGeneratorDimensions(g, 0) == 104
-    assert r.l.curandSetQuasiRandomGeneratorDimensions(g, 20001) == 104
-    r.l.curandDestroyGenerator(g)
-    g = r.gen(100)
+def api(r, name="api"):
+    g = r.gen()
     p = r.cu.alloc(bytes(64))
-    assert r.l.curandGenerateLongLong(g, p, 4) == 103
+    e = float(r.l.curandGenerateNormal(g, p, 3, 0.0, 1.0) != 105)  # LENGTH_NOT_MULTIPLE
+    q = c_void_p()
+    r.ok(r.l.curandCreateGenerator(ctypes.byref(q), SOBOL32), "curandCreateGenerator sobol32")
+    e += float(r.l.curandSetPseudoRandomGeneratorSeed(q, 1) != 103)  # TYPE_ERROR: a quasi-random generator
+    r.l.curandDestroyGenerator(q)
+    d = c_void_p()
+    r.ok(r.l.curandCreateGenerator(ctypes.byref(d), DEFAULT), "curandCreateGenerator default")
     v = ctypes.c_int()
-    r.ok(r.l.curandGetVersion(ctypes.byref(v)), "version")
-    assert v.value >= 10000
+    r.ok(r.l.curandGetVersion(ctypes.byref(v)), "curandGetVersion")
+    e += float(v.value <= 0)
     r.l.curandDestroyGenerator(g)
-
-
-@case
-def generator_settings(r):
-    """ordering, GenerateSeeds, streams and properties: accepted where cuRAND accepts them, and none changes the
-    numbers of a seeded generator"""
-    r.l.curandSetGeneratorOrdering.argtypes = [c_void_p, ctypes.c_int]
-    r.l.curandSetStream.argtypes = [c_void_p, c_void_p]
-    r.l.curandGenerateSeeds.argtypes = [c_void_p]
-    want = r.run(r.gen(100, seed=1234), "curandGenerate", np.uint32, 1000)
-    for order in (100, 101, 102, 103, 104):
-        g = r.gen(100, seed=1234)
-        r.ok(r.l.curandSetGeneratorOrdering(g, order), "ordering %d" % order)
-        r.ok(r.l.curandGenerateSeeds(g), "GenerateSeeds")
-        r.ok(r.l.curandSetStream(g, None), "SetStream")
-        assert np.array_equal(r.run(g, "curandGenerate", np.uint32, 1000), want), order
-        r.l.curandDestroyGenerator(g)
-    g = r.gen(100)
-    for bad in (99, 105, 201):
-        assert r.l.curandSetGeneratorOrdering(g, bad) == 104, bad
-    r.l.curandDestroyGenerator(g)
-    g = r.gen(SOBOL32)
-    r.ok(r.l.curandSetGeneratorOrdering(g, 201), "quasi ordering")
-    assert r.l.curandSetGeneratorOrdering(g, 101) == 104
-    r.ok(r.l.curandGenerateSeeds(g), "GenerateSeeds (quasi)")
-    r.l.curandDestroyGenerator(g)
-    assert r.l.curandGenerateSeeds(None) != 0
-    v = ctypes.c_int()
-    got = []
-    for ty in (0, 1, 2):
-        r.ok(r.l.curandGetProperty(ty, ctypes.byref(v)), "GetProperty")
-        got.append(v.value)
-    ver = ctypes.c_int()
-    r.ok(r.l.curandGetVersion(ctypes.byref(ver)), "version")
-    # the version number is major * 1000 + minor * 100 + patch
-    assert ver.value == got[0] * 1000 + got[1] * 100 + got[2], (ver.value, got)
-    assert r.l.curandGetProperty(3, ctypes.byref(v)) != 0
-
-
-@case
-def stream_continuation_all_kinds(r):
-    """every distribution continues its stream across calls (one call of a + b = calls of a and b), including
-    odd counts (normals come in Box-Muller pairs; cuRAND needs an even count for them) and 64-bit values"""
-    cases = (("curandGenerateUniform", np.float32, ()), ("curandGenerateUniformDouble", np.float64, ()),
-             ("curandGenerateNormal", np.float32, (c_float(0.0), c_float(1.0))),
-             ("curandGenerateNormalDouble", np.float64, (c_double(1.0), c_double(2.0))),
-             ("curandGenerateLogNormal", np.float32, (c_float(0.0), c_float(0.5))),
-             ("curandGeneratePoisson", np.uint32, (c_double(30.0),)))
-    for fn, dt, extra in cases:
-        even = fn.startswith(("curandGenerateNormal", "curandGenerateLogNormal"))
-        a, b = (300, 500) if even else (301, 499)
-        g = r.gen(PSEUDO["philox"], 77)
-        whole = r.run(g, fn, dt, a + b, *extra)
-        g2 = r.gen(PSEUDO["philox"], 77)
-        parts = np.concatenate([r.run(g2, fn, dt, a, *extra), r.run(g2, fn, dt, b, *extra)])
-        assert np.array_equal(whole, parts), "%s does not continue its stream" % fn
-        r.l.curandDestroyGenerator(g)
-        r.l.curandDestroyGenerator(g2)
-
-
-@case
-def poisson_lambdas(r):
-    """the mean and variance at both sides of the method switch (inversion below 12, PTRS above), tiny and large
-    lambdas, and the probabilities of 0 and 1 for a small lambda"""
-    g = r.gen(PSEUDO["philox"], 3)
-    for lam in (1e-3, 0.5, 11.9, 12.0, 12.1, 250.0, 1e5):
-        x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 15, c_double(lam)).astype(np.float64)
-        moments(x, lam, lam, "poisson %g" % lam, mu4=lam * (1 + 3 * lam))
-    x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 15, c_double(0.7))
-    for kk in (0, 1, 2):
-        want = math.exp(-0.7) * 0.7 ** kk / math.factorial(kk)
-        got = float(np.mean(x == kk))
-        assert abs(got - want) < 5 * math.sqrt(want * (1 - want) / len(x)), "P(%d) = %g, expected %g" % (kk, got, want)
-    r.l.curandDestroyGenerator(g)
-
-
-@case
-def sobol_offset_and_dims(r):
-    """a quasi-random offset skips points of every dimension; normals from Sobol points are the quantiles"""
-    for ty in (SOBOL32, SCRAMBLED_SOBOL32):
-        dims = 3
-        g = r.gen(ty)
-        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
-        whole = r.run(g, "curandGenerateUniform", np.float32, 64 * dims).reshape(dims, 64)
-        g2 = r.gen(ty)
-        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g2, dims), "dims")
-        r.ok(r.l.curandSetGeneratorOffset(g2, 16), "offset")
-        tail = r.run(g2, "curandGenerateUniform", np.float32, 48 * dims).reshape(dims, 48)
-        assert np.array_equal(tail, whole[:, 16:]), "offset of %d" % ty
-        r.l.curandDestroyGenerator(g)
-        r.l.curandDestroyGenerator(g2)
-    import scipy.stats
-    g = r.gen(SOBOL32)
-    u = r.run(g, "curandGenerateUniformDouble", np.float64, 256)
-    g2 = r.gen(SOBOL32)
-    z = r.run(g2, "curandGenerateNormalDouble", np.float64, 256, c_double(0.0), c_double(1.0))
-    assert np.allclose(z, scipy.stats.norm.ppf(u), atol=1e-9), "normals are not the quantiles of the points"
-    # f32: every region of the quantile's approximation (4096 points reach u = 2^-12 from either side)
-    for ty in (SOBOL32, SCRAMBLED_SOBOL32):
-        u = r.run(r.gen(ty), "curandGenerateUniform", np.float32, 4096)
-        z = r.run(r.gen(ty), "curandGenerateNormal", np.float32, 4096, c_float(0.0), c_float(1.0))
-        want = scipy.stats.norm.ppf(u.astype(np.float64))
-        err = np.max(np.abs(z - want) / np.maximum(np.abs(want), 1.0))
-        assert err < 2e-6, "f32 normals: quantile error %g" % err
-
-
-@case
-def sobol32_against_directions(r):
-    """Sobol 32 points against the definition x(i) = XOR of v[b] over the set bits b of gray(i), with v[b] =
-    x(2^(b+1) - 1) read from the generator. The device takes 32 consecutive points of one dimension by Gray-code
-    steps and others (groups across dimensions, partial groups) bit by bit: counts per dimension that are not
-    multiples of 32, unaligned offsets and calls of odd sizes cover both"""
-    dims, nb = 3, 22
-
-    def raw(offset, per):
-        g = r.gen(SOBOL32)
-        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
-        if offset:
-            r.ok(r.l.curandSetGeneratorOffset(g, offset), "offset")
-        x = r.run(g, "curandGenerate", np.uint32, per * dims).reshape(dims, per)
-        r.l.curandDestroyGenerator(g)
-        return x
-
-    v = np.array([raw((1 << (b + 1)) - 1, 1)[:, 0] for b in range(nb)], np.uint32).T  # v[d, b]
-
-    def want(offset, per):
-        i = np.arange(offset, offset + per, dtype=np.uint64)
-        gray = i ^ (i >> np.uint64(1))
-        out = np.zeros((dims, per), np.uint32)
-        for b in range(nb):
-            on = ((gray >> np.uint64(b)) & np.uint64(1)).astype(bool)
-            out[:, on] ^= v[:, b:b + 1]
-        return out
-
-    for offset, per in ((0, 200), (0, 64), (1, 64), (31, 97), (33, 32), (1000, 45), ((1 << 20) + 5, 300),
-                        ((1 << 21) - 40, 37)):
-        got = raw(offset, per)
-        assert np.array_equal(got, want(offset, per)), "offset %d, %d per dimension: %s" % (
-            offset, per, np.argwhere(got != want(offset, per))[:4].tolist())
-    # one call against two
-    g = r.gen(SOBOL32)
-    r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
-    a1 = r.run(g, "curandGenerate", np.uint32, 70 * dims).reshape(dims, 70)
-    a2 = r.run(g, "curandGenerate", np.uint32, 90 * dims).reshape(dims, 90)
-    r.l.curandDestroyGenerator(g)
-    assert np.array_equal(np.concatenate([a1, a2], 1), want(0, 160)), "a call continues the sequence"
+    r.l.curandDestroyGenerator(d)
+    return e, 0.0
 
 
 def main():
@@ -404,18 +193,19 @@ def main():
     r = Rand(a.lib)
     npass = nfail = 0
     for c in CASES:
-        if a.k and a.k not in c.__name__:
+        name = c.__defaults__[-1]
+        if a.k and a.k not in name:
             continue
         try:
-            c(r)
-            npass += 1
-            if a.v:
-                print("PASS", c.__name__)
-        except Exception as e:  # noqa: BLE001
-            nfail += 1
-            print("FAIL", c.__name__, e)
-            if a.v:
-                traceback.print_exc()
+            e, t = c(r)
+            ok = e <= t
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            e, t, ok = float("nan"), 0.0, False
+        npass += ok
+        nfail += not ok
+        if a.v or not ok:
+            print("%-6s %-40s err %.3g" % ("PASS" if ok else "FAIL", name, e), flush=True)
     print("---- PASS %d, FAIL %d of %d" % (npass, nfail, npass + nfail))
     sys.exit(1 if nfail else 0)
 

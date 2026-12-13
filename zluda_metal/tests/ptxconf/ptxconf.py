@@ -20,7 +20,8 @@ cannot be told from an integer error of a few units.
 
 Each program runs in its own process (a crash or a hang is one result).
 Results: PASS, FAIL (an .expect differs), COMPILE (the module did not load),
-LAUNCH (a launch failed), UNSUPPORTED (a harness directive this runner does not
+LAUNCH (a launch failed), MODEL (a FAIL listed in MODEL_DIFFS: the formal model
+simplifies what the ISA specifies), UNSUPPORTED (a harness directive this runner does not
 implement: textures, multimem, ...), HARNESS (could not parse),
 TIMEOUT, CRASH.
 
@@ -39,6 +40,19 @@ import concurrent.futures as cf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LIB = os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so")
+
+# Programs whose expected values come from a simplification of the formal model, where ZLUDA follows the PTX ISA's
+# figures instead: a FAIL of one of these is reported as MODEL (the reason, then the differences)
+_HALF_LANES = ("tcgen05 data-path layout: the model puts row r in lane r (ptx_tc.sail does not model the half-lane "
+               "layouts); ZLUDA uses Layout F for M = 64 (rows 16w.. in lanes 32w..)")
+_LAYOUT_B = ("tcgen05 data-path layout: Layout B (M = 128 .cta_group::2 dense) puts columns N/2.. in lanes 64-127, "
+             "which the model does not model")
+MODEL_DIFFS = {
+    **{t + ".ptx": _HALF_LANES for t in ("tc-4", "tc-5", "tc-6", "tc-7", "tc-8", "tc-94-1", "tcsp-2", "tcsp-4",
+                                         "tcx-4", "tcx-5")},
+    "tcg2-0.ptx": _LAYOUT_B,
+    "tcg2-2.ptx": _LAYOUT_B,
+}
 
 HARNESS = ("buffer", "launch", "print", "expect", "patch", "append", "copyglobal", "tensormap", "texture", "sampler", "surface",
            "multimem", "fabric", "memmodel", "ub", "occupancy", "cooplaunch", "convergence", "isacheck")
@@ -575,9 +589,10 @@ def run_program(path, lib):
                         # an array parameter (a struct passed by value): {e0, e1, ...} of the element type, the
                         # rest zero
                         ty, n = ptys[i]
-                        if ty not in SIZES or not a.startswith("{"):
+                        if ty not in SIZES:
                             raise Unsupported("array param " + a[:40])
-                        els = split_list(a)
+                        # a single value: the first element (the rest zero)
+                        els = split_list(a) if a.startswith("{") else [a]
                         if len(els) > n:
                             raise Unsupported("array param: %d elements for %d" % (len(els), n))
                         v = b"".join(parse_value(e, ty).to_bytes(SIZES[ty], "little") for e in els)
@@ -685,7 +700,16 @@ def main():
     ap.add_argument("--fp-mode", choices=["strict", "fast"], default="strict")
     ap.add_argument("--ulp", type=int, default=4)
     a = ap.parse_args()
+    sibling = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "llvm-project", "build", "bin",
+                                            "llvm-air2agx"))
     if a.one:
+        # run directly (not as a child, whose environment already names the backend): --backend picks it
+        os.environ.setdefault("ZLUDA_METAL_BACKEND", a.backend)
+        os.environ.setdefault("ZLUDA_FP_MODE", a.fp_mode)
+        global FAST
+        FAST = os.environ["ZLUDA_FP_MODE"] == "fast"
+        if "ZLUDA_AGX_AIR2AGX" not in os.environ and os.path.exists(sibling):
+            os.environ["ZLUDA_AGX_AIR2AGX"] = sibling
         # the translator recurses deeply: run on a thread with a large stack
         import threading
         out = {}
@@ -706,8 +730,6 @@ def main():
         os._exit(0)
     env = dict(os.environ, ZLUDA_METAL_BACKEND=a.backend, ZLUDA_FP_MODE=a.fp_mode, ZLUDA_PTXCONF_ULP=str(a.ulp))
     # a sibling llvm-project checkout's build (the AGX backend's fork)
-    sibling = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "llvm-project", "build", "bin",
-                                            "llvm-air2agx"))
     if "ZLUDA_AGX_AIR2AGX" not in env and os.path.exists(sibling):
         env["ZLUDA_AGX_AIR2AGX"] = sibling
     files = collect(a.paths, a.k)
@@ -718,6 +740,10 @@ def main():
             f = futs[fu]
             results[f] = fu.result()
             r = results[f]
+            why = MODEL_DIFFS.get(os.path.basename(f))
+            if why and r["status"] == "FAIL":
+                r["status"] = "MODEL"
+                r["detail"] = why + "; " + r["detail"]
             if a.v or r["status"] not in ("PASS",):
                 print("%-11s %s  %s" % (r["status"], os.path.relpath(f), r["detail"].replace("\n", " ")[:300]),
                       flush=True)

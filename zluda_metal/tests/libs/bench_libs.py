@@ -28,29 +28,35 @@ os.environ["ZLUDA_AGX_STATS"] = STATS
 rng = np.random.default_rng(7)
 
 
+def _bind(l, name, types):
+    """argtypes of an entry point; a library without it fails only the cases that call it"""
+    if hasattr(l, name):
+        getattr(l, name).argtypes = types
+
+
 class B:
     def __init__(self, lib):
         os.environ["ZLUDA_METAL_BACKEND"] = "agx"
         self.cu = ptxconf.Cuda(lib)
         self.l = l = self.cu.l
-        l.cufftExecC2C.argtypes = [c_int, u64, u64, c_int]
-        l.cufftExecZ2Z.argtypes = [c_int, u64, u64, c_int]
-        l.cufftExecR2C.argtypes = [c_int, u64, u64]
-        l.cufftPlanMany.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_int, c_int, c_void_p, c_int, c_int, c_int,
-                                    c_int]
+        _bind(l, 'cufftExecC2C', [c_int, u64, u64, c_int])
+        _bind(l, 'cufftExecZ2Z', [c_int, u64, u64, c_int])
+        _bind(l, 'cufftExecR2C', [c_int, u64, u64])
+        _bind(l, 'cufftPlanMany', [c_void_p, c_int, c_void_p, c_void_p, c_int, c_int, c_void_p, c_int, c_int, c_int,
+                                    c_int])
         for f, extra in (("curandGenerateUniform", []), ("curandGenerateNormal", [ctypes.c_float, ctypes.c_float]),
                          ("curandGeneratePoisson", [ctypes.c_double]), ("curandGenerate", [])):
-            getattr(l, f).argtypes = [c_void_p, u64, c_size_t] + extra
-        l.curandSetQuasiRandomGeneratorDimensions.argtypes = [c_void_p, ctypes.c_uint]
-        l.cusparseCreateCsr.argtypes = [c_void_p, c_int64, c_int64, c_int64, u64, u64, u64, c_int, c_int, c_int, c_int]
-        l.cusparseCreateDnVec.argtypes = [c_void_p, c_int64, u64, c_int]
-        l.cusparseCreateDnMat.argtypes = [c_void_p, c_int64, c_int64, c_int64, u64, c_int, c_int]
-        l.cusparseSpMV.argtypes = [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int,
-                                   c_void_p]
-        l.cusparseSpMM.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
-                                   c_int, c_void_p]
-        l.cusparseCsr2cscEx2.argtypes = [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int, c_int,
-                                         c_int, c_int, c_void_p]
+            _bind(l, f, [c_void_p, u64, c_size_t] + extra)
+        _bind(l, 'curandSetQuasiRandomGeneratorDimensions', [c_void_p, ctypes.c_uint])
+        _bind(l, 'cusparseCreateCsr', [c_void_p, c_int64, c_int64, c_int64, u64, u64, u64, c_int, c_int, c_int, c_int])
+        _bind(l, 'cusparseCreateDnVec', [c_void_p, c_int64, u64, c_int])
+        _bind(l, 'cusparseCreateDnMat', [c_void_p, c_int64, c_int64, c_int64, u64, c_int, c_int])
+        _bind(l, 'cusparseSpMV', [c_void_p, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int,
+                                   c_void_p])
+        _bind(l, 'cusparseSpMM', [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                   c_int, c_void_p])
+        _bind(l, 'cusparseCsr2cscEx2', [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int, c_int,
+                                         c_int, c_int, c_void_p])
         self.sh = c_void_p()
         assert l.cusparseCreate(ctypes.byref(self.sh)) == 0
         self.dn = c_void_p()
@@ -153,6 +159,8 @@ def cases():
         out.append(("spmm %dx%dx%d d=%g" % (m, n, k, density), run))
 
     spmm(1000, 16, 1000, 1e-2)
+    spmm(2000, 32, 2000, 8e-3)
+    spmm(4000, 64, 4000, 4e-3)
 
     def csr2csc(m, n, density):
         def run(b):
