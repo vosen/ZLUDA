@@ -15,11 +15,14 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
 * {p}csrmm: C = alpha A B + beta C, one thread per element of C (adjacent threads along a row of C when cf, the
   host's default: the row of A shared; else along a column); B and C are dense with explicit row and column
   strides (either order, op(B) as swapped strides).
+* gen_extra.py: sparse vector operations (Axpby, Gather, Scatter, SpVV) and format conversions (Csr2cscEx2,
+  SparseToDense, DenseToSparse), for s/d/c/z values and 32/64-bit indices.
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
 import os
 import re
+import sys
 
 TYPES = {"s": "f32", "d": "f64"}
 
@@ -235,6 +238,9 @@ def main():
         out.append(dcopy(p, t))
         for L in (2, 4, 8, 16, 32):
             out.append(csrmv_vec(p, t, L))
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gen_extra  # sparse vectors, conversions
+    out += gen_extra.kernels()
     out.append(ftr())
     src = "".join(out)
     if os.environ.get("ZLUDA_SPARSE_GEN_F64_FMA") != "1":

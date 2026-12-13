@@ -177,6 +177,8 @@ pub struct SpMat {
     p1_type: c_int,
     base: c_int,
     vtype: c_int,
+    /// cusparseSpMatSetAttribute's fill mode and diagonal type (kept, not used)
+    attrs: [c_int; 2],
 }
 pub type cusparseSpMatDescr_t = *mut SpMat;
 pub type cusparseConstSpMatDescr_t = *const SpMat;
@@ -445,6 +447,9 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
     if !(0..=2).contains(&op) {
         return Err(CUSPARSE_STATUS_INVALID_VALUE);
     }
+    if matches!(a.vtype, 4 | 5) {
+        return extra::complex_spmv(h, op, alpha, a, x, beta, y, compute);
+    }
     let (p, e) = elem(a.vtype)?;
     if x.vtype != a.vtype || y.vtype != a.vtype || compute != a.vtype {
         return Err(fail("cuSPARSE SpMV: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
@@ -582,6 +587,9 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
                      c.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
     if !(0..=2).contains(&opa) || !(0..=2).contains(&opb) {
         return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    }
+    if matches!(a.vtype, 4 | 5) {
+        return extra::complex_spmm(h, opa, opb, alpha, a, b, beta, c, compute);
     }
     let (p, e) = elem(a.vtype)?;
     if b.vtype != a.vtype || c.vtype != a.vtype || compute != a.vtype {
@@ -787,35 +795,41 @@ entry! {
                          cols_ind: *mut c_void, vals: *mut c_void, off_type: c_int, ind_type: c_int, base: c_int,
                          vtype: c_int) {
         new_mat(d, SpMat { format: Format::Csr, rows, cols, nnz, p0: offsets as u64, p1: cols_ind as u64,
-                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseCreateConstCsr(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *const c_void,
                               cols_ind: *const c_void, vals: *const c_void, off_type: c_int, ind_type: c_int,
                               base: c_int, vtype: c_int) {
         new_mat(d, SpMat { format: Format::Csr, rows, cols, nnz, p0: offsets as u64, p1: cols_ind as u64,
-                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseCreateCsc(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *mut c_void,
                          rows_ind: *mut c_void, vals: *mut c_void, off_type: c_int, ind_type: c_int, base: c_int,
                          vtype: c_int) {
         new_mat(d, SpMat { format: Format::Csc, rows, cols, nnz, p0: offsets as u64, p1: rows_ind as u64,
-                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseCreateConstCsc(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, offsets: *const c_void,
                               rows_ind: *const c_void, vals: *const c_void, off_type: c_int, ind_type: c_int,
                               base: c_int, vtype: c_int) {
         new_mat(d, SpMat { format: Format::Csc, rows, cols, nnz, p0: offsets as u64, p1: rows_ind as u64,
-                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: off_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseCreateCoo(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, row_ind: *mut c_void,
                          col_ind: *mut c_void, vals: *mut c_void, ind_type: c_int, base: c_int, vtype: c_int) {
         new_mat(d, SpMat { format: Format::Coo, rows, cols, nnz, p0: row_ind as u64, p1: col_ind as u64,
-                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseCreateConstCoo(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, row_ind: *const c_void,
                               col_ind: *const c_void, vals: *const c_void, ind_type: c_int, base: c_int, vtype: c_int) {
         new_mat(d, SpMat { format: Format::Coo, rows, cols, nnz, p0: row_ind as u64, p1: col_ind as u64,
-                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype })
+                           vals: vals as u64, p0_type: ind_type, p1_type: ind_type, base, vtype,
+                           attrs: [0; 2] })
     }
     fn cusparseDestroySpMat(d: cusparseSpMatDescr_t) {
         if !d.is_null() {
@@ -1040,3 +1054,5 @@ mod tests {
         assert_eq!(m, vec![1, 3, 0, 2]);
     }
 }
+
+mod extra;

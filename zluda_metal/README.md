@@ -267,15 +267,25 @@ cuSPARSE's generic API (through a `libcusparse.so.12` link): MLIR device code (`
 `sparse/build.sh`, checked-in `sparse/zluda_sparse.agx.o`). SpMV and SpMM run on a CSR view of op(A): the user's
 arrays for CSR with 32-bit indices and op N, otherwise a CSR structure of op(A) built from the index arrays (a
 counting sort; the values are reached through its permutation). Each row is summed in order: deterministic
-results. `tests/sparse/test_sparse.py` checks it against numpy (266 cases).
+results. `tests/sparse/test_sparse.py` checks it against numpy (410 cases), `tests/sparse/test_sparse_api.py` (18
+cases, from the dreamy-clarke line) the complex types, sparse vectors and conversions against scipy.
 
-* handle, stream, pointer mode, version, `GetProperty`, error names
+* handle, stream, pointer mode, version, `GetProperty`, error names; the legacy matrix descriptor (`Create/
+  DestroyMatDescr`, `SetMatType/FillMode/DiagType/IndexBase`)
 * `CreateCsr CreateCsc CreateCoo` (and `Const` forms; 32- and 64-bit indices, base 0 and 1), `DestroySpMat
-  SpMatGetSize SpMatGet/SetValues Csr/Csc/CooSetPointers`, dense vectors and matrices (row and column order)
-* `SpMV SpMM` with `_bufferSize` and `_preprocess`: f32 and f64, every op(A) and op(B)
-* `Xcoo2csr Xcsr2coo`
-* not implemented: complex and mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, the format conversions
-  (`SparseToDense`, `DenseToSparse`, `Csr2cscEx2`), the legacy (pre-12) API
+  SpMatGetSize SpMatGetFormat SpMatGetIndexBase SpMatGet/SetValues SpMatGet/SetAttribute CsrGet CooGet
+  Csr/Csc/CooSetPointers`, dense vectors and matrices (row and column order, `DnVecGet DnMatGet`), sparse vectors
+  (`Create(Const)SpVec DestroySpVec SpVecGet SpVecGet/SetValues`)
+* `SpMV SpMM` with `_bufferSize` and `_preprocess`: f32 and f64 (the tuned kernels above), complex f32 and f64 (one
+  thread per element of the result, `sparse/gen_extra.py`'s `{c,z}csrmm`; SpMV as one column); every op(A) and op(B)
+* sparse vectors (`sparse/gen_extra.py`, all four value types): `Axpby Gather Scatter SpVV` (one partial sum per
+  workgroup, added on the host in order)
+* conversions: `Xcoo2csr Xcsr2coo`; `Csr2cscEx2` as a counting sort (count, a one-workgroup scan, a fill and a
+  per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
+  `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
+  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
+* not implemented: mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, DenseToSparse to CSC / COO, the rest of the
+  legacy (pre-12) API
 
 ### cuBLASLt (`src/blaslt.rs`)
 
