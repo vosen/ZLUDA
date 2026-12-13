@@ -228,11 +228,16 @@ onto the kernels:
 * symmetric / triangular / banded / packed matrices are expanded by one elementwise kernel (`geam`, which also
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
   tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a workspace W, then the triangle of W + beta C written in place.
-* trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
-  owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory). Systems of at
-  most 32 unknowns (the blocked factorizations' trsm) are solved in registers: lane l loads its unknown and its
-  row of the triangle at once, then 32 unrolled steps. trsm is blocked: the diagonal blocks of 32 are solved that
-  way, and after each a GEMM updates the rest of B (simulated: 512 x 512 251 us, was 906 us one system per column).
+* trsv / tbsv / tpsv / trsm: systems of at most 32 unknowns (the blocked factorizations' trsm) are solved in
+  registers, a SIMD group per right-hand side (trsm: B's columns, or rows on the right): lane l loads its unknown
+  and its row of the triangle at once, then 32 unrolled steps, each solved unknown broadcast by a shuffle. Longer
+  systems take a workgroup per right-hand side (`trsvb`): blocks of 32 solved that way by the SIMD group owning
+  them, into threadgroup memory, while the other threads load their rows of the block; then each thread updates
+  its unknowns after the block (one barrier a block). Both are blocked on the host: diagonal blocks by `trsvb`, the
+  rest updated by a gemv (trsv) or GEMM (trsm) after each, so the triangle is read by every core, not one
+  workgroup's (blocks of 256; trsm with 32 or more right-hand sides 128 up to 256 unknowns, else 64). Simulated:
+  strsv 1000 138 us (was 6130 us, a SIMD group stepping through every unknown), strsm 256 x 256 80 us (was 108,
+  blocks of 32), 512 x 512 205 us (was 261).
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation.
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):

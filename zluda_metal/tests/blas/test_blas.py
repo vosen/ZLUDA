@@ -972,6 +972,49 @@ for dt in (np.float32, np.float64):
 
 for dt in (np.float32, np.float64):
     @case
+    def trsv_trsm_long(b, dt=dt):
+        """systems longer than one workgroup's threads (each thread owns several unknowns of the blocked kernel):
+        trsv of 300 and 517 unknowns in both triangles and transposes, increment 2, and trsm of 270 to 300 unknowns
+        from either side, lower and upper, for a few vectors and for over 32"""
+        e = 0.0
+        for n in (300, 517):
+            for uplo in (LOWER, UPPER):
+                for trans in (N, T):
+                    A, Am = colmajor(n, n, n + 1, dt)
+                    A *= dt(0.5 / np.sqrt(n))
+                    for i in range(n):
+                        A[i, i] += 1
+                    Am = A.astype(np.float64)[:n, :n].T
+                    op = tri_of(Am, uplo, 0)
+                    op = op if trans == N else op.T
+                    x, ix, xv = vec(n, 2, dt)
+                    pa, _ = b.dev(A)
+                    px, x0 = b.dev(x)
+                    b.call("cublas%strsv_v2" % P(dt), b.h, uplo, trans, 0, n, c_void_p(pa), n + 1, c_void_p(px), 2)
+                    want = x0.astype(np.float64).copy()
+                    want[ix] = np.linalg.solve(op, xv)
+                    e = max(e, rel(b.get(px, x0), want))
+        # few vectors (blocks of 256 and a GEMV-like update) and many (blocks of 64, GEMM updates)
+        for side, uplo, (m, n) in ((LEFT, LOWER, (300, 6)), (LEFT, UPPER, (300, 3)), (RIGHT, LOWER, (5, 290)),
+                                   (RIGHT, UPPER, (4, 290)), (LEFT, UPPER, (270, 40)), (RIGHT, LOWER, (33, 280))):
+            k = m if side == LEFT else n
+            A, Am = colmajor(k, k, k, dt)
+            A *= dt(0.5 / np.sqrt(k))
+            for i in range(k):
+                A[i, i] += 1
+            op = tri_of(A.astype(np.float64)[:k, :k].T, uplo, 0)
+            B, Bm = colmajor(m, n, m, dt)
+            pa, _ = b.dev(A)
+            pb, b0 = b.dev(B)
+            b.call("cublas%strsm_v2" % P(dt), b.h, side, uplo, N, 0, m, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), k,
+                   c_void_p(pb), m)
+            want = np.linalg.solve(op, 1.25 * Bm) if side == LEFT else np.linalg.solve(op.T, 1.25 * Bm.T).T
+            e = max(e, rel(b.get(pb, b0).astype(np.float64)[:n, :m].T, want))
+        return e, tol(dt, 517) * 4
+
+
+for dt in (np.float32, np.float64):
+    @case
     def alpha_zero(b, dt=dt):
         """alpha = 0 (as the reference BLAS): A, B and x are not read (NaN there stays out of the result), C = beta C;
         with beta = 0 as well C is not read either: gemm (aligned and not, batched), gemv both ways, symm, trmm

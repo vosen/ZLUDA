@@ -943,6 +943,12 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     let cols = if zero_scalar(&al.bytes(), if T::P == "s" || T::P == "c" { 4 } else { 8 }) { 0 } else { cols };
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
+    gemv_launch_o(rows, cols, al, a, rs, cs, sa, x, xo, xi, sx, be, y, yo, yi, sy, batch)
+}
+
+/// gemv_launch with the vectors as (pointer, offset, increment) in elements: element i of x is x[xo + i xi]
+unsafe fn gemv_launch_o<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs: i32, sa: i64, x: u64, xo: i32, xi: i32,
+                                 sx: i64, be: T, y: u64, yo: i32, yi: i32, sy: i64, batch: i32) -> R {
     // a SIMD group per row where rows are contiguous or few, else 32 rows (lanes) by 8 column groups per block
     let (name, grid, block) = if cs == 1 || rows < 64 || std::env::var_os("ZLUDA_BLAS_GEMV_T").is_some() {
         ("gemv_t", [(rows as u32).div_ceil(8).min(8192), batch as u32, 1], [256, 1, 1])
@@ -1034,12 +1040,41 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     if n <= 0 || nvec <= 0 {
         return Ok(());
     }
-    // n <= 32: the system in registers (trsv32), the same arguments
-    let name = if n <= 32 { format!("{}trsv32", T::P) } else { format!("{}trsv", T::P) };
-    launch(&name, [nvec as u32, 1, 1], [32, 1, 1], &[
+    // n <= 32: the system in registers (trsv32, a SIMD group a vector); larger: blocks of 32 by a workgroup a
+    // vector (trsvb), the same arguments
+    let (name, threads) = if n <= 32 {
+        (format!("{}trsv32", T::P), 32)
+    } else {
+        (format!("{}trsvb", T::P), ((n as u32 + 31) / 32 * 32).min(256))
+    };
+    launch(&name, [nvec as u32, 1, 1], [threads, 1, 1], &[
         i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
         Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb),
     ])
+}
+
+/// Solves M x = b in place for one vector (element i at x[xo + i xi]), M(i, j) = a[i rs + j cs]: the diagonal
+/// blocks of 256 by the triangular kernel (a workgroup), the rest of x updated by a gemv after each (every core,
+/// where one workgroup alone would read the whole triangle through one core)
+unsafe fn trsv_blocked<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, unit: bool, x: u64, xo: i32, xi: i32) -> R {
+    let nb = 256;
+    let esz = std::mem::size_of::<T>() as i64;
+    let one = T::from_f64(1.0);
+    let nblk = (n + nb - 1) / nb;
+    for step in 0..nblk {
+        let blk = if lower { step } else { nblk - 1 - step };
+        let p = blk * nb;
+        let s = nb.min(n - p);
+        let ad = (a as i64 + p as i64 * (rs + cs) as i64 * esz) as u64;
+        trsv_launch(s, ad, rs, cs, lower, unit, one, x, xo + p * xi, xi, 0, 1)?;
+        let (r0, rn) = if lower { (p + s, n - p - s) } else { (0, p) };
+        if rn > 0 {
+            // x[r0 .. r0 + rn] -= M[r0.., p..p+s] x[p..p+s]
+            let asub = (a as i64 + (r0 as i64 * rs as i64 + p as i64 * cs as i64) * esz) as u64;
+            gemv_launch_o(rn, s, T::from_f64(-1.0), asub, rs, cs, 0, x, xo + p * xi, xi, 0, one, x, xo + r0 * xi, xi, 0, 1)?;
+        }
+    }
+    Ok(())
 }
 
 /// trsv / tbsv / tpsv: solves op(A) x = b
@@ -1062,11 +1097,11 @@ pub(crate) unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, tr
     if kind == G_FULL {
         elems(lda, n)?;
         let (rs, cs) = strides(trans, lda);
-        return trsv_launch(n, a as u64, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1);
+        return trsv_blocked::<T>(n, a as u64, rs, cs, lower, diag == DIAG_UNIT, x as u64, xo, xi);
     }
     let t = expand::<T>(n, n, kind | smode(false, uplo, diag), a as u64, lda, k, k)?;
     let (rs, cs) = strides(trans, n);
-    trsv_launch(n, t.0, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1)
+    trsv_blocked::<T>(n, t.0, rs, cs, lower, diag == DIAG_UNIT, x as u64, xo, xi)
 }
 
 /// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B; blocked: triangular solves of the
@@ -1094,17 +1129,19 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
     let lower = (uplo == FILL_LOWER) != (trans != OP_N);
     let esz = std::mem::size_of::<T>() as u64;
     let (a, b) = (a as u64, b as u64);
-    // diagonal blocks of NB (one triangular solve kernel each, a SIMD group per vector), the rest of B updated by
-    // a GEMM after each; the first block solved also scales by alpha, and its update scales the rest of B (beta)
-    const NB: i32 = 32;
-    let nblk = (k + NB - 1) / NB;
+    // diagonal blocks of nb (one triangular solve kernel each, a workgroup per vector), the rest of B updated by a
+    // GEMM after each; the first block solved also scales by alpha, and its update scales the rest of B (beta).
+    // Few vectors: large blocks, as trsv; else the GEMMs do the updates better than the solve kernel's threads
+    let nvec = if side == SIDE_LEFT { n } else { m };
+    let nb: i32 = if nvec < 32 { 256 } else if k <= 256 { 128 } else { 64 };
+    let nblk = (k + nb - 1) / nb;
     // left, lower op(A) / right, upper op(A): blocks forward
     let forward = (side == SIDE_LEFT) == lower;
     let gemm_name = format!("{}gemm", T::P);
     for step in 0..nblk {
         let blk = if forward { step } else { nblk - 1 - step };
-        let p = blk * NB;
-        let s = NB.min(k - p);
+        let p = blk * nb;
+        let s = nb.min(k - p);
         let al = if step == 0 { al } else { T::from_f64(1.0) };
         let ad = a + (p as i64 * (rs + cs) as i64) as u64 * esz;
         if side == SIDE_LEFT {
