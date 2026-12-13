@@ -203,27 +203,25 @@ def potf2(p, t):
         v0.append(f.results[0])
     with k.for_(0, "jb", 1, v0 + [k.const(0, "i32")]) as (j, vz):
         # the row rotates with the column: position q holds column (j + q) % 32, column j is at 0. Entries above
-        # the diagonal are never stored nor broadcast, so only columns left of j (from position lim) are masked
+        # the diagonal are never stored
         v, iz = vz[:NB], vz[NB]
         ok = k.cmpi("eq", iz, 0)
         vj = v[0]
-        lim = k.sub(k.const(NB, "i32"), j)
         d = bcast(k, vj, j, t)
         good = k.band(ok, k.cmpf("ogt", d, zero))
-        with k.if_(good, [t] * NB) as f:
-            sq = k.math("sqrt", d)
-            nvj = k.select(k.cmpi("sgt", i, j), k.divf(vj, sq), k.select(k.cmpi("eq", i, j), sq, vj))
-            # A(i, c) -= L(i, j) L(c, j) for c = j + q > j: lane c's L(c, j) is lane q's after rotating the lanes
-            # by j. All the shuffles first, then the products (one SIMD group: nothing else hides the latency)
-            rot = bcast(k, nvj, k.band(k.add(i, j), k.const(NB - 1, "i32")), t)
-            L = [bcast(k, rot, C[q], t) for q in range(1, NB)]
-            mn = k.neg(nvj)
-            upd = [k.fma(mn, L[q - 1], v[q]) for q in range(1, NB)]
-            k.yield_(nvj, *[k.select(k.cmpi("slt", C[q], lim), upd[q - 1], v[q]) for q in range(1, NB)])
-            f.else_()
-            k.yield_(*v)
+        # no branch (its else would copy the row) and no masks: rows above the diagonal broadcast 0 (their column
+        # j entry is never stored), and so does every row of a failed column, so the update leaves the finished
+        # columns (L(c, j) = 0 for c < j) and a failed column's rows as they are
+        sq = k.math("sqrt", d)
+        nv = k.select(k.cmpi("sgt", i, j), k.divf(vj, sq), k.select(k.cmpi("eq", i, j), sq, zero))
+        bv = k.select(good, nv, zero)
+        # A(i, c) -= L(i, j) L(c, j) for c = j + q: lane c's L(c, j) is lane q's after rotating the lanes by j.
+        # All the shuffles first, then the products (one SIMD group: nothing else hides the latency)
+        rot = bcast(k, bv, k.band(k.add(i, j), k.const(NB - 1, "i32")), t)
+        L = [bcast(k, rot, C[q], t) for q in range(1, NB)]
+        mn = k.neg(bv)
+        r = [k.select(good, nv, vj)] + [k.fma(mn, L[q - 1], v[q]) for q in range(1, NB)]
         iz2 = k.select(k.band(ok, k.bxor(good, k.const(1, "i1"))), k.add(j, 1), iz)
-        r = f.results
         k.yield_(*(r[1:] + r[:1]), iz2)
     v, iz = k._last_for.results[:NB], k._last_for.results[NB]
     for q in range(NB):

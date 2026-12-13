@@ -379,7 +379,9 @@ capture; handle, plan and descriptor calls still work.
   reduction (31 shuffles) and builds T as it goes (f32). The LU kernel never moves a row: each thread keeps its
   row and its position after the swaps and stores the row there at the end; a panel of one SIMD group takes the
   pivot row by shuffles, a taller one with one barrier per column (each group's candidate row into threadgroup
-  memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+  memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel has no branch and no masks
+  per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
+  block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
   (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
   cuBLAS's level-1/2 kernels instead.
   orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
