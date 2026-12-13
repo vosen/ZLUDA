@@ -1470,6 +1470,13 @@ private:
             {
                 Value *iv = phi->getIncomingValue(i);
                 Value *in = recover(iv);
+                // an integer constant on one path (a sentinel such as -1 the other path's checks keep from being
+                // dereferenced): the null pointer offset by it
+                if (!in)
+                    if (auto *ci = dyn_cast<ConstantInt>(iv))
+                        in = ConstantExpr::getGetElementPtr(Type::getInt8Ty(f.getContext()),
+                                                            ConstantPointerNull::get(cast<PointerType>(np->getType())),
+                                                            ci);
                 if (!in && inProgress.count(iv))
                 {
                     np->addIncoming(PoisonValue::get(np->getType()), phi->getIncomingBlock(i));
@@ -6914,6 +6921,22 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         size_t perPass = 8;
         if (const char *e = getenv("ZLUDA_AIR_KERNELS_PER_PASS"))
             perPass = (size_t)std::max(1L, atol(e));
+        // resolveCluster lays out one kernel's clusters per module (its per-CTA .shared copies, its cluster dims for
+        // the launch): a module of several kernels with clusters of more than one CTA is lowered a kernel per pass
+        {
+            unsigned clustered = 0;
+            for (Function &f : *main)
+                if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL &&
+                    f.hasFnAttribute("zluda-cluster-dims"))
+                {
+                    unsigned d[3];
+                    bool e;
+                    clusterDimsOf(f, d, &e);
+                    clustered += d[0] * d[1] * d[2] > 1;
+                }
+            if (clustered > 1)
+                perPass = 1;
+        }
         const bool onePass = kernelNames.size() <= perPass;
         // A pass would internalize (and drop) the helper library's device globals that its kernels do not use
         // (device printf, __zluda_fault): kept like the PTX variables, every pass lays out the same buffer.

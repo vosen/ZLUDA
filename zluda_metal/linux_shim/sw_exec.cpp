@@ -435,6 +435,24 @@ Type *flatType(Type *t)
     return t;
 }
 
+// a constant GEP of a null (or another such) pointer, in the flat address space: an integer sentinel the lowering
+// turned into a pointer on one path of a phi (null - 1, which the other path's checks keep from being dereferenced)
+Constant *flatGepConstant(Constant *k)
+{
+    auto *ce = dyn_cast<ConstantExpr>(k);
+    if (!ce || ce->getOpcode() != Instruction::GetElementPtr)
+        return nullptr;
+    auto *gep = cast<GEPOperator>(ce);
+    Constant *base = cast<Constant>(gep->getPointerOperand());
+    Constant *nb = base->isNullValue() ? Constant::getNullValue(flatType(base->getType())) : flatGepConstant(base);
+    if (!nb)
+        return nullptr;
+    SmallVector<Constant *, 4> idx;
+    for (auto it = gep->idx_begin(); it != gep->idx_end(); ++it)
+        idx.push_back(cast<Constant>(it->get()));
+    return ConstantExpr::getGetElementPtr(gep->getSourceElementType(), nb, idx);
+}
+
 void flattenAddressSpaces(Module &m)
 {
     LLVMContext &c = m.getContext();
@@ -494,6 +512,8 @@ void flattenAddressSpaces(Module &m)
                     u.set(UndefValue::get(nt));
                 else if (k->isNullValue())
                     u.set(Constant::getNullValue(nt));
+                else if (Constant *fk = flatGepConstant(k))
+                    u.set(fk);
                 else
                     fail("unsupported pointer constant in AIR");
             }
