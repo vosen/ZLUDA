@@ -998,6 +998,47 @@ GEMV_PLAIN = """          %ns = math.fma %av, %xv, %s : {t}
 """
 
 
+GEMV_N_LOOP = """        %acc = scf.for %j = {jlo} to {jhi} step %c8 iter_args(%s = %zero) -> ({t}) : i32 {{
+"""
+# (non-triangle f32; f64 was 3% slower, 679 -> 697 us at 4096x4096) four columns an iteration, their loads issued together, summed in the same order as one at a time;
+# then the remaining columns one at a time
+GEMV_N_UNROLL = """        %u_cnt0 = arith.subi {jhi}, {jlo} : i32
+        %u_cnt1 = arith.maxsi %u_cnt0, %c0 : i32
+        %u_dym1 = arith.subi %c8, %c1 : i32
+        %u_cnt2 = arith.addi %u_cnt1, %u_dym1 : i32
+        %u_T = arith.divui %u_cnt2, %c8 : i32
+        %u_c2 = arith.constant 2 : i32
+        %u_T4 = arith.shrui %u_T, %u_c2 : i32
+        %u_dy4 = arith.shli %c8, %u_c2 : i32
+        %u_dy2 = arith.addi %c8, %c8 : i32
+        %u_dy3 = arith.addi %u_dy2, %c8 : i32
+        %u_acc = scf.for %k = %c0 to %u_T4 step %c1 iter_args(%us = %zero) -> ({t}) : i32 {{
+          %u_k4 = arith.muli %k, %u_dy4 : i32
+          %u_j0 = arith.addi {jlo}, %u_k4 : i32
+          %u_j1 = arith.addi %u_j0, %c8 : i32
+          %u_j2 = arith.addi %u_j0, %u_dy2 : i32
+          %u_j3 = arith.addi %u_j0, %u_dy3 : i32
+{loads}          %u_s0 = math.fma %u_a0, %u_x0, %us : {t}
+          %u_s1 = math.fma %u_a1, %u_x1, %u_s0 : {t}
+          %u_s2 = math.fma %u_a2, %u_x2, %u_s1 : {t}
+          %u_s3 = math.fma %u_a3, %u_x3, %u_s2 : {t}
+          scf.yield %u_s3 : {t}
+        }}
+        %u_T4x4 = arith.shli %u_T4, %u_c2 : i32
+        %u_jt0 = arith.muli %u_T4x4, %c8 : i32
+        %u_jt = arith.addi {jlo}, %u_jt0 : i32
+        %acc = scf.for %j = %u_jt to {jhi} step %c8 iter_args(%s = %u_acc) -> ({t}) : i32 {{
+""".replace("{loads}", "".join("""          %u_ja{q} = arith.muli %u_j{q}, %acs : i32
+          %u_ia{q}_ = arith.addi %abase, %u_ja{q} : i32
+          %u_ia{q} = arith.index_cast %u_ia{q}_ : i32 to index
+          %u_jx{q} = arith.muli %u_j{q}, %xi : i32
+          %u_ix{q}_ = arith.addi %xb, %u_jx{q} : i32
+          %u_ix{q} = arith.index_cast %u_ix{q}_ : i32 to index
+          %u_a{q} = memref.load %a[%u_ia{q}] : memref<?x{t}, 1>
+          %u_x{q} = memref.load %x[%u_ix{q}] : memref<?x{t}, 1>
+""".replace("{q}", str(q)) for q in range(4)))
+
+
 def gemv_n(p, t, tri=False):
     """y = alpha op(A) x + beta y, op(A) m x n (A(i, j) = a[ao + i ars + j acs]), for row-contiguous columns
     (ars 1): blocks of 32 x dy threads (dy <= 32), 32 rows (a SIMD group's lanes, coalesced) by dy SIMD groups that
@@ -1027,8 +1068,7 @@ def gemv_n(p, t, tri=False):
         %rc = arith.minsi %r, %mm1 : i32
         %rofs = arith.muli %rc, %ars : i32
         %abase = arith.addi %ab, %rofs : i32
-{tpre}        %acc = scf.for %j = {jlo} to {jhi} step %c8 iter_args(%s = %zero) -> ({t}) : i32 {{
-          %ja = arith.muli %j, %acs : i32
+{tpre}{loop}          %ja = arith.muli %j, %acs : i32
           %ia_ = arith.addi %abase, %ja : i32
           %ia = arith.index_cast %ia_ : i32 to index
           %jx = arith.muli %j, %xi : i32
@@ -1061,7 +1101,8 @@ def gemv_n(p, t, tri=False):
     }}
 """.format(p=p, t=t, args=GEMV_ARGS.format(t=t), head=gemv_head(t), ybeta=gemv_ybeta(t, "          "),
            suf="tri" if tri else "", jlo="%jlo" if tri else "%tyi", jhi="%jhi" if tri else "%n",
-           tpre=GEMV_TRI_PRE if tri else "", tmask=(GEMV_TRI_MASK if tri else GEMV_PLAIN).format(t=t))
+           tpre=GEMV_TRI_PRE if tri else "", tmask=(GEMV_TRI_MASK if tri else GEMV_PLAIN).format(t=t),
+           loop=(GEMV_N_LOOP if tri or t == "f64" or os.environ.get("ZLUDA_GEN_GEMV_N_U1") else GEMV_N_UNROLL).format(t=t, jlo="%jlo" if tri else "%tyi", jhi="%jhi" if tri else "%n"))
 
 
 def gemv_ntri(p, t):
