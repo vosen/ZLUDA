@@ -272,6 +272,13 @@
         default: return mx_fin(false, 0, 0);
         }
     }
+    // an f16, bf16 or tf32 element as a binary32 (exact)
+    MX_INL float mx_elemf32(int t, uint32_t b)
+    {
+        if (t == MX_F16) return (float)__builtin_bit_cast(_Float16, (uint16_t)b);
+        if (t == MX_BF16) return __builtin_bit_cast(float, (b & 0xFFFFu) << 16);
+        return __builtin_bit_cast(float, b & ~8191u);
+    }
     MX_INL MxF mx_mul(MxF a, MxF b)
     {
         if (a.cls == 2 || b.cls == 2) return mx_nan();
@@ -618,6 +625,13 @@ extern "C++"
                 }
                 return;
             }
+        }
+        if (mxd_fast(cf) && !block && cf.at <= MX_TF32 && cf.bt <= MX_TF32)
+        {
+            // f16, bf16 and tf32 convert to binary32 exactly and their products are exact in it (at most 11 + 11
+            // significant bits) unless below 2^-149: the hardware product, rounded once like mx_tof
+            mx_fsum_add(d.fs, d.fe, mx_elemf32(cf.at, av) * mx_elemf32(cf.bt, bv));
+            return;
         }
         MxF p = mx_mul(mx_elemF(cf.at, av), mx_elemF(cf.bt, bv));
         if (block)

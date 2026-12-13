@@ -954,17 +954,22 @@ extern "C++"
                             cf.e -= (int)sc;
                         s = mx_tof(cf);
                     }
-                    for (int kk = 0; kk < ks; kk++)
-                    {
-                        MxF p = mx_mul(mx_elemF(at, row[kk]), mx_elemF(bt, WB[kk * 512 + c]));
-                        if (bs)
+                    if (!bs && at <= MX_TF32 && bt <= MX_TF32)
+                        // f16 / bf16 / tf32: exact binary32 elements and products (matrix.inc mxd_add)
+                        for (int kk = 0; kk < ks; kk++)
+                            mx_fsum_add(s, e, mx_elemf32(at, row[kk]) * mx_elemf32(bt, WB[kk * 512 + c]));
+                    else
+                        for (int kk = 0; kk < ks; kk++)
                         {
-                            int j = kk / blk;
-                            p = mx_mul(p, tn_scaleF(st, WS[r * 8 + j]));
-                            p = mx_mul(p, tn_scaleF(st, WS[4096 + c * 8 + j]));
+                            MxF p = mx_mul(mx_elemF(at, row[kk]), mx_elemF(bt, WB[kk * 512 + c]));
+                            if (bs)
+                            {
+                                int j = kk / blk;
+                                p = mx_mul(p, tn_scaleF(st, WS[r * 8 + j]));
+                                p = mx_mul(p, tn_scaleF(st, WS[4096 + c * 8 + j]));
+                            }
+                            mx_fsum_add(s, e, mx_tof(p));
                         }
-                        mx_fsum_add(s, e, mx_tof(p));
-                    }
                     res = mx_fsum_result(s, e, ewd == 16);
                 }
                 else
