@@ -337,11 +337,12 @@ capture; handle, plan and descriptor calls still work.
   transforms, or of more as 2 to 16 neighbouring transforms per workgroup (each row read and written as one run,
   at least 32 workgroups; `ZLUDA_FFT_SMEM_G` caps the count); f64 up to 2048 points in place there
   (decimation in frequency, one buffer, the digit reversal undone by a host table as the result is stored).
-  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Longer f64 axes
-  (n = n1 n2, both within threadgroup memory) run as four steps: the n1-point transforms with stride n2, a
-  twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in natural order
-  (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; `ZLUDA_FFT_FOUR=0` / `1` turns it off / on
-  for every length that splits). Contiguous C2C data is read and written
+  For f32 beyond 2048 the in-place kernel lost to the passes over the whole GPU, so they stay. Longer axes (n = n1
+  n2, both within threadgroup memory) of plans of at most 16384 elements run as four steps: the n1-point transforms
+  with stride n2, a twiddle-and-transpose kernel, the n2-point transforms with stride n1, which leaves the result in
+  natural order (z2z 4096: 134 us in twelve radix-2 passes, 93 us in three launches; c2c 4096 32.5 -> 25.3 us,
+  16384 42.9 -> 28.1 us). With more transforms the passes fill the GPU and win (c2c 4096 x 16: 31.5 against 42.6
+  us). `ZLUDA_FFT_FOUR=0` / `1` turns it off / on for every length that splits. Contiguous C2C data is read and written
   in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms of an even last length n
   transform the reals in pairs as n / 2 complex values and split the result into the n / 2 + 1 outputs (C2R: the

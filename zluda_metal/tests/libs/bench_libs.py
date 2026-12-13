@@ -92,6 +92,7 @@ def cases():
     fft(1000)
     fft(1009)
     fft(4096, kind="z2z")
+    fft(4096, batch=4, kind="z2z")
     fft(4096, batch=32, kind="z2z")
     fft(4096, kind="r2c")
     fft(0, dims=[256, 256])

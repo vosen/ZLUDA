@@ -6,8 +6,8 @@
 //! gather (the user's layout: strides, distances, embeddings; real, complex or Hermitian half-spectrum data) into a
 //! contiguous complex work buffer, a sequence of Stockham autosort passes (radices 16, 8, 4, 2, 3, 5, 7, 11, 13;
 //! the largest power of two by max_radix) along each dimension, ping-ponging between two work buffers, and scatter
-//! into the user's output; f64 lengths beyond threadgroup memory run as four steps (Four: two sets of shorter
-//! transforms in threadgroup memory around a twiddle and transpose). Lengths with a
+//! into the user's output; lengths beyond threadgroup memory in plans of few elements run as four steps (Four: two
+//! sets of shorter transforms in threadgroup memory around a twiddle and transpose). Lengths with a
 //! larger prime factor use Bluestein's algorithm (a chirp convolution by power-of-two FFTs). Real transforms of an
 //! even last length n are complex transforms of length n / 2 of the reals in pairs, split into the n / 2 + 1
 //! outputs (C2R: merged from them) by one kernel (exec_half); odd lengths are complex transforms of the real data
@@ -236,15 +236,18 @@ fn chain(n: u32, double: bool) -> Result<Chain, String> {
     Ok(Chain { n, radices, tw: to_device(&tw, double)?, rev })
 }
 
-/// n = n1 n2 for a four-step transform (Four), n1 <= n2 as close as they come, both within threadgroup memory: f64
-/// lengths beyond {p}fft_smem_ip (simulated M2 Max, z2z 4096: 134 us in twelve radix-2 passes); f32 keeps its
-/// radix-16 passes. ZLUDA_FFT_FOUR=0 / 1 turns it off / on for every length that splits.
-fn four_split(n: u32, double: bool) -> Option<(u32, u32)> {
+/// n = n1 n2 for a four-step transform (Four), n1 <= n2 as close as they come, both within threadgroup memory: lengths
+/// beyond the one-launch kernels (f32 2048, f64 2048 in place) when the plan holds at most FOUR_MAX_TOTAL elements
+/// (`total`). Simulated M2 Max, four steps against the passes over the whole GPU: z2z 4096 93 / 134 us; c2c 4096
+/// 25.3 / 32.5, 16384 28.1 / 42.9; but with more transforms the passes win (their threads fill the GPU): c2c 4096
+/// x 16 42.6 / 31.5, x 128 210 / 90; z2z 4096 x 32 626 / 306. ZLUDA_FFT_FOUR=0 / 1 turns it off / on for every
+/// length that splits.
+fn four_split(n: u32, double: bool, total: u64) -> Option<(u32, u32)> {
     let max = SMEM_MAX[double as usize];
     let on = match std::env::var("ZLUDA_FFT_FOUR").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => double && n > SMEM_IP_MAX[1],
+        _ => n > [SMEM_MAX[0], SMEM_IP_MAX[1]][double as usize] && total <= FOUR_MAX_TOTAL,
     };
     if !on || n > max * max {
         return None;
@@ -261,6 +264,9 @@ fn four_split(n: u32, double: bool) -> Option<(u32, u32)> {
     }
     None
 }
+
+/// The most elements (every transform of a plan) for which four_split chooses four steps
+const FOUR_MAX_TOTAL: u64 = 16384;
 
 /// The longest transform in threadgroup memory (32 KB): f32, f64; {p}fft_smem (two buffers)
 const SMEM_MAX: [u32; 2] = [2048, 1024];
@@ -314,9 +320,10 @@ fn host_fft(a: &mut [(f64, f64)]) {
     }
 }
 
-fn axis(n: u32, double: bool) -> Result<Axis, String> {
+/// The transform of length n of a plan of `total` elements
+fn axis(n: u32, double: bool, total: u64) -> Result<Axis, String> {
     if factor(n).is_some() {
-        if let Some((n1, n2)) = four_split(n, double) {
+        if let Some((n1, n2)) = four_split(n, double, total) {
             let tw: Vec<(f64, f64)> = (0..n as u64).map(|m| root(m, n as u64)).collect();
             let (a, b) = (chain(n1, double)?, chain(n2, double)?);
             return Ok(Axis::Four(Four { n1, n2, a, b, tw: to_device(&tw, double)? }));
@@ -437,7 +444,8 @@ unsafe fn make(
     for a in (0..3).rev() {
         let len = if a == 2 && halved { dims[2] / 2 } else { dims[a] };
         if len > 1 {
-            let ax = axis(len, double).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?;
+            let total = if halved { vol / 2 } else { vol } * batch as u64;
+            let ax = axis(len, double, total).map_err(|e| fail(e, CUFFT_ALLOC_FAILED))?;
             if let Axis::Bluestein(b) = &ax {
                 scratch_elems = scratch_elems.max(vol * batch as u64 / b.n as u64 * b.m as u64);
             }
