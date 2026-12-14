@@ -5,7 +5,8 @@
 // A warp is one AGX SIMD-group: every lane computes its own result elements, reading the
 // elements of A and B it needs from the lanes that hold them (simd shuffles through the inverse
 // of the fragment layouts). Float products and sums are exact (a fixed-point accumulator held in
-// registers) and rounded once into the accumulator format; .f64 is a chain of exactly rounded
+// registers; for f16 / bf16 / tf32 with f32 accumulators first a sum in binary32 pairs checked exact, mx_mma)
+// and rounded once into the accumulator format; .f64 is a chain of exactly rounded
 // f64 fmas. Control words (see matrix.rs) are immediates and fold after inlining.
 //
 // No private arrays are indexed dynamically: llvm-air2agx cannot encode a stack-frame offset
@@ -522,8 +523,8 @@ extern "C++"
         int64_t iacc;
         MxAcc<20> f;
         MxAcc<4> s;
-        bool small;
-        float fs, fe;
+        bool small, pair, bad;
+        float fs, fe, hi, lo;
     };
     MX_INL bool mxd_smallType(int t) { return t == MX_F16 || (t >= MX_E4M3 && t <= MX_E2M1P); }
     MX_INL bool mxd_fast(const MxCfg &cf) { return __zluda_fp_fast && !mx_isint(cf.at) && !cf.sat; }
@@ -548,6 +549,18 @@ extern "C++"
         e += (s - (t - bp)) + (q - bp);
         s = t;
     }
+    // hi += p, the rounding error into lo; bad unless that addition was exact (strict mode's binary32-pair sums,
+    // mx_mma_h_strict)
+    MX_INL void mx_xacc(float &hi, float &lo, bool &bad, float p)
+    {
+        const float t = __zluda_nd_fadd_f32(hi, p), bp = __zluda_nd_fsub_f32(t, hi);
+        const float r = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(t, bp)), __zluda_nd_fsub_f32(p, bp));
+        hi = t;
+        const float u = __zluda_nd_fadd_f32(lo, r), bq = __zluda_nd_fsub_f32(u, lo);
+        const float r2 = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(lo, __zluda_nd_fsub_f32(u, bq)), __zluda_nd_fsub_f32(r, bq));
+        lo = u;
+        bad = bad || r2 != 0.0f;
+    }
     // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
     // error term: the sum itself is the result)
     MX_INL uint32_t mx_fsum_result(float s, float e, bool half)
@@ -562,10 +575,31 @@ extern "C++"
         }
         return __builtin_bit_cast(uint32_t, r);
     }
-    MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc)
+    MX_INL bool mx_f32_gran(uint32_t w);
+    MX_INL bool mx_bf2_gran(uint32_t w);
+    // an f16, bf16 or tf32 element whose products with another are multiples of 2^-126 (f16: all; bf16 zero or at
+    // least 2^-56; tf32 zero or at least 2^-53), infinities and NaNs included
+    MX_INL bool mx_elem_gran(int t, uint32_t v)
+    {
+        if (t == MX_F16) return true;
+        if (t == MX_BF16) return mx_bf2_gran(v & 0xFFFFu);
+        v &= 0x7FFFE000u;
+        return v == 0 || v >= (74u << 23);
+    }
+    MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc, bool pair = false)
     {
         d.iacc = (int64_t)(int32_t)cv;
         d.small = false;
+        d.pair = pair;
+        d.bad = false;
+        if (pair)
+        {
+            // strict mode's binary32-pair sum (mx_mma): f32 C, f16 / bf16 / tf32 elements
+            d.hi = __builtin_bit_cast(float, cv);
+            d.lo = -0.0f;
+            d.bad = !mx_f32_gran(cv);
+            return;
+        }
         if (mxd_fast(cf))
         {
             d.fs = ewc == 16 ? (float)__builtin_bit_cast(_Float16, (uint16_t)cv) : __builtin_bit_cast(float, cv);
@@ -593,6 +627,12 @@ extern "C++"
         {
             if (cf.at == MX_B1) d.iacc += (cf.bop == 2) ? (av & bv & 1) : ((av ^ bv) & 1);
             else d.iacc += mx_elemI(cf.at, av) * mx_elemI(cf.bt, bv);
+            return;
+        }
+        if (d.pair)
+        {
+            d.bad = d.bad || !mx_elem_gran(cf.at, av) || !mx_elem_gran(cf.bt, bv);
+            mx_xacc(d.hi, d.lo, d.bad, __zluda_nd_fmul_f32(mx_elemf32(cf.at, av), mx_elemf32(cf.bt, bv)));
             return;
         }
         if (d.small && cf.at == MX_F16 && cf.bt == MX_F16)
@@ -658,6 +698,8 @@ extern "C++"
                 acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
             return (uint32_t)acc;
         }
+        if (d.pair)
+            return __builtin_bit_cast(uint32_t, d.lo == 0.0f ? d.hi : __zluda_nd_fadd_f32(d.hi, d.lo));
         if (mxd_fast(cf))
             return mx_fsum_result(d.fs, d.fe, ewd == 16 && !block);
         if (d.small)
@@ -671,7 +713,9 @@ extern "C++"
     }
 
     // ---------------------------------------------------------------- the generic mma
-    MX_INL mx_u32x8 mx_mma(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1)
+    // pair: strict mode's binary32-pair sums (see mx_mma), bad set where one was not exact
+    MX_INL mx_u32x8 mx_mma_t(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1, bool pair,
+                             bool &bad)
     {
         const MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
         const int l = mx_lane();
@@ -712,7 +756,7 @@ extern "C++"
             else
                 cv = (mx_pick8(c, i / perc) >> (ewc * (i % perc))) & mx_mask(ewc);
             MxDot dot;
-            mxd_init(dot, cf, cv, ewc);
+            mxd_init(dot, cf, cv, ewc, pair);
             const uint32_t sa = (r >= 8) ? sar1 : sar0, sb = (cc & 1) ? sbc1 : sbc0;
             if (m884)
             {
@@ -826,10 +870,27 @@ extern "C++"
                 }
             }
             uint32_t res = mxd_result(dot, cf, block, ewd);
+            bad = bad || dot.bad;
             int rg = i / perd;
             d = mx_put8(d, rg, mx_pick8(d, rg) | ((res & mx_mask(ewd)) << (ewd * (i % perd))));
         }
         return d;
+    }
+    // Strict mode, f16 / bf16 / tf32 elements with f32 accumulators (round to nearest, no .satfinite, no block
+    // scales): first every result element as C plus its products summed in binary32 pairs (mx_xacc, as
+    // mx_mma_h_strict), exact where no lane's check failed (a ballot); otherwise the exact accumulators.
+    MX_INL mx_u32x8 mx_mma(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1)
+    {
+        const MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
+        bool bad = false;
+        if (!__zluda_fp_fast && cf.at <= MX_TF32 && cf.bt <= MX_TF32 && cf.ct == 1 && cf.dt == 1 && !cf.sat &&
+            cf.rnd == 0 && cf.kind != 4 && cf.kind != 5)
+        {
+            const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad);
+            if ((uint32_t)air_simd_ballot(bad) == 0u)
+                return d;
+        }
+        return mx_mma_t(a, b, c, x, ctl0, ctl1, false, bad);
     }
 
     mx_u32x8 FUNC(mma_gen)(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1)
@@ -971,7 +1032,8 @@ extern "C++"
         mx_u32x4 x = {0, 0, 0, na | (nb << 4) | (nc << 8) | (nc << 12)};
         uint32_t ctl0 = k | (16u << 9) | (8u << 15) | (at << 21) | (at << 25);
         uint32_t ctl1 = cd | (cd << 2);
-        mx_u32x8 d = mx_mma(a8, b8, c8, x, ctl0, ctl1);
+        bool bad = false;
+        mx_u32x8 d = mx_mma_t(a8, b8, c8, x, ctl0, ctl1, false, bad);
         return (mx_u32x4){d[0], d[1], d[2], d[3]};
     }
     MX_INL float mx_hlo(uint32_t v, bool bf) { return bf ? __builtin_bit_cast(float, v << 16) : (float)__builtin_bit_cast(_Float16, (uint16_t)v); }
@@ -1071,16 +1133,6 @@ extern "C++"
     // (tiny or non-finite values, an overflow, a sum of more than 48 significant bits) the exact mma: random
     // bf16 / f16 data at most a few times in a hundred (bgemm 16 x 8 x 256 tiles: ~330000 -> ~20000 instructions
     // per SIMD group).
-    MX_INL void mx_xacc(float &hi, float &lo, bool &bad, float p)
-    {
-        const float t = __zluda_nd_fadd_f32(hi, p), bp = __zluda_nd_fsub_f32(t, hi);
-        const float r = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(t, bp)), __zluda_nd_fsub_f32(p, bp));
-        hi = t;
-        const float u = __zluda_nd_fadd_f32(lo, r), bq = __zluda_nd_fsub_f32(u, lo);
-        const float r2 = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(lo, __zluda_nd_fsub_f32(u, bq)), __zluda_nd_fsub_f32(r, bq));
-        lo = u;
-        bad = bad || r2 != 0.0f;
-    }
     MX_INL void mx_hstepx(float *d, float *e, bool &bad, uint32_t ag, uint32_t ag8, uint32_t b0, uint32_t b1, bool bf)
     {
         const float x0 = mx_hlo(ag, bf), x1 = mx_hhi(ag, bf), y0 = mx_hlo(ag8, bf), y1 = mx_hhi(ag8, bf);
