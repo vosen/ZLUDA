@@ -944,17 +944,14 @@ extern "C++"
         uint32_t ctl1 = cd | (cd << 2);
         return mx_mma(a, b, c, x, ctl0, ctl1);
     }
+    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K);
     mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
     {
-        mx_u32x8 d = mx_mma_m16n8(a, b, __builtin_bit_cast(mx_u32x4, c), MX_F16, 16, 1);
-        mx_u32x4 r = {d[0], d[1], d[2], d[3]};
-        return __builtin_bit_cast(mx_f32x4, r);
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), false, 16));
     }
     mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
     {
-        mx_u32x8 d = mx_mma_m16n8(a, b, __builtin_bit_cast(mx_u32x4, c), MX_BF16, 16, 1);
-        mx_u32x4 r = {d[0], d[1], d[2], d[3]};
-        return __builtin_bit_cast(mx_f32x4, r);
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), true, 16));
     }
     // The plain f16 / bf16 forms, m16n8k8 / m16n8k16 .row.col with f32 or f16 accumulators (ptx_parser
     // helper_table/matrix.rs): mma_m16n8_h_k<K>_<a>_<cd>(A, B, C) on the fragments as 32-bit words (A padded to 4,
@@ -1066,10 +1063,67 @@ extern "C++"
             return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
         return (mx_u32x4){mx_hpack(d[0], d[1]), mx_hpack(d[2], d[3]), 0, 0};
     }
+    // Strict mode, f32 accumulators: C and the products summed as an unevaluated pair hi + lo of binary32s, each
+    // addition's rounding error (TwoSum) added into lo and that addition's own error required to be zero (a NaN, from
+    // an infinity or an overflow, is not). Where it is in every lane, hi + lo is the exact sum and their binary32 sum
+    // its correctly rounded value; with lo zero, hi itself, whose zero has the exact path's sign (-0 only for a sum of
+    // -0s). The vote of mx_mma_h_fast keeps every value a multiple of 2^-126 (no subnormals, no tests). Otherwise
+    // (tiny or non-finite values, an overflow, a sum of more than 48 significant bits) the exact mma: random
+    // bf16 / f16 data at most a few times in a hundred (bgemm 16 x 8 x 256 tiles: ~330000 -> ~20000 instructions
+    // per SIMD group).
+    MX_INL void mx_xacc(float &hi, float &lo, bool &bad, float p)
+    {
+        const float t = __zluda_nd_fadd_f32(hi, p), bp = __zluda_nd_fsub_f32(t, hi);
+        const float r = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(t, bp)), __zluda_nd_fsub_f32(p, bp));
+        hi = t;
+        const float u = __zluda_nd_fadd_f32(lo, r), bq = __zluda_nd_fsub_f32(u, lo);
+        const float r2 = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(lo, __zluda_nd_fsub_f32(u, bq)), __zluda_nd_fsub_f32(r, bq));
+        lo = u;
+        bad = bad || r2 != 0.0f;
+    }
+    MX_INL void mx_hstepx(float *d, float *e, bool &bad, uint32_t ag, uint32_t ag8, uint32_t b0, uint32_t b1, bool bf)
+    {
+        const float x0 = mx_hlo(ag, bf), x1 = mx_hhi(ag, bf), y0 = mx_hlo(ag8, bf), y1 = mx_hhi(ag8, bf);
+        const float p0 = mx_hlo(b0, bf), p1 = mx_hhi(b0, bf), q0 = mx_hlo(b1, bf), q1 = mx_hhi(b1, bf);
+        mx_xacc(d[0], e[0], bad, __zluda_nd_fmul_f32(x0, p0)); mx_xacc(d[0], e[0], bad, __zluda_nd_fmul_f32(x1, p1));
+        mx_xacc(d[1], e[1], bad, __zluda_nd_fmul_f32(x0, q0)); mx_xacc(d[1], e[1], bad, __zluda_nd_fmul_f32(x1, q1));
+        mx_xacc(d[2], e[2], bad, __zluda_nd_fmul_f32(y0, p0)); mx_xacc(d[2], e[2], bad, __zluda_nd_fmul_f32(y1, p1));
+        mx_xacc(d[3], e[3], bad, __zluda_nd_fmul_f32(y0, q0)); mx_xacc(d[3], e[3], bad, __zluda_nd_fmul_f32(y1, q1));
+    }
+    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K)
+    {
+        bool ok = mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]);
+        if (bf)
+        {
+            ok = ok && mx_bf2_gran(a[0]) && mx_bf2_gran(a[1]) && mx_bf2_gran(b[0]);
+            if (K == 16)
+                ok = ok && mx_bf2_gran(a[2]) && mx_bf2_gran(a[3]) && mx_bf2_gran(b[1]);
+        }
+        if ((uint32_t)air_simd_ballot(!ok) == 0u)
+        {
+            const int l = mx_lane(), g = l >> 2, t = l & 3;
+            const mx_f32x4 cf = __builtin_bit_cast(mx_f32x4, c);
+            float d[4] = {cf[0], cf[1], cf[2], cf[3]}, e[4] = {-0.0f, -0.0f, -0.0f, -0.0f};
+            bool bad = false;
+            MX_UNROLL for (int j = 0; j < 4; j++)
+            {
+                const int la = 4 * g + j, lb0 = 8 * t + j, lb1 = 8 * t + 4 + j;
+                mx_hstepx(d, e, bad, mx_shfl(a[0], la), mx_shfl(a[1], la), mx_shfl(b[0], lb0), mx_shfl(b[0], lb1), bf);
+                if (K == 16)
+                    mx_hstepx(d, e, bad, mx_shfl(a[2], la), mx_shfl(a[3], la), mx_shfl(b[1], lb0), mx_shfl(b[1], lb1), bf);
+            }
+            if ((uint32_t)air_simd_ballot(bad) == 0u)
+            {
+                MX_UNROLL for (int i = 0; i < 4; i++) d[i] = e[i] == 0.0f ? d[i] : __zluda_nd_fadd_f32(d[i], e[i]);
+                return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
+            }
+        }
+        return mx_mma_h_exact(a, b, c, bf ? MX_BF16 : MX_F16, (uint32_t)K, 1u);
+    }
 #define MX_MMA_H(K, AT, ACODE, BF, CD, CCODE)                                                               \
     mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                       \
     {                                                                                                       \
-        return mx_mma_h_exact(a, b, c, ACODE, K, CCODE);                                                    \
+        return CCODE == 1 ? mx_mma_h_strict(a, b, c, BF, K) : mx_mma_h_exact(a, b, c, ACODE, K, CCODE);      \
     }                                                                                                       \
     mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD##_fast)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                \
     {                                                                                                       \
