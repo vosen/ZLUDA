@@ -1491,6 +1491,68 @@ unsafe fn trsv_kernel<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     ])
 }
 
+/// The workgroup triangular solve (trsvb: blocks of 32, a workgroup of up to 256 threads a vector; trsv32 for
+/// n <= 32), the arguments of trsv_kernel, one system
+#[allow(clippy::too_many_arguments)]
+unsafe fn trsvb_kernel<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, unit: bool, alpha: T, x: u64, xo: i32, xi: i32,
+                                xb: i32, nvec: i32) -> R {
+    if n <= 0 || nvec <= 0 {
+        return Ok(());
+    }
+    let (name, threads) = if n <= 32 {
+        (format!("{}trsv32", T::P), 32)
+    } else {
+        (format!("{}trsvb", T::P), ((n as u32 + 31) / 32 * 32).min(256))
+    };
+    launch(&name, [nvec as u32, 1, 1], [threads, 1, 1], &[
+        i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
+        Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb), i32v(0), i32v(0),
+    ])
+}
+
+/// trsm by diagonal blocks of nb, each solved by trsvb (a workgroup a vector), the rest of B updated by a GEMM
+/// after each; the first block also scales by alpha and its update scales the rest of B (beta). k the order of A
+#[allow(clippy::too_many_arguments)]
+unsafe fn trsm_wg<T: Elem>(side: c_int, trans: c_int, lower: bool, unit: bool, m: c_int, n: c_int, al: T, a: u64, lda: c_int,
+                           b: u64, ldb: c_int, nb: i32) -> R {
+    let k = if side == SIDE_LEFT { m } else { n };
+    let (rs, cs) = strides(trans, lda);
+    let esz = std::mem::size_of::<T>() as u64;
+    let nblk = (k + nb - 1) / nb;
+    // left, lower op(A) / right, upper op(A): blocks forward
+    let forward = (side == SIDE_LEFT) == lower;
+    let gemm_name = format!("{}gemm", T::P);
+    for step in 0..nblk {
+        let blk = if forward { step } else { nblk - 1 - step };
+        let p = blk * nb;
+        let s = nb.min(k - p);
+        let alq = if step == 0 { al } else { T::from_f64(1.0) };
+        let ad = a + (p as i64 * (rs + cs) as i64) as u64 * esz;
+        if side == SIDE_LEFT {
+            trsvb_kernel(s, ad, rs, cs, lower, unit, alq, b + p as u64 * esz, 0, 1, ldb, n)?;
+        } else {
+            trsvb_kernel(s, ad, cs, rs, !lower, unit, alq, b + (p as i64 * ldb as i64) as u64 * esz, 0, ldb, 1, m)?;
+        }
+        let (r0, rn) = if forward { (p + s, k - p - s) } else { (0, p) };
+        if rn == 0 {
+            continue;
+        }
+        let neg = T::from_f64(-1.0).bytes();
+        if side == SIDE_LEFT {
+            // B[r0.., :] = beta B[r0.., :] - op(A)[r0.., p..p+s] X[p..p+s, :]
+            let asub = a + (r0 as i64 * rs as i64 + p as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, trans, OP_N, rn, n, s, neg, asub, lda, 0, b + p as u64 * esz, ldb, 0, alq.bytes(),
+                        b + r0 as u64 * esz, ldb, 0, 1)?;
+        } else {
+            // B[:, r0..] = beta B[:, r0..] - X[:, p..p+s] op(A)[p..p+s, r0..]
+            let asub = a + (p as i64 * rs as i64 + r0 as i64 * cs as i64) as u64 * esz;
+            gemm_launch(&gemm_name, OP_N, trans, m, rn, s, neg, b + (p as i64 * ldb as i64) as u64 * esz, ldb, 0, asub, lda,
+                        0, alq.bytes(), b + (r0 as i64 * ldb as i64) as u64 * esz, ldb, 0, 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// trsmBatched: evenly spaced pointer arrays (no overlapping B) and short solves (the unblocked kernel) as one launch
 /// batched over grid y, else trsm per batch (ZLUDA_BLAS_UNIFORM=0 disables)
 #[allow(clippy::too_many_arguments)]
@@ -1547,12 +1609,31 @@ unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
     if kind == G_FULL {
         elems(lda, n)?;
         let (rs, cs) = strides(trans, lda);
+        if trsv_wg::<T>(n, trans) {
+            return trsvb_kernel(n, a as u64, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1);
+        }
         return trsv_launch(n, a as u64, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1);
     }
     let t = expand::<T>(n, n, kind | smode(false, uplo, diag), a as u64, lda, k, k)?;
     let (rs, cs) = strides(trans, n);
+    if trsv_wg::<T>(n, trans) {
+        return trsvb_kernel(n, t.0, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1);
+    }
     trsv_launch(n, t.0, rs, cs, lower, diag == DIAG_UNIT, T::from_f64(1.0), x as u64, xo, xi, 0, 1)
 }
+
+/// strsv of 33 to 384 unknowns (op N: A's rows read along the lanes) or to 300 (op T) as one strsvb launch, a
+/// workgroup of 256 threads, instead of the SIMD-group kernel on blocks of 64 with GEMV updates (simulated LN 200
+/// 92.5 -> 24.5 us, UT 200 81.6 -> 43.7, LN 384 125.2 -> 45.8, LT 300 107.6 -> 92.9; but UT 512 131.0 / 243.5, and
+/// n = 1000 with GEMM updates of 256-blocks 295.7 / 479.3). ZLUDA_BLAS_TRSV_WG=0 disables
+fn trsv_wg<T: Elem>(n: i32, trans: c_int) -> bool {
+    T::P == "s" && n > 32 && n <= if trans == OP_N { 384 } else { 300 }
+        && std::env::var("ZLUDA_BLAS_TRSV_WG").as_deref() != Ok("0")
+}
+
+/// The largest order of A trsm solves by trsm_wg: A read along trsvb's lanes; right side, op N
+const TRSM_WG_K: i32 = 320;
+const TRSM_WG_K_RIGHT_N: i32 = 160;
 
 /// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
 pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
@@ -1574,6 +1655,32 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
                                 b as u64, 0, 1, ldb);
     }
     let unit = diag == DIAG_UNIT;
+    let lower = (uplo == FILL_LOWER) != (trans != OP_N);
+    // f32, short triangles: diagonal blocks by trsvb (a workgroup a vector) and GEMM updates (trsm_wg), where trsvb's
+    // lanes read adjacent elements of A (left with op N, right with op T) up to k = 320, right with op N up to 160;
+    // blocks of 256 for under 32 vectors, 128 up to k = 256, else 64. Simulated against the batched-inverse /
+    // SIMD-group path below: LLN 128 x 128 60.7 -> 25.3 us, LUN 200 x 100 144.4 -> 39.3, RLT 100 x 256 122.4 -> 52.0,
+    // LLN 256 x 256 91.9 -> 79.4, LLN 256 x 16 89.5 -> 28.3, RUT 500 x 300 183.2 -> 159.7, RUN 200 x 100 112.5 ->
+    // 52.7, RLN 100 x 160 95.0 -> 83.5; but LLN 384 x 384 130.0 / 137.5, 512 x 512 183.4 / 204.5, LLT 128 x 128 53.5 /
+    // 65.6, 192 x 192 70.0 / 111.2, RLN 300 x 500 265.7 / 435.3, and f64 (emulated) LLN 128 x 128 184.5 / 358.2.
+    // ZLUDA_BLAS_TRSM_WG=0 disables, =NB forces it (f32) with blocks of NB
+    let nvec = if side == SIDE_LEFT { n } else { m };
+    let kmax = match (side == SIDE_LEFT, trans == OP_N) {
+        (true, true) | (false, false) => TRSM_WG_K,
+        (false, true) => TRSM_WG_K_RIGHT_N,
+        (true, false) => 0,
+    };
+    let wg = match std::env::var("ZLUDA_BLAS_TRSM_WG").ok().and_then(|v| v.parse::<i32>().ok()) {
+        Some(nb) if T::P == "s" => nb.max(0),
+        Some(_) => 0,
+        None if T::P == "s" && k <= kmax => {
+            if nvec < 32 { 256 } else if k <= 256 { 128 } else { 64 }
+        }
+        None => 0,
+    };
+    if wg > 0 {
+        return trsm_wg(side, trans, lower, unit, m, n, al, a as u64, lda, b as u64, ldb, wg);
+    }
     if side == SIDE_LEFT {
         // each column of B: op(A) x = alpha b
         let (rs, cs) = strides(trans, lda);

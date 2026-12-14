@@ -2026,6 +2026,132 @@ def trsv32(p, t):
     return k.text()
 
 
+def trsvb(p, t):
+    """blocked trsv, a workgroup (blockDim a multiple of 32, up to 256) per vector, any n: thread i owns the unknowns
+    q = i mod blockDim (q in the order e(q) of trsv32, lower triangular). Blocks of 32: the SIMD group owning the
+    block solves it in registers as trsv32 does and puts it in threadgroup memory (two buffers, so one barrier a
+    block), then every thread takes its unknowns after the block, x(q) -= M(q, block) x(block). Same arguments as
+    trsv (batched over grid y); one launch for the whole triangle. f64 (emulated, each operation long) updates in a loop, not unrolled,
+    and loads no rows ahead."""
+    ahead = t != "f64"
+    g = _mlirgen()
+    Kernel, buf = g.Kernel, g.buf
+    k = Kernel("%strsvb" % p, [("n", "i32"), ("a", buf(t)), ("ao", "i32"), ("ars", "i32"), ("acs", "i32"),
+                               ("lower", "i32"), ("unit", "i32"), ("alpha", t), ("x", buf(t)), ("xo", "i32"),
+                               ("xi", "i32"), ("xb", "i32"), ("sa", "i32"), ("sx", "i32")],
+               workgroup=[("xs", "memref<64x%s, 3>" % t)])
+    k.ids()
+    ti = k.from_index(k.tid)
+    bd = k.from_index(k.bdim)
+    bi = k.from_index(k.bid)
+    by = k.from_index(k.op("gpu.block_id y", "index"))
+    base = k.add(k.add("xo", k.mul(bi, "xb")), k.mul(by, "sx"))
+    aoz = k.add("ao", k.mul(by, "sa"))
+    lw = k.cmpi("ne", "lower", 0)
+    nm1 = k.sub("n", 1)
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    c32 = k.const(32, "i32")
+
+    def e(q):
+        return k.select(lw, q, k.sub(nm1, q))
+
+    def xa(q):
+        return k.add(base, k.mul(e(q), "xi"))
+
+    with k.for_(ti, "n", bd) as q:
+        a_ = xa(q)
+        k.store(k.mul("alpha", k.load("x", a_)), "x", a_)
+    nblk = k.divu(k.add("n", 31), 32)
+    lane = k.band(ti, 31)
+    with k.for_(0, nblk, 1) as b:
+        pb = k.mul(b, 32)
+        sb = k.mul(k.band(b, 1), 32)
+        # this thread's first unknown after the block: its row of the block loaded before the barrier (the loads
+        # overlap the solve)
+        p1 = k.add(pb, 32)
+        r1 = k.remu(p1, bd)
+        q1 = k.add(p1, k.remu(k.sub(k.add(ti, bd), r1), bd))
+        has = k.cmpi("slt", q1, "n")
+        row1 = k.add(aoz, k.mul(e(q1), "ars"))
+
+        def arow_of(row):
+            return [k.load("a", k.add(row, k.mul(e(k.add(pb, k.const(s_, "i32"))), "acs"))) for s_ in range(32)]
+
+        # the SIMD group owning the block solves it; the others load their rows meanwhile (either set of registers,
+        # never both)
+        solver = k.cmpi("eq", k.sub(ti, lane), k.remu(pb, bd))
+        with k.if_(solver, [t] * 32) as fs:
+            q = k.add(pb, lane)
+            act = k.cmpi("slt", q, "n")
+            qa = xa(q)
+            row = k.add(aoz, k.mul(e(q), "ars"))
+            with k.if_(act, [t, t]) as f:
+                xv = k.load("x", qa)
+                d = k.load("a", k.add(row, k.mul(e(q), "acs")))
+                k.yield_(xv, k.select(k.cmpi("ne", "unit", 0), one, k.divf(one, d)))
+                f.else_()
+                k.yield_(zero, one)
+            x, dinv = f.results
+            arow = []
+            for s_ in range(32):
+                cs = k.const(s_, "i32")
+                with k.if_(k.band(act, k.cmpi("slt", cs, lane)), [t]) as f:
+                    k.yield_(k.load("a", k.add(row, k.mul(e(k.add(pb, cs)), "acs"))))
+                    f.else_()
+                    k.yield_(zero)
+                arow.append(f.results[0])
+            for s_ in range(32):
+                cs = k.const(s_, "i32")
+                x = k.select(k.cmpi("eq", lane, cs), k.mul(x, dinv), x)
+                r = k.fresh("xs")
+                k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, cs, c32, t))
+                k.types[r] = t
+                x = k.select(k.cmpi("sgt", lane, cs), k.sub(x, k.mul(arow[s_], r)), x)
+            with k.if_(act):
+                k.store(x, "x", qa)
+                k.yield_()
+            k.store(x, "xs", k.add(sb, lane))
+            k.yield_(*([zero] * 32))
+            fs.else_()
+            if ahead:
+                with k.if_(has, [t] * 32) as f:
+                    k.yield_(*arow_of(row1))
+                    f.else_()
+                    k.yield_(*([zero] * 32))
+                k.yield_(*f.results)
+            else:
+                k.yield_(*([zero] * 32))
+        k.barrier()
+        # this thread's unknowns after the block
+
+        def update(q, arow):
+            qa = xa(q)
+            acc = k.load("x", qa)
+            for s_ in range(32):
+                acc = k.fma(k.neg(arow[s_]), k.load("xs", k.add(sb, k.const(s_, "i32"))), acc)
+            k.store(acc, "x", qa)
+
+        if ahead:
+            with k.if_(has):
+                with k.if_(solver, [t] * 32) as f:
+                    k.yield_(*arow_of(row1))
+                    f.else_()
+                    k.yield_(*fs.results)
+                update(q1, f.results)
+                k.yield_()
+            with k.for_(k.add(q1, bd), "n", bd) as q:
+                update(q, arow_of(k.add(aoz, k.mul(e(q), "ars"))))
+        else:
+            with k.for_(q1, "n", bd) as q:
+                qa = xa(q)
+                row = k.add(aoz, k.mul(e(q), "ars"))
+                with k.for_(0, 32, 1, [k.load("x", qa)]) as (s_, (acc,)):
+                    av = k.load("a", k.add(row, k.mul(e(k.add(pb, s_)), "acs")))
+                    k.yield_(k.fma(k.neg(av), k.load("xs", k.add(sb, s_)), acc))
+                k.store(k._last_for.results[0], "x", qa)
+    return k.text()
+
+
 def cgeam(p, t):
     """complex geam: C = alpha A~ + beta op(B) (mode bit 6 clear) or C = alpha A~ * op(B) (bit 6, dgmm: B a vector
     with a zero stride), m x n, C(i, j) = c[co + i crs + j ccs]; A~ as in the real geam (bits 0-1 the storage:
@@ -2396,6 +2522,8 @@ def main():
         for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, bmv, geam, expfull, trsv, trsv32, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
+        if p == "s":  # (f64 keeps the batched-inverse trsm: src/blas.rs trsm)
+            out.append(trsvb(p, t))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
         for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath, cmscal, cgeam, ctrsv):
             out.append(f(p, t))
