@@ -1667,8 +1667,9 @@ fn rewrite_statements(t: &str, mut f: impl FnMut(&str, usize) -> Option<String>)
 }
 
 /// `.target sm_10` .. `sm_13` (9.7.3): single precision instructions flush subnormal inputs and results whether or
-/// not they say `.ftz` (each with an .ftz form gets it), and `mad.f32` without a rounding modifier is not fused: the product is truncated
-/// to single precision (round toward zero) before `c` is added (rounded to nearest)
+/// not they say `.ftz` (each with an .ftz form gets it). `mad.f32` without a rounding modifier: "When JIT-compiled
+/// for SM 2.0 devices, mad.f32 is implemented as a fused multiply-add (i.e., fma.rn.ftz.f32)" (9.7.3.6), and the
+/// device this crate compiles for is one
 fn sm1x_float(t: &str) -> String {
     let op = opaque_ranges(t);
     let mut from = 0;
@@ -1683,7 +1684,7 @@ fn sm1x_float(t: &str) -> String {
     if !sm1x {
         return t.to_string();
     }
-    rewrite_statements(t, |stmt, n| {
+    rewrite_statements(t, |stmt, _n| {
         let s = stmt.trim_start();
         let lead = &stmt[..stmt.len() - s.len()];
         let (guard, rest) = if s.starts_with('@') {
@@ -1719,16 +1720,8 @@ fn sm1x_float(t: &str) -> String {
             return None;
         }
         if m[0] == "mad" && !rounding {
-            let o: Vec<&str> = operands.split(',').map(str::trim).collect();
-            if o.len() != 4 {
-                return None;
-            }
-            let (sat, g) = (if sat { ".sat" } else { "" }, guard);
-            return Some(format!(
-                "{lead}{{ .reg .f32 %__zl_sm1x{n}; {g} mul.rz.ftz.f32 %__zl_sm1x{n}, {}, {}; \
-                 {g} add.rn.ftz{sat}.f32 {}, %__zl_sm1x{n}, {}; }}",
-                o[1], o[2], o[0], o[3]
-            ));
+            let sat = if sat { ".sat" } else { "" };
+            return Some(format!("{lead}{guard} fma.rn.ftz{sat}.f32 {operands};"));
         }
         // add{.rnd}.ftz{.sat}.f32
         let mut mods: Vec<&str> = m[..m.len() - 1].iter().copied().filter(|x| *x != "sat").collect();

@@ -3852,6 +3852,12 @@ static bool flushesArithmetic(Instruction &i)
             StringRef n = f->getName();
             if (n.starts_with("air.fma.") || n.starts_with("air.sqrt."))
                 return true;
+            // the approximate operations (rcp, rsqrt, sqrt, ex2, lg2, sin, cos .approx.ftz.f32: "subnormal inputs
+            // and results flushed to sign-preserving zero", PTX ISA 9.7.3), lowered to AIR math later
+            if (n.consume_front("llvm.amdgcn."))
+                for (const char *k : {"rcp", "rsq", "sqrt", "exp2", "log", "sin", "cos"})
+                    if (n.starts_with(k))
+                        return true;
             switch (f->getIntrinsicID())
             {
             case Intrinsic::fma:

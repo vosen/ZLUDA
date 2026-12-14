@@ -225,11 +225,18 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     } else {
         ScalarType::B32
     };
+    // suld.b8 writes 8-bit slots: a .b8 destination register is valid and a register narrower than the
+    // instruction type is not (relaxed destination rules), so .b8 data cannot use the u16 slots; .b16 and wider
+    // registers take b8 data by zero extension
+    let byte = eb == 1;
     match base {
         "suld" => {
             let [d, a] = ops else { return err("suld operands") };
             let [c] = &a.items[..] else { return err("suld address") };
             let name = match (n, wide, narrow) {
+                (1, false, true) if byte => "suld_v1_8",
+                (2, false, true) if byte => "suld_v2_8",
+                (_, false, true) if byte => "suld_v_8",
                 (1, false, true) => "suld_v1_16",
                 (2, false, true) => "suld_v2_16",
                 (_, false, true) => "suld_v_16",
@@ -241,6 +248,7 @@ fn surface<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
                 (_, true, _) => "suld_v4_64",
             };
             let call = Call::new(name);
+            let et = if byte { ScalarType::B8 } else { et };
             let call = match (&d.op, n) {
                 (ast::ParsedOperand::VecPack(v), 1) => {
                     let Some(Some(ast::RegOrImmediate::Reg(r))) = v.first() else { return err("suld destination") };
