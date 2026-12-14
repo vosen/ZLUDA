@@ -69,8 +69,13 @@ fn air_is_well_formed() {
             "unresolved ZLUDA helper: {}",
             ctx()
         );
-        // (pointer <-> integer casts of device pointers are valid AIR: the helper library's address arithmetic
-        // leaves ptrtoint / inttoptr pairs, which Metal accepts)
+        // (a device pointer may become an integer: legalizeForAirReader gives an atomic's object a pointer of its
+        // own as inttoptr(ptrtoint p); threadgroup and thread pointers may not)
+        assert!(
+            !line.contains("ptrtoint") || line.contains("ptrtoint ptr addrspace(1) "),
+            "pointer to integer cast left: {}",
+            ctx()
+        );
         if line.contains("inttoptr") {
             assert!(
                 line.contains("to ptr addrspace(1)"),
@@ -124,7 +129,9 @@ fn fp64_is_emulated() {
     ret;
 }
 "#;
-    let module = compile::compile_ptx(ptx, compile::Options { keep_text: true, emulate_f64: true, ..Default::default() }).unwrap();
+    // (doubles stay in the AIR where the AIR writer or the Linux shim takes them: the emulation is asked for)
+    let module =
+        compile::compile_ptx(ptx, compile::Options { keep_text: true, emulate_f64: true, ..Default::default() }).unwrap();
     let air = module.air_text.unwrap();
     assert!(air.contains("define"), "no kernel in the AIR");
     for line in air.lines().filter(|l| !l.starts_with(';')) {

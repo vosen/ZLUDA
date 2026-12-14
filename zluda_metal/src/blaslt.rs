@@ -16,7 +16,7 @@
 use crate::agx::{self, Arg};
 use crate::blas::{fail, gemm_launch, i32v, launch, R};
 use crate::blas::{cublasStatus_t, CUBLAS_STATUS_INVALID_VALUE, CUBLAS_STATUS_NOT_SUPPORTED, CUBLAS_STATUS_SUCCESS};
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 
 const CUBLAS_STATUS_NOT_INITIALIZED: cublasStatus_t = 1;
 
@@ -99,6 +99,8 @@ pub type cublasLtMatrixLayout_t = *mut Layout;
 
 pub struct Preference {
     workspace: u64,
+    /// every attribute as set (cublasLtMatmulPreferenceGetAttribute reads them back)
+    attrs: [i64; 16],
 }
 pub type cublasLtMatmulPreference_t = *mut Preference;
 
@@ -482,7 +484,7 @@ entry! {
         if p.is_null() {
             return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
-        *p = Box::into_raw(Box::new(Preference { workspace: 0 }));
+        *p = Box::into_raw(Box::new(Preference { workspace: 0, attrs: [0; 16] }));
         Ok(())
     }
     fn cublasLtMatmulPreferenceDestroy(p: cublasLtMatmulPreference_t) {
@@ -495,11 +497,18 @@ entry! {
                                             size: usize) {
         let p = p.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
         let v = read_attr(buf, size)?;
+        pref_width(attr)?;
         // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES; the others (search mode, alignments, ...) without effect
         if attr == 1 {
             p.workspace = v as u64;
         }
+        p.attrs[attr as usize] = v;
         Ok(())
+    }
+    fn cublasLtMatmulPreferenceGetAttribute(p: cublasLtMatmulPreference_t, attr: c_int, buf: *mut c_void, size: usize,
+                                            written: *mut usize) {
+        let p = p.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        write_attr(buf, size, written, p.attrs[pref_width(attr)?.0], pref_width(attr)?.1)
     }
     fn cublasLtMatmulAlgoGetHeuristic(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t,
                                       b: cublasLtMatrixLayout_t, c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
@@ -518,6 +527,13 @@ entry! {
         *count = 1;
         Ok(())
     }
+    // logging: nothing is logged, so the logger's settings are accepted and have no effect
+    fn cublasLtLoggerSetLevel(_level: c_int) { Ok(()) }
+    fn cublasLtLoggerSetMask(_mask: c_int) { Ok(()) }
+    fn cublasLtLoggerForceDisable() { Ok(()) }
+    fn cublasLtLoggerSetCallback(_cb: *mut c_void) { Ok(()) }
+    fn cublasLtLoggerSetFile(_file: *mut c_void) { Ok(()) }
+    fn cublasLtLoggerOpenFile(_path: *const c_char) { Ok(()) }
     fn cublasLtMatmul(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, alpha: *const c_void, a: *const c_void,
                       al: cublasLtMatrixLayout_t, b: *const c_void, bl: cublasLtMatrixLayout_t, beta: *const c_void,
                       c: *const c_void, cl: cublasLtMatrixLayout_t, d: *mut c_void, dl: cublasLtMatrixLayout_t,
@@ -540,4 +556,25 @@ pub unsafe extern "system" fn cublasLtGetVersion() -> usize {
 #[no_mangle]
 pub unsafe extern "system" fn cublasLtGetCudartVersion() -> usize {
     12040
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn cublasLtGetStatusName(st: cublasStatus_t) -> *const c_char {
+    crate::blas::cublasGetStatusName(st)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn cublasLtGetStatusString(st: cublasStatus_t) -> *const c_char {
+    crate::blas::cublasGetStatusString(st)
+}
+
+/// A matmul preference attribute's index and width in bytes (the cuBLASLt documentation's types): search mode,
+/// reduction scheme mask, the four minimum alignments (uint32), the maximum workspace, the implementation mask
+/// (uint64), the maximum waves count (float, kept as its bits)
+fn pref_width(attr: c_int) -> Result<(usize, usize), cublasStatus_t> {
+    match attr {
+        0 | 3 | 5 | 6 | 7 | 8 | 9 => Ok((attr as usize, 4)),
+        1 | 12 => Ok((attr as usize, 8)),
+        _ => Err(CUBLAS_STATUS_INVALID_VALUE),
+    }
 }

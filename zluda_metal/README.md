@@ -220,7 +220,10 @@ The library also exports cuBLAS's entry points (an application linked with cuBLA
 dialect (`blas/gen_kernels.py`) and compiled by the LLVM fork's MLIR, GPU -> AIR -> AGX object
 (`blas/build.sh`: `convert-gpu-to-air`, `gpu-module-to-binary` with `#air.target<chip = "agx-g14c">`); build.rs
 runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/bin/mlir-opt`, a build with
-`-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the checked-in `blas/zluda_blas.agx.o`.
+`-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the checked-in `blas/zluda_blas.agx.o`. Each library's `build.sh`
+passes `-agx-uniform-constants -agx-launch-divisors` (wide constants and launch-computed divisors in uniform
+registers); the fork keeps those constants in u0-u127, since past u128 some reads returned other values (cuRAND's
+Sobol f64 normals were off by up to 6%), and the checked-in objects are built with it.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
@@ -234,8 +237,9 @@ runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/b
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
-* not implemented (not exported): the batched LU / QR / least-squares routines, cublasLt; matrices beyond 2^31
-  elements
+* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
+* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
+  matrices beyond 2^31 elements
 
 ### cuFFT (`src/fft.rs`)
 
@@ -245,7 +249,9 @@ launch per radix of each axis (any length: radix 4 and 2 for the powers of two, 
 pass), over contiguous complex buffers; layout kernels move the user's data (cufftPlanMany's embed / stride /
 distance, real input or output, the half spectrum) to and from them, and are skipped for contiguous complex data.
 Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py` checks it against numpy.fft
-(205 cases).
+(205 cases); `tests/fft/test_fft_api.py`, from the dreamy-clarke line, the plan API's argument and handle rules
+(a handle is made once: a second `cufftMakePlan*` answers `CUFFT_INVALID_PLAN`, and a `cufftSetAutoAllocation`
+or `cufftSetStream` made before the plan is kept).
 
 * `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
@@ -293,7 +299,8 @@ cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM
 op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
-`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases).
+`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
+the dreamy-clarke line) types, transposes and orders again.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
   scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
@@ -317,8 +324,9 @@ algorithm on the CPU with the same results. Poisson values (`rand/gen_extra.py`)
 the key (counter words 2 and 3 nonzero): inversion of a host-tabulated CDF (a binary search) for lambda < 12,
 otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Quasi-random: Sobol 32 / 64
 and their scrambled forms, up to 20000 dimensions, with direction numbers from our own primitive polynomials and
-initial values; normals from Sobol points by the inverse normal CDF (f32: Wichura's AS 241 PPND7; f64: Newton's
-method on erfc); 32-bit points a SIMD group at a time (the group's first point from its Gray code's bits by an XOR
+initial values; normals from Sobol points by the inverse normal CDF (Wichura's AS 241: PPND7 for f32, PPND16 for
+f64, each coefficient selected for the point's region and one division; f64 was Newton's method on erfc, 65536
+values 2906 -> 186 us); 32-bit points a SIMD group at a time (the group's first point from its Gray code's bits by an XOR
 reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol host generators run the device
 kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
 dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
@@ -339,8 +347,10 @@ onto the kernels:
 * GEMMs with a float or half C (`Sgemm`, `Hgemm`, f16 / bf16 `GemmEx`) run on AGX's SIMD-group matrix multiply
   (`air.simdgroup_matrix_*`: one SIMD group per 16 x 16 or, when that still gives 256 of them, 32 x 32 tile of an
   f32 C, k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes the tiles do not divide run on
-  zero-padded copies of op(A), op(B) and C (`pad_*` kernels), an f16 / bf16 C on an f32 copy (`cvt_*`), so every
-  shape from 16 x 16 x 8 up (and, for padded copies, 2^17 multiply-adds) uses the matrix hardware; smaller ones and
+  the edge kernels (`gemm_mma*_edge_*`), in place: a tile past the matrix's edge is shifted back inside it, a k
+  that is not a multiple of 8 masks its first block, and beta C is read from a copy of the bands that overlapping
+  tiles write. The 16 x 16 kernels take k two steps at a time, both steps' blocks loaded before the first product
+  (their memory waits overlap; sgemm 256^3 17.6 -> 12.7 us, hgemm 256^3 17.5 -> 13.0 us). Smaller shapes and
   doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread). `ZLUDA_BLAS_NO_MMA=1` forces it,
   `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
@@ -368,19 +378,20 @@ Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2
 
 | Call | before | now |
 | --- | --- | --- |
-| Sgemm 256^3 / 512^3 / 1024^3 | 17.3 / 46.2 / 238.9 us | 17.3 / 46.1 / 238.3 us |
-| Sgemm 250^3 / 500^3 / 1000^3 | 118.4 / 226.0 / (not simulated) us | 32.5 / 76.1 / 319.9 us |
-| Sgemm 255 x 257 x 129 | 62.6 us | 25.1 us |
-| Hgemm 256^3 / 512^3 | 122.8 / 241.2 us | 21.9 / 53.1 us |
+| Sgemm 256^3 / 512^3 / 1024^3 | 17.3 / 46.2 / 238.9 us | 12.7 / 46.1 / 238.4 us |
+| Sgemm 250^3 / 500^3 / 1000^3 | 118.4 / 226.0 / (not simulated) us | 14.2 / 46.8 / 243.5 us |
+| Sgemm 255 x 257 x 129 | 62.6 us | 10.2 us |
+| Hgemm 256^3 / 512^3 | 122.8 / 241.2 us | 13.0 / 44.2 us |
 | Dgemm 128^3 | 2197.9 us | 410.2 us |
-| Sgemv 1000 x 1000 (N / T) | 321.6 / 101.6 us | 16.2 / 13.6 us |
-| Dgemv 1000 x 1000 | 1198.6 us | 75.6 us |
+| Sgemv 1000 x 1000 (N / T) | 321.6 / 101.6 us | 11.9 / 13.5 us |
+| Dgemv 1000 x 1000 | 1198.6 us | 50.5 us |
 | Sdot / Snrm2 / Isamax 1e6 | 89.1 / 52.5 / 56.1 us | 27.3 / 15.6 / 16.5 us |
 
 Double precision is emulated (AIR's portable passes). `tests/blas/test_blas.py` checks every routine against
 numpy (transposes, leading dimensions, negative increments, batches, both pointer modes, structured storage,
 argument errors). The kernels' object is 376 KB (49 kernels; the f64 ones are most of it: emulated doubles); it
-loads in 0.3 ms (kernels' code is copied out when first used).
+loads in 0.3 ms (kernels' code is copied out when first used). `tests/blas/test_blas_extra.py` (827 cases, from the dreamy-clarke line) adds small and blocked
+trsv / trsm, syrk's edge scalars and pointer-array batches.
 
 ### cuSOLVER (`src/solver.rs`)
 
@@ -410,19 +421,25 @@ identity). Eight blocks are prepared together: their V in one launch, every Vᵀ
 host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
 on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
 A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
-round-robin rounds of 8- or 16-column blocks, a workgroup per block pair (`ZLUDA_SOLVER_JB` sets the block
-width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a rotation in
-registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`); in threadgroup memory 1 row
-per lane, or 2 for 33 to 64 rows (`jsmall2`). The wider variants are used where their registers still allow a SIMD
-group per pair (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62
-registers and a SIMD group for each of syevd 48's 24 pairs. In f32 a rotation's divisions and square roots are the
-hardware's reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder; the
-initialization and the column dot products take a SIMD group a column (from the dreamy-clarke line, which measured
-syevd 40 452 -> 326 us, syevd 48 604 -> 468 us, errors no larger at n = 40 to 100). syevd
+round-robin rounds of 8-column blocks (16 beyond 256 columns), a workgroup per block pair (`ZLUDA_SOLVER_JB` sets
+the block width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a
+rotation in registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`; syevd 160: a
+sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
+452 us). The wider variants are used where their registers still allow a SIMD group per pair
+(`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62 registers
+and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). Tried and dropped: 4 rows per lane for 65 to 128
+rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685); the column norms kept in
+threadgroup memory and updated by the rotations (LAPACK gesvj's a - t g, b + t g; a reduction a pair instead of
+three, the same sweeps), whose loads, stores and registers cost more than the reductions (syevd 40: 326 -> 390 us).
+In f32 a rotation's divisions and square roots are the hardware's reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
+syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
+initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
 works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
 eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
-on the host for job A or (numerically) zero singular values. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
-64-bit `Xgesvd`.
+on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
+factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
+residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
+implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
@@ -435,52 +452,7 @@ memory (total and in use, as `cuMemGetInfo` counts it), compute capability, cloc
 
 The library calls run their kernels at once on the calling thread. Each call that works on device data first waits for the work already submitted to the current context's streams, so it sees it in stream order. During a stream capture by the calling thread (or a global one) such a call is refused with the library's NOT_SUPPORTED status (cuRAND: LAUNCH_FAILURE) and the capture is invalidated; handle, plan and descriptor calls still work (`tests/libs/test_stream_order.py`).
 
-### cuSOLVER kernels in this tree
-
-The cuSOLVER kernels (`solver/gen_kernels.py`, `solver/zluda_solver.agx.o`) are the dreamy-clarke line's:
-
-* **cuSOLVER** dense (`src/solver.rs`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
-  syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
-  `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
-  them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
-  of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
-  holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
-  device memory, taller QR panels column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel (by
-  the LU panel kernel itself up to n = 1024: each moved row gathers its new contents, 32 columns at a time) and
-  cuBLAS's trsm and gemm / syrk on the trailing matrix. The register kernels keep column j at register 0 (the
-  row's registers rotate each column), and the QR kernel sums its 32 column products with one transposing
-  reduction (31 shuffles) and builds T as it goes (f32). The LU kernel never moves a row: each thread keeps its
-  row and its position after the swaps and stores the row there at the end; a panel of one SIMD group takes the
-  pivot row by shuffles, a taller one with one barrier per column (each group's candidate row into threadgroup
-  memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel has no branch and no masks
-  per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
-  block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
-  (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
-  cuBLAS's level-1/2 kernels instead.
-  orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
-  identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
-  host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi
-  on the device: sweeps of round-robin rounds of rotations on disjoint column pairs until a sweep rotates nothing.
-  A small matrix (B and V within 31 KiB) does every sweep in one launch from threadgroup memory; larger ones take
-  round-robin rounds of 8-column blocks (16 beyond 256 columns), a workgroup per block pair (`ZLUDA_SOLVER_JB` sets
-  the block width); a matrix of 4096 rows or more, a workgroup per column pair. A SIMD group keeps both columns of a
-  rotation in registers when they fit 4 rows per lane, or 8 for columns of 129 to 256 rows (`jblock8`; syevd 160: a
-  sweep 908 -> 593 us); in threadgroup memory 1 row per lane, or 2 for 33 to 64 rows (`jsmall2`; syevd 40: 536 ->
-  452 us). The wider variants are used where their registers still allow a SIMD group per pair
-  (`ZLUDA_SOLVER_JRU=0` turns them off); they have no path for longer columns, which keeps jsmall2 at 62 registers
-  and a SIMD group for each of 24 pairs (syevd 48: 604 -> 468 us). Tried and dropped: 4 rows per lane for 65 to 128
-  rows (gesvd 48's 96 rows: 88 registers, 576 threads, 890 us against jsmall's 685); the column norms kept in
-  threadgroup memory and updated by the rotations (LAPACK gesvj's a - t g, b + t g; a reduction a pair instead of
-  three, the same sweeps), whose loads, stores and registers cost more than the reductions (syevd 40: 326 -> 390 us).
-  In f32 a rotation's divisions and square roots are the hardware's reciprocal and rsqrt (arcp / afn), and the round-robin slots a compare instead of a remainder (jsmall2 at
-  syevd 40: 404 -> 329 us; eigenvalue, residual and orthogonality errors no larger at n = 40 to 100); the
-  initialization and the column dot products take a SIMD group a column (jinit 19.7 -> 5.1 us). syevd
-  works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ do not mix), and takes the
-  eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
-  on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
-  factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
-  residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
-  implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
+### Testing and profiling the libraries
 
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
 --lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generates the MLIR (GPU dialect) of ZLUDA's cuSOLVER kernels for Apple GPUs (src/solver.rs launches them;
-mlir/build.sh compiles them). p = s (f32) or d (f64, emulated). Matrices are column-major: A(i, j) = a[i + j lda].
+solver/build.sh compiles them). p = s (f32) or d (f64, emulated). Matrices are column-major: A(i, j) = a[i + j lda].
 The panel kernels are one workgroup each; jb <= 32 columns.
 
 * {p}getf2r(m, jb, lda, j0, a, piv, info): LU with partial pivoting of the panel A(j0:m, j0:j0+jb), a thread per

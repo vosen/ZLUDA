@@ -121,13 +121,13 @@ pub struct Options {
     pub keep_text: bool,
     /// keep doubles and directed roundings in the AIR (for llvm-air2agx, which emulates them)
     pub portable_air: bool,
+    /// emulate binary64 in the lowering itself, as for Metal with `ZLUDA_METAL_AIR_WRITER=0`, even where the AIR
+    /// writer or the Linux test shim would take the doubles (tests of the emulation)
+    pub emulate_f64: bool,
     /// floating point mode fast or fast-ftz (see [`FpMode`]): results within a few ulp of PTX's
     pub fp_fast: bool,
     /// floating point mode fast-ftz: binary32 denormals flushed
     pub fp_ftz: bool,
-    /// emulate binary64 (and directed roundings) in our own lowering even where the AIR writer or the Linux shim
-    /// would keep them (tests of that lowering)
-    pub emulate_f64: bool,
     /// shared memory in per-CTA device memory (for a launch whose shared memory exceeds the threadgroup memory),
     /// with this many bytes of dynamic shared memory
     pub spill_shared: Option<u32>,
@@ -201,7 +201,13 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz,
                                    // the writer emulates doubles and directed roundings; the Linux test shim runs both
                                    // natively (directed roundings between switches of the host's rounding mode)
-                                   if !opts.emulate_f64 && (writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote())) { 2 } else { 0 },
+                                   if !opts.emulate_f64
+                                       && (writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()))
+                                   {
+                                       2
+                                   } else {
+                                       0
+                                   },
                                    opts.spill_shared)?;
     for k in &mut lowered.kernels {
         if let Some(l) = launch.get(&k.name) {
@@ -285,8 +291,8 @@ fn lower_to_air(
         reloc_count: 0,
     };
     let mut error = ptr::null_mut();
-    // the lowering keeps its options and per-module state in static globals (cpp/air_lower.cpp: g_keep_f64,
-    // g_portable_air, ...): modules loaded from several threads at once are lowered one at a time
+    // one lowering at a time: cpp/air_lower.cpp keeps its options (keep_f64, fp modes, spilled shared memory, ...) in
+    // file-level globals, which two modules compiled at once with different options would share
     static LOWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let result = {
         let _one = LOWER.lock().unwrap_or_else(|e| e.into_inner());

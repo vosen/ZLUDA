@@ -112,7 +112,7 @@ def cases():
             assert b.l.curandCreateGenerator(ctypes.byref(g), ty) == 0
             if dims:
                 assert b.l.curandSetQuasiRandomGeneratorDimensions(g, dims) == 0
-            p = b.cu.alloc(bytes(4 * n))
+            p = b.cu.alloc(bytes(8 * n))
             return lambda: getattr(b.l, fn)(g, p, n, *extra)
         out.append(("rand %s %s%s %d" % ({161: "philox", 201: "sobol32"}[ty], fn[14:] or "u32", tag, n), run))
 
@@ -123,6 +123,7 @@ def cases():
     rand("curandGeneratePoisson", 1 << 16, extra=(ctypes.c_double(100.0),), tag=" 100")
     rand("curandGenerateUniform", 1 << 16, ty=201, dims=4)
     rand("curandGenerateNormal", 1 << 16, ty=201, dims=4, extra=(ctypes.c_float(0), ctypes.c_float(1)))
+    rand("curandGenerateNormalDouble", 1 << 16, ty=201, dims=4, extra=(ctypes.c_double(0), ctypes.c_double(1)))
 
     def csr(b, m, n, density):
         a = sp.random(m, n, density=density, format="csr", random_state=rng, dtype=np.float64).astype(np.float32)

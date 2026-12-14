@@ -1365,20 +1365,25 @@ fn with_plan<T>(plan: cufftHandle, f: impl FnOnce(&mut Plan) -> T) -> Result<T, 
     Ok(f(p))
 }
 
-/// Replaces the plan of a handle (cufftCreate's empty one, or a made one)
+/// Makes cufftCreate's empty plan of a handle: a handle is made once (cuFFT answers CUFFT_INVALID_PLAN to a second
+/// make). The stream and the auto-allocation choice set before the make are kept.
 unsafe fn install(handle: cufftHandle, p: Plan, work: *mut usize) -> R {
     if !crate::backend::use_agx() {
         return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
     }
     library()?;
+    let mut g = plans().lock().unwrap();
+    let slot = g.get_mut(&handle).ok_or(CUFFT_INVALID_PLAN)?;
+    if slot.kind != 0 {
+        return Err(fail("cufftMakePlan*: the handle already has a plan", CUFFT_INVALID_PLAN));
+    }
     if !work.is_null() {
         *work = p.work_size() as usize;
     }
-    let mut g = plans().lock().unwrap();
-    let slot = g.get_mut(&handle).ok_or(CUFFT_INVALID_PLAN)?;
-    let stream = slot.stream;
+    let (stream, auto_alloc) = (slot.stream, slot.auto_alloc);
     **slot = p;
     slot.stream = stream;
+    slot.auto_alloc = auto_alloc;
     Ok(())
 }
 

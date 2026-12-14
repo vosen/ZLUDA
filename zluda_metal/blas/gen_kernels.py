@@ -432,9 +432,35 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False, ct="f32"):
         for r, q in tiles:
             w.append("      %%p%d_%d = air.simdgroup_matrix_multiply_accumulate %%pm%d, %%pb%d, %%z : %s" % (r, q, r, q, mmt))
         init, lo = None, "%kst"
+    ft = ", ".join([f] * len(tiles))
+    if rb + qb <= 4:
+        # 16 x 16 tiles: k in steps of 16 first, both steps' chunks loaded before the first product (their memory
+        # waits overlap; the loop's back edge waits for all), then the last step of 8 if one is left (sgemm 256^3
+        # 17.6 -> 12.7 us)
+        w.append("""      %u16 = arith.constant 16 : index
+      %ulen = arith.subi %ki, {lo} : index
+      %urem = arith.remui %ulen, %u16 : index
+      %uhi = arith.subi %ki, %urem : index""".format(lo=lo))
+        w.append("      %%u:%d = scf.for %%ul = %s to %%uhi step %%u16 iter_args(%s) -> (%s) {" % (
+            len(tiles), lo, ", ".join("%%us%d_%d = %s" % (r, q, init or "%%p%d_%d" % (r, q)) for r, q in tiles), ft))
+        w.append("        %ul8 = arith.addi %ul, %c8 : index")
+        for h, at_ in enumerate(("%ul", "%ul8")):
+            for r in range(rb):
+                w.append("        %%ua%d_%d = air.simdgroup_matrix_load %%A[%%i%d, %s] : %s -> %s" % (r, h, r + 1, at_, am, v))
+            for q in range(qb):
+                w.append("        %%ub%d_%d = air.simdgroup_matrix_load %%B[%s, %%j%d] : %s -> %s" % (q, h, at_, q + 1, am, v))
+        for h in range(2):
+            for r, q in tiles:
+                src = "%%us%d_%d" % (r, q) if h == 0 else "%%un%d_%d_0" % (r, q)
+                w.append("        %%un%d_%d_%d = air.simdgroup_matrix_multiply_accumulate %%ua%d_%d, %%ub%d_%d, %s : %s" % (
+                    r, q, h, r, h, q, h, src, mmt))
+        w.append("        scf.yield %s : %s\n      }" % (", ".join("%%un%d_%d_1" % t for t in tiles), ft))
+        init, lo = None, "%uhi"
+        acc0 = lambda r, q: "%%u#%d" % tiles.index((r, q))
+    else:
+        acc0 = lambda r, q: init or "%%p%d_%d" % (r, q)
     w.append("      %%r:%d = scf.for %%l = %s to %%ki step %%c8 iter_args(%s) -> (%s) {" % (
-        len(tiles), lo, ", ".join("%%s%d_%d = %s" % (r, q, init or "%%p%d_%d" % (r, q)) for r, q in tiles),
-        ", ".join([f] * len(tiles))))
+        len(tiles), lo, ", ".join("%%s%d_%d = %s" % (r, q, acc0(r, q)) for r, q in tiles), ft))
     for r in range(rb):
         w.append("        %%a%d = air.simdgroup_matrix_load %%A[%%i%d, %%l] : %s -> %s" % (r, r + 1, am, v))
     for q in range(qb):
