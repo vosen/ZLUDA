@@ -222,8 +222,9 @@ dialect (`blas/gen_kernels.py`) and compiled by the LLVM fork's MLIR, GPU -> AIR
 runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/bin/mlir-opt`, a build with
 `-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the checked-in `blas/zluda_blas.agx.o`. Each library's `build.sh`
 passes `-agx-uniform-constants -agx-launch-divisors` (wide constants and launch-computed divisors in uniform
-registers); the fork keeps those constants in u0-u127, since past u128 some reads returned other values (cuRAND's
-Sobol f64 normals were off by up to 6%), and the checked-in objects are built with it.
+registers). Constants may sit anywhere in u0-u255: the simulator once dropped bit 8 of a compare-and-select's
+uniform source (u128 and up read u0-u127; cuRAND's Sobol f64 normals were off by up to 6%), fixed in
+AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
@@ -367,6 +368,16 @@ onto the kernels:
   Systems of at most 32 unknowns (the factorizations' trsm) run `trsv32`: each lane's row loaded once, branch-free,
   and scaled by its diagonal's inverse, so a step is one shuffle and one fma; the simulator charges a launch each
   line of code it runs (getrf 64 80.5 -> 68.4 us, potrf 64 64.8 -> 45.2; `ZLUDA_BLAS_NO_TRSV32=1` turns it off).
+* strsm on short triangles (order k up to 320 where A's rows are read along the lanes: left with op N, right
+  with op T; right with op N up to 160) runs diagonal blocks by `strsvb`, a workgroup of up to 256 threads per
+  right-hand side (blocks of 32 solved in registers by one SIMD group and shared through threadgroup memory, the
+  other threads updating their unknowns), and a GEMM update after each block; blocks of 256 under 32 right-hand
+  sides, 128 up to k = 256, else 64. Simulated against the batched-inverse path: LLN 128 x 128 60.7 -> 25.3 us,
+  LUN 200 x 100 144.4 -> 39.3, RLT 100 x 256 122.4 -> 52.0, LLN 256 x 16 89.5 -> 28.3, 256 x 256 91.9 -> 79.4,
+  RUT 500 x 300 183.2 -> 159.7 (`ZLUDA_BLAS_TRSM_WG=0` turns it off, `=NB` forces it with blocks of NB). Larger
+  or other triangles and f64 (2x slower that way, emulated) keep the batched-inverse path.
+  strsv / stbsv / stpsv of 33 to 384 unknowns (op N; op T to 300) are one `strsvb` launch: LN 200 92.5 -> 24.5 us,
+  UT 200 81.6 -> 43.7, LN 384 125.2 -> 45.8 (`ZLUDA_BLAS_TRSV_WG=0` turns it off).
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation. The
   complex level 2 / 3 routines are built as the real ones on a complex form of the elementwise kernel (`cgeam`:
   also Hermitian expansion, the mirrored triangle conjugated and the diagonal taken as real, and herk's real
@@ -385,6 +396,8 @@ Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2
 | Dgemm 128^3 | 2197.9 us | 410.2 us |
 | Sgemv 1000 x 1000 (N / T) | 321.6 / 101.6 us | 11.9 / 13.5 us |
 | Dgemv 1000 x 1000 | 1198.6 us | 50.5 us |
+| Strsm LLN 256^2 / 512^2, RUT 500 x 300 | 91.9 / 183.4 / 183.2 us | 79.9 / 182.7 / 160.5 us |
+| Strsv LN / UT 200 | 92.5 / 81.6 us | 24.5 / 43.7 us |
 | Sdot / Snrm2 / Isamax 1e6 | 89.1 / 52.5 / 56.1 us | 27.3 / 15.6 / 16.5 us |
 
 Double precision is emulated (AIR's portable passes). `tests/blas/test_blas.py` checks every routine against
