@@ -555,8 +555,23 @@ def small(p, t, var="", K=1, one=False, gs=False, sh=None):
 """.format(cf=cf)
 
     # W_n^k, k = e bi < n = n1 n2, as W_n1^(k >> lg n2) (the n1-point table w) times W_n^(k & n2 - 1) (the first n2
-    # entries of the n-point table tw): two small cached tables instead of a gather over all n (2^20: 235.6 -> 219.4 us, 65536 25.4 -> 24.5)
+    # entries of the n-point table tw): two small cached tables instead of a gather over all n (2^20: 235.6 -> 219.4 us, 65536 25.4 -> 24.5).
+    # f64: the gather of W_n^k from tw itself; the complex product of the two is six emulated operations (~270
+    # instructions), more than the gather costs (z2z 4096 110.8 -> 106.1 us)
     tw_in = """            %te = arith.muli %e_cfi, %bi_cfi : i32
+            %t0 = arith.addi %te, %te : i32
+            %t1 = arith.addi %t0, %c1 : i32
+            %ti0 = arith.index_cast %t0 : i32 to index
+            %ti1 = arith.index_cast %t1 : i32 to index
+            %wr = memref.load %tw[%ti0] : memref<?x{t}, 1>
+            %wi0 = memref.load %tw[%ti1] : memref<?x{t}, 1>
+            %wi = arith.mulf %wi0, %sgn : {t}
+            %q0 = arith.mulf %xi0, %wi : {t}
+            %nq0 = arith.negf %q0 : {t}
+            %xr = math.fma %xr0, %wr, %nq0 : {t}
+            %q1 = arith.mulf %xi0, %wr : {t}
+            %xi = math.fma %xr0, %wi, %q1 : {t}
+""".format(t=t) if twf and t == "f64" else """            %te = arith.muli %e_cfi, %bi_cfi : i32
             %tlo = arith.andi %te, %Sm : i32
             %thi = arith.shrui %te, %lS : i32
             %t0 = arith.addi %tlo, %tlo : i32
