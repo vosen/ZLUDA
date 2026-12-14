@@ -537,7 +537,7 @@ def g_pitch_2d_3d(c, t):
              dstPitch=pitch.value, Width=W, Height=H + 50)
     t.eq(c.cuMemcpy2D_v2(byref(big)), INVALID_VALUE, "cuMemcpy2D past the device allocation")
     arr = M2(srcType=3, dstType=2, dstDevice=dp.value, dstPitch=pitch.value, Width=W, Height=1)
-    t.eq(c.cuMemcpy2D_v2(byref(arr)), NOT_SUPPORTED, "cuMemcpy2D from a CUDA array (arrays are not supported)")
+    t.eq(c.cuMemcpy2D_v2(byref(arr)), INVALID_HANDLE, "cuMemcpy2D from a NULL CUDA array")
     # 2D memset
     t.eq(c.cuMemsetD2D8_v2(dp.value, pitch.value, 0xAB, 4, H), SUCCESS, "cuMemsetD2D8")
     raw = e.read(dp.value, pitch.value * H)

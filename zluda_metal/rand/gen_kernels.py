@@ -1,397 +1,446 @@
 #!/usr/bin/env python3
-"""Generates the MLIR (GPU dialect) of ZLUDA's cuRAND for Apple GPUs (src/rand.rs launches the kernels;
-mlir/build.sh compiles them).
+"""Generates kernels.mlir: the device code of ZLUDA's cuRAND for Apple GPUs, in MLIR's GPU dialect.
 
-Pseudo-random generators are counter based: word g (a 64-bit position in the generator's stream) is lane g % 4 of
-Philox4x32-10 (Salmon, Moraes, Dror, Shaw: "Parallel random numbers: as easy as 1, 2, 3", SC 2011) of the counter
-(g / 4 low, g / 4 high, 0, 0) under the key (k0, k1). Generating n results from offset o uses words o, o + 1, ...
-(two per double, two per normal pair of floats, four per normal pair of doubles). Poisson results draw from their
-own substreams: counter (o + e low, o + e high, draw + 1, 0x5049).
+Compiled like cuBLAS's kernels (blas/build.sh): the LLVM fork's MLIR, GPU -> AIR -> an AGX object, see
+rand/build.sh and build.rs.
 
-Distributions: uniform floats in (0, 1] ((w >> 8) + 1) * 2^-24, doubles ((53 bits) + 1) * 2^-53; normal by the
-Box-Muller transform of a pair of uniforms (log-normal: its exponential); Poisson by inversion of the CDF (the
-host's table, a binary search) for lambda < 12, otherwise the PTRS transformed rejection (Hoermann, "The
-transformed rejection method for generating Poisson random variables", 1993).
+Every pseudo-random generator is Philox4x32-10 (Salmon, Moraes, Dror, Shaw, "Parallel random numbers: as easy as
+1, 2, 3", SC 2011): block b of the stream is the 10-round bijection of the counter (b lo, b hi, 0, 0) under the key
+(seed lo, seed hi), four 32-bit words. Value v of the stream is word v % 4 of block v / 4 (u32 and f32 outputs) or
+the pair of words 2 (v % 2), 2 (v % 2) + 1 of block v / 2 (f64 outputs: 53 bits). The generator's offset (cuRAND's
+curandSetGeneratorOffset, advanced by each call) is the first value; one thread per block, writing the block's
+values in [start, start + n).
 
-Quasi-random: Sobol sequences, point i of dimension d is the xor of direction numbers v[d][k] over the set bits k of
-i's Gray code (scrambled: xor a per-dimension constant); results ordered by dimension. Uniform: the point's top
-bits plus half a unit (in (0, 1)); normal: the inverse normal CDF (f32: Wichura's PPND7; f64: Newton's method on
-erfc).
+* rand_u32: the words (curandGenerate)
+* rand_f32_{u,n,ln} / rand_f64_{u,n,ln}: one kernel per mode (uniform pays for no transcendentals): uniform in (0, 1] (cuRAND's range), 1 normal (Box-Muller on the block's pairs of
+  uniforms, mean + stddev z), 2 log-normal (exp of the normal)
+
+  gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
+
 import math
-import os
-import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
-from mlirgen import Kernel, buf, module  # noqa: E402
-
-M0, M1 = 0xD2511F53, 0xCD9E8D57
-W0, W1 = 0x9E3779B9, 0xBB67AE85
+M0, M1, W0, W1 = 0xD2511F53, 0xCD9E8D57, 0x9E3779B9, 0xBB67AE85
 
 
-def u32c(k, v):
-    """an i32 constant of the unsigned value v"""
-    v &= 0xFFFFFFFF
-    return k.const(v - (1 << 32) if v >= 1 << 31 else v, "i32")
+def s32(v):
+    """an i32 literal of a 32-bit pattern"""
+    return v - (1 << 32) if v >= 1 << 31 else v
 
 
-def philox(k, c, key):
-    """the four output words of Philox4x32-10"""
-    c0, c1, c2, c3 = c
-    k0, k1 = key
+def hdr():
+    return "module attributes {gpu.container_module} {\n  gpu.module @zluda_rand [#air.target<chip = \"agx-g14c\">] {\n"
+
+
+def ftr():
+    return "  }\n}\n"
+
+
+def gid():
+    return """      %bid = gpu.block_id x
+      %bdim = gpu.block_dim x
+      %tid = gpu.thread_id x
+      %gdim = gpu.grid_dim x
+      %b0 = arith.muli %bid, %bdim : index
+      %gi = arith.addi %b0, %tid : index
+      %gn = arith.muli %gdim, %bdim : index
+      %i = arith.index_cast %gi : index to i32
+      %stride = arith.index_cast %gn : index to i32
+"""
+
+
+def philox(ind):
+    """%x0..%x3 = Philox4x32-10 of counter (%blo, %bhi, 0, 0) and key (%k0, %k1)"""
+    w = []
+    w.append("{ind}%r0_c0 = arith.addi %blo, %c0 : i32".format(ind=ind))
+    w.append("{ind}%r0_c1 = arith.addi %bhi, %c0 : i32".format(ind=ind))
+    w.append("{ind}%r0_c2 = arith.addi %c0, %c0 : i32".format(ind=ind))
+    w.append("{ind}%r0_c3 = arith.addi %c0, %c0 : i32".format(ind=ind))
+    w.append("{ind}%r0_k0 = arith.addi %k0, %c0 : i32".format(ind=ind))
+    w.append("{ind}%r0_k1 = arith.addi %k1, %c0 : i32".format(ind=ind))
     for r in range(10):
-        lo0, hi0 = k.mului_ext(u32c(k, M0), c0)
-        lo1, hi1 = k.mului_ext(u32c(k, M1), c2)
-        c0, c1, c2, c3 = (k.bxor(k.bxor(hi1, c1), k0), lo1, k.bxor(k.bxor(hi0, c3), k1), lo0)
-        if r < 9:
-            k0 = k.add(k0, u32c(k, W0))
-            k1 = k.add(k1, u32c(k, W1))
-    return [c0, c1, c2, c3]
+        a, b = "r%d" % r, "r%d" % (r + 1)
+        w.append("{ind}%{b}_l0, %{b}_h0 = arith.mului_extended %{a}_c0, %cm0 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_l1, %{b}_h1 = arith.mului_extended %{a}_c2, %cm1 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_t0 = arith.xori %{b}_h1, %{a}_c1 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_c0 = arith.xori %{b}_t0, %{a}_k0 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_c1 = arith.addi %{b}_l1, %c0 : i32".format(ind=ind, b=b))
+        w.append("{ind}%{b}_t2 = arith.xori %{b}_h0, %{a}_c3 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_c2 = arith.xori %{b}_t2, %{a}_k1 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_c3 = arith.addi %{b}_l0, %c0 : i32".format(ind=ind, b=b))
+        w.append("{ind}%{b}_k0 = arith.addi %{a}_k0, %cw0 : i32".format(ind=ind, a=a, b=b))
+        w.append("{ind}%{b}_k1 = arith.addi %{a}_k1, %cw1 : i32".format(ind=ind, a=a, b=b))
+    for k in range(4):
+        w.append("{ind}%x{k} = arith.addi %r10_c{k}, %c0 : i32".format(ind=ind, k=k))
+    return "\n".join(w) + "\n"
 
 
-def split64(k, g):
-    """(low, high) i32 words of an i64"""
-    lo = k.cast("trunci", g, "i32")
-    hi = k.cast("trunci", k.shru(g, k.const(32, "i64")), "i32")
-    return lo, hi
+def consts():
+    return """      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %c2 = arith.constant 2 : i32
+      %c4 = arith.constant 4 : i32
+      %cm0 = arith.constant {m0} : i32
+      %cm1 = arith.constant {m1} : i32
+      %cw0 = arith.constant {w0} : i32
+      %cw1 = arith.constant {w1} : i32
+""".format(m0=s32(M0), m1=s32(M1), w0=s32(W0), w1=s32(W1))
 
 
-def word(k, g):
-    """the stream's word at the i64 position g"""
-    b = k.shru(g, k.const(2, "i64"))
-    lane = k.cast("trunci", k.band(g, k.const(3, "i64")), "i32")
-    lo, hi = split64(k, b)
-    z = k.const(0, "i32")
-    w = philox(k, [lo, hi, z, z], ["k0", "k1"])
-    r01 = k.select(k.cmpi("eq", lane, 0), w[0], w[1])
-    r23 = k.select(k.cmpi("eq", lane, 2), w[2], w[3])
-    return k.select(k.cmpi("ult", lane, 2), r01, r23)
+def block_loop(per, body):
+    """one thread per Philox block covering values [start, start + n) (start = (shi, slo) as 64 bits), per values a block"""
+    return """      %s64lo = arith.extui %slo : i32 to i64
+      %s64hi0 = arith.extui %shi : i32 to i64
+      %c32 = arith.constant 32 : i64
+      %s64hi = arith.shli %s64hi0, %c32 : i64
+      %s64 = arith.ori %s64hi, %s64lo : i64
+      %per64 = arith.constant {per} : i64
+      %n64 = arith.extui %n : i32 to i64
+      %bfirst = arith.divui %s64, %per64 : i64
+      %e64 = arith.addi %s64, %n64 : i64
+      %e1 = arith.addi %e64, %per64 : i64
+      %one64 = arith.constant 1 : i64
+      %e2 = arith.subi %e1, %one64 : i64
+      %bend = arith.divui %e2, %per64 : i64
+      %nb64 = arith.subi %bend, %bfirst : i64
+      %nb = arith.trunci %nb64 : i64 to i32
+      scf.for %q = %i to %nb step %stride : i32 {{
+        %q64 = arith.extui %q : i32 to i64
+        %b64 = arith.addi %bfirst, %q64 : i64
+        %blo = arith.trunci %b64 : i64 to i32
+        %bhs = arith.shrui %b64, %c32 : i64
+        %bhi = arith.trunci %bhs : i64 to i32
+        %v0 = arith.muli %b64, %per64 : i64
+{body}      }}
+""".format(per=per, body=body)
 
 
-def pos(k, e, mult=1, plus=0):
-    """the i64 position off + e * mult + plus"""
-    e64 = k.cast("extui", e, "i64")
-    if mult != 1:
-        e64 = k.mul(e64, k.const(mult, "i64"))
-    if plus:
-        e64 = k.add(e64, k.const(plus, "i64"))
-    return k.add("off", e64)
+def store(t, mem, vals, per, ind="        "):
+    """stores vals[j] (j < per) at out[v0 + j - start] for v0 + j in [start, start + n)"""
+    w = []
+    for j, v in enumerate(vals):
+        w.append("""{ind}%vj{j} = arith.addi %v0, %cj{j} : i64
+{ind}%in{j}a = arith.cmpi uge, %vj{j}, %s64 : i64
+{ind}%in{j}b = arith.cmpi ult, %vj{j}, %e64 : i64
+{ind}%in{j} = arith.andi %in{j}a, %in{j}b : i1
+{ind}scf.if %in{j} {{
+{ind}  %o{j}64 = arith.subi %vj{j}, %s64 : i64
+{ind}  %o{j} = arith.index_cast %o{j}64 : i64 to index
+{ind}  memref.store {v}, %{mem}[%o{j}] : memref<?x{t}, 1>
+{ind}}}""".format(ind=ind, j=j, v=v, mem=mem, t=t))
+    cj = "".join("{ind}%cj{j} = arith.constant {j} : i64\n".format(ind=ind, j=j) for j in range(per))
+    return cj + "\n".join(w) + "\n"
 
 
-def unif_f32(k, w):
-    """(w >> 8) + 1 times 2^-24: (0, 1]"""
-    m = k.add(k.shru(w, 8), 1)
-    return k.mul(k.cast("uitofp", m, "f32"), k.const(2.0 ** -24, "f32"))
+def rand_u32():
+    body = philox("        ") + store("i32", "out", ["%x0", "%x1", "%x2", "%x3"], 4)
+    return """    gpu.func @rand_u32(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %out: memref<?xi32, 1>) kernel {{
+{gid}{consts}{loop}      gpu.return
+    }}
+""".format(gid=gid(), consts=consts(), loop=block_loop(4, body))
 
 
-def unif_f64(k, w0, w1):
-    """53 bits of (w0, w1), plus 1, times 2^-53: (0, 1]"""
-    a = k.cast("extui", w0, "i64")
-    b = k.cast("extui", w1, "i64")
-    m = k.bor(k.shl(k.shru(a, k.const(11, "i64")), k.const(32, "i64")), b)
-    m = k.add(m, k.const(1, "i64"))
-    return k.mul(k.cast("uitofp", m, "f64"), k.const(2.0 ** -53, "f64"))
+def uniform32(x, name):
+    """(x + 1) 2^-32 in (0, 1]: x's top 24 bits, so that the f32 is exact, + 2^-24"""
+    return """        %{n}_s = arith.shrui %{x}, %c8 : i32
+        %{n}_f = arith.uitofp %{n}_s : i32 to f32
+        %{n}_m = arith.mulf %{n}_f, %p24 : f32
+        %{n} = arith.addf %{n}_m, %p24 : f32
+""".format(n=name, x=x)
 
 
-PRNG_ARGS = [("n", "i32"), ("k0", "i32"), ("k1", "i32"), ("off", "i64")]
+def uniform64(hi, lo, name):
+    """53 bits s of (hi, lo) as the double (s + 1) 2^-53 in (0, 1], exact: its bits from s + 1's leading zeros
+    (integer operations instead of the soft-float i64 -> f64 conversion, multiply and add)"""
+    return """        %{n}_h = arith.extui %{hi} : i32 to i64
+        %{n}_l = arith.extui %{lo} : i32 to i64
+        %{n}_hs = arith.shli %{n}_h, %c32 : i64
+        %{n}_w = arith.ori %{n}_hs, %{n}_l : i64
+        %{n}_s = arith.shrui %{n}_w, %c11 : i64
+        %{n}_1 = arith.constant 1 : i64
+        %{n}_mi = arith.addi %{n}_s, %{n}_1 : i64
+        %{n}_lz = math.ctlz %{n}_mi : i64
+        %{n}_63 = arith.constant 63 : i64
+        %{n}_e = arith.subi %{n}_63, %{n}_lz : i64
+        %{n}_52 = arith.constant 52 : i64
+        %{n}_sh0 = arith.subi %{n}_52, %{n}_e : i64
+        %{n}_z = arith.constant 0 : i64
+        %{n}_neg = arith.cmpi slt, %{n}_sh0, %{n}_z : i64
+        %{n}_sh = arith.select %{n}_neg, %{n}_z, %{n}_sh0 : i64
+        %{n}_ms = arith.shli %{n}_mi, %{n}_sh : i64
+        %{n}_mk = arith.constant 4503599627370495 : i64
+        %{n}_mm = arith.andi %{n}_ms, %{n}_mk : i64
+        %{n}_ma = arith.select %{n}_neg, %{n}_z, %{n}_mm : i64
+        %{n}_970 = arith.constant 970 : i64
+        %{n}_be = arith.addi %{n}_e, %{n}_970 : i64
+        %{n}_bs = arith.shli %{n}_be, %{n}_52 : i64
+        %{n}_bits = arith.ori %{n}_bs, %{n}_ma : i64
+        %{n} = arith.bitcast %{n}_bits : i64 to f64
+""".format(n=name, hi=hi, lo=lo)
 
 
-def prng_u32():
-    k = Kernel("prng_u32", PRNG_ARGS + [("out", buf("i32"))])
-    with k.grid_loop("n") as e:
-        k.store(word(k, pos(k, e)), "out", e)
-    return k.text()
+def box_muller(t, u, v, a, b):
+    """%a, %b = two normals of uniforms %u (in (0, 1]) and %v"""
+    return """        %{a}_l = math.log %{u} : {t}
+        %{a}_l2 = arith.mulf %{a}_l, %m2 : {t}
+        %{a}_r = math.sqrt %{a}_l2 : {t}
+        %{a}_t = arith.mulf %{v}, %tau : {t}
+        %{a}_c = math.cos %{a}_t : {t}
+        %{a}_s = math.sin %{a}_t : {t}
+        %{a}_z = arith.mulf %{a}_r, %{a}_c : {t}
+        %{b}_z = arith.mulf %{a}_r, %{a}_s : {t}
+""".format(t=t, u=u, v=v, a=a, b=b)
 
 
-def prng_uniform(t):
-    k = Kernel("prng_uniform_" + t, PRNG_ARGS + [("out", buf(t))])
-    with k.grid_loop("n") as e:
-        if t == "f32":
-            v = unif_f32(k, word(k, pos(k, e)))
+def log64t(x, o):
+    """%o = log(%x) for a normal positive f64 through the host's 16384-entry table %ltab (src/rand.rs log_table: 1 / c
+    and -log(1 / c) at the centre c of each 2^-14 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
+    (|r| < 2^-15), log x = k ln2 + log c + log1p(r) to r^3 (truncation < 3e-19): no division (math.log's general
+    expansion was ~200 of the f64 normal's 747 us; 128 entries to r^6 -> 16384 to r^3: 446.4 -> 336.5 us; k ln2 from %ltab[65600 + k], k in [-64, 63], as
+    the conversion and product rounded: 336.5 -> 317.5 us)"""
+    w = ["""        %{o}_ix = arith.bitcast {x} : f64 to i64
+        %{o}_off = arith.constant 4604367669032910848 : i64
+        %{o}_tmp = arith.subi %{o}_ix, %{o}_off : i64
+        %{o}_c45 = arith.constant 38 : i64
+        %{o}_ti = arith.shrui %{o}_tmp, %{o}_c45 : i64
+        %{o}_c127 = arith.constant 16383 : i64
+        %{o}_i = arith.andi %{o}_ti, %{o}_c127 : i64
+        %{o}_c52 = arith.constant 52 : i64
+        %{o}_k = arith.shrsi %{o}_tmp, %{o}_c52 : i64
+        %{o}_em = arith.constant -4503599627370496 : i64
+        %{o}_te = arith.andi %{o}_tmp, %{o}_em : i64
+        %{o}_iz = arith.subi %{o}_ix, %{o}_te : i64
+        %{o}_z = arith.bitcast %{o}_iz : i64 to f64
+        %{o}_c1 = arith.constant 1 : i64
+        %{o}_i2 = arith.shli %{o}_i, %{o}_c1 : i64
+        %{o}_i2b = arith.addi %{o}_i2, %{o}_c1 : i64
+        %{o}_x0 = arith.index_cast %{o}_i2 : i64 to index
+        %{o}_x1 = arith.index_cast %{o}_i2b : i64 to index
+        %{o}_invc = memref.load %ltab[%{o}_x0] : memref<?xf64, 1>
+        %{o}_logc = memref.load %ltab[%{o}_x1] : memref<?xf64, 1>
+        %{o}_zc = arith.mulf %{o}_z, %{o}_invc : f64
+        %{o}_one = arith.constant 1.0 : f64
+        %{o}_r = arith.subf %{o}_zc, %{o}_one : f64
+        %{o}_kb = arith.constant 65600 : i64
+        %{o}_ki = arith.addi %{o}_k, %{o}_kb : i64
+        %{o}_kx = arith.index_cast %{o}_ki : i64 to index
+        %{o}_kl = memref.load %ltab[%{o}_kx] : memref<?xf64, 1>
+        %{o}_hi = arith.addf %{o}_kl, %{o}_logc : f64
+""".format(x=x, o=o)]
+    coef = [1.0 / 3, -1.0 / 2]
+    w.append("        %{o}_p0 = arith.constant {c:.20e} : f64\n".format(o=o, c=coef[0]))
+    for k, cf in enumerate(coef[1:], 1):
+        w.append("""        %{o}_pc{k} = arith.constant {c:.20e} : f64
+        %{o}_pm{k} = arith.mulf %{o}_r, %{o}_p{k1} : f64
+        %{o}_p{k} = arith.addf %{o}_pm{k}, %{o}_pc{k} : f64
+""".format(o=o, k=k, k1=k - 1, c=cf))
+    w.append("""        %{o}_r2 = arith.mulf %{o}_r, %{o}_r : f64
+        %{o}_q = arith.mulf %{o}_r2, %{o}_p{last} : f64
+        %{o}_lp = arith.addf %{o}_q, %{o}_r : f64
+        %{o} = arith.addf %{o}_hi, %{o}_lp : f64
+""".format(o=o, last=len(coef) - 1))
+    return "".join(w)
+
+
+def exp64t(x, o):
+    """%o = exp(%x) for an f64 through the host's table %ltab[65664 + j] = 2^(j / 8192) (src/rand.rs log_table):
+    n = round(x 8192 / ln2) (by adding 1.5 2^52), x = n ln2 / 8192 + r (ln2 / 8192 in two parts, the first of 29
+    bits: n times it exact), |r| < 4.3e-5, exp x = 2^(n >> 13) T[n & 8191] (1 + r + r^2 / 2 + r^3 / 6) (truncation
+    < 2e-19), the power of two added to the exponent field; |x| >= 700 (and NaN) math.exp's, in a branch of their own
+    (math.exp's general expansion: lognormal_d 1047.9 -> 569.9 us)"""
+    return """        %{o}_xb = arith.bitcast {x} : f64 to i64
+        %{o}_am = arith.constant 9223372036854775807 : i64
+        %{o}_ax = arith.andi %{o}_xb, %{o}_am : i64
+        %{o}_lim = arith.constant 4649368480934526976 : i64
+        %{o}_ok = arith.cmpi ult, %{o}_ax, %{o}_lim : i64
+        %{o} = scf.if %{o}_ok -> (f64) {{
+          %{o}_il = arith.constant 11818.557774962388 : f64
+          %{o}_sh = arith.constant 6755399441055744.0 : f64
+          %{o}_t0 = arith.mulf {x}, %{o}_il : f64
+          %{o}_kd = arith.addf %{o}_t0, %{o}_sh : f64
+          %{o}_kb = arith.bitcast %{o}_kd : f64 to i64
+          %{o}_sb = arith.constant 4843621399236968448 : i64
+          %{o}_ni = arith.subi %{o}_kb, %{o}_sb : i64
+          %{o}_nd = arith.subf %{o}_kd, %{o}_sh : f64
+          %{o}_l1 = arith.constant 8.461269271720084e-05 : f64
+          %{o}_l2 = arith.constant 2.2224560528615066e-13 : f64
+          %{o}_a1 = arith.mulf %{o}_nd, %{o}_l1 : f64
+          %{o}_r0 = arith.subf {x}, %{o}_a1 : f64
+          %{o}_a2 = arith.mulf %{o}_nd, %{o}_l2 : f64
+          %{o}_r = arith.subf %{o}_r0, %{o}_a2 : f64
+          %{o}_r2 = arith.mulf %{o}_r, %{o}_r : f64
+          %{o}_c6 = arith.constant {c6!r} : f64
+          %{o}_q0 = arith.mulf %{o}_r, %{o}_c6 : f64
+          %{o}_q = arith.addf %{o}_q0, %halfd : f64
+          %{o}_rq = arith.mulf %{o}_r2, %{o}_q : f64
+          %{o}_t = arith.addf %{o}_rq, %{o}_r : f64
+          %{o}_jm = arith.constant 8191 : i64
+          %{o}_j = arith.andi %{o}_ni, %{o}_jm : i64
+          %{o}_c13 = arith.constant 13 : i64
+          %{o}_k = arith.shrsi %{o}_ni, %{o}_c13 : i64
+          %{o}_tb = arith.constant 65664 : i64
+          %{o}_ti = arith.addi %{o}_j, %{o}_tb : i64
+          %{o}_tx = arith.index_cast %{o}_ti : i64 to index
+          %{o}_T = memref.load %ltab[%{o}_tx] : memref<?xf64, 1>
+          %{o}_Tt = arith.mulf %{o}_T, %{o}_t : f64
+          %{o}_p = arith.addf %{o}_T, %{o}_Tt : f64
+          %{o}_pb = arith.bitcast %{o}_p : f64 to i64
+          %{o}_c52 = arith.constant 52 : i64
+          %{o}_ks = arith.shli %{o}_k, %{o}_c52 : i64
+          %{o}_rb = arith.addi %{o}_pb, %{o}_ks : i64
+          %{o}_res = arith.bitcast %{o}_rb : i64 to f64
+          scf.yield %{o}_res : f64
+        }} else {{
+          %{o}_e = math.exp {x} : f64
+          scf.yield %{o}_e : f64
+        }}
+""".format(x=x, o=o, c6=1.0 / 6)
+
+
+def box_muller64(u, vs, a, b):
+    """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer m - 1): the
+    angle 2 pi m 2^-53 split exactly in integers into the nearest of 16384 table angles 2 pi j / 16384 and a
+    remainder b, |b| <= pi / 16384; sin / cos as sin(t_j + b) from the host's table (%ltab[32768 + 2 j]: cos, sin;
+    src/rand.rs log_table) and b's short polynomials (sin b - b^3 / 6, cos 1 - b^2 / 2: < 6e-17). Was fdlibm's
+    quadrant reduction and degree-13 kernels (579.3 -> 573.8 us); 256 entries with sin to b^5 and cos to b^4 ->
+    2048 (518.1 -> 483.6 us) -> 16384 (446.4 us; a 256 KB table gathered at random: its cache behaviour is the
+    simulator's, not measured on a machine)"""
+    w = [log64t("%" + u, a + "_l"), """        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
+        %{a}_r = math.sqrt %{a}_l2 : f64
+        %{a}_m = arith.addi %{vs}, %one64 : i64
+        %{a}_hh = arith.constant 274877906944 : i64
+        %{a}_mh = arith.addi %{a}_m, %{a}_hh : i64
+        %{a}_c42 = arith.constant 39 : i64
+        %{a}_j = arith.shrui %{a}_mh, %{a}_c42 : i64
+        %{a}_js = arith.shli %{a}_j, %{a}_c42 : i64
+        %{a}_ri = arith.subi %{a}_m, %{a}_js : i64
+        %{a}_c2047 = arith.constant 16383 : i64
+        %{a}_jj = arith.andi %{a}_j, %{a}_c2047 : i64
+        %{a}_j2 = arith.shli %{a}_jj, %one64 : i64
+        %{a}_c256 = arith.constant 32768 : i64
+        %{a}_tc = arith.addi %{a}_j2, %{a}_c256 : i64
+        %{a}_ts = arith.addi %{a}_tc, %one64 : i64
+        %{a}_tci = arith.index_cast %{a}_tc : i64 to index
+        %{a}_tsi = arith.index_cast %{a}_ts : i64 to index
+        %{a}_cj = memref.load %ltab[%{a}_tci] : memref<?xf64, 1>
+        %{a}_sj = memref.load %ltab[%{a}_tsi] : memref<?xf64, 1>
+        %{a}_rf = arith.sitofp %{a}_ri : i64 to f64
+        %{a}_x = arith.mulf %{a}_rf, %pi52 : f64
+        %{a}_x2 = arith.mulf %{a}_x, %{a}_x : f64
+        %{a}_s3 = arith.constant {s3:.20e} : f64
+        %{a}_xx2 = arith.mulf %{a}_x, %{a}_x2 : f64
+        %{a}_sc = arith.mulf %{a}_xx2, %{a}_s3 : f64
+        %{a}_sinb = arith.addf %{a}_sc, %{a}_x : f64
+        %{a}_cc = arith.mulf %{a}_x2, %halfd : f64
+        %{a}_cosb = arith.subf %oned, %{a}_cc : f64
+        %{a}_p1 = arith.mulf %{a}_cj, %{a}_cosb : f64
+        %{a}_p2 = arith.mulf %{a}_sj, %{a}_sinb : f64
+        %{a}_c = arith.subf %{a}_p1, %{a}_p2 : f64
+        %{a}_p3 = arith.mulf %{a}_sj, %{a}_cosb : f64
+        %{a}_p4 = arith.mulf %{a}_cj, %{a}_sinb : f64
+        %{a}_s = arith.addf %{a}_p3, %{a}_p4 : f64
+        %{a}_z = arith.mulf %{a}_r, %{a}_c : f64
+        %{b}_z = arith.mulf %{a}_r, %{a}_s : f64
+""".format(a=a, b=b, u=u, vs=vs, s3=-1.0 / 6)]
+    return "".join(w)
+
+
+def dist(t, names, mode):
+    """%name_o = mode 0: the uniform, 1: mean + std z, 2: exp of it (z: the normals %name_z)"""
+    w = []
+    for nm, un in names:
+        if mode == 0:
+            w.append("        %{n}_o = arith.addf %{u}, %zero : {t}\n".format(n=nm, u=un, t=t))
+            continue
+        if t == "f64" and mode == 1:
+            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend: 573.8 -> 549.2 us); the
+            # kernel's %mode 3 (src/rand.rs: mean +0, sd 1) a uniform branch to z itself, a -0 as +0 (z 1 + 0)
+            w.append("""        %{n}_o = scf.if %stdn -> (f64) {{
+          %{n}_zb = arith.bitcast %{n}_z : f64 to i64
+          %{n}_z2 = arith.shli %{n}_zb, %one64 : i64
+          %{n}_zz = arith.cmpi eq, %{n}_z2, %zero64 : i64
+          %{n}_zc = arith.select %{n}_zz, %zero64, %{n}_zb : i64
+          %{n}_zo = arith.bitcast %{n}_zc : i64 to f64
+          scf.yield %{n}_zo : f64
+        }} else {{
+          %{n}_sm = arith.mulf %{n}_z, %sd : f64
+          %{n}_sz = arith.addf %{n}_sm, %mean : f64
+          scf.yield %{n}_sz : f64
+        }}
+""".format(n=nm))
+            continue
+        if t == "f64":
+            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend)
+            w.append("        %{n}_sm = arith.mulf %{n}_z, %sd : f64\n        %{n}_sz = arith.addf %{n}_sm, %mean : f64\n".format(n=nm))
         else:
-            v = unif_f64(k, word(k, pos(k, e, 2)), word(k, pos(k, e, 2, 1)))
-        k.store(v, "out", e)
-    return k.text()
+            w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
+        if mode == 2 and t == "f64":
+            w.append(exp64t("%" + nm + "_sz", nm + "_o"))
+            continue
+        w.append(("        %{n}_o = math.exp %{n}_sz : {t}\n" if mode == 2 else
+                  "        %{n}_o = arith.addf %{n}_sz, %zero : {t}\n").format(n=nm, t=t))
+    return "".join(w)
 
 
-def prng_normal(t):
-    """element e is the cosine (even e) or sine (odd e) half of the Box-Muller pair e / 2; log != 0: exp of it"""
-    k = Kernel("prng_normal_" + t, PRNG_ARGS + [("mean", t), ("std", t), ("lg", "i32"), ("out", buf(t))])
-    with k.grid_loop("n") as e:
-        j = k.shru(e, 1)
-        if t == "f32":
-            u1 = unif_f32(k, word(k, pos(k, j, 2)))
-            u2 = unif_f32(k, word(k, pos(k, j, 2, 1)))
-        else:
-            u1 = unif_f64(k, word(k, pos(k, j, 4)), word(k, pos(k, j, 4, 1)))
-            u2 = unif_f64(k, word(k, pos(k, j, 4, 2)), word(k, pos(k, j, 4, 3)))
-        r = k.math("sqrt", k.mul(k.const(-2.0, t), k.math("log", u1)))
-        a = k.mul(u2, k.const(2 * math.pi, t))
-        odd = k.cmpi("ne", k.band(e, 1), 0)
-        cs = k.select(odd, k.math("sin", a), k.math("cos", a))
-        v = k.fma(k.mul(r, cs), "std", "mean")
-        ex = k.math("exp", v)
-        k.store(k.select(k.cmpi("ne", "lg", 0), ex, v), "out", e)
-    return k.text()
+# one kernel per mode (uniform with no transcendentals): rand_{f32,f64}_{u,n,ln}
+MODES = ((0, "u"), (1, "n"), (2, "ln"))
 
 
-def prng_poisson():
-    """Poisson(lambda) per element, from the element's own substream of uniforms. All in f32: lambda is carried as
-    a high and a low f32 word and the acceptance test of PTRS is written so that nothing large cancels (see
-    log_pmf). The PTRS loop ends as soon as the element has its value."""
-    # lambda < 12: cdf is F(0) .. F(63) (src/rand.rs, F(63) above 1)
-    k = Kernel("prng_poisson", PRNG_ARGS + [("lam", "f64"), ("cdf", buf("f32")), ("out", buf("i32"))])
-    small = k.cmpf("olt", "lam", k.const(12.0, "f64"))
-    lam = k.cast("truncf", "lam", "f32")
-    lam_lo = k.cast("truncf", k.sub("lam", k.cast("extf", lam, "f64")), "f32")
-    # PTRS constants
-    slam = k.math("sqrt", lam)
-    loglam = k.math("log", lam)
-    b = k.fma(slam, k.const(2.53, "f32"), k.const(0.931, "f32"))
-    a = k.fma(b, k.const(0.02483, "f32"), k.const(-0.059, "f32"))
-    invalpha = k.add(k.divf(k.const(1.1328, "f32"), k.sub(b, k.const(3.4, "f32"))), k.const(1.1239, "f32"))
-    vr = k.sub(k.const(0.9277, "f32"), k.divf(k.const(3.6224, "f32"), k.sub(b, k.const(2.0, "f32"))))
-    loginva = k.math("log", invalpha)
-    with k.grid_loop("n") as e:
-        g = pos(k, e)
-        glo, ghi = split64(k, g)
-        tag = k.const(0x5049, "i32")
-
-        def draw(d):
-            """the d-th (an i32 SSA value) uniform of the element: Philox of (g, d + 1, tag)"""
-            w = philox(k, [glo, ghi, k.add(d, 1), tag], ["k0", "k1"])
-            return unif_f32(k, w[0]), unif_f32(k, w[1])
-
-        with k.if_(small, ["i32"]) as f:
-            # inversion: the smallest k with F(k) >= u, the count of F(j) < u, by a branchless binary search of
-            # the table (lambda < 12 reaches F = 1 - 2^-24 long before 63)
-            u, _ = draw(k.const(0, "i32"))
-            lo = k.const(0, "i32")
-            for st in (32, 16, 8, 4, 2, 1):
-                fv = k.load("cdf", k.add(lo, st - 1))
-                lo = k.select(k.cmpf("olt", fv, u), k.add(lo, st), lo)
-            k.yield_(lo)
-            f.else_()
-            # PTRS (Hormann 1993), at most 256 rounds
-            with k.while_([k.const(0, "i32"), k.const(0, "i32"), k.const(0, "i32")]) as w:
-                it, res, done = w.args
-                w.do(k.band(k.cmpi("eq", done, 0), k.cmpi("slt", it, k.const(256, "i32"))))
-                it, res, done = w.args
-                u0, v = draw(it)
-                uu = k.sub(u0, k.const(0.5, "f32"))
-                us = k.sub(k.const(0.5, "f32"), k.math("absf", uu))
-                kf = k.math("floor", k.add(k.mul(k.add(k.divf(k.mul(a, k.const(2.0, "f32")), us), b), uu),
-                                           k.add(lam, k.const(0.43, "f32"))))
-                ki = k.cast("fptosi", kf, "i32")
-                quick = k.band(k.cmpf("oge", us, k.const(0.07, "f32")), k.cmpf("ole", v, vr))
-                reject = k.bor(k.cmpf("olt", kf, k.const(0.0, "f32")),
-                               k.band(k.cmpf("olt", us, k.const(0.013, "f32")), k.cmpf("ogt", v, us)))
-                # log V + log(invalpha) - log(a / us^2 + b) <= -lambda + k log lambda - log k!
-                lhs = k.add(k.add(k.math("log", v), loginva),
-                            k.neg(k.math("log", k.add(k.divf(a, k.mul(us, us)), b))))
-                rhs = log_pmf(k, kf, lam, lam_lo, loglam)
-                accept = k.bor(quick, k.band(k.cmpi("eq", reject, 0, "i1"), k.cmpf("ole", lhs, rhs)))
-                k.yield_(k.add(it, 1), ki, k.cast("extui", accept, "i32"))
-            k.yield_(w.results[1])
-        k.store(f.results[0], "out", e)
-    return k.text()
+def rand_f32(mode, suf):
+    body = philox("        ")
+    body += "".join(uniform32("x%d" % k, "u%d" % k) for k in range(4))
+    if mode:
+        body += box_muller("f32", "u0", "u1", "a", "b") + box_muller("f32", "u2", "u3", "c", "d")
+    body += dist("f32", [("a", "u0"), ("b", "u1"), ("c", "u2"), ("d", "u3")], mode)
+    body += store("f32", "out", ["%a_o", "%b_o", "%c_o", "%d_o"], 4)
+    return """    gpu.func @rand_f32_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f32, %sd: f32, %out: memref<?xf32, 1>) kernel {{
+{gid}{consts}      %c8 = arith.constant 8 : i32
+      %p24 = arith.constant 5.9604644775390625e-08 : f32
+      %m2 = arith.constant -2.0 : f32
+      %tau = arith.constant 6.283185307179586 : f32
+      %zero = arith.constant -0.0 : f32
+{loop}      gpu.return
+    }}
+""".format(gid=gid(), consts=consts(), loop=block_loop(4, body), suf=suf)
 
 
-def log1p_minus(k, t):
-    """log(1 + t) - t for t > -1, without cancellation near 0 (a series for |t| < 1/4)"""
-    c = k.const(0.0, "f32")
-    for n in range(12, 1, -1):
-        c = k.fma(c, t, k.const((-1.0) ** (n + 1) / n, "f32"))
-    ser = k.mul(k.mul(t, t), c)
-    # log1p accurately: u = 1 + t, log(u) * t / (u - 1) (t itself when u rounds to 1)
-    u = k.add(k.const(1.0, "f32"), t)
-    one = k.const(1.0, "f32")
-    lp = k.select(k.cmpf("oeq", u, one), t, k.mul(k.math("log", u), k.divf(t, k.sub(u, one))))
-    direct = k.sub(lp, t)
-    return k.select(k.cmpf("olt", k.math("absf", t), k.const(0.25, "f32")), ser, direct), lp
-
-
-def log_pmf(k, x, lam, lam_lo, loglam):
-    """log(lambda^x e^-lambda / x!) in f32 for an integral x >= 0, lambda = lam + lam_lo. Below 10 from a table of
-    log x!; above with y = x + 1, t = (lambda - y) / y and Stirling's series, as
-    y (log(1 + t) - t) - log(1 + t) - log(2 pi y) / 2 - 1 / (12 y) + 1 / (360 y^3) - 1 / (1260 y^5),
-    in which every term is small when x is near lambda"""
-    t = "f32"
-    table = [math.lgamma(i + 1.0) for i in range(10)]
-    r = k.const(table[9], t)
-    for i in range(8, -1, -1):
-        r = k.select(k.cmpf("oeq", x, k.const(float(i), t)), k.const(table[i], t), r)
-    low = k.sub(k.sub(k.mul(x, loglam), k.add(lam, lam_lo)), r)
-    y = k.add(x, k.const(1.0, t))
-    d = k.add(k.sub(lam, y), lam_lo)
-    tt = k.divf(d, y)
-    f, lp = log1p_minus(k, tt)
-    iy = k.divf(k.const(1.0, t), y)
-    iy2 = k.mul(iy, iy)
-    ser = k.mul(iy, k.add(k.const(1.0 / 12, t), k.mul(iy2, k.add(k.const(-1.0 / 360, t),
-                                                                  k.mul(iy2, k.const(1.0 / 1260, t))))))
-    high = k.sub(k.sub(k.sub(k.mul(y, f), lp), k.mul(k.const(0.5, t), k.math("log", y))),
-                 k.add(ser, k.const(0.5 * math.log(2 * math.pi), t)))
-    return k.select(k.cmpf("olt", x, k.const(9.5, t)), low, high)
-
-
-# Wichura's PPND7 (Applied Statistics algorithm AS 241, 1988): rational approximations of the normal quantile to
-# about 1e-7 relative, for |p - 1/2| <= 0.425 in r = 0.180625 - q^2, else in r = sqrt(-log min(p, 1 - p)) - 1.6
-# (r <= 5) or - 5: numerator and denominator coefficients from the constant term up
-PPND7 = [
-    ([3.3871327179, 50.434271938, 159.29113202, 59.109374720], [1.0, 17.895169469, 78.757757664, 67.187563600]),
-    ([1.4234372777, 2.7568153900, 1.3067284816, 0.17023821103], [1.0, 0.73700164250, 0.12021132975]),
-    ([6.6579051150, 3.0812263860, 0.42868294337, 0.017337203997], [1.0, 0.24197894225, 0.012258202635]),
-]
-
-
-def inv_normal_f32(k, u):
-    """the standard normal quantile of u in (0, 1), f32: PPND7, the three regions' polynomials all evaluated (no
-    branches) and the right one selected"""
-    t = "f32"
-
-    def poly(cs, x):
-        acc = k.const(cs[-1], t)
-        for c in reversed(cs[:-1]):
-            acc = k.fma(acc, x, k.const(c, t))
-        return acc
-
-    q = k.sub(u, k.const(0.5, t))
-    central = k.band(k.cmpf("oge", q, k.const(-0.425, t)), k.cmpf("ole", q, k.const(0.425, t)))
-    rc = k.sub(k.const(0.180625, t), k.mul(q, q))
-    neg = k.cmpf("olt", q, k.const(0.0, t))
-    pm = k.select(neg, u, k.sub(k.const(1.0, t), u))
-    rt = k.math("sqrt", k.neg(k.math("log", pm)))
-    near = k.cmpf("ole", rt, k.const(5.0, t))
-    rr = k.sub(rt, k.select(near, k.const(1.6, t), k.const(5.0, t)))
-    num_t = k.select(near, poly(PPND7[1][0], rr), poly(PPND7[2][0], rr))
-    den_t = k.select(near, poly(PPND7[1][1], rr), poly(PPND7[2][1], rr))
-    num = k.select(central, k.mul(q, poly(PPND7[0][0], rc)), num_t)
-    den = k.select(central, poly(PPND7[0][1], rc), den_t)
-    v = k.divf(num, den)
-    return k.select(k.band(neg, k.bxor(central, k.const(1, "i1"))), k.neg(v), v)
-
-
-def inv_normal(k, u, t):
-    """the standard normal quantile of u in (0, 1): f32 by PPND7; f64 from an initial rational approximation
-    (Abramowitz and Stegun 26.2.23) refined by Newton's method on the CDF 0.5 erfc(-x / sqrt 2)"""
-    if t == "f32":
-        return inv_normal_f32(k, u)
-    half = k.const(0.5, t)
-    lower = k.cmpf("olt", u, half)
-    p = k.select(lower, u, k.sub(k.const(1.0, t), u))
-    tt = k.math("sqrt", k.mul(k.const(-2.0, t), k.math("log", p)))
-    num = k.fma(k.fma(tt, k.const(0.010328, t), k.const(0.802853, t)), tt, k.const(2.515517, t))
-    den = k.fma(k.fma(k.fma(tt, k.const(0.001308, t), k.const(0.189269, t)), tt, k.const(1.432788, t)), tt,
-                k.const(1.0, t))
-    # x0 >= 0 is the quantile of 1 - p; z = -x0 that of p
-    z = k.neg(k.sub(tt, k.divf(num, den)))
-    for _ in range(4):
-        cdf = k.mul(half, k.math("erfc", k.mul(z, k.const(-1.0 / math.sqrt(2.0), t))))
-        pdf = k.mul(k.math("exp", k.mul(k.mul(z, z), k.const(-0.5, t))), k.const(1.0 / math.sqrt(2 * math.pi), t))
-        z = k.sub(z, k.divf(k.sub(cdf, p), pdf))
-    return k.select(lower, z, k.neg(z))
-
-
-def sobol(width, out):
-    """out: "u" (raw), "f32" / "f64" uniform or (mode != 0) normal / log-normal. Point i (= off + j) of dimension d
-    (out[d * per + j], per = n / dims)"""
-    it = "i32" if width == 32 else "i64"
-    ot = {"u": it, "f32": "f32", "f64": "f64"}[out]
-    args = [("n", "i32"), ("dims", "i32"), ("off", "i64"), ("dirs", buf(it)), ("scr", buf(it))]
-    if out != "u":
-        args += [("mode", "i32"), ("mean", ot), ("std", ot)]
-    k = Kernel("sobol%d_%s" % (width, out), args + [("out", buf(ot))])
-    per = k.divu("n", "dims")
-    gi, gn = k.ids()
-    lane = k.remu(gi, 32)  # blocks of 256: the SIMD group's lanes are consecutive points
-    zero = k.const(0, it)
-
-    def by_bits(gray, base):
-        """the XOR of the direction numbers of gray's set bits (bits from the width on have none), up to its top
-        set bit (Sobol32 in 32-bit arithmetic)"""
-        g0 = k.cast("trunci", gray, "i32") if width == 32 else gray
-        with k.while_([g0, k.const(0, "i32"), zero]) as w:
-            g, b, acc = w.args
-            w.do(k.band(k.cmpi("ne", g, k.const(0, it)), k.cmpi("slt", b, k.const(width, "i32"))))
-            g, b, acc = w.args
-            x = k.bxor(acc, k.load("dirs", k.add(base, b)))
-            odd = k.cmpi("ne", k.band(g, k.const(1, it)), k.const(0, it))
-            k.yield_(k.shru(g, k.const(1, it)), k.add(b, 1), k.select(odd, x, acc))
-        return w.results[2]
-
-    # SIMD group by SIMD group (every lane runs the loop: the fast path's shuffles need them all)
-    with k.for_(k.sub(gi, lane), "n", gn) as eb:
-        e = k.add(eb, lane)
-        valid = k.cmpi("slt", e, "n")
-        ec = k.select(valid, e, k.sub("n", 1))
-        d = k.divu(ec, per)
-        j = k.remu(ec, per)
-        i = k.add("off", k.cast("extui", j, "i64"))
-        gray = k.bxor(i, k.shru(i, k.const(1, "i64")))
-        base = k.mul(d, width)
-        if width == 32:
-            # 32 consecutive points of one dimension: point i_0's value from its bits (lane b: direction b), then
-            # x(i) = x(i - 1) ^ dirs[ctz(i)] (the Gray code steps), an XOR scan over the lanes
-            last = k.add(eb, k.const(31, "i32"))
-            fast = k.band(k.cmpi("slt", last, "n"), k.cmpi("eq", k.divu(eb, per), k.divu(last, per)))
-            with k.if_(fast, ["i32"]) as f:
-                i0 = k.add("off", k.cast("extui", k.remu(eb, per), "i64"))
-                g0 = k.cast("trunci", k.bxor(i0, k.shru(i0, k.const(1, "i64"))), "i32")
-                mine = k.cmpi("ne", k.band(k.shru(g0, lane), k.const(1, "i32")), k.const(0, "i32"))
-                c = k.select(mine, k.load("dirs", k.add(base, lane)), zero)
-                x0 = k.op("gpu.subgroup_reduce xor %%%s : (i32) -> i32" % c, "i32")
-                il = k.cast("trunci", i, "i32")
-                low = k.band(il, k.sub(k.const(0, "i32"), il))
-                ctz = k.sub(k.shru(k.cast("bitcast", k.cast("uitofp", low, "f32"), "i32"), k.const(23, "i32")),
-                            k.const(127, "i32"))
-                step = k.load("dirs", k.add(base, k.select(k.cmpi("ne", low, zero), ctz, k.const(0, "i32"))))
-                t = k.select(k.cmpi("eq", lane, 0), x0, k.select(k.cmpi("ne", low, zero), step, zero))
-                for off in (1, 2, 4, 8, 16):
-                    r = k.fresh("sx")
-                    k.emit("%%%s, %%%s_ok = gpu.shuffle up %%%s, %%%s, %%%s : i32" % (
-                        r, r, t, k.const(off, "i32"), k.const(32, "i32")))
-                    k.types[r] = "i32"
-                    t = k.select(k.cmpi("uge", lane, k.const(off, "i32")), k.bxor(t, r), t)
-                k.yield_(t)
-                f.else_()
-                k.yield_(by_bits(gray, base))
-            xv = f.results[0]
-        else:
-            xv = by_bits(gray, base)
-        with k.if_(valid):
-            x = k.bxor(xv, k.load("scr", d))
-            if out == "u":
-                k.store(x, "out", e)
-            else:
-                # (x + 1/2) 2^-width in (0, 1), from the top bits of the type's precision
-                if ot == "f32":
-                    m = k.shru(x, 8) if width == 32 else k.cast("trunci", k.shru(x, k.const(40, "i64")), "i32")
-                    u = k.mul(k.add(k.cast("uitofp", m, "f32"), k.const(0.5, "f32")), k.const(2.0 ** -24, "f32"))
-                elif width == 32:
-                    m = k.cast("extui", x, "i64")
-                    u = k.mul(k.add(k.cast("uitofp", m, "f64"), k.const(0.5, "f64")), k.const(2.0 ** -32, "f64"))
-                else:
-                    m = k.shru(x, k.const(11, "i64"))
-                    u = k.mul(k.add(k.cast("uitofp", m, "f64"), k.const(0.5, "f64")), k.const(2.0 ** -53, "f64"))
-                # the normal transform only where asked (mode is uniform: a branch, not a select)
-                with k.if_(k.cmpi("eq", "mode", 0), [ot]) as g:
-                    k.yield_(u)
-                    g.else_()
-                    v = k.fma(inv_normal(k, u, ot), "std", "mean")
-                    k.yield_(k.select(k.cmpi("eq", "mode", 2), k.math("exp", v), v))
-                k.store(g.results[0], "out", e)
-            k.yield_()
-    return k.text()
+def rand_f64(mode, suf):
+    body = philox("        ")
+    body += uniform64("x0", "x1", "u0") + uniform64("x2", "x3", "u1")
+    if mode:
+        body += box_muller64("u0", "u1_s", "a", "b")
+    body += dist("f64", [("a", "u0"), ("b", "u1")], mode)
+    body += store("f64", "out", ["%a_o", "%b_o"], 2)
+    return """    gpu.func @rand_f64_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>, %ltab: memref<?xf64, 1>) kernel {{
+{gid}{consts}      %c11 = arith.constant 11 : i64
+      %p53 = arith.constant 1.1102230246251565e-16 : f64
+      %m2 = arith.constant -2.0 : f64
+      %tau = arith.constant 6.283185307179586 : f64
+      %zero = arith.constant -0.0 : f64
+      %c51 = arith.constant 51 : i64
+      %mask51 = arith.constant 2251799813685247 : i64
+      %half51 = arith.constant 1125899906842624 : i64
+      %full51 = arith.constant 2251799813685248 : i64
+      %zero64 = arith.constant 0 : i64
+      %two64 = arith.constant 2 : i64
+      %three64 = arith.constant 3 : i64
+      %pi52 = arith.constant {pi52!r} : f64
+      %halfd = arith.constant 0.5 : f64
+      %oned = arith.constant 1.0 : f64
+      %c3m = arith.constant 3 : i32
+      %stdn = arith.cmpi eq, %mode, %c3m : i32
+{loop}      gpu.return
+    }}
+""".format(gid=gid(), consts=consts(), loop=block_loop(2, body), suf=suf, pi52=math.pi * 2.0 ** -52)
 
 
 def main():
-    funcs = [prng_u32(), prng_uniform("f32"), prng_uniform("f64"), prng_normal("f32"), prng_normal("f64"),
-             prng_poisson()]
-    for w in (32, 64):
-        for o in ("u", "f32", "f64"):
-            funcs.append(sobol(w, o))
-    print(module("zluda_rand", funcs))
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gen_extra  # Poisson and Sobol
+    print(hdr() + rand_u32() + "".join(rand_f32(m, x) + rand_f64(m, x) for m, x in MODES) + "".join(gen_extra.kernels())
+          + ftr())
 
 
 main()

@@ -3944,9 +3944,10 @@ impl<'a> MethodEmitContext<'a> {
 
     fn emit_exit(&mut self) -> Result<(), TranslateError> {
         if !self.is_kernel {
-            // exit in a .func ends the thread: a call to __zluda_metal_exit, which the Metal lowering turns into the
-            // kernel's return once the function is inlined (air_lower.cpp)
-            self.emit_intrinsic(c"__zluda_metal_exit", None, vec![], vec![])?;
+            // `exit` in a .func ends the thread, not just the function (LLVM's NVPTX backend also writes every
+            // `unreachable` as `exit`). A call of the marker __zluda_ptx_exit, which the backend turns into the
+            // kernel's return once the function is inlined (zluda_metal/cpp/air_lower.cpp, lowerThreadExit).
+            self.emit_intrinsic(c"__zluda_ptx_exit", None, vec![], vec![])?;
             unsafe { LLVMBuildUnreachable(self.builder) };
             return Ok(());
         }

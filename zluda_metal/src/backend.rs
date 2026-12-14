@@ -27,6 +27,8 @@ extern "C" {
     fn zmtl_free_string(s: *mut c_char);
     fn zmtl_mem_alloc(size: u64, gpu_address: *mut u64, error: *mut *mut c_char) -> c_int;
     fn zmtl_mem_free(gpu_address: u64) -> c_int;
+    fn zmtl_register_host(host: *mut c_void, size: u64, gpu_address: *mut u64, error: *mut *mut c_char) -> c_int;
+    fn zmtl_unregister_host(gpu_address: u64) -> c_int;
     fn zmtl_host_pointer(gpu_address: u64, bytes_left: *mut u64) -> *mut c_void;
     fn zmtl_mem_range(gpu_address: u64, base: *mut u64, size: *mut u64) -> c_int;
     fn zmtl_synchronize(error: *mut *mut c_char) -> c_int;
@@ -53,7 +55,6 @@ extern "C" {
         params: *const c_void,
         params_size: usize,
         dynamic_shared: u32,
-        percta: u64,
         error: *mut *mut c_char,
     ) -> c_int;
 }
@@ -83,7 +84,23 @@ pub fn use_agx() -> bool {
     *AGX.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "agx").unwrap_or(false))
 }
 
+/// `ZLUDA_METAL_BACKEND=air`: run kernels on a real Apple GPU through the AIR service (src/remote.rs)
+pub fn use_remote() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "air").unwrap_or(false))
+}
+
 pub fn init() -> Result<DeviceInfo, String> {
+    if use_remote() {
+        return Ok(DeviceInfo {
+            name: crate::remote::device_name()?,
+            total_memory: 16 << 30,
+            max_threads_per_threadgroup: 1024,
+            max_threadgroup_memory: 32768,
+            simd_width: 32,
+            unified_memory: true,
+        });
+    }
     if use_agx() {
         return Ok(DeviceInfo {
             name: format!("Apple AGX {} (AGX Performance Simulator)", crate::agx::mcpu()),
@@ -97,35 +114,67 @@ pub fn init() -> Result<DeviceInfo, String> {
     metal_init()
 }
 pub fn alloc(size: u64) -> Result<u64, String> {
+    if use_remote() {
+        return crate::remote::alloc(size);
+    }
     if use_agx() { crate::agx::alloc(size) } else { metal_alloc(size) }
 }
 pub fn free(addr: u64) -> bool {
+    if use_remote() {
+        return crate::remote::free(addr);
+    }
     if use_agx() { crate::agx::free(addr) } else { metal_free(addr) }
 }
 pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
+    if use_remote() {
+        return crate::remote::host_pointer(addr);
+    }
     if use_agx() { crate::agx::host_pointer(addr) } else { metal_host_pointer(addr) }
 }
 pub fn range(addr: u64) -> Option<(u64, u64)> {
+    if use_remote() {
+        return crate::remote::range(addr);
+    }
     if use_agx() { crate::agx::range(addr) } else { metal_range(addr) }
 }
-/// Host memory the device sees at its own address (AGX backend only: Metal buffers would need
-/// `newBufferWithBytesNoCopy` and their own GPU addresses)
+/// Host memory the device reaches: its device address. The AGX simulator and the AIR service see it at the host
+/// address; Metal through a no-copy buffer over its pages, at that buffer's GPU address.
 pub fn register_host(p: *mut u8, len: u64) -> Result<u64, String> {
-    if use_agx() { crate::agx::register_host(p, len) } else { Err("host memory registration needs ZLUDA_METAL_BACKEND=agx".into()) }
+    if use_remote() {
+        return crate::remote::register_host(p, len);
+    }
+    if use_agx() {
+        return crate::agx::register_host(p, len);
+    }
+    let mut addr = 0;
+    let mut e = ptr::null_mut();
+    check(unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, &mut e) }, e)?;
+    Ok(addr)
 }
-pub fn unregister_host(addr: u64) -> bool {
-    use_agx() && crate::agx::unregister_host(addr)
+/// `host` / `dev`: the registered range's host and device address
+pub fn unregister_host(host: u64, dev: u64) -> bool {
+    if use_remote() {
+        return crate::remote::unregister_host(host);
+    }
+    if use_agx() {
+        return crate::agx::unregister_host(host);
+    }
+    unsafe { zmtl_unregister_host(dev) == 0 }
 }
 pub fn synchronize() -> Result<(), String> {
-    if use_agx() { Ok(()) } else { metal_synchronize() }
+    if use_agx() || use_remote() { Ok(()) } else { metal_synchronize() }
 }
 
 pub enum Library {
+    Remote(crate::remote::Library),
     Metal(MetalLibrary),
     Agx(crate::agx::Library),
 }
 impl Library {
-    pub fn new(metallib: &[u8]) -> Result<Self, String> {
+    pub fn new(metallib: &[u8], kernels: &[crate::compile::Kernel]) -> Result<Self, String> {
+        if use_remote() {
+            return crate::remote::Library::new(kernels).map(Library::Remote);
+        }
         if use_agx() {
             crate::agx::Library::new(metallib).map(Library::Agx)
         } else {
@@ -135,11 +184,13 @@ impl Library {
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
         match self {
             Library::Metal(l) => l.kernel(name).map(|k| Kernel { max_threads: k.max_threads, static_shared: k.static_shared, imp: KernelImpl::Metal(k) }),
+            Library::Remote(l) => l.kernel(name).map(|k| Kernel { max_threads: 1024, static_shared: k.static_shared, imp: KernelImpl::Remote(k) }),
             Library::Agx(l) => l.kernel(name).map(|k| Kernel { max_threads: k.max_threads(), static_shared: k.static_shared(), imp: KernelImpl::Agx(k) }),
         }
     }
 }
 enum KernelImpl {
+    Remote(crate::remote::Kernel),
     Metal(MetalKernel),
     Agx(crate::agx::Kernel),
 }
@@ -155,14 +206,13 @@ impl Kernel {
     pub fn agx(&self) -> Option<&crate::agx::Kernel> {
         match &self.imp {
             KernelImpl::Agx(k) => Some(k),
-            KernelImpl::Metal(_) => None,
+            _ => None,
         }
     }
-    /// `percta`: on the Metal backend, the device address of the kernel's per-CTA global memory (0 for none; the AGX
-    /// backend allocates its own from the kernel's record)
-    pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32, percta: u64) -> Result<(), String> {
+    pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32) -> Result<(), String> {
         match &self.imp {
-            KernelImpl::Metal(k) => k.launch(grid, block, params, dynamic_shared, percta),
+            KernelImpl::Remote(k) => k.launch(grid, block, params, dynamic_shared),
+            KernelImpl::Metal(k) => k.launch(grid, block, params, dynamic_shared),
             KernelImpl::Agx(k) => k.launch(grid, block, params, dynamic_shared),
         }
     }
@@ -285,7 +335,6 @@ impl MetalKernel {
         block: [u32; 3],
         params: &[u8],
         dynamic_shared: u32,
-        percta: u64,
     ) -> Result<(), String> {
         let mut e = ptr::null_mut();
         check(
@@ -297,7 +346,6 @@ impl MetalKernel {
                     params.as_ptr().cast(),
                     params.len(),
                     dynamic_shared,
-                    percta,
                     &mut e,
                 )
             },

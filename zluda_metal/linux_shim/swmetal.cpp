@@ -17,6 +17,8 @@
 #include <vector>
 #include <sys/mman.h>
 
+#include <sys/mman.h>
+
 namespace zshim
 {
 namespace
@@ -49,7 +51,7 @@ struct DeviceObj : Object
 struct BufferObj : Object
 {
     void *memory = nullptr;
-    size_t mapped = 0; // bytes of a low mapping (low_alloc), 0 for heap memory
+    size_t mapped = 0; // bytes mapped by lowAlloc (0: aligned_alloc)
     uint64_t length = 0;
     uint64_t options = 0;
     Object *label = nullptr;
@@ -144,6 +146,39 @@ Object *setError(Object **slot, const std::string &msg, long code = 1)
     return nullptr;
 }
 
+// Buffers go below 4 GiB where they fit (like the AGX backend's heap): a .address_size 32 module's pointers are
+// 32 bits, zero-extended, and must reach its buffers (a GPU cannot do this; the software device can). Page-granular
+// anonymous mappings at the first free hint past a cursor; elsewhere (the window full) aligned_alloc.
+static void *lowAlloc(size_t bytes)
+{
+    static std::mutex mu;
+    static uintptr_t next = 0x10000000;
+    const uintptr_t lo = 0x10000000, hi = 0xF0000000;
+    if (bytes > hi - lo || getenv("ZLUDA_SW_HIGH_BUFFERS"))
+        return nullptr;
+    std::lock_guard<std::mutex> g(mu);
+    bool wrapped = false;
+    for (int tries = 0; tries < 4096; tries++)
+    {
+        if (next + bytes > hi)
+        {
+            if (wrapped)
+                return nullptr;
+            next = lo, wrapped = true;
+        }
+        void *p = mmap((void *)next, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED && (uintptr_t)p == next)
+        {
+            next += bytes;
+            return p;
+        }
+        if (p != MAP_FAILED)
+            munmap(p, bytes); // an old kernel ignoring MAP_FIXED_NOREPLACE placed it elsewhere
+        next += (bytes + 0xFFFFF) & ~uintptr_t(0xFFFFF); // skip past what is there (1 MiB steps at least)
+    }
+    return nullptr;
+}
+
 // --- MTLDevice ---
 id devName(id, SEL) { return (id)autorelease(newString(DEVICE_NAME)); }
 id devNewCommandQueue(id, SEL) { return (id)make<QueueObj>(g_queue); }
@@ -157,33 +192,16 @@ id devNewBuffer(id, SEL, uint64_t length, uint64_t options)
     BufferObj *b = make<BufferObj>(g_buffer);
     b->length = length;
     b->options = options;
-    // Metal's buffers of a page or more start on a page (the multimem windows of the conformance harness rely on
-    // it, ptx/lib/metal_impl/multimem.inc); smaller ones on 256 bytes (cuMemAlloc's guarantee)
-    size_t align = length >= 4096 ? 4096 : 256;
-    size_t alloc = length ? (length + align - 1) & ~(align - 1) : 256;
-    // buffer addresses are their GPU addresses: kept below 4 GiB where the system allows it, so that the 32-bit
-    // pointers of .address_size 32 modules reach them (heap memory can come from an arena above 4 GiB when another
-    // thread holds the main one)
-#ifdef MAP_32BIT
-    {
-        size_t pages = (alloc + 4095) & ~(size_t)4095;
-        void *m = mmap(nullptr, pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-        if (m != MAP_FAILED)
-        {
-            b->memory = m; // zero-filled
-            b->mapped = pages;
-        }
-    }
-#endif
-    if (!b->memory)
-    {
-        b->memory = aligned_alloc(align, alloc);
-        if (!b->memory)
-        {
-            delete b;
-            return nullptr;
-        }
+    // page aligned, as a Metal buffer's contents / gpuAddress
+    size_t alloc = length ? (length + 4095) & ~size_t(4095) : 4096;
+    if ((b->memory = lowAlloc(alloc)))
+        b->mapped = alloc; // zero filled
+    else if ((b->memory = aligned_alloc(4096, alloc)))
         memset(b->memory, 0, alloc);
+    else
+    {
+        delete b;
+        return nullptr;
     }
     b->destroy = [](Object *p) {
         BufferObj *buf = (BufferObj *)p;
@@ -202,6 +220,20 @@ id devNewBufferWithBytes(id self, SEL s, const void *bytes, uint64_t length, uin
     if (b && length)
         memcpy(((BufferObj *)b)->memory, bytes, length);
     return b;
+}
+// newBufferWithBytesNoCopy:length:options:deallocator: the caller's memory (no deallocator is called)
+id devNewBufferNoCopy(id, SEL, void *bytes, uint64_t length, uint64_t options, void *)
+{
+    BufferObj *b = make<BufferObj>(g_buffer);
+    b->length = length;
+    b->options = options;
+    b->memory = bytes;
+    b->destroy = [](Object *p) {
+        BufferObj *buf = (BufferObj *)p;
+        release(buf->label);
+        delete buf;
+    };
+    return (id)b;
 }
 id devNewLibraryWithData(id, SEL, dispatch_data_t data, Object **error)
 {
@@ -408,6 +440,7 @@ void registerAll()
     addMethod(g_device, "newCommandQueueWithMaxCommandBufferCount:", (void *)devNewCommandQueueMax);
     addMethod(g_device, "newBufferWithLength:options:", (void *)devNewBuffer);
     addMethod(g_device, "newBufferWithBytes:length:options:", (void *)devNewBufferWithBytes);
+    addMethod(g_device, "newBufferWithBytesNoCopy:length:options:deallocator:", (void *)devNewBufferNoCopy);
     addMethod(g_device, "newLibraryWithData:error:", (void *)devNewLibraryWithData);
     addMethod(g_device, "newComputePipelineStateWithFunction:error:", (void *)devNewComputePipeline);
     addMethod(g_device, "maxThreadsPerThreadgroup", (void *)devMaxThreadsPerThreadgroup);

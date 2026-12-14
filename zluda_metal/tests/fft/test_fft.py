@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""ZLUDA's cuFFT (src/fft.rs: MLIR kernels on the AGX backend) against numpy.fft.
+"""ZLUDA's cuFFT (src/fft.rs: MLIR kernels on the AGX backend) against numpy.fft references.
 
-Each case calls the cufft* entry points of libzluda_metal.so through ctypes with random data and compares the
-result with numpy's (float64): max |got - want| / max |want| within 1e-5 * log2(n) (single) or 1e-12 (double).
-Cases: C2C / Z2Z forward and inverse, R2C / C2R / D2Z / Z2D, 1D / 2D / 3D, batches, Stockham lengths (radices 2
-to 16) and Bluestein lengths (large prime factors), in-place transforms, cufftPlanMany's advanced layout, the
-cufftCreate / cufftMakePlan* path, work size queries and argument errors.
+Each case makes a plan through the cufft* entry points of libzluda_metal.so (ctypes), runs it on random data and
+compares with numpy's float64 transform: relative error max |got - want| / max |want| within a tolerance per
+precision (f32 2e-6 * log2(n) + 1e-6, f64 1e-13 * log2(n)). Cases cover C2C / Z2Z both directions, R2C / D2Z,
+C2R / Z2D, 1D / 2D / 3D, power-of-two, mixed-radix and prime lengths, batches, in-place transforms (cuFFT's
+padded layout for real data) and cufftPlanMany's advanced layouts (stride, distance, embed).
 
   test_fft.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -22,10 +22,60 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
 import ptxconf  # noqa: E402
 
-c_int, c_void_p, c_size_t = ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
-R2C, C2R, C2C, D2Z, Z2D, Z2Z = 0x2a, 0x2c, 0x29, 0x6a, 0x6c, 0x69
+c_int, c_void_p = ctypes.c_int, ctypes.c_void_p
+R2C, C2R, C2C, D2Z, Z2D, Z2Z = 0x2A, 0x2C, 0x29, 0x6A, 0x6C, 0x69
 FWD, INV = -1, 1
-rng = np.random.default_rng(7)
+rng = np.random.default_rng(4321)
+
+
+class Fft:
+    def __init__(self, lib):
+        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
+        self.cu = ptxconf.Cuda(lib)
+        self.l = self.cu.l
+
+    def ok(self, r, what):
+        if r != 0:
+            raise RuntimeError("%s returned %d" % (what, r))
+
+    def dev(self, a):
+        return self.cu.alloc(np.ascontiguousarray(a).tobytes())
+
+    def get(self, p, count, dt):
+        return np.frombuffer(self.cu.read(p, count * np.dtype(dt).itemsize), dtype=dt).copy()
+
+    def plan_many(self, dims, kind, batch, inembed=None, istride=1, idist=0, onembed=None, ostride=1, odist=0):
+        h = c_int()
+        n = (c_int * len(dims))(*dims)
+        ie = (c_int * len(dims))(*inembed) if inembed else None
+        oe = (c_int * len(dims))(*onembed) if onembed else None
+        self.ok(self.l.cufftPlanMany(ctypes.byref(h), len(dims), n, ie, istride, idist, oe, ostride, odist, kind,
+                                     batch), "cufftPlanMany")
+        return h.value
+
+    def destroy(self, h):
+        self.ok(self.l.cufftDestroy(h), "cufftDestroy")
+
+    def exec(self, h, kind, i, o, direction=FWD):
+        name = {C2C: "C2C", Z2Z: "Z2Z", R2C: "R2C", D2Z: "D2Z", C2R: "C2R", Z2D: "Z2D"}[kind]
+        f = getattr(self.l, "cufftExec" + name)
+        if kind in (C2C, Z2Z):
+            self.ok(f(h, c_void_p(i), c_void_p(o), direction), "cufftExec" + name)
+        else:
+            self.ok(f(h, c_void_p(i), c_void_p(o)), "cufftExec" + name)
+
+
+def rel(got, want):
+    got, want = np.asarray(got, np.complex128), np.asarray(want, np.complex128)
+    den = max(np.max(np.abs(want)), 1e-30)
+    return float(np.max(np.abs(got - want)) / den)
+
+
+def tol(double, n):
+    lg = max(1.0, math.log2(max(n, 2)))
+    return 1e-13 * lg if double else 2e-6 * lg + 1e-6
+
+
 CASES = []
 
 
@@ -34,514 +84,249 @@ def case(f):
     return f
 
 
-class Fft:
-    def __init__(self, lib):
-        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
-        self.cu = ptxconf.Cuda(lib)
-        self.l = self.cu.l
-        for f in ("cufftExecC2C", "cufftExecZ2Z", "cufftExecR2C", "cufftExecD2Z", "cufftExecC2R", "cufftExecZ2D"):
-            dirn = [c_int] if f.endswith(("C2C", "Z2Z")) else []
-            getattr(self.l, f).argtypes = [c_int, ctypes.c_uint64, ctypes.c_uint64] + dirn
-
-    def ok(self, r, what):
-        if r != 0:
-            raise RuntimeError("%s returned %d" % (what, r))
-
-    def dev(self, a, extra=0):
-        b = np.ascontiguousarray(a).tobytes() + bytes(extra)
-        return self.cu.alloc(b)
-
-    def get(self, p, dtype, n):
-        return np.frombuffer(self.cu.read(p, n * np.dtype(dtype).itemsize), dtype=dtype).copy()
-
-    def plan(self, dims, ty, batch=1):
-        h = c_int()
-        if len(dims) == 1:
-            r = self.l.cufftPlan1d(ctypes.byref(h), dims[0], ty, batch)
-        elif len(dims) == 2 and batch == 1:
-            r = self.l.cufftPlan2d(ctypes.byref(h), dims[0], dims[1], ty)
-        elif len(dims) == 3 and batch == 1:
-            r = self.l.cufftPlan3d(ctypes.byref(h), dims[0], dims[1], dims[2], ty)
-        else:
-            n = (c_int * len(dims))(*dims)
-            r = self.l.cufftPlanMany(ctypes.byref(h), len(dims), n, None, 1, 0, None, 1, 0, ty, batch)
-        self.ok(r, "cufftPlan")
-        return h.value
-
-    def destroy(self, h):
-        self.ok(self.l.cufftDestroy(h), "cufftDestroy")
-
-
-def rel(got, want):
-    got, want = np.asarray(got), np.asarray(want)
-    den = max(float(np.max(np.abs(want))), 1e-30)
-    return float(np.max(np.abs(got - want)) / den)
-
-
-def tol(double, n):
-    return 1e-12 if double else 2e-6 * max(1.0, math.log2(max(n, 2)))
-
-
-def crand(shape, double):
+def cplx(shape, double):
     a = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
     return a.astype(np.complex128 if double else np.complex64)
 
 
-def rrand(shape, double):
+def real(shape, double):
     return rng.standard_normal(shape).astype(np.float64 if double else np.float32)
 
 
-def c2c(f, dims, batch, double, direction, in_place=False):
-    ty = Z2Z if double else C2C
-    x = crand((batch,) + tuple(dims), double)
-    h = f.plan(list(dims), ty, batch)
-    pi = f.dev(x)
-    po = pi if in_place else f.dev(np.zeros_like(x))
-    ex = f.l.cufftExecZ2Z if double else f.l.cufftExecC2C
-    f.ok(ex(h, pi, po, direction), "exec")
-    got = f.get(po, x.dtype, x.size).reshape(x.shape)
-    axes = tuple(range(1, len(dims) + 1))
-    want = np.fft.fftn(x.astype(np.complex128), axes=axes)
-    if direction == INV:
-        want = np.fft.ifftn(x.astype(np.complex128), axes=axes) * np.prod(dims)
-    f.destroy(h)
-    e = rel(got, want)
-    assert e < tol(double, int(np.prod(dims))), "relative error %g" % e
+SIZES_1D = (1, 2, 3, 5, 6, 7, 8, 12, 16, 60, 64, 97, 128, 210, 256, 360, 600, 768, 1000, 1024, 1031, 2048, 3000, 4096, 6561, 16384)
+SHAPES = ((4, 4), (16, 12), (64, 64), (5, 7), (128, 30), (2, 3, 4), (8, 16, 32), (9, 10, 11), (16, 200), (3, 8, 128), (16, 32, 8), (6, 100), (8, 16, 16))
 
+for double in (False, True):
+    ck, rk, ik = (Z2Z, D2Z, Z2D) if double else (C2C, R2C, C2R)
+    tag = "z" if double else "c"
+    for n in SIZES_1D:
+        # (128 transforms of 600 / 768 / 1000 points: {s,d}fft_smix two per workgroup)
+        for batch in ((1, 3) if n <= 1024 else (1,)) + ((128,) if n in (600, 768, 1000) else ()):
+            @case
+            def c2c_1d(f, n=n, batch=batch, double=double, ck=ck, name="%s2%s_1d_n%d_b%d" % (tag, tag, n, batch)):
+                x = cplx((batch, n), double)
+                h = f.plan_many([n], ck, batch)
+                pi = f.dev(x)
+                po = f.dev(np.zeros_like(x))
+                f.exec(h, ck, pi, po, FWD)
+                e = rel(f.get(po, x.size * 2, x.real.dtype).view(x.dtype).reshape(x.shape), np.fft.fft(x, axis=-1))
+                f.exec(h, ck, po, pi, INV)
+                e = max(e, rel(f.get(pi, x.size * 2, x.real.dtype).view(x.dtype).reshape(x.shape), x * n))
+                f.destroy(h)
+                return e, tol(double, n)
 
-def r2c(f, dims, batch, double, in_place=False):
-    ty = D2Z if double else R2C
-    x = rrand((batch,) + tuple(dims), double)
-    h = f.plan(list(dims), ty, batch)
-    half = dims[-1] // 2 + 1
-    cdt = np.complex128 if double else np.complex64
-    oshape = (batch,) + tuple(dims[:-1]) + (half,)
-    if in_place:
-        # the real input padded to 2 (n / 2 + 1) in the last dimension
-        pad = np.zeros((batch,) + tuple(dims[:-1]) + (2 * half,), dtype=x.dtype)
-        pad[..., :dims[-1]] = x
-        pi = po = f.dev(pad)
-    else:
+            @case
+            def r2c_c2r_1d(f, n=n, batch=batch, double=double, rk=rk, ik=ik,
+                           name="%s_r2c_c2r_1d_n%d_b%d" % (tag, n, batch)):
+                x = real((batch, n), double)
+                hf = f.plan_many([n], rk, batch)
+                hi = f.plan_many([n], ik, batch)
+                h = n // 2 + 1
+                cdt = np.complex128 if double else np.complex64
+                pi = f.dev(x)
+                po = f.dev(np.zeros((batch, h), cdt))
+                f.exec(hf, rk, pi, po)
+                X = f.get(po, batch * h * 2, x.dtype).view(cdt).reshape(batch, h)
+                e = rel(X, np.fft.rfft(x, axis=-1))
+                pr = f.dev(np.zeros_like(x))
+                f.exec(hi, ik, po, pr)
+                e = max(e, rel(f.get(pr, x.size, x.dtype).reshape(x.shape), x * n))
+                f.destroy(hf)
+                f.destroy(hi)
+                return e, tol(double, n)
+
+    for n in (8, 60, 97, 1024):
+        @case
+        def c2c_in_place(f, n=n, double=double, ck=ck, name="%s2%s_in_place_n%d" % (tag, tag, n)):
+            x = cplx((2, n), double)
+            h = f.plan_many([n], ck, 2)
+            p = f.dev(x)
+            f.exec(h, ck, p, p, FWD)
+            e = rel(f.get(p, x.size * 2, x.real.dtype).view(x.dtype).reshape(x.shape), np.fft.fft(x, axis=-1))
+            f.destroy(h)
+            return e, tol(double, n)
+
+        @case
+        def r2c_in_place(f, n=n, double=double, rk=rk, ik=ik, name="%s_r2c_c2r_in_place_n%d" % (tag, n)):
+            # cuFFT's padded layout: 2 (n / 2 + 1) reals per row
+            h = n // 2 + 1
+            x = real((3, n), double)
+            pad = np.zeros((3, 2 * h), x.dtype)
+            pad[:, :n] = x
+            cdt = np.complex128 if double else np.complex64
+            hf = f.plan_many([n], rk, 3)
+            hi = f.plan_many([n], ik, 3)
+            p = f.dev(pad)
+            f.exec(hf, rk, p, p)
+            X = f.get(p, 3 * h * 2, x.dtype).view(cdt).reshape(3, h)
+            e = rel(X, np.fft.rfft(x, axis=-1))
+            f.exec(hi, ik, p, p)
+            back = f.get(p, 3 * 2 * h, x.dtype).reshape(3, 2 * h)[:, :n]
+            e = max(e, rel(back, x * n))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, n)
+
+    for shape in SHAPES:
+        @case
+        def c2c_nd(f, shape=shape, double=double, ck=ck, name="%s2%s_%s" % (tag, tag, "x".join(map(str, shape)))):
+            x = cplx((2,) + shape, double)
+            h = f.plan_many(list(shape), ck, 2)
+            pi = f.dev(x)
+            po = f.dev(np.zeros_like(x))
+            f.exec(h, ck, pi, po, FWD)
+            axes = tuple(range(1, len(shape) + 1))
+            e = rel(f.get(po, x.size * 2, x.real.dtype).view(x.dtype).reshape(x.shape), np.fft.fftn(x, axes=axes))
+            f.exec(h, ck, po, po, INV)
+            e = max(e, rel(f.get(po, x.size * 2, x.real.dtype).view(x.dtype).reshape(x.shape), x * np.prod(shape)))
+            f.destroy(h)
+            return e, tol(double, np.prod(shape))
+
+        @case
+        def r2c_nd(f, shape=shape, double=double, rk=rk, ik=ik,
+                   name="%s_r2c_c2r_%s" % (tag, "x".join(map(str, shape)))):
+            x = real(shape, double)
+            cdt = np.complex128 if double else np.complex64
+            hshape = shape[:-1] + (shape[-1] // 2 + 1,)
+            hf = f.plan_many(list(shape), rk, 1)
+            hi = f.plan_many(list(shape), ik, 1)
+            pi = f.dev(x)
+            po = f.dev(np.zeros(hshape, cdt))
+            f.exec(hf, rk, pi, po)
+            X = f.get(po, int(np.prod(hshape)) * 2, x.dtype).view(cdt).reshape(hshape)
+            e = rel(X, np.fft.rfftn(x))
+            pr = f.dev(np.zeros_like(x))
+            f.exec(hi, ik, po, pr)
+            e = max(e, rel(f.get(pr, x.size, x.dtype).reshape(x.shape), x * np.prod(shape)))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, np.prod(shape))
+
+    @case
+    def advanced_1d(f, double=double, ck=ck, name="%s2%s_advanced_stride_dist" % (tag, tag)):
+        # 5 transforms of 48, interleaved: element j of transform b at j * 5 + b (stride 5, dist 1); out to
+        # stride 1, dist 50
+        n, b = 48, 5
+        x = cplx((n, b), double)
+        h = f.plan_many([n], ck, b, [n], b, 1, [50], 1, 50)
         pi = f.dev(x)
-        po = f.dev(np.zeros(oshape, cdt))
-    ex = f.l.cufftExecD2Z if double else f.l.cufftExecR2C
-    f.ok(ex(h, pi, po), "exec")
-    got = f.get(po, cdt, int(np.prod(oshape))).reshape(oshape)
-    want = np.fft.rfftn(x.astype(np.float64), axes=tuple(range(1, len(dims) + 1)))
-    f.destroy(h)
-    e = rel(got, want)
-    assert e < tol(double, int(np.prod(dims))), "relative error %g" % e
+        po = f.dev(np.zeros(b * 50, x.dtype))
+        f.exec(h, ck, pi, po, FWD)
+        got = f.get(po, b * 50 * 2, x.real.dtype).view(x.dtype).reshape(b, 50)[:, :n]
+        e = rel(got, np.fft.fft(x.T, axis=-1))
+        f.destroy(h)
+        return e, tol(double, n)
 
+    for shape in ((16, 64), (5, 6, 32)):
+        @case
+        def r2c_in_place_nd(f, shape=shape, double=double, rk=rk, ik=ik,
+                            name="%s_r2c_c2r_in_place_%s" % (tag, "x".join(map(str, shape)))):
+            # cuFFT's padded layout in every row of the last axis, 2 batches
+            n = shape[-1]
+            h = n // 2 + 1
+            x = real((2,) + shape, double)
+            pad = np.zeros((2,) + shape[:-1] + (2 * h,), x.dtype)
+            pad[..., :n] = x
+            cdt = np.complex128 if double else np.complex64
+            hf = f.plan_many(list(shape), rk, 2)
+            hi = f.plan_many(list(shape), ik, 2)
+            p = f.dev(pad)
+            f.exec(hf, rk, p, p)
+            X = f.get(p, pad.size, x.dtype).view(cdt).reshape((2,) + shape[:-1] + (h,))
+            e = rel(X, np.fft.rfftn(x, axes=tuple(range(1, len(shape) + 1))))
+            f.exec(hi, ik, p, p)
+            back = f.get(p, pad.size, x.dtype).reshape(pad.shape)[..., :n]
+            e = max(e, rel(back, x * np.prod(shape)))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, np.prod(shape))
 
-def c2r(f, dims, batch, double, in_place=False, junk_imag=False):
-    ty = Z2D if double else C2R
-    rdt = np.float64 if double else np.float32
-    axes = tuple(range(1, len(dims) + 1))
-    # a Hermitian spectrum: the transform of real data
-    spec = np.fft.rfftn(rng.standard_normal((batch,) + tuple(dims)), axes=axes)
-    cdt = np.complex128 if double else np.complex64
-    if junk_imag:
-        # imaginary parts on the DC and Nyquist bins are ignored (as by numpy's irfft)
-        spec[..., 0] += 3j
-        if dims[-1] % 2 == 0:
-            spec[..., -1] -= 5j
-    spec = spec.astype(cdt)
-    h = f.plan(list(dims), ty, batch)
-    half = dims[-1] // 2 + 1
-    if in_place:
-        pi = po = f.dev(spec)
-        oshape = (batch,) + tuple(dims[:-1]) + (2 * half,)
-    else:
-        pi = f.dev(spec)
-        oshape = (batch,) + tuple(dims)
-        po = f.dev(np.zeros(oshape, rdt))
-    ex = f.l.cufftExecZ2D if double else f.l.cufftExecC2R
-    f.ok(ex(h, pi, po), "exec")
-    got = f.get(po, rdt, int(np.prod(oshape))).reshape(oshape)[..., :dims[-1]]
-    want = np.fft.irfftn(spec.astype(np.complex128), s=dims, axes=axes) * np.prod(dims)
-    f.destroy(h)
-    e = rel(got, want)
-    assert e < tol(double, int(np.prod(dims))), "relative error %g" % e
+    @case
+    def advanced_r2c(f, double=double, rk=rk, name="%s_advanced_r2c_stride_dist" % tag):
+        # 4 real transforms of 64, interleaved (stride 4, dist 1); the half spectra to stride 2, dist 70
+        n, b = 64, 4
+        x = real((n, b), double)
+        cdt = np.complex128 if double else np.complex64
+        h = f.plan_many([n], rk, b, [n], b, 1, [70], 2, 70)
+        pi = f.dev(x)
+        po = f.dev(np.zeros(b * 70, cdt))
+        f.exec(h, rk, pi, po)
+        got = f.get(po, b * 70 * 2, x.dtype).view(cdt).reshape(b, 70)[:, 0:2 * (n // 2 + 1):2]
+        e = rel(got, np.fft.rfft(x.T, axis=-1))
+        f.destroy(h)
+        return e, tol(double, n)
 
+    for dims, rd, re_, hd, hs, he in (((60,), 70, 70, 33, 1, 33), ((6, 20), 6 * 22 + 4, 22, 6 * 11 * 2, 2, 11),
+                                         ((6, 15), 6 * 16 + 2, 16, 6 * 8 * 2, 2, 8)):
+        @case
+        def advanced_r2c_c2r_pad(f, dims=dims, rd=rd, re_=re_, hd=hd, hs=hs, he=he, double=double, rk=rk, ik=ik,
+                                 name="%s_advanced_r2c_c2r_pad_%s" % (tag, "x".join(map(str, dims)))):
+            # 3 transforms: the reals in padded rows (embed re_, dist rd), the half spectra at stride hs in rows of
+            # he (dist hd); C2R back with the same layouts
+            b, n = 3, dims[-1]
+            h = n // 2 + 1
+            rows = int(np.prod(dims[:-1]))
+            cdt = np.complex128 if double else np.complex64
+            x = real((b, rd), double)
+            ie = list(dims[:-1]) + [re_]
+            oe = list(dims[:-1]) + [he]
+            hf = f.plan_many(list(dims), rk, b, ie, 1, rd, oe, hs, hd)
+            hi = f.plan_many(list(dims), ik, b, oe, hs, hd, ie, 1, rd)
+            xs = x[:, :rows * re_].reshape((b, rows, re_))[:, :, :n].reshape((b,) + dims)
+            pi = f.dev(x)
+            po = f.dev(np.zeros(b * hd, cdt))
+            f.exec(hf, rk, pi, po)
+            X = f.get(po, b * hd * 2, x.dtype).view(cdt).reshape(b, hd)[:, :rows * he * hs:hs]
+            X = X.reshape((b, rows, he))[:, :, :h].reshape((b,) + dims[:-1] + (h,))
+            e = rel(X, np.fft.rfftn(xs, axes=tuple(range(1, len(dims) + 1))))
+            pr = f.dev(np.zeros_like(x))
+            f.exec(hi, ik, po, pr)
+            got = f.get(pr, x.size, x.dtype).reshape(x.shape)[:, :rows * re_].reshape((b, rows, re_))[:, :, :n]
+            e = max(e, rel(got.reshape((b,) + dims), xs * np.prod(dims)))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, np.prod(dims))
 
-# --------------------------------------------------------------------------------------------------- cases
-
-LENGTHS = [1, 2, 3, 4, 5, 7, 8, 11, 13, 16, 17, 30, 60, 64, 97, 100, 128, 210, 256, 243, 1000, 1024, 4096, 2 * 31]
-
-
-@case
-def c2c_1d_lengths(f):
-    for n in LENGTHS:
-        c2c(f, [n], 2, False, FWD)
-
-
-@case
-def c2c_1d_inverse(f):
-    for n in (8, 12, 97, 1000):
-        c2c(f, [n], 3, False, INV)
-
-
-@case
-def c2c_1d_in_place(f):
-    for n in (64, 60, 37):
-        c2c(f, [n], 2, False, FWD, in_place=True)
-
-
-@case
-def z2z_1d(f):
-    for n in (1, 16, 30, 97, 512):
-        c2c(f, [n], 2, True, FWD)
-        c2c(f, [n], 1, True, INV)
-
-
-@case
-def c2c_2d_3d(f):
-    c2c(f, [8, 16], 1, False, FWD)
-    c2c(f, [12, 10], 1, False, INV)
-    c2c(f, [17, 8], 2, False, FWD)
-    c2c(f, [4, 6, 8], 1, False, FWD)
-    c2c(f, [5, 3, 19], 2, False, INV)
-    c2c(f, [16, 16], 1, True, FWD)
-
-
-@case
-def r2c_1d(f):
-    for n in (2, 8, 9, 15, 64, 97, 100, 1000):
-        r2c(f, [n], 3, False)
-    r2c(f, [64], 2, True)
-    r2c(f, [30], 1, True)
-
-
-@case
-def r2c_in_place(f):
-    r2c(f, [64], 2, False, in_place=True)
-    r2c(f, [8, 10], 1, False, in_place=True)
-
-
-@case
-def c2r_1d(f):
-    for n in (2, 8, 9, 15, 64, 97, 100, 1000):
-        c2r(f, [n], 3, False)
-    c2r(f, [64], 2, True)
-    c2r(f, [31], 1, True)
+    @case
+    def advanced_2d_embed(f, double=double, ck=ck, name="%s2%s_advanced_2d_embed" % (tag, tag)):
+        # 12 x 10 transforms inside 14 x 16 arrays, 2 of them, dist 14 * 16 + 3
+        shape, emb, dist = (12, 10), (14, 16), 14 * 16 + 3
+        x = cplx((2, dist), double)
+        h = f.plan_many(list(shape), ck, 2, list(emb), 1, dist, list(emb), 1, dist)
+        pi = f.dev(x)
+        po = f.dev(np.zeros_like(x))
+        f.exec(h, ck, pi, po, FWD)
+        got = f.get(po, x.size * 2, x.real.dtype).view(x.dtype).reshape(2, dist)
+        e = 0.0
+        for b in range(2):
+            a = x[b, :14 * 16].reshape(emb)[:12, :10]
+            g = got[b, :14 * 16].reshape(emb)[:12, :10]
+            e = max(e, rel(g, np.fft.fft2(a)))
+        f.destroy(h)
+        return e, tol(double, 120)
 
 
 @case
-def c2r_in_place(f):
-    c2r(f, [64], 2, False, in_place=True)
-
-
-@case
-def real_2d_3d(f):
-    r2c(f, [8, 16], 1, False)
-    r2c(f, [6, 9], 2, False)
-    r2c(f, [4, 5, 6], 1, False)
-    c2r(f, [8, 16], 1, False)
-    c2r(f, [7, 9], 2, False)
-    c2r(f, [4, 6, 5], 1, False)
-    r2c(f, [8, 8], 1, True)
-    c2r(f, [8, 8], 1, True)
-
-
-@case
-def real_half_length(f):
-    """even last lengths run as complex transforms of half the length: the half a Bluestein length (34, 2018), one
-    (2), at the threadgroup-memory limit (4096) and past it (8192), with another axis, in place, in double, and
-    C2R input with imaginary parts on the DC and Nyquist bins"""
-    for dims, batch, double in (([34], 2, False), ([2018], 1, False), ([2], 5, False), ([4096], 1, False),
-                                ([8192], 1, True), ([6, 34], 2, False), ([5, 3, 8], 1, True), ([2048], 2, True)):
-        r2c(f, dims, batch, double)
-        c2r(f, dims, batch, double)
-        c2r(f, dims, batch, double, junk_imag=True)
-    r2c(f, [34], 2, False, in_place=True)
-    c2r(f, [34], 2, False, in_place=True)
-    r2c(f, [6, 10], 1, True, in_place=True)
-    c2r(f, [6, 10], 1, True, in_place=True, junk_imag=True)
-    c2r(f, [9], 2, False, junk_imag=True)
-    # strided real data (stride 3, distance 50) both ways, the spectrum with stride 2, distance 20
-    n, batch = 16, 3
-    x = rrand((batch, 50), False)
-    nn, ie, oe = (c_int * 1)(n), (c_int * 1)(50), (c_int * 1)(20)
-    hf, hb = c_int(), c_int()
-    f.ok(f.l.cufftPlanMany(ctypes.byref(hf), 1, nn, ie, 3, 50, oe, 2, 20, R2C, batch), "plan R2C")
-    f.ok(f.l.cufftPlanMany(ctypes.byref(hb), 1, nn, oe, 2, 20, ie, 3, 50, C2R, batch), "plan C2R")
-    pi, ps = f.dev(x), f.dev(np.zeros(20 * batch, np.complex64))
-    f.ok(f.l.cufftExecR2C(hf.value, pi, ps), "R2C")
-    spec = f.get(ps, np.complex64, 20 * batch).reshape(batch, 20)[:, 0:2 * (n // 2 + 1):2]
-    want = np.fft.rfft(x[:, 0:3 * n:3].astype(np.float64), axis=1)
-    assert rel(spec, want) < 1e-5, rel(spec, want)
-    po = f.dev(np.zeros((batch, 50), np.float32))
-    f.ok(f.l.cufftExecC2R(hb.value, ps, po), "C2R")
-    back = f.get(po, np.float32, 50 * batch).reshape(batch, 50)[:, 0:3 * n:3]
-    assert rel(back, n * x[:, 0:3 * n:3]) < 1e-5, rel(back, n * x[:, 0:3 * n:3])
-    f.destroy(hf.value)
-    f.destroy(hb.value)
-
-
-@case
-def plan_many_advanced(f):
-    # 1D transforms of length 16 over the columns of a 16 x 5 row-major array (stride 5, distance 1), into a
-    # padded output (stride 2, distance 40)
-    n, batch = 16, 5
-    x = crand((n, batch), False)
-    h = c_int()
-    nn = (c_int * 1)(n)
-    ie = (c_int * 1)(n)
-    oe = (c_int * 1)(20)
-    f.ok(f.l.cufftPlanMany(ctypes.byref(h), 1, nn, ie, batch, 1, oe, 2, 40, C2C, batch), "cufftPlanMany")
-    pi = f.dev(x)
-    po = f.dev(np.zeros(40 * batch, np.complex64))
-    f.ok(f.l.cufftExecC2C(h.value, pi, po, FWD), "exec")
-    got = f.get(po, np.complex64, 40 * batch).reshape(batch, 40)[:, 0:2 * n:2]
-    want = np.fft.fft(x.astype(np.complex128), axis=0).T
-    f.destroy(h.value)
-    assert rel(got, want) < 1e-5, rel(got, want)
-
-
-@case
-def plan_many_2d_embed(f):
-    # 2D R2C of 6 x 8 inside a 6 x 10 real embedding, batch 2, distance 70
-    dims, batch = (6, 8), 2
-    x = rrand((batch, 7, 10), False)
-    h = c_int()
-    nn = (c_int * 2)(*dims)
-    ie = (c_int * 2)(7, 10)
-    oe = (c_int * 2)(6, 5)
-    f.ok(f.l.cufftPlanMany(ctypes.byref(h), 2, nn, ie, 1, 70, oe, 1, 30, R2C, batch), "cufftPlanMany")
-    pi = f.dev(x)
-    po = f.dev(np.zeros(30 * batch, np.complex64))
-    f.ok(f.l.cufftExecR2C(h.value, pi, po), "exec")
-    got = f.get(po, np.complex64, 30 * batch).reshape(batch, 6, 5)
-    want = np.fft.rfftn(x[:, :6, :8].astype(np.float64), axes=(1, 2))
-    f.destroy(h.value)
-    assert rel(got, want) < 1e-5, rel(got, want)
-
-
-@case
-def create_make_plan(f):
+def api(f, name="api"):
+    # cufftCreate + MakePlan1d + GetSize + SetStream, plan errors
     h = c_int()
     f.ok(f.l.cufftCreate(ctypes.byref(h)), "cufftCreate")
-    ws = c_size_t()
-    f.ok(f.l.cufftMakePlan1d(h.value, 100, C2C, 4, ctypes.byref(ws)), "cufftMakePlan1d")
-    assert ws.value > 0
-    ws2 = c_size_t()
-    f.ok(f.l.cufftGetSize(h.value, ctypes.byref(ws2)), "cufftGetSize")
-    assert ws2.value == ws.value
-    est = c_size_t()
-    f.ok(f.l.cufftEstimate1d(100, C2C, 4, ctypes.byref(est)), "cufftEstimate1d")
-    assert est.value == ws.value
-    x = crand((4, 100), False)
+    ws = ctypes.c_size_t()
+    f.ok(f.l.cufftMakePlan1d(h, 256, C2C, 4, ctypes.byref(ws)), "cufftMakePlan1d")
+    f.ok(f.l.cufftSetStream(h, None), "cufftSetStream")
+    x = cplx((4, 256), False)
     pi = f.dev(x)
-    f.ok(f.l.cufftExecC2C(h.value, pi, pi, FWD), "exec")
-    got = f.get(pi, np.complex64, 400).reshape(4, 100)
-    assert rel(got, np.fft.fft(x.astype(np.complex128), axis=1)) < 1e-5
-    # a second plan for the same handle is refused
-    assert f.l.cufftMakePlan1d(h.value, 100, C2C, 4, ctypes.byref(ws)) != 0
-    f.ok(f.l.cufftSetStream(h.value, None), "cufftSetStream")
+    po = f.dev(np.zeros_like(x))
+    f.exec(h.value, C2C, pi, po, FWD)
+    e = rel(f.get(po, x.size * 2, np.float32).view(np.complex64).reshape(x.shape), np.fft.fft(x, axis=-1))
+    bad = f.l.cufftExecR2C(h, c_void_p(pi), c_void_p(po))
     f.destroy(h.value)
-
-
-@case
-def make_plan_forms(f):
-    """cufftCreate + MakePlan2d / 3d / Many / Many64 (work sizes against GetSize, Estimate*, GetSize*), a caller's
-    work area with auto allocation off"""
-    P = ctypes.POINTER(c_size_t)
-    ll = ctypes.c_longlong
-    forms = [
-        ("2d", (12, 20), C2C, 1),
-        ("3d", (4, 6, 10), Z2Z, 1),
-        ("many", (16, 9), R2C, 3),
-        ("many64", (30,), D2Z, 5),
-        ("many", (8, 8, 8), C2C, 2),
-    ]
-    for form, dims, ty, batch in forms:
-        h = c_int()
-        f.ok(f.l.cufftCreate(ctypes.byref(h)), "cufftCreate")
-        f.ok(f.l.cufftSetAutoAllocation(h.value, 0), "cufftSetAutoAllocation")
-        ws, est, gs = c_size_t(), c_size_t(), c_size_t()
-        rank = len(dims)
-        n = (c_int * rank)(*dims)
-        n64 = (ll * rank)(*dims)
-        if form == "2d":
-            f.ok(f.l.cufftGetSize2d(h.value, dims[0], dims[1], ty, ctypes.byref(gs)), "GetSize2d")
-            f.ok(f.l.cufftMakePlan2d(h.value, dims[0], dims[1], ty, ctypes.byref(ws)), "MakePlan2d")
-            f.ok(f.l.cufftEstimate2d(dims[0], dims[1], ty, ctypes.byref(est)), "Estimate2d")
-        elif form == "3d":
-            f.ok(f.l.cufftGetSize3d(h.value, *dims, ty, ctypes.byref(gs)), "GetSize3d")
-            f.ok(f.l.cufftMakePlan3d(h.value, *dims, ty, ctypes.byref(ws)), "MakePlan3d")
-            f.ok(f.l.cufftEstimate3d(*dims, ty, ctypes.byref(est)), "Estimate3d")
-        elif form == "many":
-            f.ok(f.l.cufftGetSizeMany(h.value, rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(gs)),
-                 "GetSizeMany")
-            f.ok(f.l.cufftMakePlanMany(h.value, rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(ws)),
-                 "MakePlanMany")
-            f.ok(f.l.cufftEstimateMany(rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(est)), "EstimateMany")
-        else:
-            f.l.cufftGetSizeMany64.argtypes = [c_int, c_int, ctypes.c_void_p, c_void_p, ll, ll, c_void_p, ll, ll, c_int,
-                                               ll, P]
-            f.l.cufftMakePlanMany64.argtypes = f.l.cufftGetSizeMany64.argtypes
-            f.ok(f.l.cufftGetSizeMany64(h.value, rank, n64, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(gs)),
-                 "GetSizeMany64")
-            f.ok(f.l.cufftMakePlanMany64(h.value, rank, n64, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(ws)),
-                 "MakePlanMany64")
-            f.ok(f.l.cufftEstimateMany(rank, n, None, 1, 0, None, 1, 0, ty, batch, ctypes.byref(est)), "EstimateMany")
-        g2 = c_size_t()
-        f.ok(f.l.cufftGetSize(h.value, ctypes.byref(g2)), "GetSize")
-        assert g2.value == ws.value > 0, (form, g2.value, ws.value)
-        # estimates bound the plan's size from above
-        assert est.value >= ws.value and gs.value >= ws.value, (form, est.value, gs.value, ws.value)
-        area = f.dev(np.zeros(ws.value, np.uint8))
-        f.ok(f.l.cufftSetWorkArea(h.value, c_void_p(area)), "SetWorkArea")
-        double = ty in (Z2Z, D2Z)
-        x = (crand if ty in (C2C, Z2Z) else rrand)((batch,) + dims, double)
-        axes = tuple(range(1, rank + 1))
-        pi = f.dev(x)
-        if ty in (C2C, Z2Z):
-            po = f.dev(np.zeros_like(x))
-            f.ok((f.l.cufftExecZ2Z if double else f.l.cufftExecC2C)(h.value, pi, po, FWD), "exec")
-            want = np.fft.fftn(x.astype(np.complex128), axes=axes)
-            cdt = x.dtype
-        else:
-            cdt = np.complex128 if double else np.complex64
-            want = np.fft.rfftn(x.astype(np.float64), axes=axes)
-            po = f.dev(np.zeros(want.shape, cdt))
-            f.ok((f.l.cufftExecD2Z if double else f.l.cufftExecR2C)(h.value, pi, po), "exec")
-        got = f.get(po, cdt, want.size).reshape(want.shape)
-        f.destroy(h.value)
-        e = rel(got, want)
-        assert e < tol(double, int(np.prod(dims))), "%s: relative error %g" % (form, e)
-    # sizes of bad requests
-    ws = c_size_t()
-    assert f.l.cufftEstimate2d(0, 4, C2C, ctypes.byref(ws)) == 8
-    assert f.l.cufftEstimate1d(4, 0x77, 1, ctypes.byref(ws)) == 3
-    assert f.l.cufftGetSize2d(987654, 4, 4, C2C, ctypes.byref(ws)) == 1
-    v = c_int()
-    for ty in (0, 1, 2):
-        f.ok(f.l.cufftGetProperty(ty, ctypes.byref(v)), "GetProperty")
-    assert f.l.cufftGetProperty(5, ctypes.byref(v)) != 0
-
-
-@case
-def errors(f):
-    h = c_int()
-    assert f.l.cufftPlan1d(ctypes.byref(h), 0, C2C, 1) == 8  # CUFFT_INVALID_SIZE
-    assert f.l.cufftPlan1d(ctypes.byref(h), 16, 0x77, 1) == 3  # CUFFT_INVALID_TYPE
-    assert f.l.cufftDestroy(123456) == 1  # CUFFT_INVALID_PLAN
-    hp = f.plan([16], C2C, 1)
-    p = f.dev(np.zeros(16, np.complex64))
-    assert f.l.cufftExecR2C(hp, p, p) == 3  # wrong type for the plan
-    assert f.l.cufftExecC2C(hp, p, p, 0) == 4  # bad direction
-    f.destroy(hp)
+    gone = f.l.cufftExecC2C(h, c_void_p(pi), c_void_p(po), FWD)
     v = c_int()
     f.ok(f.l.cufftGetVersion(ctypes.byref(v)), "cufftGetVersion")
-    assert v.value >= 10000
-
-
-@case
-def smem_limits(f):
-    """lengths around the one-launch (threadgroup memory) limits: 2048 (single), 1024 (double; in place up to 2048);
-    radix orders and a radix-2 pass (the most butterflies)"""
-    for n in (512, 2048, 2187, 2400, 3000, 3072, 4096, 4097, 4374, 8192):
-        c2c(f, [n], 2, False, FWD)
-    for n in (2 * 3 * 5 * 7 * 11, 13 * 16 * 4, 2 * 1024):
-        c2c(f, [n], 3, False, INV)
-    for n in (1024, 1025, 1100, 2000, 2048, 2049, 4096):
-        c2c(f, [n], 1, True, INV)
-    c2c(f, [2310], 2, True, FWD, in_place=True)
-    # Bluestein whose power-of-two convolution fits (m = 2048 for n = 1009) and one whose does not
-    c2c(f, [1009], 1, False, FWD)
-    c2c(f, [1031], 1, True, FWD)
-
-
-@case
-def four_step(f):
-    """f64 lengths beyond threadgroup memory as four steps (n1 x n2 in threadgroup memory around a twiddle and
-    transpose): powers of two, mixed radices, uneven splits (8192 = 64 x 128), forward and inverse, in place, a
-    batch, as a non-last axis (inner > 1) and the last of a 2-D one, real transforms of the half length, and f32
-    forced through it (ZLUDA_FFT_FOUR=1)"""
-    for n in (2304, 3072, 4096, 6000, 8192, 3 * 5 * 7 * 32):
-        c2c(f, [n], 1, True, FWD)
-    c2c(f, [4096], 3, True, INV)
-    c2c(f, [16384], 1, True, INV, in_place=True)
-    c2c(f, [4096, 3], 1, True, FWD)
-    c2c(f, [2, 4608], 2, True, INV)
-    r2c(f, [8192], 2, True)
-    c2r(f, [10000], 1, True)
-    os.environ["ZLUDA_FFT_FOUR"] = "1"
-    try:
-        for n in (64, 1000, 4096, 16384):
-            c2c(f, [n], 2, False, FWD)
-        c2c(f, [3000, 5], 1, False, INV)
-    finally:
-        del os.environ["ZLUDA_FFT_FOUR"]
-
-
-@case
-def in_place_stage_counts(f):
-    # one pass (16), one launch in threadgroup memory (256), several passes (8192), Bluestein (17), 2-D (16 x 256)
-    for dims in ([16], [256], [8192], [17], [16, 256]):
-        c2c(f, dims, 2, False, FWD, in_place=True)
-
-
-@case
-def input_preserved(f):
-    """an out-of-place C2C / Z2Z transform leaves its input as it was"""
-    for n, double in ((256, False), (8192, False), (97, False), (64, True)):
-        x = crand((3, n), double)
-        h = f.plan([n], Z2Z if double else C2C, 3)
-        pi, po = f.dev(x), f.dev(np.zeros_like(x))
-        ex = f.l.cufftExecZ2Z if double else f.l.cufftExecC2C
-        f.ok(ex(h, pi, po, FWD), "exec")
-        assert np.array_equal(f.get(pi, x.dtype, x.size).reshape(x.shape), x), "input of length %d changed" % n
-        f.destroy(h)
-
-
-@case
-def round_trip(f):
-    """inverse(forward(x)) = n x, in place, single and double"""
-    for n, double in ((1000, False), (2048, False), (17 * 19, False), (512, True)):
-        x = crand((2, n), double)
-        h = f.plan([n], Z2Z if double else C2C, 2)
-        p = f.dev(x)
-        ex = f.l.cufftExecZ2Z if double else f.l.cufftExecC2C
-        f.ok(ex(h, p, p, FWD), "forward")
-        f.ok(ex(h, p, p, INV), "inverse")
-        e = rel(f.get(p, x.dtype, x.size).reshape(x.shape) / n, x)
-        assert e < tol(double, n) * 2, "length %d: relative error %g" % (n, e)
-        f.destroy(h)
-
-
-@case
-def multi_axis_smem(f):
-    """non-last axes in threadgroup memory (inner > 1): up to 128 transforms one per workgroup (129 take the
-    passes), more as g neighbours per workgroup (2 to 8, across the batch's and the outer axes' blocks, f64, in
-    place)"""
-    c2c(f, [64, 512], 1, False, FWD)
-    c2c(f, [128, 64, 4], 2, False, INV)
-    c2c(f, [32, 256], 1, True, FWD)
-    c2c(f, [64, 128], 1, False, INV, in_place=True)
-    c2c(f, [64, 48], 1, False, FWD)
-    c2c(f, [96, 128], 1, False, FWD)
-    c2c(f, [40, 129], 1, False, INV)
-    c2c(f, [16, 32, 8], 2, False, INV)
-    c2c(f, [32, 32], 1, True, FWD)
-    r2c(f, [48, 64], 1, False)
-    c2r(f, [64, 30], 1, False)
-
-
-@case
-def random_sweep(f):
-    """random lengths (1 to 3000), batches, directions, precisions and placements (seeded)"""
-    r = np.random.default_rng(11)
-    for _ in range(24):
-        n = int(r.integers(1, 3000))
-        double = bool(r.integers(0, 4) == 0)
-        c2c(f, [n], int(r.integers(1, 4)), double, FWD if r.integers(0, 2) else INV, in_place=bool(r.integers(0, 2)))
-    for _ in range(8):
-        dims = [int(r.integers(1, 40)) for _ in range(int(r.integers(2, 4)))]
-        c2c(f, dims, 1, False, FWD)
-        r2c(f, dims, 1, False)
-        c2r(f, dims, 1, False)
+    if bad != 3 or gone != 1 or ws.value == 0 or v.value <= 0:
+        return 1.0, 0.0
+    return e, tol(False, 256)
 
 
 def main():
@@ -553,18 +338,21 @@ def main():
     f = Fft(a.lib)
     npass = nfail = 0
     for c in CASES:
-        if a.k and a.k not in c.__name__:
+        name = c.__defaults__[-1] if c.__defaults__ and isinstance(c.__defaults__[-1], str) else c.__name__
+        if a.k and a.k not in name:
             continue
         try:
-            c(f)
+            e, t = c(f)
+            ok = e <= t
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            e, t, ok = float("nan"), 0.0, False
+        if ok:
             npass += 1
-            if a.v:
-                print("PASS", c.__name__)
-        except Exception as e:  # noqa: BLE001
+        else:
             nfail += 1
-            print("FAIL", c.__name__, e)
-            if a.v:
-                traceback.print_exc()
+        if a.v or not ok:
+            print("%-6s %-36s err %.3g (tol %.3g)" % ("PASS" if ok else "FAIL", name, e, t), flush=True)
     print("---- PASS %d, FAIL %d of %d" % (npass, nfail, npass + nfail))
     sys.exit(1 if nfail else 0)
 

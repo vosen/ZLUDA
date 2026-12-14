@@ -142,6 +142,37 @@ extern "C" int zmtl_mem_free(uint64_t gpu_address)
     return 0;
 }
 
+extern "C" int zmtl_register_host(void *host, uint64_t size, uint64_t *gpu_address, char **error)
+{
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const uint64_t page = 16384; // Apple silicon's page size (a multiple of 4 KiB elsewhere)
+    uint64_t h = (uint64_t)host, start = h & ~(page - 1), end = (h + (size ? size : 1) + page - 1) & ~(page - 1);
+    MTL::Buffer *b = s.device->newBuffer((const void *)start, end - start, MTL::ResourceStorageModeShared, nullptr);
+    if (!b)
+        return setError(error, "cannot map host memory for the device");
+    uint64_t addr = b->gpuAddress();
+    s.buffers[addr] = b;
+    *gpu_address = addr + (h - start);
+    return 0;
+}
+
+extern "C" int zmtl_unregister_host(uint64_t gpu_address)
+{
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    auto it = s.buffers.upper_bound(gpu_address);
+    if (it == s.buffers.begin())
+        return 1;
+    --it;
+    if (gpu_address >= it->first + it->second->length())
+        return 1;
+    waitAll(s, nullptr);
+    it->second->release();
+    s.buffers.erase(it);
+    return 0;
+}
+
 extern "C" void *zmtl_host_pointer(uint64_t gpu_address, uint64_t *bytes_left)
 {
     State &s = state();
@@ -249,7 +280,7 @@ extern "C" void zmtl_kernel_destroy(ZmtlKernel *kernel)
 }
 
 extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uint32_t block[3], const void *params,
-                           size_t params_size, uint32_t dynamic_shared, uint64_t percta, char **error)
+                           size_t params_size, uint32_t dynamic_shared, char **error)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -269,18 +300,6 @@ extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uin
     }
     if (dynamic_shared)
         enc->setThreadgroupMemoryLength((dynamic_shared + 15) & ~15u, 0);
-    if (percta)
-    {
-        auto it = s.buffers.upper_bound(percta);
-        if (it == s.buffers.begin() || percta >= std::prev(it)->first + std::prev(it)->second->length())
-        {
-            enc->endEncoding();
-            pool->release();
-            return setError(error, "per-CTA memory address outside every allocation");
-        }
-        --it;
-        enc->setBuffer(it->second, percta - it->first, 1);
-    }
     // Kernels reach memory through raw GPU addresses: make every allocation resident
     std::vector<const MTL::Resource *> resident;
     resident.reserve(s.buffers.size());

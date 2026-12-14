@@ -1,0 +1,18 @@
+// ZLUDA: ex2.approx.f32 past the finite range is +inf in every mode (hand-written; AGXStrictFP's exp2 fast
+// scaling once carried 128 <= x <= 160 into the sign bit in fast mode). Run: ptxconf.py --backend agx [--fp-mode fast] tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry a(.param .u64 pi, .param .u64 po)
+{
+    .reg .b32 %r<8>; .reg .f32 %f<8>; .reg .b64 %rd<8>;
+    mov.u32 %r0, %tid.x;
+    mul.wide.u32 %rd1, %r0, 4; ld.param.u64 %rd2, [pi]; add.s64 %rd2, %rd2, %rd1; ld.global.f32 %f1, [%rd2];
+    ex2.approx.f32 %f2, %f1;
+    ld.param.u64 %rd4, [po]; add.s64 %rd5, %rd4, %rd1; st.global.f32 [%rd5], %f2;
+    ret;
+}
+.buffer I .u32 = { 1124007936, 1124073472, 1124204544, 1125515264, 1126137856, 1128792064, 3212836864, 0 };
+.buffer O .u32 [8];
+.launch a <<< 1, 8 >>> (I, O);
+.expect O .u32 = { 2134181107, 2139095040, 2139095040, 2139095040, 2139095040, 2139095040, 1056964608, 1065353216 };

@@ -1082,10 +1082,7 @@ entry! {
             trace("solver", "cuSOLVER needs ZLUDA_METAL_BACKEND=agx");
             return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
         }
-        blas::LIB.load().map_err(|e| {
-            trace("solver", e);
-            CUSOLVER_STATUS_NOT_INITIALIZED
-        })?;
+        blas::library().map_err(|_| CUSOLVER_STATUS_NOT_INITIALIZED)?;
         *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut() }));
         Ok(())
     }

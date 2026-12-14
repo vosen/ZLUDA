@@ -1,0 +1,40 @@
+// ZLUDA: keep-denormal additions whose operands are never denormal (products in one checked run) but whose sum is:
+// p = (1 + tid 2^-10) 2^-125 and q = (1 + tid 2^-11) 2^-125, both normal, d = p - q = tid 2^-136 (denormal, the
+// hardware's flushed zero is wrong), e = d + d (a denormal x + x), f = d - d (+0) and e 2^100 (llvm-air2agx
+// AGXStrictFP -agx-ieee-add-exact-tests: a zero sum of x != y takes the exact path). The expected values are IEEE
+// binary32 with subnormals (numpy float32).
+// Run: ptxconf.py --backend agx tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry c(.param .u64 pd, .param .u64 pe, .param .u64 pf, .param .u64 pg)
+{
+    .reg .b32 %r<4>; .reg .f32 %f<12>; .reg .b64 %rd<12>;
+    mov.u32 %r0, %tid.x;
+    cvt.rn.f32.u32 %f1, %r0;
+    fma.rn.f32 %f2, %f1, 0f3A800000, 0f3F800000;
+    fma.rn.f32 %f3, %f1, 0f3A000000, 0f3F800000;
+    mul.rn.f32 %f4, %f2, 0f01000000;
+    mul.rn.f32 %f5, %f3, 0f01000000;
+    sub.rn.f32 %f6, %f4, %f5;
+    add.rn.f32 %f7, %f6, %f6;
+    sub.rn.f32 %f8, %f6, %f6;
+    mul.rn.f32 %f9, %f7, 0f71800000;
+    mul.wide.u32 %rd1, %r0, 4;
+    ld.param.u64 %rd2, [pd]; add.s64 %rd2, %rd2, %rd1; st.global.f32 [%rd2], %f6;
+    ld.param.u64 %rd3, [pe]; add.s64 %rd3, %rd3, %rd1; st.global.f32 [%rd3], %f7;
+    ld.param.u64 %rd4, [pf]; add.s64 %rd4, %rd4, %rd1; st.global.f32 [%rd4], %f8;
+    ld.param.u64 %rd5, [pg]; add.s64 %rd5, %rd5, %rd1; st.global.f32 [%rd5], %f9;
+    ret;
+}
+
+.buffer D .u32 [16];
+.buffer E .u32 [16];
+.buffer F .u32 [16];
+.buffer G .u32 [16];
+.launch c <<< 1, 16 >>> (D, E, F, G);
+.expect D .u32 = { 0, 8192, 16384, 24576, 32768, 40960, 49152, 57344, 65536, 73728, 81920, 90112, 98304, 106496, 114688, 122880 };
+.expect E .u32 = { 0, 16384, 32768, 49152, 65536, 81920, 98304, 114688, 131072, 147456, 163840, 180224, 196608, 212992, 229376, 245760 };
+.expect F .u32 = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+.expect G .u32 = { 0, 771751936, 780140544, 784334848, 788529152, 790626304, 792723456, 794820608, 796917760, 797966336, 799014912, 800063488, 801112064, 802160640, 803209216, 804257792 };

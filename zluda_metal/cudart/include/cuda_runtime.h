@@ -92,6 +92,7 @@ __device__ inline __cuda_builtin_gridDim_t::operator uint3() const { return {x, 
 #endif
 
 #include "zl_runtime_api.h"
+#include "zl_graph_api.h"
 
 #ifdef __CUDA__
 
@@ -109,6 +110,12 @@ __device__ inline __cuda_builtin_gridDim_t::operator uint3() const { return {x, 
 #ifndef __CUDA_PREC_SQRT
 #define __CUDA_PREC_SQRT 1
 #endif
+/* clang's wrappers define the four float bit casts; nvcc's SDK only declares them, and some sources (Cycles)
+ * define them. Ours are exposed unless ZL_USER_FLOAT_BITCASTS says the source defines its own. */
+#define __float_as_int __zl_clang__float_as_int
+#define __int_as_float __zl_clang__int_as_float
+#define __float_as_uint __zl_clang__float_as_uint
+#define __uint_as_float __zl_clang__uint_as_float
 #include <__clang_cuda_libdevice_declares.h>
 #include <__clang_cuda_device_functions.h>
 #include <__clang_cuda_math.h>
@@ -150,7 +157,24 @@ static __device__ __forceinline__ unsigned int __isLocal(const void *p) { return
 #include <__clang_cuda_intrinsics.h>
 #include <__clang_cuda_complex_builtins.h>
 
+#undef __float_as_int
+#undef __int_as_float
+#undef __float_as_uint
+#undef __uint_as_float
+#ifndef ZL_USER_FLOAT_BITCASTS
+static __device__ __forceinline__ int __float_as_int(float a) { return __zl_clang__float_as_int(a); }
+static __device__ __forceinline__ float __int_as_float(int a) { return __zl_clang__int_as_float(a); }
+static __device__ __forceinline__ unsigned __float_as_uint(float a) { return __zl_clang__float_as_uint(a); }
+static __device__ __forceinline__ float __uint_as_float(unsigned a) { return __zl_clang__uint_as_float(a); }
+#else
+__device__ int __float_as_int(float);
+__device__ float __int_as_float(int);
+__device__ unsigned __float_as_uint(float);
+__device__ float __uint_as_float(unsigned);
+#endif
 #include "zl_device_functions.h"
+#include "zl_texture_functions.h"
+#include "zl_math_overloads.h"
 
 /* host overloads of min / max; clang's headers have the int device ones, so add the rest on both sides */
 static inline __host__ int min(int a, int b) { return a < b ? a : b; }
