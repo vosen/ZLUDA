@@ -19,6 +19,7 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
   src/sparse/trsv.rs's analysis builds (sptrsv1 pipelined, for levels of at most a workgroup's items; sptrsv1s with
   SIMD-group barriers).
 * {p}spgemm: SpGEMM's numeric phase (src/sparse/spgemm.rs), a thread per entry of C.
+* {p}sddmm, {p}sddmm_l{4,8,16,32}: SDDMM (src/sparse/sddmm.rs), a thread or a cluster of lanes per entry of C.
 * gen_extra.py: sparse vector operations (Axpby, Gather, Scatter, SpVV) and format conversions (Csr2cscEx2,
   SparseToDense, DenseToSparse), for s/d/c/z values and 32/64-bit indices.
 
@@ -450,6 +451,63 @@ def spgemm(p, t):
            oi=ld("oi", "oidx", "%e", "i32", "          "), ovv=ld("ovv", "ov", "%oi", t, "            "))
 
 
+def sddmm(p, t, L=1):
+    """{p}sddmm (L = 1), {p}sddmm_l{L}: SDDMM (src/sparse/sddmm.rs), c(e) = alpha sum_l A(r, l) B(l, c) + beta c(e)
+    for C's entries e at (rows[e], cols[e]); A and B dense with explicit row and column strides (op(A), op(B) as
+    swapped strides). A thread per entry, or a cluster of L lanes (a power of two) per entry: lane q takes
+    l = q, q + L, ... (adjacent lanes along A's row and B's column: contiguous reads when those are contiguous), the
+    partial sums reduced over the cluster in a fixed order (deterministic), the first lane storing. beta = 0
+    (readc = 0) does not read C."""
+    lg = L.bit_length() - 1
+    name = "%ssddmm" % p if L == 1 else "%ssddmm_l%d" % (p, L)
+    return """    gpu.func @{name}(%nnz: i32, %k: i32, %alpha: {t}, %beta: {t}, %rows: memref<?xi32, 1>, %cols: memref<?xi32, 1>, %a: memref<?x{t}, 1>, %ars: i32, %acs: i32, %b: memref<?x{t}, 1>, %brs: i32, %bcs: i32, %cv: memref<?x{t}, 1>, %readc: i32) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %cL = arith.constant {L} : i32
+      %clg = arith.constant {lg} : i32
+      %cm = arith.constant {Lm} : i32
+      %zero = arith.constant 0.0 : {t}
+      %old = arith.cmpi ne, %readc, %c0 : i32
+      %lane = arith.andi %i, %cm : i32
+      %e0 = arith.shrui %i, %clg : i32
+      %estep = arith.shrui %stride, %clg : i32
+      %first = arith.cmpi eq, %lane, %c0 : i32
+      %astep = arith.muli %acs, %cL : i32
+      %bstep = arith.muli %brs, %cL : i32
+      %la = arith.muli %lane, %acs : i32
+      %lb = arith.muli %lane, %brs : i32
+      scf.for %e = %e0 to %nnz step %estep : i32 {{
+{r}{c}        %sa0r = arith.muli %r, %ars : i32
+        %sa0 = arith.addi %sa0r, %la : i32
+        %sb0c = arith.muli %c, %bcs : i32
+        %sb0 = arith.addi %sb0c, %lb : i32
+        %acc:3 = scf.for %l = %lane to %k step %cL iter_args(%s = %zero, %ai = %sa0, %bi = %sb0) -> ({t}, i32, i32) : i32 {{
+{va}{vb}          %s2 = math.fma %va, %vb, %s : {t}
+          %ai2 = arith.addi %ai, %astep : i32
+          %bi2 = arith.addi %bi, %bstep : i32
+          scf.yield %s2, %ai2, %bi2 : {t}, i32, i32
+        }}
+{red}        scf.if %first {{
+          %sa = arith.mulf %alpha, %tot : {t}
+          %ex = arith.index_cast %e : i32 to index
+          %res = scf.if %old -> ({t}) {{
+            %ov = memref.load %cv[%ex] : memref<?x{t}, 1>
+            %f = math.fma %beta, %ov, %sa : {t}
+            scf.yield %f : {t}
+          }} else {{
+            scf.yield %sa : {t}
+          }}
+          memref.store %res, %cv[%ex] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(name=name, t=t, L=L, lg=lg, Lm=L - 1, gid=gid(), r=ld("r", "rows", "%e", "i32"), c=ld("c", "cols", "%e", "i32"),
+           va=ld("va", "a", "%ai", t, "          "), vb=ld("vb", "b", "%bi", t, "          "),
+           red=("        %%tot = gpu.subgroup_reduce add %%acc#0 cluster(size = %d) : (%s) -> %s\n" % (L, t, t)) if L > 1
+           else "        %tot = arith.addf %acc#0, %zero : {t}\n".format(t=t))
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -460,6 +518,8 @@ def main():
         out.append(sptrsv1(p, t))
         out.append(sptrsv1(p, t, sg=True))
         out.append(spgemm(p, t))
+        for L in (1, 4, 8, 16, 32):
+            out.append(sddmm(p, t, L))
         for L in (2, 4, 8, 16, 32):
             out.append(csrmv_vec(p, t, L))
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

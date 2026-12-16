@@ -55,6 +55,8 @@ class B:
                                    c_void_p])
         _bind(l, 'cusparseSpMM', [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
                                    c_int, c_void_p])
+        _bind(l, 'cusparseSDDMM', [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                    c_int, c_void_p])
         _bind(l, 'cusparseCsr2cscEx2', [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int, c_int,
                                          c_int, c_int, c_void_p])
         self.sh = c_void_p()
@@ -231,6 +233,29 @@ def cases():
             return lambda: b.l.cusparseSpGEMM_compute(b.sh, 0, 0, ctypes.byref(al), d, d, ctypes.byref(be), c, 0, 0, sd,
                                                       ctypes.byref(size), c_void_p(buf))
         out.append(("spgemm %dx%d d=%g%s" % (m, m, density, " skew" if skew else ""), run))
+
+    def sddmm(m, n, k, density, row=True):
+        """SDDMM (C = (A B) o spy(C), C m x n CSR): row, A m x k and K n x k row-major with op(B) = K^T (attention's
+        Q K^T, a mask); else A and B column-major, op N"""
+        def run(b):
+            d, a, _ = csr(b, m, n, density)
+            am, bm = c_void_p(), c_void_p()
+            av = b.dev(rng.standard_normal(m * k).astype(np.float32))
+            bv = b.dev(rng.standard_normal(k * n).astype(np.float32))
+            if row:
+                assert b.l.cusparseCreateDnMat(ctypes.byref(am), m, k, k, av, 0, 2) == 0
+                assert b.l.cusparseCreateDnMat(ctypes.byref(bm), n, k, k, bv, 0, 2) == 0
+            else:
+                assert b.l.cusparseCreateDnMat(ctypes.byref(am), m, k, m, av, 0, 1) == 0
+                assert b.l.cusparseCreateDnMat(ctypes.byref(bm), k, n, k, bv, 0, 1) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            opb = 1 if row else 0
+            return lambda: b.l.cusparseSDDMM(b.sh, 0, opb, ctypes.byref(al), am, bm, ctypes.byref(be), d, 0, 0, None)
+        out.append(("sddmm %dx%dx%d d=%g %s" % (m, n, k, density, "QK^T" if row else "NN"), run))
+
+    sddmm(512, 512, 64, 0.1)
+    sddmm(512, 512, 64, 0.1, row=False)
+    sddmm(4000, 4000, 32, 1e-3)
 
     spgemm(4000, 1e-3)
     spgemm(2000, 4e-3)

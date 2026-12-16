@@ -313,7 +313,13 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   own entries join them) and lists each entry's products in A's row order; the device sums each entry's products in
   registers, a thread per entry (deterministic). Simulated compute, A A: 4000 x 4000 at 4 per row 6.0 us, 2000 x 2000
   at 8 per row 8.1. `tests/sparse/test_spgemm.py` checks it against scipy (26 cases)
-* not implemented: mixed-precision data, the SpGEMMreuse API, SDDMM, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+* `SDDMM` (`_bufferSize _preprocess`; `src/sparse/sddmm.rs`): C = alpha (op(A) op(B)) o spy(C) + beta C, f32 and
+  f64, A and B dense in either order and op, C in CSR, CSC or COO with either index width and base; beta 0 does not
+  read C. The host lists C's entries; the device takes a cluster of lanes per entry along k (8 from k = 16, 4 from
+  k = 4, else a thread; `ZLUDA_SDDMM_L`), reduced in a fixed order. Simulated, f32: 512 x 512 x 64 at 10% (Q K^T)
+  10.3 us (43.7 with a thread per entry), column-major 12.6, 4000 x 4000 x 32 at 0.1% 8.4.
+  `tests/sparse/test_sddmm.py` checks it against numpy (60 cases)
+* not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
   API
 
 ### cuBLASLt (`src/blaslt.rs`)
