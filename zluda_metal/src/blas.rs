@@ -1797,7 +1797,7 @@ pub(crate) unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c
 }
 
 /// dgmm: C = A diag(x) (right) or diag(x) A (left)
-unsafe fn dgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const T, lda: c_int, x: *const T, incx: c_int,
+pub(crate) unsafe fn dgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const T, lda: c_int, x: *const T, incx: c_int,
                         c: *mut T, ldc: c_int) -> R {
     check(h)?;
     if !side_ok(side) || m < 0 || n < 0 || lda < m.max(1) || ldc < m.max(1) {

@@ -4,7 +4,8 @@
 Random well-conditioned matrices (seeded): getrf / getrs (pivoting and none, N and T, several right-hand sides, a
 singular matrix's info), potrf / potrs (lower and upper, a non-positive-definite matrix's info), the batched
 Cholesky forms, geqrf with orgqr (Q orthonormal, Q R = A) and ormqr (every side / trans), syevd (eigenvalues and
-vectors), gesvd (singular values, U and VT for jobs A / S / N), and the 64-bit generic forms. Sizes cross the
+vectors), gesvd (singular values, U and VT for jobs A / S / N), the Jacobi API (syevj / gesvdj, batched, their
+info objects), and the 64-bit generic forms. Sizes cross the
 32-column panel width.
 
   test_solver.py [--lib LIB] [-k SUBSTR] [-v]
@@ -546,6 +547,151 @@ def generic_64bit(s):
         pa, w = s.put(sym), s.cu.alloc(bytes(n * np.dtype(dt).itemsize))
         s.ok(l.cusolverDnXsyevd(s.h, params, 0, LOWER, n, t, pa, n, t, w, t, None, 0, None, 0, inf), "Xsyevd")
         close(s.get(w, (n,), dt), np.linalg.eigvalsh(sym.astype(np.float64)), tol, "Xsyevd")
+    s.ok(l.cusolverDnDestroyParams(params), "DestroyParams")
+
+
+@case
+def syevj(s):
+    """syevj / syevjBatched with an info object: tolerance, max sweeps, the residual and sweeps it reports"""
+    l = s.l
+    l.cusolverDnXsyevjSetTolerance.argtypes = [c_void_p, ctypes.c_double]
+    info = c_void_p()
+    s.ok(l.cusolverDnCreateSyevjInfo(ctypes.byref(info)), "CreateSyevjInfo")
+    for p, dt, tol in TYPES:
+        s.ok(l.cusolverDnXsyevjSetTolerance(info, 1e-7 if p == "S" else 1e-14), "SetTolerance")
+        s.ok(l.cusolverDnXsyevjSetMaxSweeps(info, 30), "SetMaxSweeps")
+        s.ok(l.cusolverDnXsyevjSetSortEig(info, 1), "SetSortEig")
+        for n in (1, 7, 33, 90):
+            a = s.mat(n, n, dt)
+            a = (a + a.T).astype(dt)
+            ref = np.linalg.eigvalsh(a.astype(np.float64))
+            for uplo in (LOWER, UPPER):
+                pa, w, inf = s.put(np.tril(a) if uplo == LOWER else np.triu(a)), s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+                lw = c_int()
+                s.ok(s.f("cusolverDn%ssyevj_bufferSize" % p)(s.h, 1, uplo, n, c_void_p(pa), n, c_void_p(w),
+                                                              ctypes.byref(lw), info), "bufferSize")
+                s.ok(s.f("cusolverDn%ssyevj" % p)(s.h, 1, uplo, n, c_void_p(pa), n, c_void_p(w), None, lw,
+                                                  c_void_p(inf), info), "syevj")
+                assert s.read_info(inf) == 0
+                ev = s.get(w, (n,), dt)
+                close(ev, ref, tol, "%ssyevj values" % p)
+                v = s.get(pa, (n, n), dt).astype(np.float64)
+                close(v.T @ v, np.eye(n), tol * n, "%ssyevj vectors orthonormal" % p)
+                close(a.astype(np.float64) @ v, v * ev.astype(np.float64), tol * n, "%ssyevj vectors" % p)
+                r, sw = ctypes.c_double(), c_int()
+                s.ok(l.cusolverDnXsyevjGetResidual(s.h, info, ctypes.byref(r)), "GetResidual")
+                s.ok(l.cusolverDnXsyevjGetSweeps(s.h, info, ctypes.byref(sw)), "GetSweeps")
+                want = np.linalg.norm(a.astype(np.float64) @ v - v * ev.astype(np.float64))
+                scale = np.linalg.norm(a.astype(np.float64))
+                assert abs(r.value - want) <= tol * 50 * scale, "%ssyevj residual %g, want %g" % (p, r.value, want)
+                assert (n == 1 and sw.value == 0) or 1 <= sw.value <= 30, "%ssyevj sweeps %d" % (p, sw.value)
+        # batched: contiguous matrices, eigenvalues only for one call and vectors for another
+        n, batch = 12, 5
+        mats = []
+        for _ in range(batch):
+            a = s.mat(n, n, dt)
+            mats.append(((a + a.T) / 2).astype(dt))
+        for jobz in (0, 1):
+            pa = s.put(np.concatenate(mats, axis=1))
+            w, inf = s.cu.alloc(bytes(n * batch * np.dtype(dt).itemsize)), s.cu.alloc(b"\xff" * 4 * batch)
+            s.ok(s.f("cusolverDn%ssyevjBatched" % p)(s.h, jobz, LOWER, n, c_void_p(pa), n, c_void_p(w), None, 0,
+                                                     c_void_p(inf), info, batch), "syevjBatched")
+            assert list(np.frombuffer(s.cu.read(inf, 4 * batch), np.int32)) == [0] * batch
+            ws = s.get(w, (n * batch,), dt).reshape(batch, n)
+            allv = s.get(pa, (n, n * batch), dt).astype(np.float64)
+            for i, a in enumerate(mats):
+                close(ws[i], np.linalg.eigvalsh(a.astype(np.float64)), tol, "%ssyevjBatched values %d" % (p, i))
+                if jobz:
+                    v = allv[:, i * n:(i + 1) * n]
+                    close(a.astype(np.float64) @ v, v * ws[i].astype(np.float64), tol * n, "%ssyevjBatched vectors" % p)
+    s.ok(l.cusolverDnDestroySyevjInfo(info), "DestroySyevjInfo")
+
+
+@case
+def gesvdj(s):
+    """gesvdj (wide and tall, econ and full, values only) and gesvdjBatched; V not transposed"""
+    l = s.l
+    info = c_void_p()
+    s.ok(l.cusolverDnCreateGesvdjInfo(ctypes.byref(info)), "CreateGesvdjInfo")
+    isz = lambda dt: np.dtype(dt).itemsize
+    for p, dt, tol in TYPES:
+        for (m, n) in ((1, 1), (6, 4), (4, 6), (40, 40), (70, 30), (30, 70)):
+            a = s.mat(m, n, dt)
+            k = min(m, n)
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            for jobz, econ in ((1, 1), (1, 0), (0, 0)):
+                ucols, vcols = (k, k) if econ else (m, n)
+                pa, ps, inf = s.put(a), s.cu.alloc(bytes(k * isz(dt))), s.info()
+                ldu, ldv = m + 1, n + 2
+                pu, pv = s.cu.alloc(bytes(ldu * m * isz(dt))), s.cu.alloc(bytes(ldv * n * isz(dt)))
+                lw = c_int()
+                s.ok(s.f("cusolverDn%sgesvdj_bufferSize" % p)(s.h, jobz, econ, m, n, c_void_p(pa), m, c_void_p(ps),
+                                                               c_void_p(pu), ldu, c_void_p(pv), ldv, ctypes.byref(lw),
+                                                               info), "bufferSize")
+                s.ok(s.f("cusolverDn%sgesvdj" % p)(s.h, jobz, econ, m, n, c_void_p(pa), m, c_void_p(ps), c_void_p(pu),
+                                                   ldu, c_void_p(pv), ldv, None, lw, c_void_p(inf), info), "gesvdj")
+                assert s.read_info(inf) == 0
+                sv = s.get(ps, (k,), dt)
+                close(sv, ref, tol, "%sgesvdj values %dx%d" % (p, m, n))
+                if not jobz:
+                    continue
+                u = s.get(pu, (m, ucols), dt, ldu).astype(np.float64)
+                v = s.get(pv, (n, vcols), dt, ldv).astype(np.float64)
+                what = "%sgesvdj %dx%d econ=%d" % (p, m, n, econ)
+                close(u.T @ u, np.eye(ucols), tol * 4, what + " U orthonormal")
+                close(v.T @ v, np.eye(vcols), tol * 4, what + " V orthonormal")
+                close(u[:, :k] @ np.diag(sv.astype(np.float64)) @ v[:, :k].T, a.astype(np.float64), tol * 4, what + " USV^T")
+                r, sw = ctypes.c_double(), c_int()
+                s.ok(l.cusolverDnXgesvdjGetResidual(s.h, info, ctypes.byref(r)), "GetResidual")
+                s.ok(l.cusolverDnXgesvdjGetSweeps(s.h, info, ctypes.byref(sw)), "GetSweeps")
+                want = np.linalg.norm(u[:, :k] @ np.diag(sv.astype(np.float64)) @ v[:, :k].T - a.astype(np.float64))
+                assert abs(r.value - want) <= tol * 50 * max(1.0, np.linalg.norm(a)), what + " residual %g / %g" % (r.value, want)
+                assert k == 1 or sw.value >= 1, what + " sweeps %d" % sw.value
+        m, n, batch = 9, 7, 4
+        mats = [s.mat(m, n, dt) for _ in range(batch)]
+        pa = s.put(np.concatenate(mats, axis=1))
+        ps, pu, pv = (s.cu.alloc(bytes(n * batch * isz(dt))), s.cu.alloc(bytes(m * m * batch * isz(dt))),
+                      s.cu.alloc(bytes(n * n * batch * isz(dt))))
+        inf = s.cu.alloc(b"\xff" * 4 * batch)
+        s.ok(s.f("cusolverDn%sgesvdjBatched" % p)(s.h, 1, m, n, c_void_p(pa), m, c_void_p(ps), c_void_p(pu), m,
+                                                  c_void_p(pv), n, None, 0, c_void_p(inf), info, batch), "gesvdjBatched")
+        sv = s.get(ps, (n * batch,), dt).reshape(batch, n).astype(np.float64)
+        us = s.get(pu, (m, m * batch), dt).astype(np.float64)
+        vs = s.get(pv, (n, n * batch), dt).astype(np.float64)
+        for i, a in enumerate(mats):
+            u, v = us[:, i * m:(i + 1) * m], vs[:, i * n:(i + 1) * n]
+            close(u[:, :n] @ np.diag(sv[i]) @ v.T, a.astype(np.float64), tol * 4, "%sgesvdjBatched %d" % (p, i))
+            close(u.T @ u, np.eye(m), tol * 4, "%sgesvdjBatched U %d" % (p, i))
+    s.ok(l.cusolverDnDestroyGesvdjInfo(info), "DestroyGesvdjInfo")
+
+
+@case
+def xgesvd(s):
+    """the 64-bit cusolverDnXgesvd"""
+    l = s.l
+    l.cusolverDnXgesvd.argtypes = [c_void_p, c_void_p, c_char, c_char, c_int64, c_int64, c_int, c_void_p, c_int64, c_int,
+                                   c_void_p, c_int, c_void_p, c_int64, c_int, c_void_p, c_int64, c_int, c_void_p,
+                                   ctypes.c_size_t, c_void_p, ctypes.c_size_t, c_void_p]
+    l.cusolverDnXgesvd_bufferSize.argtypes = [c_void_p, c_void_p, c_char, c_char, c_int64, c_int64, c_int, c_void_p,
+                                              c_int64, c_int, c_void_p, c_int, c_void_p, c_int64, c_int, c_void_p,
+                                              c_int64, c_int, c_void_p, c_void_p]
+    params = c_void_p()
+    s.ok(l.cusolverDnCreateParams(ctypes.byref(params)), "CreateParams")
+    for p, dt, tol in TYPES:
+        t, (m, n) = CUDA_R[dt], (30, 12)
+        a = s.mat(m, n, dt)
+        isz = np.dtype(dt).itemsize
+        pa, ps, pu, pvt, inf = (s.put(a), s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(m * n * isz)),
+                                s.cu.alloc(bytes(n * n * isz)), s.info())
+        dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+        s.ok(l.cusolverDnXgesvd_bufferSize(s.h, params, b"S", b"S", m, n, t, pa, m, t, ps, t, pu, m, t, pvt, n, t,
+                                           ctypes.byref(dev), ctypes.byref(host)), "Xgesvd_bufferSize")
+        s.ok(l.cusolverDnXgesvd(s.h, params, b"S", b"S", m, n, t, pa, m, t, ps, t, pu, m, t, pvt, n, t, None, dev.value,
+                                None, host.value, inf), "Xgesvd")
+        sv = s.get(ps, (n,), dt).astype(np.float64)
+        close(sv, np.linalg.svd(a.astype(np.float64), compute_uv=False), tol, "%s Xgesvd values" % p)
+        u, vt = s.get(pu, (m, n), dt).astype(np.float64), s.get(pvt, (n, n), dt).astype(np.float64)
+        close(u @ np.diag(sv) @ vt, a.astype(np.float64), tol * 4, "%s Xgesvd USVT" % p)
     s.ok(l.cusolverDnDestroyParams(params), "DestroyParams")
 
 

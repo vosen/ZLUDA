@@ -409,8 +409,9 @@ trsv / trsm, syrk's edge scalars and pointer-array batches.
 ### cuSOLVER (`src/solver.rs`)
 
 cuSOLVER's dense API (through a `libcusolver.so.11` link), on cuBLAS's kernels and its own panel kernels (MLIR, `solver/gen_kernels.py` on `mlir/mlirgen.py`, `solver/build.sh`, checked-in `solver/zluda_solver.agx.o`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
-syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
-`bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
+syevd gesvd syevj syevjBatched gesvdj gesvdjBatched` (with their `syevjInfo` / `gesvdjInfo` objects: tolerance,
+max sweeps, and the residual and sweeps of the last call), the 64-bit `cusolverDnX` forms of getrf, getrs, potrf,
+potrs, geqrf, syevd and gesvd, and their `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
 them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
 of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
 holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
@@ -448,8 +449,11 @@ works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ
 eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
 on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
 factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
-residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
-implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
+residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). syevj and gesvdj
+are the same Jacobi code with the info object's tolerance (the rotation threshold is the larger of it and the dot
+products' rounding noise) and sweep limit; gesvdj takes any m x n (m < n as the SVD of Aᵀ) and returns V, and its
+residual |A - U S Vᵀ|_F is computed from a copy of A (syevj's |A V - V diag(λ)|_F from the GEMM it already does);
+the batched forms loop over the matrices. Not implemented: complex types, `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

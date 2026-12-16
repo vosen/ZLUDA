@@ -622,20 +622,38 @@ unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -
     Ok(())
 }
 
+/// The Jacobi options of syevj / gesvdj (syevjInfo_t / gesvdjInfo_t): a tolerance (the rotations' threshold is the
+/// larger of it and the rounding noise of the dot products), the most sweeps, and what the last call did
+#[derive(Clone, Copy)]
+pub struct JOpts {
+    tol: f64,
+    max_sweeps: c_int,
+    sweeps: c_int,
+    residual: f64,
+}
+
+impl Default for JOpts {
+    fn default() -> Self {
+        JOpts { tol: 0.0, max_sweeps: 60, sweeps: 0, residual: 0.0 }
+    }
+}
+
 /// One-sided Jacobi on the device (solver/gen_kernels.py): B (m x n, ld m) := B V with orthogonal columns,
 /// V (n x n, ld n; withv) := V J_1 J_2 ..., by sweeps of rotations on disjoint column pairs until a sweep rotates
 /// nothing. B and V in threadgroup memory if they fit ({p}jsmall: every sweep in one launch); else round-robin
 /// rounds of column blocks ({p}jblock: a workgroup per block pair, nb = 8 columns up to 256 columns, 16 beyond,
 /// `ZLUDA_SOLVER_JB` overrides; syevd 160, a sweep: 908 us with nb = 16, 808 with 8, 593 with 8 and jblock8);
 /// very tall B (m >= 4096) a workgroup per column pair ({p}jrot).
-unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R {
+/// Returns the sweeps done (o's tolerance and most sweeps).
+unsafe fn jacobi_opts<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool, o: &JOpts) -> R<c_int> {
     if n < 2 {
-        return Ok(());
+        return Ok(0);
     }
+    let maxsw = o.max_sweeps.clamp(1, 1000);
     let nn = n + (n & 1);
     let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
     // rotations stop below the rounding noise of the dot products
-    let tolv = T::from_f64(2.0 * eps * (m as f64).sqrt().max(4.0));
+    let tolv = T::from_f64((2.0 * eps * (m as f64).sqrt().max(4.0)).max(o.tol));
     let tol = || crate::agx::Arg::Value(tolv.bytes());
     let flag = tmp(4)?;
     // B and V in threadgroup memory: every sweep in one launch (solver/gen_kernels.py JCAP)
@@ -643,16 +661,19 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
     let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
     if small && m * n + if withv { n * n } else { 0 } <= cap {
         let name = variant(&format!("{}jsmall", T::P), "2", m.max(n), 64, nn / 2);
-        return klaunch(&name, 1, groups(&name, nn / 2), &[
-            i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(60), ptr(flag.0),
-        ]);
+        klaunch(&name, 1, groups(&name, nn / 2), &[
+            i32a(m), i32a(n), i32a(nn), ptr(b), ptr(v), i32a(withv as i32), tol(), i32a(maxsw), ptr(flag.0),
+        ])?;
+        return read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR);
     }
     let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok())
         .unwrap_or(if n <= 256 { 8 } else { 16 });
     let tall = m >= 4096;
     let nblk = (n + jb - 1) / jb;
     let nblk = (nblk + (nblk & 1)).max(2);
-    for _sweep in 0..60 {
+    let mut done = 0;
+    for _sweep in 0..maxsw {
+        done += 1;
         write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
         if tall {
             for rnd in 0..nn - 1 {
@@ -674,7 +695,7 @@ unsafe fn jacobi<T: Elem>(m: c_int, n: c_int, b: u64, v: u64, withv: bool) -> R 
             break;
         }
     }
-    Ok(())
+    Ok(done)
 }
 
 /// A Jacobi kernel's variant with more rows per lane (suffix), which keeps a rotation's columns of up to `max`
@@ -743,10 +764,28 @@ fn order(v: &[f64], descending: bool) -> Vec<i32> {
     idx
 }
 
+/// |B - X diag(d)|_F for m x n B and X (ld m), d of n; f (m x n) the scratch
+unsafe fn resid<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, b: *const T, x: *const T, d: *const T, f: *mut T) -> R<f64> {
+    let (one, m1) = (T::from_f64(1.0), T::from_f64(-1.0));
+    bl(blas::dgmm::<T>(bh, RIGHT, m, n, x, m, d, 1, f, m))?;
+    bl(blas::geam::<T>(bh, OP_N, OP_N, m, n, &one, b, m, &m1, f, m, f, m))?;
+    let mut r = T::from_f64(0.0);
+    bl(blas::nrm2::<T>(bh, m * n, f, 1, &mut r))?;
+    Ok(r.to_f64())
+}
+
 /// The symmetric eigenproblem by one-sided Jacobi on B = A + s I, s = the largest column sum of |A| >= |A|_2 (B is
 /// positive semidefinite: its singular vectors are its eigenvectors, and eigenvalues of opposite signs do not mix).
 /// The eigenvalues are the Rayleigh quotients v^T A v (A V by a GEMM), ascending.
 unsafe fn syevd<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut T, lda: c_int, w: *mut T) -> R {
+    syevd_opts::<T>(bh, jobz, uplo, n, a, lda, w, &mut JOpts::default())
+}
+
+/// syevd with Jacobi options (syevj): the sweeps done, and with vectors the residual |A V - V diag(W)|_F
+unsafe fn syevd_opts<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut T, lda: c_int, w: *mut T,
+                              o: &mut JOpts) -> R {
+    o.sweeps = 0;
+    o.residual = 0.0;
     if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -762,10 +801,16 @@ unsafe fn syevd<T: Elem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int,
     klaunch(&format!("{}diagadd", T::P), grid1(n as u64, 256), 256, &[
         i32a(n), ptr(b.0), i32a(n), crate::agx::Arg::Value(T::from_f64(shift).bytes()),
     ])?;
-    jacobi::<T>(n, n, b.0, v.0, true)?;
+    o.sweeps = jacobi_opts::<T>(n, n, b.0, v.0, true, o)?;
     // B := A V; lambda_j = v_j . (A v_j)
     bl(blas::gemm::<T>(bh, OP_N, OP_N, n, n, n, &one, fp, n, 0, vp, n, 0, &zero, bp, n, 0, 1))?;
     let lam = coldot::<T>(n, n, v.0, n, b.0, n)?;
+    if jobz == 1 {
+        // |A V - V diag(lambda)|_F (B = A V): F := V diag(lambda), F := B - F
+        let lv: Vec<T> = lam.iter().map(|&x| T::from_f64(x)).collect();
+        let lt = Tmp::with(&lv).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+        o.residual = resid::<T>(bh, n, n, bp, vp, lt.0 as *const T, fp)?;
+    }
     let idx = order(&lam, false);
     let wv: Vec<T> = idx.iter().map(|&i| T::from_f64(lam[i as usize])).collect();
     write_slice(w as u64, &wv).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
@@ -815,6 +860,13 @@ fn complete_basis(u: &mut Vec<f64>, m: usize, from: usize, cols: usize, given: &
 
 unsafe fn gesvd<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int,
                          s: *mut T, u: *mut T, ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
+    gesvd_opts::<T>(h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, &mut JOpts::default())
+}
+
+/// gesvd with Jacobi options (gesvdj): the sweeps done
+unsafe fn gesvd_opts<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int,
+                              s: *mut T, u: *mut T, ldu: c_int, vt: *mut T, ldvt: c_int, o: &mut JOpts) -> R {
+    o.sweeps = 0;
     let (ju, jv) = (jobu as u8, jobvt as u8);
     if !b"ASON".contains(&ju) || !b"ASON".contains(&jv) || (ju == b'O' && jv == b'O') || m < n || n < 0
         || lda < m.max(1)
@@ -840,7 +892,7 @@ unsafe fn gesvd<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, 
     }
     let (b, v) = (tmp((rows * n) as u64 * sz)?, tmp((n * n) as u64 * sz)?);
     jinit::<T>(rows, n, if qr { 3 } else { 0 }, a, lda, b.0, None, v.0)?;
-    jacobi::<T>(rows, n, b.0, v.0, jv != b'N')?;
+    o.sweeps = jacobi_opts::<T>(rows, n, b.0, v.0, jv != b'N', o)?;
     // the singular values are the column norms, U's columns the normalized columns
     let sv: Vec<f64> = coldot::<T>(rows, n, b.0, rows, b.0, rows)?.iter().map(|x| x.max(0.0).sqrt()).collect();
     let idx = order(&sv, true);
@@ -1277,6 +1329,286 @@ entry! {
         }
         let (n, lda) = (i32of(n)?, i32of(lda)?);
         by_type!(ta, syevd_entry, h, jobz, uplo, n, a, lda, w, inf)
+    }
+}
+
+// ---------------------------------------------------- Jacobi API (syevj / gesvdj) and the 64-bit gesvd
+
+/// syevjInfo_t and gesvdjInfo_t: the Jacobi options and what the last call did
+pub type jacobiInfo_t = *mut JOpts;
+
+unsafe fn jo(p: jacobiInfo_t) -> JOpts {
+    if p.is_null() { JOpts::default() } else { *p }
+}
+
+unsafe fn jo_store(p: jacobiInfo_t, o: JOpts) {
+    if !p.is_null() {
+        *p = o;
+    }
+}
+
+unsafe fn syevj_entry<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                               w: *mut c_void, inf: *mut c_int, p: jacobiInfo_t, batch: c_int) -> R {
+    let h = hd(h)?;
+    if batch < 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let mut o = jo(p);
+    for i in 0..batch as usize {
+        let ai = (a as *mut T).add(i * (lda.max(0) * n.max(0)) as usize);
+        let wi = (w as *mut T).add(i * n.max(0) as usize);
+        syevd_opts::<T>(h.bh(), jobz, uplo, n, ai, lda, wi, &mut o)?;
+        info(if inf.is_null() { inf } else { inf.add(i) }, 0)?;
+    }
+    jo_store(p, o);
+    Ok(())
+}
+
+/// gesvdj: A = U S V^T for any m x n (m < n through A^T = V S U^T), V not transposed; econ: U m x k, V n x k
+/// (k = min(m, n)), else full. With vectors the residual is |A - U S V^T|_F, from a copy of A
+unsafe fn gesvdj<T: Elem>(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: *mut T, lda: c_int, s: *mut T,
+                          u: *mut T, ldu: c_int, v: *mut T, ldv: c_int, o: &mut JOpts) -> R {
+    if !matches!(jobz, 0 | 1) || m < 0 || n < 0 || lda < m.max(1) || (jobz == 1 && (ldu < m.max(1) || ldv < n.max(1))) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    o.sweeps = 0;
+    o.residual = 0.0;
+    let k = m.min(n);
+    if k == 0 {
+        return Ok(());
+    }
+    let bh = h.bh();
+    let sz = std::mem::size_of::<T>() as u64;
+    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
+    let vec = jobz == 1;
+    let a0 = if vec {
+        let t = tmp((m * n) as u64 * sz)?;
+        bl(blas::geam::<T>(bh, OP_N, OP_N, m, n, &one, a, lda, &zero, t.0 as *const T, m, t.0 as *mut T, m))?;
+        Some(t)
+    } else {
+        None
+    };
+    let job = if econ { b'S' } else { b'A' } as c_char;
+    let nul = std::ptr::null_mut::<T>();
+    if m >= n {
+        if !vec {
+            gesvd_opts::<T>(h, b'N' as c_char, b'N' as c_char, m, n, a, lda, s, nul, 1, nul, 1, o)?;
+        } else {
+            let vt = tmp((n * n) as u64 * sz)?;
+            gesvd_opts::<T>(h, job, b'A' as c_char, m, n, a, lda, s, u, ldu, vt.0 as *mut T, n, o)?;
+            bl(blas::geam::<T>(h.bh(), OP_T, OP_N, n, n, &one, vt.0 as *const T, n, &zero, v, ldv, v, ldv))?;
+        }
+    } else {
+        let at = tmp((m * n) as u64 * sz)?;
+        let atp = at.0 as *mut T;
+        bl(blas::geam::<T>(bh, OP_T, OP_N, n, m, &one, a, lda, &zero, atp, n, atp, n))?;
+        if !vec {
+            gesvd_opts::<T>(h, b'N' as c_char, b'N' as c_char, n, m, atp, n, s, nul, 1, nul, 1, o)?;
+        } else {
+            // A^T = U' S V'^T: V = U' (n x k or n x n), U = V' (m x m)
+            let ut = tmp((m * m) as u64 * sz)?;
+            gesvd_opts::<T>(h, job, b'A' as c_char, n, m, atp, n, s, v, ldv, ut.0 as *mut T, m, o)?;
+            bl(blas::geam::<T>(h.bh(), OP_T, OP_N, m, m, &one, ut.0 as *const T, m, &zero, u, ldu, u, ldu))?;
+        }
+    }
+    if let Some(c) = a0 {
+        // A - (U diag(S)) V^T over the k singular triplets
+        let us = tmp((m * k) as u64 * sz)?;
+        bl(blas::dgmm::<T>(h.bh(), RIGHT, m, k, u, ldu, s, 1, us.0 as *mut T, m))?;
+        let m1 = T::from_f64(-1.0);
+        bl(blas::gemm::<T>(h.bh(), OP_N, OP_T, m, n, k, &m1, us.0 as *const T, m, 0, v, ldv, 0, &one, c.0 as *mut T, m, 0, 1))?;
+        let mut r = zero;
+        bl(blas::nrm2::<T>(h.bh(), m * n, c.0 as *const T, 1, &mut r))?;
+        o.residual = r.to_f64();
+    }
+    Ok(())
+}
+
+unsafe fn gesvdj_entry<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, econ: c_int, m: c_int, n: c_int, a: *mut c_void,
+                                lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, v: *mut c_void, ldv: c_int,
+                                inf: *mut c_int, p: jacobiInfo_t) -> R {
+    let mut o = jo(p);
+    gesvdj::<T>(hd(h)?, jobz, econ != 0, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, v as *mut T, ldv, &mut o)?;
+    jo_store(p, o);
+    info(inf, 0)
+}
+
+/// gesvdjBatched: full U (m x m) and V (n x n) of each A (lda n apart), S min(m, n) apart, U ldu m, V ldv n
+unsafe fn gesvdj_batched<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, m: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                                  s: *mut c_void, u: *mut c_void, ldu: c_int, v: *mut c_void, ldv: c_int,
+                                  inf: *mut c_int, p: jacobiInfo_t, batch: c_int) -> R {
+    let h = hd(h)?;
+    if batch < 0 || m < 0 || n < 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let mut o = jo(p);
+    let (m_, n_) = (m as usize, n as usize);
+    for i in 0..batch as usize {
+        let ai = (a as *mut T).add(i * lda.max(0) as usize * n_);
+        let si = (s as *mut T).add(i * m_.min(n_));
+        let (ui, vi) = if jobz == 1 {
+            ((u as *mut T).add(i * ldu.max(0) as usize * m_), (v as *mut T).add(i * ldv.max(0) as usize * n_))
+        } else {
+            (u as *mut T, v as *mut T)
+        };
+        gesvdj::<T>(h, jobz, false, m, n, ai, lda, si, ui, ldu, vi, ldv, &mut o)?;
+        info(if inf.is_null() { inf } else { inf.add(i) }, 0)?;
+    }
+    jo_store(p, o);
+    Ok(())
+}
+
+/// cusolverDnXgesvd (64-bit sizes; A, S, U, VT of one type)
+unsafe fn xgesvd<T: Elem>(h: cusolverDnHandle_t, jobu: c_char, jobvt: c_char, m: i64, n: i64, a: *mut c_void, lda: i64,
+                          s: *mut c_void, u: *mut c_void, ldu: i64, vt: *mut c_void, ldvt: i64, inf: *mut c_int) -> R {
+    let (m, n, lda, ldu, ldvt) = (i32of(m)?, i32of(n)?, i32of(lda)?, i32of(ldu)?, i32of(ldvt)?);
+    gesvd_entry::<T>(h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, inf)
+}
+
+macro_rules! jinfo {
+    ($create:ident $destroy:ident $tol:ident $sweeps:ident $sort:ident $resid:ident $got:ident) => {
+        entry! {
+            fn $create(p: *mut jacobiInfo_t) {
+                if p.is_null() {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                *p = Box::into_raw(Box::new(JOpts::default()));
+                Ok(())
+            }
+            fn $destroy(p: jacobiInfo_t) {
+                if !p.is_null() {
+                    drop(Box::from_raw(p));
+                }
+                Ok(())
+            }
+            fn $tol(p: jacobiInfo_t, tol: f64) {
+                if p.is_null() || !(tol >= 0.0) {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                (*p).tol = tol;
+                Ok(())
+            }
+            fn $sweeps(p: jacobiInfo_t, n: c_int) {
+                if p.is_null() || n <= 0 {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                (*p).max_sweeps = n;
+                Ok(())
+            }
+            fn $sort(p: jacobiInfo_t, _sort: c_int) {
+                // (the results are always sorted: eigenvalues ascending, singular values descending)
+                if p.is_null() {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                Ok(())
+            }
+            fn $resid(h: cusolverDnHandle_t, p: jacobiInfo_t, r: *mut f64) {
+                hd(h)?;
+                if p.is_null() || r.is_null() {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                *r = (*p).residual;
+                Ok(())
+            }
+            fn $got(h: cusolverDnHandle_t, p: jacobiInfo_t, n: *mut c_int) {
+                hd(h)?;
+                if p.is_null() || n.is_null() {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                *n = (*p).sweeps;
+                Ok(())
+            }
+        }
+    };
+}
+
+jinfo!(cusolverDnCreateSyevjInfo cusolverDnDestroySyevjInfo cusolverDnXsyevjSetTolerance cusolverDnXsyevjSetMaxSweeps
+       cusolverDnXsyevjSetSortEig cusolverDnXsyevjGetResidual cusolverDnXsyevjGetSweeps);
+jinfo!(cusolverDnCreateGesvdjInfo cusolverDnDestroyGesvdjInfo cusolverDnXgesvdjSetTolerance
+       cusolverDnXgesvdjSetMaxSweeps cusolverDnXgesvdjSetSortEig cusolverDnXgesvdjGetResidual cusolverDnXgesvdjGetSweeps);
+
+sd! {
+    cusolverDnSsyevj cusolverDnDsyevj (h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void,
+        lda: c_int, w: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int, p: jacobiInfo_t)
+        => syevj_entry(h, jobz, uplo, n, a, lda, w, inf, p, 1);
+    cusolverDnSsyevjBatched cusolverDnDsyevjBatched (h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int,
+        a: *mut c_void, lda: c_int, w: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int,
+        p: jacobiInfo_t, batch: c_int) => syevj_entry(h, jobz, uplo, n, a, lda, w, inf, p, batch);
+    cusolverDnSgesvdj cusolverDnDgesvdj (h: cusolverDnHandle_t, jobz: c_int, econ: c_int, m: c_int, n: c_int,
+        a: *mut c_void, lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, v: *mut c_void, ldv: c_int,
+        _work: *mut c_void, _lwork: c_int, inf: *mut c_int, p: jacobiInfo_t)
+        => gesvdj_entry(h, jobz, econ, m, n, a, lda, s, u, ldu, v, ldv, inf, p);
+    cusolverDnSgesvdjBatched cusolverDnDgesvdjBatched (h: cusolverDnHandle_t, jobz: c_int, m: c_int, n: c_int,
+        a: *mut c_void, lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, v: *mut c_void, ldv: c_int,
+        _work: *mut c_void, _lwork: c_int, inf: *mut c_int, p: jacobiInfo_t, batch: c_int)
+        => gesvdj_batched(h, jobz, m, n, a, lda, s, u, ldu, v, ldv, inf, p, batch);
+}
+
+entry! {
+    // workspace sizes (in elements; the workspace is not used)
+    fn cusolverDnSsyevj_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int, _a: *const c_void,
+                                   _lda: c_int, _w: *const c_void, lw: *mut c_int, _p: jacobiInfo_t) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDsyevj_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int, _a: *const c_void,
+                                   _lda: c_int, _w: *const c_void, lw: *mut c_int, _p: jacobiInfo_t) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSsyevjBatched_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int,
+                                          _a: *const c_void, _lda: c_int, _w: *const c_void, lw: *mut c_int,
+                                          _p: jacobiInfo_t, _batch: c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDsyevjBatched_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int,
+                                          _a: *const c_void, _lda: c_int, _w: *const c_void, lw: *mut c_int,
+                                          _p: jacobiInfo_t, _batch: c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSgesvdj_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _econ: c_int, m: c_int, n: c_int,
+                                    _a: *const c_void, _lda: c_int, _s: *const c_void, _u: *const c_void, _ldu: c_int,
+                                    _v: *const c_void, _ldv: c_int, lw: *mut c_int, _p: jacobiInfo_t) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+    fn cusolverDnDgesvdj_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _econ: c_int, m: c_int, n: c_int,
+                                    _a: *const c_void, _lda: c_int, _s: *const c_void, _u: *const c_void, _ldu: c_int,
+                                    _v: *const c_void, _ldv: c_int, lw: *mut c_int, _p: jacobiInfo_t) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+    fn cusolverDnSgesvdjBatched_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, m: c_int, n: c_int, _a: *const c_void,
+                                           _lda: c_int, _s: *const c_void, _u: *const c_void, _ldu: c_int,
+                                           _v: *const c_void, _ldv: c_int, lw: *mut c_int, _p: jacobiInfo_t,
+                                           _batch: c_int) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+    fn cusolverDnDgesvdjBatched_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, m: c_int, n: c_int, _a: *const c_void,
+                                           _lda: c_int, _s: *const c_void, _u: *const c_void, _ldu: c_int,
+                                           _v: *const c_void, _ldv: c_int, lw: *mut c_int, _p: jacobiInfo_t,
+                                           _batch: c_int) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+    fn cusolverDnXgesvd_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobu: c_char, _jobvt: c_char,
+                                   m: i64, n: i64, _ta: c_int, _a: *const c_void, _lda: i64, _ts: c_int,
+                                   _s: *const c_void, _tu: c_int, _u: *const c_void, _ldu: i64, _tv: c_int,
+                                   _vt: *const c_void, _ldvt: i64, _tc: c_int, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, m.max(n).max(1) as usize * 8)
+    }
+    fn cusolverDnXgesvd(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobu: c_char, jobvt: c_char, m: i64, n: i64,
+                        ta: c_int, a: *mut c_void, lda: i64, ts: c_int, s: *mut c_void, tu: c_int, u: *mut c_void,
+                        ldu: i64, tv: c_int, vt: *mut c_void, ldvt: i64, _tc: c_int, _bd: *mut c_void, _sd: usize,
+                        _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if ts != ta || tu != ta || tv != ta {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_type!(ta, xgesvd, h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, inf)
     }
 }
 
