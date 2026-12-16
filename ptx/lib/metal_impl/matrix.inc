@@ -1527,7 +1527,25 @@ extern "C++"
         int l = mx_lane();                                                                                  \
         PTRBITS me = (PTRBITS)(uintptr_t)p;                                                                 \
         mx_u32x8 d = {0, 0, 0, 0, 0, 0, 0, 0};                                                              \
-        if (kind == 0)                                                                                      \
+        /* m8n8 b16 with every used row address 4-byte aligned (PTX asks 16; a vote): a row's           */ \
+        /* 32-bit word (or two 16-bit halves from two rows, transposed) in one load instead of bytes    */ \
+        if (kind == 0 && (uint32_t)air_simd_ballot(l < 8 * n && ((uint32_t)me & 3u) != 0u) == 0u)            \
+        {                                                                                                   \
+            for (int i = 0; i < n; i++)                                                                     \
+            {                                                                                               \
+                uint32_t v;                                                                                 \
+                if (!tr)                                                                                    \
+                    v = *(const uint32_t SPACE *)(mx_addr_##SNAME(p, me, 8 * i + (l >> 2)) + 4 * (l & 3));   \
+                else                                                                                        \
+                {                                                                                           \
+                    const int off = 2 * (l >> 2), r0 = 8 * i + 2 * (l & 3);                                 \
+                    v = (uint32_t)*(const uint16_t SPACE *)(mx_addr_##SNAME(p, me, r0) + off) |              \
+                        ((uint32_t)*(const uint16_t SPACE *)(mx_addr_##SNAME(p, me, r0 + 1) + off) << 16);   \
+                }                                                                                           \
+                d = mx_put8(d, i, v);                                                                       \
+            }                                                                                               \
+        }                                                                                                   \
+        else if (kind == 0)                                                                                 \
         {                                                                                                   \
             for (int i = 0; i < n; i++)                                                                     \
             {                                                                                               \
@@ -1576,7 +1594,34 @@ extern "C++"
         int l = mx_lane();                                                                                  \
         int i = l >> 3, a = l & 7;                                                                          \
         bool st = l < 8 * n;                                                                                \
-        if (kind == 0)                                                                                      \
+        /* m8n8 b16, every used row address 4-byte aligned (a vote): 32-bit stores, the untransposed   */  \
+        /* form's words whole from one lane each                                                       */  \
+        if (kind == 0 && (uint32_t)air_simd_ballot(st && ((uint32_t)(uintptr_t)p & 3u) != 0u) == 0u)          \
+        {                                                                                                   \
+            for (int w = 0; w < 4; w++)                                                                     \
+            {                                                                                               \
+                uint32_t x0 = 0, x1 = 0;                                                                    \
+                MX_UNROLL for (int r = 0; r < 4; r++)                                                       \
+                    if (r < n)                                                                              \
+                    {                                                                                       \
+                        if (!tr)                                                                            \
+                        {                                                                                   \
+                            uint32_t x = mx_shfl(v[r], a * 4 + w);                                          \
+                            x0 = (r == i) ? x : x0;                                                         \
+                        }                                                                                   \
+                        else                                                                                \
+                        {                                                                                   \
+                            uint32_t x = mx_shfl(v[r], 2 * w * 4 + (a >> 1));                               \
+                            uint32_t y = mx_shfl(v[r], (2 * w + 1) * 4 + (a >> 1));                         \
+                            x0 = (r == i) ? x : x0;                                                         \
+                            x1 = (r == i) ? y : x1;                                                         \
+                        }                                                                                   \
+                    }                                                                                       \
+                const uint32_t word = tr ? (mx_half(x0, a & 1) | (mx_half(x1, a & 1) << 16)) : x0;          \
+                if (st) *(uint32_t SPACE *)(p + 4 * w) = word;                                              \
+            }                                                                                               \
+        }                                                                                                   \
+        else if (kind == 0)                                                                                 \
         {                                                                                                   \
             for (int c = 0; c < 8; c++)                                                                     \
             {                                                                                               \
