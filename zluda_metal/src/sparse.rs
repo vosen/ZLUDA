@@ -12,7 +12,7 @@
 //! Implemented (README, cuSPARSE): handle, stream, pointer mode, version, error names; CSR / CSC / COO matrix
 //! descriptors (32- and 64-bit indices), dense vector and matrix descriptors (either order) with their getters and
 //! setters; SpMV and SpMM (with _bufferSize and _preprocess) for f32 and f64, every op(A) and op(B);
-//! cusparseXcoo2csr and cusparseXcsr2coo; SpSV and SpSM (src/sparse/trsv.rs).
+//! cusparseXcoo2csr and cusparseXcsr2coo; SpSV and SpSM (src/sparse/trsv.rs); SpGEMM (src/sparse/spgemm.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -1056,4 +1056,5 @@ mod tests {
 }
 
 mod extra;
+mod spgemm;
 mod trsv;

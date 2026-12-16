@@ -205,6 +205,37 @@ def cases():
             return lambda: b.l.cusparseSpSM_solve(b.sh, 0, 0, ctypes.byref(al), d, bm, cm, 0, 0, sd)
         out.append(("%s %s %d%s" % ("spsv" if cols == 0 else "spsm", kind, n, " x%d" % cols if cols else ""), run))
 
+    def spgemm(m, density, skew=False):
+        """SpGEMM's compute (C = A A, A m x m CSR; with skew a few full rows) on a descriptor whose work estimation
+        ran; the symbolic phase on the host is not in the simulated time"""
+        def run(b):
+            d, a, _ = csr(b, m, m, density)
+            if skew:
+                a = a.tolil()
+                for r in (3, 17, 400):
+                    a[r, :] = 1.0
+                a = a.tocsr().astype(np.float32)
+                a.sort_indices()
+                d = c_void_p()
+                p, i, v = b.dev(a.indptr.astype(np.int32)), b.dev(a.indices.astype(np.int32)), b.dev(a.data)
+                assert b.l.cusparseCreateCsr(ctypes.byref(d), m, m, a.nnz, p, i, v, 2, 2, 0, 0) == 0
+            c = c_void_p()
+            assert b.l.cusparseCreateCsr(ctypes.byref(c), m, m, 0, 0, 0, 0, 2, 2, 0, 0) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            sd = c_void_p()
+            assert b.l.cusparseSpGEMM_createDescr(ctypes.byref(sd)) == 0
+            size = ctypes.c_size_t(8)
+            buf = b.cu.alloc(bytes(64))
+            assert b.l.cusparseSpGEMM_workEstimation(b.sh, 0, 0, ctypes.byref(al), d, d, ctypes.byref(be), c, 0, 0, sd,
+                                                     ctypes.byref(size), c_void_p(buf)) == 0
+            return lambda: b.l.cusparseSpGEMM_compute(b.sh, 0, 0, ctypes.byref(al), d, d, ctypes.byref(be), c, 0, 0, sd,
+                                                      ctypes.byref(size), c_void_p(buf))
+        out.append(("spgemm %dx%d d=%g%s" % (m, m, density, " skew" if skew else ""), run))
+
+    spgemm(4000, 1e-3)
+    spgemm(2000, 4e-3)
+    spgemm(4000, 1e-3, skew=True)
+
     spsv(4000, "rand")
     spsv(4000, "deep")
     spsv(40000, "wide")

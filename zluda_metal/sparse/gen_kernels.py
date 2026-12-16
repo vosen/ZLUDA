@@ -18,6 +18,7 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
 * {p}sptrsv, {p}sptrsv1, {p}sptrsv1s: levels of a sparse triangular solve (SpSV, SpSM), the level sets
   src/sparse/trsv.rs's analysis builds (sptrsv1 pipelined, for levels of at most a workgroup's items; sptrsv1s with
   SIMD-group barriers).
+* {p}spgemm: SpGEMM's numeric phase (src/sparse/spgemm.rs), a thread per entry of C.
 * gen_extra.py: sparse vector operations (Axpby, Gather, Scatter, SpVV) and format conversions (Csr2cscEx2,
   SparseToDense, DenseToSparse), for s/d/c/z values and 32/64-bit indices.
 
@@ -407,6 +408,48 @@ def sptrsv1(p, t, sg=False):
            y0=yload("y0", "%col0", "            "), yv=yload("yv", "%col", "            "), bar=bar)
 
 
+def spgemm(p, t):
+    """{p}spgemm: the numeric phase of SpGEMM, C = alpha A B + beta C0, a thread per entry of C (the host's symbolic
+    phase listed each entry's products in A's row order: pa / pb[pptr[e] .. pptr[e + 1]] index A's and B's values
+    arrays; oidx[e] C0's value, or -1): c(e) = alpha sum a b (+ beta c0 with useold), summed in registers in that
+    fixed order (deterministic). Simulated, A A for 2000 x 2000 at 8 / row: 327.6 us with a thread per row of C
+    binary-searching its row for each product (and adding into device memory), 8.1 this way; 4000 x 4000 at 4 / row
+    92.6 -> 6.0; with three full rows beyond the simulator's step limit -> 9.0."""
+    return """    gpu.func @{p}spgemm(%nnz: i32, %alpha: {t}, %beta: {t}, %pptr: memref<?xi32, 1>, %pa: memref<?xi32, 1>, %pb: memref<?xi32, 1>, %av: memref<?x{t}, 1>, %bv: memref<?x{t}, 1>, %oidx: memref<?xi32, 1>, %ov: memref<?x{t}, 1>, %useold: i32, %cv: memref<?x{t}, 1>) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %zero = arith.constant 0.0 : {t}
+      %old = arith.cmpi ne, %useold, %c0 : i32
+      scf.for %e = %i to %nnz step %stride : i32 {{
+        %e1 = arith.addi %e, %c1 : i32
+{k0}{k1}        %acc = scf.for %k = %k0 to %k1 step %c1 iter_args(%a = %zero) -> ({t}) : i32 {{
+{ia}{ib}{va}{vb}          %a2 = math.fma %va, %vb, %a : {t}
+          scf.yield %a2 : {t}
+        }}
+        %s = arith.mulf %alpha, %acc : {t}
+        %res = scf.if %old -> ({t}) {{
+{oi}          %has = arith.cmpi sge, %oi, %c0 : i32
+          %r2 = scf.if %has -> ({t}) {{
+{ovv}            %f = math.fma %beta, %ovv, %s : {t}
+            scf.yield %f : {t}
+          }} else {{
+            scf.yield %s : {t}
+          }}
+          scf.yield %r2 : {t}
+        }} else {{
+          scf.yield %s : {t}
+        }}
+        %ex = arith.index_cast %e : i32 to index
+        memref.store %res, %cv[%ex] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, gid=gid(), k0=ld("k0", "pptr", "%e", "i32"), k1=ld("k1", "pptr", "%e1", "i32"),
+           ia=ld("ia", "pa", "%k", "i32", "          "), ib=ld("ib", "pb", "%k", "i32", "          "),
+           va=ld("va", "av", "%ia", t, "          "), vb=ld("vb", "bv", "%ib", t, "          "),
+           oi=ld("oi", "oidx", "%e", "i32", "          "), ovv=ld("ovv", "ov", "%oi", t, "            "))
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -416,6 +459,7 @@ def main():
         out.append(sptrsv(p, t))
         out.append(sptrsv1(p, t))
         out.append(sptrsv1(p, t, sg=True))
+        out.append(spgemm(p, t))
         for L in (2, 4, 8, 16, 32):
             out.append(csrmv_vec(p, t, L))
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

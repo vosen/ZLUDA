@@ -301,7 +301,13 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   next level loaded before the barrier) when every level fits one item per thread. Simulated: random lower 4000 at 5
   per row 37.2 us, a bidiagonal 4000 (a level per row) 1605.5, 40000 rows in four levels 21.5, SpSM 4000 x 16
   columns 93.7. `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (210 cases)
-* not implemented: mixed-precision data, SpGEMM, SDDMM, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+* `SpGEMM` (`_createDescr _destroyDescr _workEstimation _getNumProducts _estimateMemory _compute _copy`;
+  `src/sparse/spgemm.rs`): C = alpha op(A) op(B) + beta C, f32 and f64, A and B in any format and op, C CSR with
+  either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
+  own entries join them) and lists each entry's products in A's row order; the device sums each entry's products in
+  registers, a thread per entry (deterministic). Simulated compute, A A: 4000 x 4000 at 4 per row 6.0 us, 2000 x 2000
+  at 8 per row 8.1. `tests/sparse/test_spgemm.py` checks it against scipy (26 cases)
+* not implemented: mixed-precision data, the SpGEMMreuse API, SDDMM, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
   API
 
 ### cuBLASLt (`src/blaslt.rs`)
