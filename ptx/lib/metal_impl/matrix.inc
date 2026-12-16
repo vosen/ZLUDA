@@ -759,11 +759,135 @@ extern "C++"
     }
 
     // ---------------------------------------------------------------- the generic mma
+    // wmma with f16 / bf16 / tf32 elements in strict mode's binary32 pairs or in fast mode. In every wmma shape (M N
+    // = 256) the 8 C elements of lane l are one row r, columns c0 .. c0 + 7 (mx_wmPos); with K a multiple of the
+    // elements an A fragment holds, A[r][k] is a fixed register of the lane mx_wmInv names, so each A word of row r
+    // is one shuffle, and each B word (k, c0 + w perb ..) one shuffle per register it can be in (c0 differs between
+    // lanes), instead of mx_fetch8's shuffle of every register for every product. k is outermost with the 8 sums
+    // live; each sum adds its products in mx_mma_t's order (k ascending), so the results are the same. Fast mode
+    // takes it only where mx_wmma_gran holds in every lane (otherwise the loop of mx_mma_t, with its tests).
+    MX_INL bool mx_wmma_flt_ok(const MxCfg &cf)
+    {
+        if (cf.kind != 2 || cf.at > MX_TF32 || cf.bt > MX_TF32 || cf.M * cf.N != 256 || cf.N % 8 != 0) return false;
+        const int nelA = cf.na * (32 / mx_ew(cf.at));
+        return nelA > 0 && cf.K % nelA == 0 && cf.K <= 16;
+    }
+    // fast mode: every element of the lane's fragments a multiple of 2^-126 apart from zero as in mx_mma_h_fast (bf16
+    // zero or >= 2^-56, tf32 >= 2^-53, f16 always, an f32 C zero or >= 2^-103), so that no product, partial sum or
+    // rounding error is subnormal and the sums need no tests (the same results); voted over the warp
+    MX_INL bool mx_reg_gran(int t, uint32_t w)
+    {
+        if (t == MX_F16) return true;
+        if (t == MX_BF16) return mx_bf2_gran(w);
+        return mx_elem_gran(t, w);
+    }
+    MX_INL bool mx_wmma_gran(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, const MxCfg &cf)
+    {
+        bool ok = true;
+        MX_UNROLL for (int j = 0; j < 8; j++)
+        {
+            if (j < cf.na) ok = ok && mx_reg_gran(cf.at, a[j]);
+            if (j < cf.nbr) ok = ok && mx_reg_gran(cf.bt, b[j]);
+            if (mx_cdew(cf.ct) == 32) ok = ok && mx_f32_gran(c[j]);
+        }
+        return ok;
+    }
+    MX_INL mx_u32x8 mx_wmma_flt(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, const MxCfg &cf, bool pair, bool nd, bool &bad)
+    {
+        const int l = mx_lane();
+        const int M = cf.M, N = cf.N, K = cf.K;
+        const int ewa = mx_ew(cf.at), ewb = mx_ew(cf.bt);
+        const int pera = 32 / ewa, perb = 32 / ewb;
+        const int ewc = mx_cdew(cf.ct), ewd = mx_cdew(cf.dt);
+        const int perc = 32 / ewc, perd = 32 / ewd;
+        const int nelA = cf.na * pera, nelB = cf.nbr * perb;
+        const uint32_t ma = mx_mask(ewa), mb = mx_mask(ewb);
+        int r, c0;
+        mx_wmPos(M, N, 8, l, 0, r, c0);
+        MxDot dot[8];
+        MX_UNROLL for (int i = 0; i < 8; i++)
+            mxd_init(dot[i], cf, (mx_pick8(c, i / perc) >> (ewc * (i % perc))) & mx_mask(ewc), ewc, pair);
+        // row r of A: word w holds k = w pera .. w pera + pera - 1
+        uint32_t aw[16];
+        MX_UNROLL for (int w = 0; w < 16; w++)
+        {
+            if (w * pera < K)
+            {
+                int la, ia;
+                mx_wmInv(M * K, nelA, r * K + w * pera, la, ia);
+                aw[w] = mx_shfl(mx_pick8(a, ((w * pera) % nelA) / pera), la);
+            }
+        }
+        MX_UNROLL for (int k = 0; k < 16; k++)
+        {
+            if (k < K)
+            {
+                const uint32_t av = (aw[k / pera] >> (ewa * (k % pera))) & ma;
+                MX_UNROLL for (int w = 0; w < 8; w++)
+                {
+                    if (w * perb < 8)
+                    {
+                        // B (k, c0 + w perb): lane lb, register ib / perb, which depends on c0
+                        int lb, ib;
+                        mx_wmInv(K * N, nelB, k * N + c0 + w * perb, lb, ib);
+                        const int rb = ib / perb;
+                        uint32_t bw = 0;
+                        MX_UNROLL for (int j = 0; j < 8; j++)
+                        {
+                            bool need = false;
+                            MX_UNROLL for (int cc = 0; cc < 64; cc += 8)
+                                need = need || (cc < N && ((k * N + cc + w * perb) % nelB) / perb == j);
+                            if (j < cf.nbr && need)
+                            {
+                                const uint32_t v = mx_shfl(mx_pick8(b, j), lb);
+                                bw = rb == j ? v : bw;
+                            }
+                        }
+                        MX_UNROLL for (int e = 0; e < perb; e++)
+                        {
+                            MxDot &dt = dot[w * perb + e];
+                            const uint32_t bv = (bw >> (ewb * e)) & mb;
+                            if (pair || !nd)
+                                mxd_add(dt, cf, av, bv, false, 0, 0);
+                            else
+                            {
+                                // mx_fsum_add without subnormal tests (mx_wmma_gran)
+                                const float q = __zluda_nd_fmul_f32(mx_elemf32(cf.at, av), mx_elemf32(cf.bt, bv));
+                                const float t = __zluda_nd_fadd_f32(dt.fs, q), bp = __zluda_nd_fsub_f32(t, dt.fs);
+                                dt.fe = __zluda_nd_fadd_f32(dt.fe, __zluda_nd_fadd_f32(
+                                    __zluda_nd_fsub_f32(dt.fs, __zluda_nd_fsub_f32(t, bp)), __zluda_nd_fsub_f32(q, bp)));
+                                dt.fs = t;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mx_u32x8 d = {0, 0, 0, 0, 0, 0, 0, 0};
+        MX_UNROLL for (int i = 0; i < 8; i++)
+        {
+            const uint32_t res = mxd_result(dot[i], cf, false, ewd);
+            bad = bad || dot[i].bad;
+            d = mx_put8(d, i / perd, mx_pick8(d, i / perd) | ((res & mx_mask(ewd)) << (ewd * (i % perd))));
+        }
+        return d;
+    }
     // pair: strict mode's binary32-pair sums (see mx_mma), bad set where one was not exact
     MX_INL mx_u32x8 mx_mma_t(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1, bool pair,
                              bool &bad)
     {
         const MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
+        if (mx_wmma_flt_ok(cf))
+        {
+            if (pair)
+                return mx_wmma_flt(a, b, c, cf, true, false, bad);
+            // f16 products are never subnormal: the sums with their tests cost little there, and the vote's fallback
+            // loop would only add registers (wmma f16 tile loop 148 -> 174 us with it)
+            if (mxd_fast(cf) && cf.at == MX_F16 && cf.bt == MX_F16)
+                return mx_wmma_flt(a, b, c, cf, false, false, bad);
+            if (mxd_fast(cf) && (uint32_t)air_simd_ballot(!mx_wmma_gran(a, b, c, cf)) == 0u)
+                return mx_wmma_flt(a, b, c, cf, false, true, bad);
+        }
         const int l = mx_lane();
         const int M = cf.M, N = cf.N, K = cf.K;
         const int ewa = mx_ew(cf.at), ewb = mx_ew(cf.bt);
