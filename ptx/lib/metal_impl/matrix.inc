@@ -561,6 +561,49 @@ extern "C++"
         lo = u;
         bad = bad || r2 != 0.0f;
     }
+    // binary32 bits u (finite and normal, or zero) rounded to nearest even binary16 (subnormals, overflow to infinity)
+    MX_INL uint32_t mx_f32_f16_rn(uint32_t u)
+    {
+        const uint32_t sg = (u >> 16) & 0x8000u, a = u & 0x7FFFFFFFu;
+        if (a >= 0x477FF000u) // 65520 and up: infinity
+            return sg | 0x7C00u;
+        if (a >= 0x38800000u) // normal: the exponent rebiased, 13 bits rounded off (a carry into the exponent is right)
+        {
+            const uint32_t r = a - (112u << 23);
+            return sg | ((r + 0xFFFu + ((r >> 13) & 1u)) >> 13);
+        }
+        // subnormal: m 2^(e - 150) in units of 2^-24 is m >> (126 - e), rounded
+        const int sh = 126 - (int)(a >> 23);
+        if (a == 0 || sh > 25)
+            return sg;
+        const uint32_t m = (a & 0x7FFFFFu) | 0x800000u, q = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+        return sg | (q + ((rem > half || (rem == half && (q & 1u))) ? 1u : 0u));
+    }
+    // hi + lo (an exact sum of binary32s, not renormalized) rounded once to binary16: s = RN32(hi + lo) and
+    // t = hi + lo - s (TwoSum); binary16's rounding boundaries are binary32 numbers and s is on the same side of
+    // each as the sum, unless s is one (a midpoint) and t not zero: then s one binary32 ulp toward the sum. A
+    // zero lo keeps hi (its zero's sign)
+    MX_INL uint32_t mx_pair_f16(float hi, float lo)
+    {
+        if (lo == 0.0f)
+            return mx_f32_f16_rn(__builtin_bit_cast(uint32_t, hi));
+        const float s = __zluda_nd_fadd_f32(hi, lo), bp = __zluda_nd_fsub_f32(s, hi);
+        const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
+        uint32_t u = __builtin_bit_cast(uint32_t, s);
+        const uint32_t a = u & 0x7FFFFFFFu;
+        bool mid;
+        if (a >= 0x38800000u)
+            mid = (a & 0x1FFFu) == 0x1000u;
+        else
+        {
+            const int sh = 125 - (int)(a >> 23);
+            const uint32_t m = (a & 0x7FFFFFu) | 0x800000u;
+            mid = a != 0 && sh >= 0 && sh <= 23 && (m & ((2u << sh) - 1u)) == (1u << sh);
+        }
+        if (mid && t != 0.0f)
+            u = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
+        return mx_f32_f16_rn(u);
+    }
     // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
     // error term: the sum itself is the result)
     MX_INL uint32_t mx_fsum_result(float s, float e, bool half)
@@ -586,6 +629,7 @@ extern "C++"
         v &= 0x7FFFE000u;
         return v == 0 || v >= (74u << 23);
     }
+    MX_INL float mx_hlo(uint32_t v, bool bf);
     MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc, bool pair = false)
     {
         d.iacc = (int64_t)(int32_t)cv;
@@ -594,10 +638,10 @@ extern "C++"
         d.bad = false;
         if (pair)
         {
-            // strict mode's binary32-pair sum (mx_mma): f32 C, f16 / bf16 / tf32 elements
-            d.hi = __builtin_bit_cast(float, cv);
+            // strict mode's binary32-pair sum (mx_mma): f32 or f16 C, f16 / bf16 / tf32 elements
+            d.hi = ewc == 16 ? mx_hlo(cv, false) : __builtin_bit_cast(float, cv);
             d.lo = -0.0f;
-            d.bad = !mx_f32_gran(cv);
+            d.bad = ewc != 16 && !mx_f32_gran(cv);
             return;
         }
         if (mxd_fast(cf))
@@ -698,6 +742,8 @@ extern "C++"
                 acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
             return (uint32_t)acc;
         }
+        if (d.pair && ewd == 16)
+            return mx_pair_f16(d.hi, d.lo);
         if (d.pair)
             return __builtin_bit_cast(uint32_t, d.lo == 0.0f ? d.hi : __zluda_nd_fadd_f32(d.hi, d.lo));
         if (mxd_fast(cf))
@@ -883,7 +929,7 @@ extern "C++"
     {
         const MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
         bool bad = false;
-        if (!__zluda_fp_fast && cf.at <= MX_TF32 && cf.bt <= MX_TF32 && cf.ct == 1 && cf.dt == 1 && !cf.sat &&
+        if (!__zluda_fp_fast && cf.at <= MX_TF32 && cf.bt <= MX_TF32 && cf.ct <= 1 && cf.dt <= 1 && !cf.sat &&
             cf.rnd == 0 && cf.kind != 4 && cf.kind != 5)
         {
             const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad);
@@ -1005,14 +1051,14 @@ extern "C++"
         uint32_t ctl1 = cd | (cd << 2);
         return mx_mma(a, b, c, x, ctl0, ctl1);
     }
-    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K);
+    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc);
     mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_f16_f16_f32)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
     {
-        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), false, 16));
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), false, 16, true));
     }
     mx_f32x4 FUNC(mma_sync_aligned_m16n8k16_row_col_f32_bf16_bf16_f32)(mx_u32x4 a, mx_u32x2 b, mx_f32x4 c)
     {
-        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), true, 16));
+        return __builtin_bit_cast(mx_f32x4, mx_mma_h_strict(a, b, __builtin_bit_cast(mx_u32x4, c), true, 16, true));
     }
     // The plain f16 / bf16 forms, m16n8k8 / m16n8k16 .row.col with f32 or f16 accumulators (ptx_parser
     // helper_table/matrix.rs): mma_m16n8_h_k<K>_<a>_<cd>(A, B, C) on the fragments as 32-bit words (A padded to 4,
@@ -1142,9 +1188,10 @@ extern "C++"
         mx_xacc(d[2], e[2], bad, __zluda_nd_fmul_f32(y0, p0)); mx_xacc(d[2], e[2], bad, __zluda_nd_fmul_f32(y1, p1));
         mx_xacc(d[3], e[3], bad, __zluda_nd_fmul_f32(y0, q0)); mx_xacc(d[3], e[3], bad, __zluda_nd_fmul_f32(y1, q1));
     }
-    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K)
+    MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc)
     {
-        bool ok = mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]);
+        // (f16 accumulators: multiples of 2^-24, as the f16 products are of 2^-48)
+        bool ok = !f32acc || (mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]));
         if (bf)
         {
             ok = ok && mx_bf2_gran(a[0]) && mx_bf2_gran(a[1]) && mx_bf2_gran(b[0]);
@@ -1156,6 +1203,11 @@ extern "C++"
             const int l = mx_lane(), g = l >> 2, t = l & 3;
             const mx_f32x4 cf = __builtin_bit_cast(mx_f32x4, c);
             float d[4] = {cf[0], cf[1], cf[2], cf[3]}, e[4] = {-0.0f, -0.0f, -0.0f, -0.0f};
+            if (!f32acc)
+            {
+                d[0] = mx_hlo(c[0], false); d[1] = mx_hhi(c[0], false);
+                d[2] = mx_hlo(c[1], false); d[3] = mx_hhi(c[1], false);
+            }
             bool bad = false;
             MX_UNROLL for (int j = 0; j < 4; j++)
             {
@@ -1166,16 +1218,19 @@ extern "C++"
             }
             if ((uint32_t)air_simd_ballot(bad) == 0u)
             {
+                if (!f32acc)
+                    return (mx_u32x4){mx_pair_f16(d[0], e[0]) | (mx_pair_f16(d[1], e[1]) << 16),
+                                      mx_pair_f16(d[2], e[2]) | (mx_pair_f16(d[3], e[3]) << 16), 0, 0};
                 MX_UNROLL for (int i = 0; i < 4; i++) d[i] = e[i] == 0.0f ? d[i] : __zluda_nd_fadd_f32(d[i], e[i]);
                 return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
             }
         }
-        return mx_mma_h_exact(a, b, c, bf ? MX_BF16 : MX_F16, (uint32_t)K, 1u);
+        return mx_mma_h_exact(a, b, c, bf ? MX_BF16 : MX_F16, (uint32_t)K, f32acc ? 1u : 0u);
     }
 #define MX_MMA_H(K, AT, ACODE, BF, CD, CCODE)                                                               \
     mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                       \
     {                                                                                                       \
-        return CCODE == 1 ? mx_mma_h_strict(a, b, c, BF, K) : mx_mma_h_exact(a, b, c, ACODE, K, CCODE);      \
+        return mx_mma_h_strict(a, b, c, BF, K, CCODE == 1);                                                 \
     }                                                                                                       \
     mx_u32x4 FUNC(mma_m16n8_h_k##K##_##AT##_##CD##_fast)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                \
     {                                                                                                       \

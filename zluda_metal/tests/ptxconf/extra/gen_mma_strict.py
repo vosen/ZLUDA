@@ -11,7 +11,10 @@ accumulator:
   6     infinities and NaNs (C, A, B; inf - inf and 0 * inf are the canonical NaN 0x7FFFFFFF);
   7, 8  m16n8k8 (f16, bf16), narrow and wide ranges;
   9, 10 m16n8k8 .tf32 (the generic mma), narrow and with elements below 2^-53;
-  11, 12 wmma m16n16k16 (the generic mma): f16 narrow, bf16 wide.
+  11, 12 wmma m16n16k16 (the generic mma): f16 narrow, bf16 wide;
+  13-15 .f16 accumulators: narrow, binary16 ties hidden by binary32 (double rounding), subnormal and overflowing
+        results (m16n8k8);
+  16    wmma m16n16k16 .f16.f16: binary16 ties hidden by binary32, narrow random.
 Fragment layout as in gen_mma_bf16.py (lane g = l / 4, t = l % 4)."""
 import os, random
 from fractions import Fraction
@@ -407,6 +410,182 @@ def wmma_case(n, bf, lo, hi):
 
 tail += wmma_case(11, False, -3, 3)
 tail += wmma_case(12, True, -30, 30)
+
+
+
+def to_f16(v, neg_zero=False):
+    """v rounded to nearest even binary16, as bits (beyond the range: infinity)"""
+    if v == 0:
+        return 0x8000 if neg_zero else 0
+    s = 0x8000 if v < 0 else 0
+    a = abs(v)
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    while Fraction(2) ** e > a:
+        e -= 1
+    while Fraction(2) ** (e + 1) <= a:
+        e += 1
+    q = max(e, -14) - 10
+    n = a / Fraction(2) ** q
+    i = n.numerator // n.denominator
+    f = n - i
+    if f > Fraction(1, 2) or (f == Fraction(1, 2) and i & 1):
+        i += 1
+    E = max(e, -14)
+    if i >= 1 << 11:
+        i >>= 1
+        E += 1
+    if i < 1 << 10:
+        return s | i
+    if E > 15:
+        return s | 0x7C00
+    return s | (E + 15) << 10 | (i - (1 << 10))
+
+
+def dot16(c, terms):
+    """as dot, C an f16 and the result rounded to f16 (canonical NaN 0x7FFF)"""
+    cv = val(c, False)
+    vals = [cv]
+    if cv is NAN:
+        return 0x7FFF
+    for x, y in terms:
+        if x is NAN or y is NAN:
+            return 0x7FFF
+        xi, yi = isinstance(x, float), isinstance(y, float)
+        if xi or yi:
+            if (not xi and x == 0) or (not yi and y == 0):
+                return 0x7FFF
+            vals.append(float("-inf") if sgn(x) != sgn(y) else float("inf"))
+        else:
+            p = Fraction(x) * Fraction(y)
+            vals.append(Z(sgn(x) != sgn(y)) if p == 0 else p)
+    infs = [v for v in vals if isinstance(v, float)]
+    if infs:
+        if any(v > 0 for v in infs) and any(v < 0 for v in infs):
+            return 0x7FFF
+        return 0xFC00 if infs[0] < 0 else 0x7C00
+    total = sum((Fraction(v) for v in vals), Fraction(0))
+    if total == 0:
+        nonzero = any(not isinstance(v, Z) for v in vals)
+        return to_f16(0, not nonzero and all(v._neg for v in vals))
+    return to_f16(total)
+
+
+# 13-15: m16n8k16 / m16n8k8 .f16 accumulators (C / D: row g columns 2t, 2t + 1 in one register, row g + 8 in the
+# other): narrow random; ties of binary16 hidden by binary32 (C + 2^-11-ish products land on an f16 midpoint in
+# binary32 with a remainder of +-2^-30 deciding the direction); subnormal and overflowing results (k8)
+def f16acc_case(n, K, A, B, C):
+    a, b, c, o = [], [], [], []
+    pk = lambda lo, hi: lo | hi << 16
+    for l in range(32):
+        g, t = l // 4, l % 4
+        a += [pk(A[g][2 * t], A[g][2 * t + 1]), pk(A[g + 8][2 * t], A[g + 8][2 * t + 1])]
+        if K == 16:
+            a += [pk(A[g][8 + 2 * t], A[g][9 + 2 * t]), pk(A[g + 8][8 + 2 * t], A[g + 8][9 + 2 * t])]
+        b += [pk(B[2 * t][g], B[2 * t + 1][g])]
+        if K == 16:
+            b += [pk(B[8 + 2 * t][g], B[9 + 2 * t][g])]
+        c += [pk(C[g][2 * t], C[g][2 * t + 1]), pk(C[g + 8][2 * t], C[g + 8][2 * t + 1])]
+        res = [dot16(C[row][col], [(val(A[row][kk], False), val(B[kk][col], False)) for kk in range(K)])
+               for (row, col) in ((g, 2 * t), (g, 2 * t + 1), (g + 8, 2 * t), (g + 8, 2 * t + 1))]
+        o += [pk(res[0], res[1]), pk(res[2], res[3])]
+    na, nb = (4, 2) if K == 16 else (2, 1)
+    areg = ", ".join(f"%A{i}" for i in range(na))
+    breg = ", ".join(f"%B{i}" for i in range(nb))
+    ldA = "ld.global.v4.b32 {%A0, %A1, %A2, %A3}" if na == 4 else "ld.global.v2.b32 {%A0, %A1}"
+    ldB = "ld.global.v2.b32 {%B0, %B1}" if nb == 2 else "ld.global.b32 %B0"
+    name = f"k{n}"
+    KERNELS.append([f".visible .entry {name}(.param .u64 pa, .param .u64 pb, .param .u64 pc, .param .u64 po)", "{",
+            "    .reg .b32 %r<4>; .reg .b32 %A<4>; .reg .b32 %B<2>; .reg .b32 %C<2>; .reg .b32 %D<2>; .reg .b64 %rd<2>;",
+            "    mov.u32 %r0, %tid.x;",
+            f"    ld.param.u64 %rd0, [pa]; mul.wide.u32 %rd1, %r0, {4 * na}; add.s64 %rd0, %rd0, %rd1;",
+            f"    {ldA}, [%rd0];",
+            f"    ld.param.u64 %rd0, [pb]; mul.wide.u32 %rd1, %r0, {4 * nb}; add.s64 %rd0, %rd0, %rd1;",
+            f"    {ldB}, [%rd0];",
+            "    ld.param.u64 %rd0, [pc]; mul.wide.u32 %rd1, %r0, 8; add.s64 %rd0, %rd0, %rd1;",
+            "    ld.global.v2.b32 {%C0, %C1}, [%rd0];",
+            f"    mma.sync.aligned.m16n8k{K}.row.col.f16.f16.f16.f16 {{%D0, %D1}}, {{{areg}}}, {{{breg}}}, {{%C0, %C1}};",
+            "    ld.param.u64 %rd0, [po]; mul.wide.u32 %rd1, %r0, 8; add.s64 %rd0, %rd0, %rd1;",
+            "    st.global.v2.b32 [%rd0], {%D0, %D1};", "    ret;", "}", ""])
+    j = lambda v: "{ " + ", ".join(map(str, v)) + " }"
+    return [f".buffer A{n} .u32 = {j(a)};", f".buffer B{n} .u32 = {j(b)};", f".buffer C{n} .u32 = {j(c)};",
+            f".buffer O{n} .u32 [64];", f".launch {name} <<< 1, 32 >>> (A{n}, B{n}, C{n}, O{n});",
+            f".expect O{n} .u32 = {j(o)};"]
+
+
+A = [[rnd_h(-3, 3, False) for _ in range(16)] for _ in range(16)]
+B = [[rnd_h(-3, 3, False) for _ in range(8)] for _ in range(16)]
+C = [[rnd_h(-2, 4, False) if r.randrange(4) else 0 for _ in range(8)] for _ in range(16)]
+tail += f16acc_case(13, 16, A, B, C)
+
+A = [[0] * 16 for _ in range(16)]
+B = [[h_of(Fraction(1), False)] * 8 for _ in range(16)]
+C = [[0] * 8 for _ in range(16)]
+for i in range(16):
+    base = Fraction(1) + Fraction(i % 4, 1 << 10)  # even and odd last bits
+    sg = -1 if i >= 8 else 1
+    for col in range(8):
+        C[i][col] = h_of(sg * base, False)
+    A[i][0] = h_of(sg * Fraction(1, 1 << 11), False)  # to the midpoint
+    d = [0, 1, -1, 1][(i // 2) % 4]  # the remainder: none, +, -, +
+    if d:
+        A[i][1] = h_of(Fraction(1, 1 << 15), False)
+        A[i][2] = h_of(d * sg * Fraction(1, 1 << 15), False)
+for col in range(8):  # B[2][col] scales the remainder: 2^-15 * 2^-15 = 2^-30
+    B[2][col] = h_of(Fraction(1, 1 << 15), False)
+    B[1][col] = 0  # (A[i][1] * 0: a zero product)
+tail += f16acc_case(14, 16, A, B, C)
+
+A = [[rnd_h(-14, -6, False) for _ in range(8)] for _ in range(16)]
+B = [[rnd_h(-14, -6, False) for _ in range(8)] for _ in range(8)]
+C = [[rnd_h(-14, -11, False) if r.randrange(2) else (r.randrange(1, 1024) | r.randrange(2) << 15) for _ in range(8)]
+     for _ in range(16)]
+for i in range(0, 16, 4):  # rows near the top: +-65504 plus products up to 2^12 (some overflow)
+    A[i] = [rnd_h(10, 15, False) for _ in range(8)]
+    C[i] = [0x7BFF | (0x8000 if r.randrange(4) == 0 else 0) for _ in range(8)]
+tail += f16acc_case(15, 8, A, B, C)
+
+# 16: wmma m16n16k16 .f16.f16 (the generic mma with binary16 C / D): rows 0-7 binary16 ties hidden by binary32 as in
+# 14, rows 8-15 narrow random
+def wmma_f16_case(n):
+    one = h_of(Fraction(1), False)
+    A = [[0] * 16 for _ in range(16)]
+    B = [[r.choice([one, h_of(Fraction(-1), False)]) for _ in range(16)] for _ in range(16)]
+    C = [[0] * 16 for _ in range(16)]
+    for i in range(8):
+        for col in range(16):
+            b0 = val(B[0][col], False)
+            C[i][col] = h_of(b0 * (Fraction(1) + Fraction((i + col) % 4, 1 << 10)), False)
+        A[i][0] = h_of(Fraction(1, 1 << 11), False)
+        A[i][1] = h_of(Fraction([0, 1, -1, 1, -1, 0, 1, -1][i], 1 << 12) / (1 << 12), False) if i % 5 else 0
+    for i in range(8, 16):
+        A[i] = [rnd_h(-3, 3, False) for _ in range(16)]
+        C[i] = [rnd_h(-2, 4, False) for _ in range(16)]
+    pk = lambda v: [v[2 * i] | v[2 * i + 1] << 16 for i in range(len(v) // 2)]
+    av = pk([A[i][k] for i in range(16) for k in range(16)])
+    bv = pk([B[k][col] for col in range(16) for k in range(16)])
+    cv = pk([C[i][col] for i in range(16) for col in range(16)])
+    o = pk([dot16(C[i][col], [(val(A[i][k], False), val(B[k][col], False)) for k in range(16)])
+            for i in range(16) for col in range(16)])
+    ra = ", ".join(f"%a{i}" for i in range(8))
+    rb = ", ".join(f"%b{i}" for i in range(8))
+    rc = ", ".join(f"%c{i}" for i in range(4))
+    rd = ", ".join(f"%d{i}" for i in range(4))
+    name = f"k{n}"
+    KERNELS.append([f".visible .entry {name}(.param .u64 pa, .param .u64 pb, .param .u64 pc, .param .u64 po)", "{",
+            "    .reg .b32 %a<8>, %b<8>, %c<4>, %d<4>; .reg .u64 %pa, %pb, %pc, %po;",
+            "    ld.param.u64 %pa, [pa]; ld.param.u64 %pb, [pb]; ld.param.u64 %pc, [pc]; ld.param.u64 %po, [po];",
+            f"    wmma.load.a.sync.aligned.row.m16n16k16.global.f16 {{{ra}}}, [%pa];",
+            f"    wmma.load.b.sync.aligned.col.m16n16k16.global.f16 {{{rb}}}, [%pb];",
+            f"    wmma.load.c.sync.aligned.row.m16n16k16.global.f16 {{{rc}}}, [%pc];",
+            f"    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {{{rd}}}, {{{ra}}}, {{{rb}}}, {{{rc}}};",
+            f"    wmma.store.d.sync.aligned.row.m16n16k16.global.f16 [%po], {{{rd}}};", "    ret;", "}", ""])
+    j = lambda v: "{ " + ", ".join(map(str, v)) + " }"
+    return [f".buffer A{n} .u32 = {j(av)};", f".buffer B{n} .u32 = {j(bv)};", f".buffer C{n} .u32 = {j(cv)};",
+            f".buffer O{n} .u32 [128];", f".launch {name} <<< 1, 32 >>> (A{n}, B{n}, C{n}, O{n});",
+            f".expect O{n} .u32 = {j(o)};"]
+
+
+tail += wmma_f16_case(16)
 
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
