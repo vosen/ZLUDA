@@ -618,6 +618,12 @@ fn cu_module_unload(
 ) -> Result<cuModuleUnloadOut, CUerror> {
     let hmod = CUmodule(state.handles.remove(input.hmod.to_native())?);
     if let Some(module) = state.modules.modules.remove(&hmod) {
+        // The functions are freed together with the module. A function loaded
+        // later can get the same address and must not inherit these globals
+        state
+            .modules
+            .functions
+            .retain(|_, function| !Rc::ptr_eq(&function.globals, &module.globals));
         for global in module.globals.iter() {
             state
                 .devmemory
