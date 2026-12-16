@@ -172,6 +172,44 @@ def cases():
 
     csr2csc(4000, 4000, 1e-3)
 
+    def spsv(n, kind, cols=0):
+        """SpSV (cols 0) or SpSM of a lower triangle: rand (about 5 per row: a few dozen levels), deep (bidiagonal:
+        a level per row), wide (row r reads r - n / 4: four levels)"""
+        def run(b):
+            if kind == "rand":
+                a = sp.tril(sp.random(n, n, density=5.0 / n, random_state=rng), k=-1)
+            elif kind == "deep":
+                a = sp.eye(n, k=-1)
+            else:
+                a = sp.eye(n, k=-(n // 4))
+            a = (a * 0.1 + sp.eye(n) * 2).tocsr().astype(np.float32)
+            a.sort_indices()
+            d = c_void_p()
+            p, i, v = b.dev(a.indptr.astype(np.int32)), b.dev(a.indices.astype(np.int32)), b.dev(a.data)
+            assert b.l.cusparseCreateCsr(ctypes.byref(d), n, n, a.nnz, p, i, v, 2, 2, 0, 0) == 0
+            al = ctypes.c_float(1)
+            sd = c_void_p()
+            if cols == 0:
+                x, y = c_void_p(), c_void_p()
+                assert b.l.cusparseCreateDnVec(ctypes.byref(x), n, b.dev(rng.standard_normal(n).astype(np.float32)), 0) == 0
+                assert b.l.cusparseCreateDnVec(ctypes.byref(y), n, b.cu.alloc(bytes(4 * n)), 0) == 0
+                assert b.l.cusparseSpSV_createDescr(ctypes.byref(sd)) == 0
+                assert b.l.cusparseSpSV_analysis(b.sh, 0, ctypes.byref(al), d, x, y, 0, 0, sd, None) == 0
+                return lambda: b.l.cusparseSpSV_solve(b.sh, 0, ctypes.byref(al), d, x, y, 0, 0, sd)
+            bm, cm = c_void_p(), c_void_p()
+            assert b.l.cusparseCreateDnMat(ctypes.byref(bm), n, cols, n,
+                                           b.dev(rng.standard_normal(n * cols).astype(np.float32)), 0, 1) == 0
+            assert b.l.cusparseCreateDnMat(ctypes.byref(cm), n, cols, n, b.cu.alloc(bytes(4 * n * cols)), 0, 1) == 0
+            assert b.l.cusparseSpSM_createDescr(ctypes.byref(sd)) == 0
+            assert b.l.cusparseSpSM_analysis(b.sh, 0, 0, ctypes.byref(al), d, bm, cm, 0, 0, sd, None) == 0
+            return lambda: b.l.cusparseSpSM_solve(b.sh, 0, 0, ctypes.byref(al), d, bm, cm, 0, 0, sd)
+        out.append(("%s %s %d%s" % ("spsv" if cols == 0 else "spsm", kind, n, " x%d" % cols if cols else ""), run))
+
+    spsv(4000, "rand")
+    spsv(4000, "deep")
+    spsv(40000, "wide")
+    spsv(4000, "rand", cols=16)
+
     def solver(fn, n):
         def run(b):
             a = rng.standard_normal((n, n))

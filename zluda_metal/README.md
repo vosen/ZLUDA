@@ -291,8 +291,18 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
   `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
   `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
-* not implemented: mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, DenseToSparse to CSC / COO, the rest of the
-  legacy (pre-12) API
+* `SpSV` and `SpSM` (`_createDescr _destroyDescr _bufferSize _analysis _solve _updateMatrix`; `src/sparse/trsv.rs`):
+  f32 and f64, every format and op(A), op(B) N / T and both dense orders, the fill mode and diagonal type set by
+  `SpMatSetAttribute` (the other triangle's entries ignored). The analysis groups op(A)'s rows into level sets on the
+  host (a row's level is one past the deepest row it reads) and numbers them in level order; each solve gathers the
+  values into that order on the host, so new values (`_updateMatrix`'s, or the matrix's own) need no new analysis. A
+  level of at least 2048 rows x columns gets a launch over the whole grid (`ZLUDA_SPSV_WIDE`); a run of narrower
+  levels is one workgroup of up to 1024 threads with a barrier between levels, pipelined (each thread's item of the
+  next level loaded before the barrier) when every level fits one item per thread. Simulated: random lower 4000 at 5
+  per row 37.2 us, a bidiagonal 4000 (a level per row) 1605.5, 40000 rows in four levels 21.5, SpSM 4000 x 16
+  columns 93.7. `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (210 cases)
+* not implemented: mixed-precision data, SpGEMM, SDDMM, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+  API
 
 ### cuBLASLt (`src/blaslt.rs`)
 
