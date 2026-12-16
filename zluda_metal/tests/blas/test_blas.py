@@ -942,6 +942,105 @@ for at, ct, m, n, k in (("f16", "f16", 72, 40, 96), ("f16", "f32", 72, 40, 96), 
         return rel(got, want), (2e-5 * np.sqrt(k) if ct == "f32" else (2e-3 if at == "f16" else 1.6e-2))
 
 
+for at, ct in (("f32", "f32"), ("f16", "f32"), ("f16", "f16"), ("bf16", "f32"), ("bf16", "bf16")):
+    @case
+    def sgemm_ex(b, at=at, ct=ct):
+        """cublasSgemmEx: f32 scalars and computation, A / B / C of the given types (T, N, padded ld)"""
+        codes = {"f16": 2, "bf16": 14, "f32": 0}
+        m, n, k = 45, 30, 70
+        Af = rng.standard_normal((m, k + 3)).astype(np.float32)  # A^T stored: k x m with ld k + 3
+        Bf = rng.standard_normal((n, k)).astype(np.float32)
+        Cf = rng.standard_normal((n, m)).astype(np.float32)
+        conv = {"f32": lambda x: x, "f16": f16, "bf16": bf16_bits}
+        val = {"f32": lambda x: x.astype(np.float64), "f16": lambda x: x.astype(np.float64), "bf16": bf16_val}
+        A, B, C = conv[at](Af), conv[at](Bf), conv[ct](Cf)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        pc, c0 = b.dev(C)
+        al, _k1 = ptr(1.5, ctypes.c_float)
+        be, _k2 = ptr(-0.25, ctypes.c_float)
+        b.call("cublasSgemmEx", b.h, T, N, m, n, k, al, c_void_p(pa), codes[at], k + 3, c_void_p(pb), codes[at], k,
+               be, c_void_p(pc), codes[ct], m)
+        want = 1.5 * (val[at](A)[:, :k] @ val[at](B).T).T - 0.25 * val[ct](c0)
+        got = val[ct](b.get(pc, c0))
+        return rel(got, want), (2e-5 * np.sqrt(k) if ct == "f32" else (2e-3 if ct == "f16" else 1.6e-2))
+
+
+@case
+def cgemm_ex(b):
+    """cublasCgemmEx with complex f32 throughout (Cgemm), and another type refused (CUBLAS_STATUS_NOT_SUPPORTED)"""
+    m, n, k = 20, 17, 33
+    A = (rng.standard_normal((k, m)) + 1j * rng.standard_normal((k, m))).astype(np.complex64)
+    B = (rng.standard_normal((n, k)) + 1j * rng.standard_normal((n, k))).astype(np.complex64)
+    C = (rng.standard_normal((n, m)) + 1j * rng.standard_normal((n, m))).astype(np.complex64)
+    pa, _ = b.dev(A)
+    pb, _ = b.dev(B)
+    pc, c0 = b.dev(C)
+    al, _k1 = ptr_c(0.5 - 1j, np.complex64)
+    be, _k2 = ptr_c(0.25 + 0.5j, np.complex64)
+    b.call("cublasCgemmEx", b.h, N, N, m, n, k, al, c_void_p(pa), 4, m, c_void_p(pb), 4, k, be, c_void_p(pc), 4, m)
+    want = ((0.5 - 1j) * (A.T.astype(np.complex128) @ B.T) + (0.25 + 0.5j) * c0.T).T
+    e = crel(b.get(pc, c0), want)
+    r = b.l.cublasCgemmEx(b.h, N, N, m, n, k, al, c_void_p(pa), 0, m, c_void_p(pb), 4, k, be, c_void_p(pc), 4, m)
+    return max(e, 0.0 if r == 15 else 1.0), 4e-5 * np.sqrt(k)
+
+
+def ptr_c(v, dt):
+    x = np.array([v], dt)
+    return ctypes.c_void_p(x.ctypes.data), x
+
+
+for code, dt in ((0, np.float32), (1, np.float64), (4, np.complex64), (5, np.complex128)):
+    @case
+    def level1_ex(b, code=code, dt=dt):
+        """Nrm2Ex, DotEx, DotcEx, AxpyEx, ScalEx (and Csscal / Zdscal through ScalEx with a real alpha) in one type"""
+        n, incx, incy = 300, 2, 3
+        cplx = np.issubdtype(dt, np.complexfloating)
+        rdt = np.float32 if dt in (np.float32, np.complex64) else np.float64
+        rcode = 0 if rdt == np.float32 else 1
+
+        def rnd(size):
+            v = rng.standard_normal(size)
+            if cplx:
+                v = v + 1j * rng.standard_normal(size)
+            return v.astype(dt)
+
+        x, y = rnd(n * incx), rnd(n * incy)
+        xs, ys = x[::incx].astype(np.complex128 if cplx else np.float64), y[::incy].astype(np.complex128 if cplx else np.float64)
+        px, _ = b.dev(x)
+        py, y0 = b.dev(y)
+        r = np.zeros(1, rdt)
+        b.call("cublasNrm2Ex", b.h, n, c_void_p(px), code, incx, c_void_p(r.ctypes.data), rcode, code)
+        e = abs(r[0] - np.linalg.norm(xs)) / np.linalg.norm(xs)
+        d = np.zeros(1, dt)
+        b.call("cublasDotEx", b.h, n, c_void_p(px), code, incx, c_void_p(py), code, incy, c_void_p(d.ctypes.data), code,
+               code)
+        e = max(e, abs(d[0] - np.sum(xs * ys)) / np.linalg.norm(xs) / np.linalg.norm(ys))
+        b.call("cublasDotcEx", b.h, n, c_void_p(px), code, incx, c_void_p(py), code, incy, c_void_p(d.ctypes.data), code,
+               code)
+        e = max(e, abs(d[0] - np.sum(np.conj(xs) * ys)) / np.linalg.norm(xs) / np.linalg.norm(ys))
+        av = (0.75 - 0.5j) if cplx else 0.75
+        al, _k = ptr_c(av, dt)
+        b.call("cublasAxpyEx", b.h, n, al, code, c_void_p(px), code, incx, c_void_p(py), code, incy, code)
+        want = y0.astype(np.complex128 if cplx else np.float64)
+        want[::incy] += av * xs
+        e = max(e, crel(b.get(py, y0), want))
+        b.call("cublasScalEx", b.h, n, al, code, c_void_p(px), code, incx, code)
+        wx = x.astype(np.complex128 if cplx else np.float64)
+        wx[::incx] *= av
+        e = max(e, crel(b.get(px, x), wx))
+        if cplx:
+            ra, _k2 = ptr_c(-1.5, rdt)
+            b.call("cublasScalEx", b.h, n, ra, rcode, c_void_p(px), code, incx, code)
+            wx[::incx] *= -1.5
+            e = max(e, crel(b.get(px, x), wx))
+        # mixed types are refused
+        bad = b.l.cublasDotEx(b.h, n, c_void_p(px), code, incx, c_void_p(py), 2, incy, c_void_p(d.ctypes.data), code,
+                              code)
+        e = max(e, 0.0 if bad == 15 else 1.0)
+        return e, (2e-5 if rdt == np.float32 else 1e-12) * np.sqrt(n)
+
+
 for ta, tb in ((N, N), (T, T)):
     @case
     def gemm_padded_batched(b, ta=ta, tb=tb):

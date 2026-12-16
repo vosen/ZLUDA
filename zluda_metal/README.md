@@ -236,7 +236,10 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
-  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
+  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
+  `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32)
+* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx` with every type f32, f64, complex f32 or complex f64 (`ScalEx` also a real
+  alpha for complex data); other type combinations return `CUBLAS_STATUS_NOT_SUPPORTED`
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
 * not implemented (not exported): `gelsBatched` and the complex batched LU / QR;

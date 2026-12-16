@@ -3319,3 +3319,91 @@ fn gemv_dy<T: Elem>(rows: i32, cols: i32, batch: i32) -> u32 {
 fn gemv_groups() -> u32 {
     std::env::var("ZLUDA_BLAS_GEMV_GROUPS").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
+
+// ------------------------------------------------------------------------------------------------- *Ex entry points
+
+const CUDA_C_32F: c_int = 4;
+const CUDA_C_64F: c_int = 5;
+
+/// The one type an *Ex level-1 call runs in: every data type and the execution type alike (f32, f64, complex f32 /
+/// f64; a scalar's type may be the real part's for scal / nrm2's result), else not supported
+fn ex_type(name: &str, types: &[c_int]) -> Result<c_int, cublasStatus_t> {
+    let t = types[0];
+    if types.iter().all(|&x| x == t) && matches!(t, CUDA_R_32F | CUDA_R_64F | CUDA_C_32F | CUDA_C_64F) {
+        Ok(t)
+    } else {
+        Err(fail(format!("{name}: types {types:?} (only f32, f64 and complex f32 / f64 throughout)"), CUBLAS_STATUS_NOT_SUPPORTED))
+    }
+}
+
+/// the real type of a complex one
+fn real_of(t: c_int) -> c_int {
+    match t {
+        CUDA_C_32F => CUDA_R_32F,
+        CUDA_C_64F => CUDA_R_64F,
+        x => x,
+    }
+}
+
+entry! {
+    fn cublasSgemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
+        // f32 computation and scalars: GemmEx with CUBLAS_COMPUTE_32F
+        check(h)?;
+        let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, 68, alpha as *const c_void, beta as *const c_void)?;
+        gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
+    }
+    fn cublasCgemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
+        if at != CUDA_C_32F || bt != CUDA_C_32F || ct != CUDA_C_32F {
+            return Err(fail(format!("cublasCgemmEx: types A {at} B {bt} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        ok(cublasCgemm_v2(h, ta, tb, m, n, k, alpha, a as _, lda, b as _, ldb, beta, c as _, ldc))
+    }
+    fn cublasNrm2Ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_void, rt: c_int, et: c_int) {
+        let t = ex_type("cublasNrm2Ex", &[xt, et])?;
+        if rt != real_of(t) {
+            return Err(fail(format!("cublasNrm2Ex: result type {rt} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        ok(match t {
+            CUDA_R_32F => cublasSnrm2_v2(h, n, x as _, incx, r as _),
+            CUDA_R_64F => cublasDnrm2_v2(h, n, x as _, incx, r as _),
+            CUDA_C_32F => cublasScnrm2_v2(h, n, x as _, incx, r as _),
+            _ => cublasDznrm2_v2(h, n, x as _, incx, r as _),
+        })
+    }
+    fn cublasDotEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *const c_void, yt: c_int, incy: c_int, r: *mut c_void, rt: c_int, et: c_int) {
+        ok(match ex_type("cublasDotEx", &[xt, yt, rt, et])? {
+            CUDA_R_32F => cublasSdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+            CUDA_R_64F => cublasDdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+            CUDA_C_32F => cublasCdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
+            _ => cublasZdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
+        })
+    }
+    fn cublasDotcEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *const c_void, yt: c_int, incy: c_int, r: *mut c_void, rt: c_int, et: c_int) {
+        ok(match ex_type("cublasDotcEx", &[xt, yt, rt, et])? {
+            CUDA_R_32F => cublasSdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+            CUDA_R_64F => cublasDdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+            CUDA_C_32F => cublasCdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
+            _ => cublasZdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
+        })
+    }
+    fn cublasAxpyEx(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int, et: c_int) {
+        ok(match ex_type("cublasAxpyEx", &[at, xt, yt, et])? {
+            CUDA_R_32F => cublasSaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+            CUDA_R_64F => cublasDaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+            CUDA_C_32F => cublasCaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+            _ => cublasZaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+        })
+    }
+    fn cublasScalEx(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: c_int, x: *mut c_void, xt: c_int, incx: c_int, et: c_int) {
+        let t = ex_type("cublasScalEx", &[xt, et])?;
+        ok(match (t, at == t, at == real_of(t)) {
+            (CUDA_R_32F, true, _) => cublasSscal_v2(h, n, alpha as _, x as _, incx),
+            (CUDA_R_64F, true, _) => cublasDscal_v2(h, n, alpha as _, x as _, incx),
+            (CUDA_C_32F, true, _) => cublasCscal_v2(h, n, alpha as _, x as _, incx),
+            (CUDA_C_64F, true, _) => cublasZscal_v2(h, n, alpha as _, x as _, incx),
+            (CUDA_C_32F, _, true) => cublasCsscal_v2(h, n, alpha as _, x as _, incx),
+            (CUDA_C_64F, _, true) => cublasZdscal_v2(h, n, alpha as _, x as _, incx),
+            _ => return Err(fail(format!("cublasScalEx: alpha type {at} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED)),
+        })
+    }
+}
