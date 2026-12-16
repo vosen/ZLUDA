@@ -329,6 +329,68 @@ def api(f, name="api"):
     return e, tol(False, 256)
 
 
+
+for double in (False, True):
+    for dims in ((96,), (16, 12)):
+        @case
+        def xt(f, double=double, dims=dims, name="xt_%s_%s" % ("d" if double else "s", "x".join(map(str, dims)))):
+            """cufftXtMakePlanMany (64-bit sizes, embeds and cudaDataType_t types, as PyTorch plans) and cufftXtExec for
+            C2C both ways, R2C and C2R; half-precision types refused (CUFFT_NOT_SUPPORTED), mixed ones invalid"""
+            ll = ctypes.c_longlong
+            batch, rank = 3, len(dims)
+            R, C = (1, 5) if double else (0, 4)
+            cdt = np.complex128 if double else np.complex64
+            hn = dims[:-1] + (dims[-1] // 2 + 1,)
+            n_c = int(np.prod(dims))
+            n_h = int(np.prod(hn))
+
+            def plan(it, ot, et, ie, oe):
+                h = c_int()
+                f.ok(f.l.cufftCreate(ctypes.byref(h)), "cufftCreate")
+                ws = ctypes.c_size_t()
+                n = (ll * rank)(*dims)
+                r = f.l.cufftXtMakePlanMany(h, rank, n, (ll * rank)(*ie), ll(1), ll(int(np.prod(ie))), it,
+                                            (ll * rank)(*oe), ll(1), ll(int(np.prod(oe))), ot, ll(batch),
+                                            ctypes.byref(ws), et)
+                return h, r
+
+            def xexec(h, i, o, d):
+                f.ok(f.l.cufftXtExec(h, c_void_p(i), c_void_p(o), d), "cufftXtExec")
+
+            e = 0.0
+            x = cplx((batch,) + dims, double)
+            h, r = plan(C, C, C, dims, dims)
+            f.ok(r, "cufftXtMakePlanMany C2C")
+            pi, po = f.dev(x), f.dev(np.zeros_like(x))
+            xexec(h, pi, po, FWD)
+            axes = tuple(range(1, rank + 1))
+            e = max(e, rel(f.get(po, x.size * 2, x.real.dtype).view(cdt).reshape(x.shape), np.fft.fftn(x, axes=axes)))
+            xexec(h, po, pi, INV)
+            e = max(e, rel(f.get(pi, x.size * 2, x.real.dtype).view(cdt).reshape(x.shape), x * n_c))
+            f.destroy(h.value)
+            xr = real((batch,) + dims, double)
+            h, r = plan(R, C, C, dims, hn)
+            f.ok(r, "cufftXtMakePlanMany R2C")
+            pr, ph = f.dev(xr), f.dev(np.zeros((batch, n_h), cdt))
+            xexec(h, pr, ph, INV)  # the direction of a real transform is implied
+            X = f.get(ph, batch * n_h * 2, xr.dtype).view(cdt).reshape((batch,) + hn)
+            e = max(e, rel(X, np.fft.rfftn(xr, axes=axes)))
+            f.destroy(h.value)
+            h, r = plan(C, R, C, hn, dims)
+            f.ok(r, "cufftXtMakePlanMany C2R")
+            xexec(h, ph, pr, FWD)
+            e = max(e, rel(f.get(pr, xr.size, xr.dtype).reshape(xr.shape), xr * n_c))
+            f.destroy(h.value)
+            # refusals: f16 data, and real in with real out
+            h, r16 = plan(6, 6, 6, dims, dims)
+            f.destroy(h.value)
+            h, rbad = plan(R, R, R, dims, dims)
+            f.destroy(h.value)
+            if r16 != 16 or rbad != 3:
+                return 1.0, 0.0
+            return e, tol(double, n_c)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

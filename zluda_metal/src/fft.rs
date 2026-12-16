@@ -21,7 +21,8 @@
 //!
 //! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
 //! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
-//! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout).
+//! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout); the
+//! single-GPU Xt API's XtMakePlanMany, XtGetSizeMany and XtExec (f32 / f64).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -1690,6 +1691,66 @@ entry! {
     }
     fn cufftExecZ2D(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
         exec(plan, idata as u64, odata as u64, CUFFT_INVERSE, &[CUFFT_Z2D])
+    }
+}
+
+// ================================================================================================= the Xt API (one GPU)
+
+/// The transform of cufftXt's (input, output, execution) cudaDataType_t: f32 / f64 real and complex (f16 data is not
+/// supported)
+fn xt_kind(it: c_int, ot: c_int, et: c_int) -> Result<c_int, cufftResult> {
+    const R32: c_int = 0;
+    const R64: c_int = 1;
+    const R16: c_int = 2;
+    const C32: c_int = 4;
+    const C64: c_int = 5;
+    const C16: c_int = 6;
+    const BF16: c_int = 14;
+    const CBF16: c_int = 15;
+    match (it, ot, et) {
+        (R32, C32, C32) => Ok(CUFFT_R2C),
+        (C32, C32, C32) => Ok(CUFFT_C2C),
+        (C32, R32, C32) => Ok(CUFFT_C2R),
+        (R64, C64, C64) => Ok(CUFFT_D2Z),
+        (C64, C64, C64) => Ok(CUFFT_Z2Z),
+        (C64, R64, C64) => Ok(CUFFT_Z2D),
+        _ if [it, ot, et].iter().any(|t| matches!(*t, R16 | C16 | BF16 | CBF16)) => {
+            Err(fail(format!("cufftXt: half-precision transforms ({it}, {ot}, {et}) are not supported"), CUFFT_NOT_SUPPORTED))
+        }
+        _ => Err(CUFFT_INVALID_TYPE),
+    }
+}
+
+entry! {
+    fn cufftXtMakePlanMany(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
+                           istride: c_longlong, idist: c_longlong, itype: c_int, onembed: *mut c_longlong,
+                           ostride: c_longlong, odist: c_longlong, otype: c_int, batch: c_longlong, work: *mut usize,
+                           etype: c_int) {
+        let kind = xt_kind(itype, otype, etype)?;
+        match cufftMakePlanMany64(plan, rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
+            CUFFT_SUCCESS => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftXtGetSizeMany(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
+                          istride: c_longlong, idist: c_longlong, itype: c_int, onembed: *mut c_longlong,
+                          ostride: c_longlong, odist: c_longlong, otype: c_int, batch: c_longlong, work: *mut usize,
+                          etype: c_int) {
+        let kind = xt_kind(itype, otype, etype)?;
+        match cufftGetSizeMany64(plan, rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
+            CUFFT_SUCCESS => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftXtExec(plan: cufftHandle, input: *mut c_void, output: *mut c_void, direction: c_int) {
+        // the plan's own transform; a real-to-complex one's direction is implied
+        let kind = with_plan(plan, |p| p.kind)?;
+        let dir = match kind {
+            CUFFT_R2C | CUFFT_D2Z => CUFFT_FORWARD,
+            CUFFT_C2R | CUFFT_Z2D => CUFFT_INVERSE,
+            _ => direction,
+        };
+        exec(plan, input as u64, output as u64, dir, &[kind])
     }
 }
 
