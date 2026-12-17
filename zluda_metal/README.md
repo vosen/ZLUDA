@@ -517,9 +517,11 @@ eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`
 complex `Xgesvd`) by a complex one-sided Jacobi in one workgroup when B and V fit its threadgroup memory
 (`{p}cjsmall`: 2 (m + n) n values, n <= 44 for a square C matrix, 31 for Z): each pair's y is turned by the phase of
 x^H y, then rotated as in the real case; register-only variants for columns of up to 32 / 64 rows (cheevd 24:
-435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones through the real Jacobi routines on
-the real embedding [[Re, -Im], [Im, Re]], whose values come in pairs: of each group of equal values the complex
-vectors are picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`; `ZLUDA_SOLVER_CJ=0` always).
+435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones by column blocks in device memory
+(`{p}cjblock`, as the real `jblock`; cheevd 48: 545.9 us, where the embedding's did not finish in 50 minutes of
+simulation). `ZLUDA_SOLVER_CJ=0`: the real Jacobi routines on the real embedding
+[[Re, -Im], [Im, Re]] instead, whose values come in pairs: of each group of equal values the complex vectors are
+picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`).
 `tests/solver/test_solver_complex.py`.
 
 For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem

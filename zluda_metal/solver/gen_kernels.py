@@ -1012,7 +1012,8 @@ def cjsmall(p, t, ru=2, fit_only=False):
                     valid = k.cmpi("slt", qc, "n")
                     qe = k.select(valid, qc, pc)
                     big = crotate_pair(k, t, "sh", k.mul(pc, m2), k.mul(qe, m2), lane, "m", valid, "tol",
-                                       "sh", k.add(mn, k.mul(pc, n2)), k.add(mn, k.mul(qe, n2)), "n", wv, ru=ru, fit_only=fit_only)
+                                       "sh", k.add(mn, k.mul(pc, n2)), k.add(mn, k.mul(qe, n2)), "n", wv, ru=ru,
+                                       fit_only=fit_only)
                     k.yield_(k.select(big, k.const(1, "i32"), rot))
                 k.barrier()
                 k.yield_(k._last_for.results[0])
@@ -1038,6 +1039,49 @@ def cjsmall(p, t, ru=2, fit_only=False):
         k.yield_()
     with k.if_(k.cmpi("eq", tid, 0)):
         k.store(sweeps, "flag", 0)
+        k.yield_()
+    return k.text()
+
+
+def cjblock(p, t, ru=2, fit_only=False):
+    """{p}cjblock(m, n, nb, nblk, rnd, b, ldb, v, ldv, withv, tol, flag): jblock for complex B and V (interleaved
+    re, im; ldb, ldv in complex entries): outer round rnd of a round-robin of nblk blocks of nb columns, a workgroup
+    per block pair, an inner sweep over their 2 nb columns (a SIMD group per pair, a barrier between rounds)"""
+    k = Kernel("%scjblock%s" % (p, "f%d" % ru if fit_only else ""),
+               [("m", "i32"), ("n", "i32"), ("nb", "i32"), ("nblk", "i32"), ("rnd", "i32"), ("b", buf(t)),
+                ("ldb", "i32"), ("v", buf(t)), ("ldv", "i32"), ("withv", "i32"), ("tol", t), ("flag", buf("i32"))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    bid = k.from_index(k.bid)
+    T = k.from_index(k.bdim)
+    lane = k.remu(tid, 32)
+    grp = k.divu(tid, 32)
+    ng = k.divu(T, 32)
+    nb1 = k.sub("nblk", 1)
+    b0, b1 = tournament(k, bid, "rnd", nb1), tournament(k, k.sub(nb1, bid), "rnd", nb1)
+    c0, c1 = k.mul(b0, "nb"), k.mul(b1, "nb")
+    w = k.add("nb", "nb")
+    w1 = k.sub(w, 1)
+    wv = k.cmpi("ne", "withv", 0)
+    lb2, lv2 = k.add("ldb", "ldb"), k.add("ldv", "ldv")
+
+    def col(l):
+        return k.select(k.cmpi("slt", l, "nb"), k.add(c0, l), k.add(c1, k.sub(l, "nb")))
+
+    with k.for_(0, w1, 1, [k.const(0, "i32")]) as (ir, (rot0,)):
+        with k.for_(grp, "nb", ng, [rot0]) as (pr, (rot,)):
+            g0, g1 = col(tournament(k, pr, ir, w1)), col(tournament(k, k.sub(w1, pr), ir, w1))
+            pc, qc = k.mins(g0, g1), k.maxs(g0, g1)
+            valid = k.cmpi("slt", qc, "n")
+            pe = k.select(k.cmpi("slt", pc, "n"), pc, k.const(0, "i32"))
+            qe = k.select(valid, qc, pe)
+            big = crotate_pair(k, t, "b", k.mul(pe, lb2), k.mul(qe, lb2), lane, "m", valid, "tol",
+                               "v", k.mul(pe, lv2), k.mul(qe, lv2), "n", wv, ru=ru, fit_only=fit_only)
+            k.yield_(k.select(big, k.const(1, "i32"), rot))
+        k.barrier()
+        k.yield_(k._last_for.results[0])
+    with k.if_(k.band(k.cmpi("ne", k._last_for.results[0], 0), k.cmpi("eq", lane, 0))):
+        k.store(k.const(1, "i32"), "flag", 0)
         k.yield_()
     return k.text()
 
@@ -1139,7 +1183,7 @@ def main():
     for p, t in TYPES.items():
         funcs += [getf2(p, t), getf2r(p, t), getf2r(p, t, single=True), laswp(p, t), potf2(p, t), geqr2r(p, t), geqr2r(p, t, single=True), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
                   diagadd(p, t), coldot(p, t), permcols(p, t), cjsmall(p, t), cjsmall(p, t, 1, True),
-                  cjsmall(p, t, 2, True)]
+                  cjsmall(p, t, 2, True), cjblock(p, t), cjblock(p, t, 2, True)]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import gen_extra  # the complex kernels
     funcs += gen_extra.kernels()

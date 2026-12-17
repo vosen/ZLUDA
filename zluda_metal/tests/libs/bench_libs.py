@@ -369,6 +369,7 @@ def cases():
         csolver(fn, 192)
     csolver("heevd", 24)
     csolver("heevd", 40)
+    csolver("heevd", 48)
     csolver("gesvd", 24)
     solver("syevd", 40)
     solver("syevd", 48)
