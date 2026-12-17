@@ -6,6 +6,7 @@
 //! S / D precision: LU (getrf with partial pivoting or none, getrs), Cholesky (potrf, potrs, potri-free batched
 //! forms potrfBatched / potrsBatched), QR (geqrf, orgqr, ormqr), the symmetric eigenproblem (syevd) and the SVD
 //! (gesvd), plus the 64-bit generic forms (cusolverDnX*) of getrf, getrs, potrf, potrs, geqrf and syevd.
+//! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs and their batched and 64-bit forms.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -978,6 +979,17 @@ macro_rules! by_type {
     };
 }
 
+/// by_type! with the complex forms (src/solver/complex.rs) for CUDA_C_32F / CUDA_C_64F
+macro_rules! by_type_c {
+    ($dt:expr, $f:ident, $($a:expr),*) => {
+        match $dt {
+            complex::CUDA_C_32F => complex::$f::<f32>($($a),*),
+            complex::CUDA_C_64F => complex::$f::<f64>($($a),*),
+            _ => by_type!($dt, $f, $($a),*),
+        }
+    };
+}
+
 unsafe fn getrf_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_void,
                                wide: bool, inf: *mut c_int) -> R {
     let h = hd(h)?;
@@ -1270,7 +1282,7 @@ entry! {
                         lda: i64, ipiv: *mut i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize,
                         inf: *mut c_int) {
         let (m, n, lda) = (i32of(m)?, i32of(n)?, i32of(lda)?);
-        by_type!(ta, getrf_entry, h, m, n, a, lda, ipiv as *mut c_void, true, inf)
+        by_type_c!(ta, getrf_entry, h, m, n, a, lda, ipiv as *mut c_void, true, inf)
     }
     fn cusolverDnXgetrs(h: cusolverDnHandle_t, _p: cusolverDnParams_t, trans: c_int, n: i64, nrhs: i64, ta: c_int,
                         a: *const c_void, lda: i64, ipiv: *const i64, tb: c_int, bm: *mut c_void, ldb: i64,
@@ -1279,7 +1291,7 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
         let (n, nrhs, lda, ldb) = (i32of(n)?, i32of(nrhs)?, i32of(lda)?, i32of(ldb)?);
-        by_type!(ta, getrs_entry, h, trans, n, nrhs, a, lda, ipiv as *const c_void, true, bm, ldb, inf)
+        by_type_c!(ta, getrs_entry, h, trans, n, nrhs, a, lda, ipiv as *const c_void, true, bm, ldb, inf)
     }
     fn cusolverDnXpotrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _uplo: c_int, n: i64, _ta: c_int,
                                    _a: *const c_void, _lda: i64, _tc: c_int, dev: *mut usize, host: *mut usize) {
@@ -1290,7 +1302,7 @@ entry! {
                         lda: i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize,
                         inf: *mut c_int) {
         let (n, lda) = (i32of(n)?, i32of(lda)?);
-        by_type!(ta, potrf_entry, h, uplo, n, a, lda, inf)
+        by_type_c!(ta, potrf_entry, h, uplo, n, a, lda, inf)
     }
     fn cusolverDnXpotrs(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, nrhs: i64, ta: c_int,
                         a: *const c_void, lda: i64, tb: c_int, bm: *mut c_void, ldb: i64, inf: *mut c_int) {
@@ -1298,7 +1310,7 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
         let (n, nrhs, lda, ldb) = (i32of(n)?, i32of(nrhs)?, i32of(lda)?, i32of(ldb)?);
-        by_type!(ta, potrs_entry, h, uplo, n, nrhs, a, lda, bm, ldb, inf)
+        by_type_c!(ta, potrs_entry, h, uplo, n, nrhs, a, lda, bm, ldb, inf)
     }
     fn cusolverDnXgeqrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _m: i64, n: i64, _ta: c_int,
                                    _a: *const c_void, _lda: i64, _tt: c_int, _tau: *const c_void, _tc: c_int,
@@ -1820,3 +1832,5 @@ cublas_sd! {
         tau: *const *mut c_void, inf: *mut c_int, batch: c_int)
         => geqrf_batched(h, m, n, a as *const *mut E, lda, tau as *const *mut E, inf, batch);
 }
+
+mod complex;

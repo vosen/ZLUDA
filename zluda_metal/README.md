@@ -242,7 +242,8 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   alpha for complex data); other type combinations return `CUBLAS_STATUS_NOT_SUPPORTED`
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
+* not implemented (not exported): `gelsBatched` and the complex `geqrfBatched` (the complex batched LU,
+  `getrf getrs getri matinvBatched`, is in `src/solver/complex.rs`);
   matrices beyond 2^31 elements
 
 ### cuFFT (`src/fft.rs`)
@@ -481,7 +482,13 @@ residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turn
 are the same Jacobi code with the info object's tolerance (the rotation threshold is the larger of it and the dot
 products' rounding noise) and sweep limit; gesvdj takes any m x n (m < n as the SVD of Aᵀ) and returns V, and its
 residual |A - U S Vᵀ|_F is computed from a copy of A (syevj's |A V - V diag(λ)|_F from the GEMM it already does);
-the batched forms loop over the matrices. Not implemented: complex types, `sytrf`.
+the batched forms loop over the matrices. Complex (`src/solver/complex.rs`): C / Z `getrf getrs potrf potrs
+potrfBatched potrsBatched` with their `bufferSize` queries and the `cusolverDnX` getrf, getrs, potrf and potrs for
+CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatched matinvBatched`), blocked the same way on cuBLAS's complex trsm, gemm and herk, with complex panel kernels
+(`solver/gen_extra.py`): LU pivoting on the largest |re| + |im| (LAPACK's icamax) with the rows in registers,
+Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
+192 320.8; `tests/solver/test_solver_complex.py`). Not implemented: complex QR, eigen and singular value
+routines, `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

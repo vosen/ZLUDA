@@ -1812,7 +1812,7 @@ pub(crate) unsafe fn dgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: 
 // ------------------------------------------------------------------------------------------------- complex
 
 /// cuComplex / cuDoubleComplex: (re, im) of the real element type
-type Cx<T> = [T; 2];
+pub(crate) type Cx<T> = [T; 2];
 
 fn cp<T: Elem>() -> &'static str {
     if T::P == "s" { "c" } else { "z" }
@@ -1960,7 +1960,7 @@ unsafe fn cgemv_k<T: Elem>(rows: i32, cols: i32, conj: i32, al: Cx<T>, a: u64, a
     ])
 }
 
-unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<T>, a: u64,
+pub(crate) unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<T>, a: u64,
                          lda: c_int, sa: i64, b: u64, ldb: c_int, sb: i64, beta: *const Cx<T>, c: u64, ldc: c_int, sc: i64,
                          batch: c_int) -> R {
     check(h)?;
@@ -2431,7 +2431,7 @@ unsafe fn chemm<T: Elem>(h: cublasHandle_t, herm: bool, side: c_int, uplo: c_int
 
 /// herk / her2k / herkx (herm: op is N or C, the diagonal kept real) and syrk / syr2k / syrkx (op N or T): the
 /// triangle uplo of C = alpha op(A) op(B)^H [+ conj(alpha) op(B) op(A)^H] + beta C (^T for the symmetric ones)
-unsafe fn cherk<T: Elem>(h: cublasHandle_t, herm: bool, uplo: c_int, trans: c_int, n: c_int, k: c_int, al: Cx<T>, a: u64, lda: c_int,
+pub(crate) unsafe fn cherk<T: Elem>(h: cublasHandle_t, herm: bool, uplo: c_int, trans: c_int, n: c_int, k: c_int, al: Cx<T>, a: u64, lda: c_int,
                          b: u64, ldb: c_int, be: Cx<T>, c: u64, ldc: c_int, two: bool) -> R {
     check(h)?;
     let rows = if trans == OP_N { n } else { k };
@@ -2496,7 +2496,7 @@ unsafe fn ctrmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_i
 }
 
 /// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
-unsafe fn ctrsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<T>,
+pub(crate) unsafe fn ctrsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<T>,
                          a: u64, lda: c_int, b: u64, ldb: c_int) -> R {
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
