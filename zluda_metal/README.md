@@ -514,9 +514,13 @@ Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 28
 rows in registers; `{q}geqr2` in device memory past the workgroup), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
 zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). The Hermitian
 eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`gesvd`, `gesvdj`, `gesvdjBatched`,
-complex `Xgesvd`) through the real Jacobi routines on the real embedding [[Re, -Im], [Im, Re]], whose values come in
-pairs: of each group of equal values the complex vectors are picked by pivoted Gram-Schmidt on the host
-(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`.
+complex `Xgesvd`) by a complex one-sided Jacobi in one workgroup when B and V fit its threadgroup memory
+(`{p}cjsmall`: 2 (m + n) n values, n <= 44 for a square C matrix, 31 for Z): each pair's y is turned by the phase of
+x^H y, then rotated as in the real case; register-only variants for columns of up to 32 / 64 rows (cheevd 24:
+435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones through the real Jacobi routines on
+the real embedding [[Re, -Im], [Im, Re]], whose values come in pairs: of each group of equal values the complex
+vectors are picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`; `ZLUDA_SOLVER_CJ=0` always).
+`tests/solver/test_solver_complex.py`.
 
 For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem
 `sygvd` / `hegvd` and `sygvj` / `hegvj` (types 1 to 3, as LAPACK's sygv: B's Cholesky factor, the standard problem,
