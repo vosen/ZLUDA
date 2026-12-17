@@ -356,18 +356,22 @@ cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM
 op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
-`tests/blaslt/test_blaslt.py` checks it against numpy (309 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
+`tests/blaslt/test_blaslt.py` checks it against numpy (311 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
   scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
   GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
-  `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
+  `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic` (NOT_SUPPORTED for what `Matmul` refuses),
+  `Matmul`; the algorithm API for its one algorithm (id 0): `MatmulAlgoGetIds Init Check CheckForStream
+  CapGetAttribute ConfigSet/GetAttribute` (configuration attributes kept in the algorithm, not used);
+  `MatrixTransformDescCreate/Init/Destroy/Set/GetAttribute`, `MatrixTransform` (C = alpha op(A) + beta op(B), f32 / f64,
+  COL / ROW orders: an order conversion with B absent; batched; cuBLAS's geam kernel)
 * data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
   RELU_BIAS, GELU, GELU_BIAS; int8 A / B into an int32 C / D (`CUBLAS_COMPUTE_32I`, int32 scale type, no epilogue)
   or an f32 C / D (`CUBLAS_COMPUTE_32F`, f32 scale type, any of the epilogues)
 * not implemented: fp8 / complex data, int8 outputs, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
-  matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
+  `MatrixTransform` of f16 / bf16 / int8 data
 
 ### cuRAND (`src/rand.rs`)
 
@@ -550,7 +554,19 @@ asked for; gesvda's residual is the norm of the singular values left out, gesvdp
 (real and complex symmetric): Bunch-Kaufman as LAPACK's unblocked ?sytf2 / ?sytrs, the same pivots (LAPACK's ipiv
 convention) and factors, on the host in f64 (each step's pivot search needs the previous step's update; the memory
 is the GPU's, shared on Apple silicon; S n = 256 1.1 ms, 512 7.4, 1024 82.5), sytri as sytrs against the identity.
-Not implemented: the Householder reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
+The Householder reductions (`src/solver/hh.rs`, `tests/solver/test_solver_hh.py`), S / D / C / Z with their
+`_bufferSize`: `sytrd` / `hetrd`, `orgtr` / `ungtr`, `ormtr` / `unmtr`, `gebrd`, `orgbr` / `ungbr` (side LEFT: Q,
+RIGHT: P^H). LAPACK's unblocked ?sytd2 / ?hetd2 / ?gebd2 on the host in f64 / complex f64, the same reflectors
+(ZLARFG's) in the same places as LAPACK leaves them (sytrd / hetrd match it to rounding); Q, P^H and op(Q) C by
+applying the reflectors. n = 800: sytrd 0.35 s, gebrd 0.24 s (D), 0.61 s / 0.76 s (Z).
+
+The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
+indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
+`csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
+changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64: the CSR matrix into a dense
+workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR, Cholesky of the lower triangle, or LU
+with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect. Not
+implemented: `csrlsqvqrHost`, `csreigsHost`, the reorderings and the low-level csrqr / csrchol / csrlu info API.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

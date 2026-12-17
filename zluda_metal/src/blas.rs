@@ -949,7 +949,7 @@ fn smode(sym: bool, uplo: c_int, diag: c_int) -> i32 {
 }
 
 /// One launch of the elementwise kernel (C(i, j) = c[co + i crs + j ccs] for m x n)
-unsafe fn geam_launch<T: Elem>(m: i32, n: i32, mode: i32, alpha: T, a: u64, ao: i32, ars: i32, acs: i32, kl: i32, ku: i32,
+pub(crate) unsafe fn geam_launch<T: Elem>(m: i32, n: i32, mode: i32, alpha: T, a: u64, ao: i32, ars: i32, acs: i32, kl: i32, ku: i32,
                                beta: T, b: u64, bo: i32, brs: i32, bcs: i32, c: u64, co: i32, crs: i32, ccs: i32) -> R {
     if m <= 0 || n <= 0 {
         return Ok(());
