@@ -237,6 +237,11 @@ pub struct MatDescr {
 }
 pub type cusparseMatDescr_t = *mut MatDescr;
 
+/// (matrix type, index base) of a legacy descriptor, for cusolverSp
+pub(crate) unsafe fn legacy_descr(d: *const MatDescr) -> Option<(c_int, c_int)> {
+    d.as_ref().map(|d| (d.ty, d.base))
+}
+
 unsafe fn d<'a, T>(p: *mut T) -> Result<&'a mut T, cusparseStatus_t> {
     p.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)
 }

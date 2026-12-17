@@ -1058,6 +1058,7 @@ mod tests {
 }
 
 mod extra;
+pub(crate) use extra::legacy_descr;
 mod band;
 mod sddmm;
 mod spgemm;

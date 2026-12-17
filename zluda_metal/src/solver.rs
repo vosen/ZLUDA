@@ -1846,3 +1846,4 @@ cublas_sd! {
 
 mod complex;
 mod extra;
+mod sp;

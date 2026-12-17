@@ -552,6 +552,14 @@ asked for; gesvda's residual is the norm of the singular values left out, gesvdp
 convention) and factors, on the host in f64 (each step's pivot search needs the previous step's update; the memory
 is the GPU's, shared on Apple silicon; S n = 256 1.1 ms, 512 7.4, 1024 82.5), sytri as sytrs against the identity.
 Not implemented: the Householder reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
+
+The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
+indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
+`csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
+changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64: the CSR matrix into a dense
+workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR, Cholesky of the lower triangle, or LU
+with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect. Not
+implemented: `csrlsqvqrHost`, `csreigsHost`, the reorderings and the low-level csrqr / csrchol / csrlu info API.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
