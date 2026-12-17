@@ -376,10 +376,16 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   BlockedEllGet / ConstBlockedEllGet` (-1 padding blocks), `CreateSlicedEll / CreateConstSlicedEll`, with
   `SpMatGetFormat` 6 / 5 / 7. SpMV, SpMM (real and complex, every op) and SparseToDense take them: the host walks
   the stored elements row by row into the same CSR view a COO matrix gets (a permutation into the user's values;
-  stored zeros of a block kept, padding left out), so the kernels are CSR's. Other routines answer NOT_SUPPORTED.
+  stored zeros of a block kept, padding left out), so the kernels are CSR's; SpGEAM takes them as A or B. Other
+  routines answer NOT_SUPPORTED.
   `tests/sparse/test_sparse_blocked.py` (6 cases)
-* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense, SpGEAM,
-  SpMMOp
+* the generic `SpGEAM` (`src/sparse/extra/legacy/spgeam.rs`: `SpGEAM_createDescr / destroyDescr / bufferSize /
+  nnz`, `SpGEAM`): C = alpha op(A) + beta op(B) on the host with csrgeam2's row merge, A and B in any format (the
+  views SpMV takes), every op, C in CSR (either index width and base) with the union of the stored patterns, columns
+  ascending; the nnz step sets C's nnz and writes its row offsets if it has them.
+  `tests/sparse/test_sparse_spgeam.py` (5 cases)
+* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense / SpGEAM;
+  SpMMOp (its operators are LTO-IR device code made by NVIDIA's compiler, which this library cannot take)
 
 ### cuBLASLt (`src/blaslt.rs`)
 

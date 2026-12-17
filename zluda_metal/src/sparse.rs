@@ -18,7 +18,7 @@
 //! host (src/sparse/extra/legacy.rs) and the BSR routines (conversions, bsrmv / bsrxmv / bsrmm, bsrsv2 / bsrsm2,
 //! bsrilu02 / bsric02; src/sparse/extra/legacy/bsr.rs), and prune / csru2csr / csrcolor / Rot / the logger
 //! (src/sparse/extra/legacy/more.rs); the generic BSR, Blocked-ELL and Sliced-ELL descriptors for SpMV, SpMM and
-//! SparseToDense (src/sparse/blocked.rs).
+//! SparseToDense (src/sparse/blocked.rs); SpGEAM (src/sparse/extra/legacy/spgeam.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};

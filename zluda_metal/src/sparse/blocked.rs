@@ -1,6 +1,6 @@
 //! The generic API's blocked sparse formats: BSR (cusparseCreateBsr), Blocked-ELL (cusparseCreateBlockedEll) and
-//! Sliced ELLPACK (cusparseCreateSlicedEll). SpMV, SpMM (real and complex) and SparseToDense take them; the other
-//! routines answer NOT_SUPPORTED (sparse.rs's `view`).
+//! Sliced ELLPACK (cusparseCreateSlicedEll). SpMV, SpMM (real and complex), SparseToDense and SpGEAM (as A
+//! or B) take them; the other routines answer NOT_SUPPORTED (sparse.rs's `view`).
 //!
 //! A blocked matrix is expanded on the host into its elements' (row, column) and their places in the values array
 //! (stored zeros of a block included, padding left out), and becomes a CSR view of op(A) like a COO matrix's: the
