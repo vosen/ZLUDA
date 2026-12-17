@@ -5,10 +5,14 @@
 //!
 //! These run on the host, in f64 / complex f64 arithmetic whatever the data type (single precision results are
 //! rounded once): the CSR matrix is read (from device memory the CPU shares, or host memory for the Host forms)
-//! into a dense column-major workspace and factored there, Householder QR, Cholesky of the lower triangle or LU
-//! with partial pivoting, so the workspace bounds m (m^2 elements of at most 1 GiB). `reorder` is accepted and has
-//! no effect (no fill-in to reduce in the dense workspace). `singularity` is -1 when every pivot (|R(j,j)|, L(j,j)
-//! or |U(j,j)|) exceeds tol, otherwise the first j where it does not, x then left as it was.
+//! and factored. Above 32 rows the linear solvers use sparse factorizations (sp/direct.rs: a nested-dissection
+//! ordering, then up-looking Cholesky, left-looking LU with partial pivoting or Givens QR), so their cost follows
+//! the fill; when one meets a pivot at or below tol, the dense routine below repeats the solve to report it.
+//! The dense routines (smaller matrices, csreigvsi and the singular case) read the matrix into a column-major
+//! workspace: Householder QR, Cholesky of the lower triangle or LU with partial pivoting, the workspace m^2 elements
+//! of at most 1 GiB (above that a singular matrix's index is the sparse factorization's step, in its permuted
+//! order). `reorder` is accepted and has no effect (the sparse path always orders). `singularity` is -1 when every
+//! pivot (|R(j,j)|, L(j,j) or |U(j,j)|) exceeds tol, otherwise the first j where it does not, x then left as it was.
 
 use super::*;
 use crate::agx;
@@ -419,8 +423,32 @@ unsafe fn lsv<T: El>(h: cusolverSpHandle_t, method: Method, m: c_int, nnz: c_int
     if sing.is_null() || !(0..=3).contains(&reorder) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    let mu = m.max(0) as usize;
+    if mu > direct::SPARSE_MIN {
+        let (rp, ci) = structure(m, nnz, descr, rowptr, colind, host)?;
+        let v = read_vec(vals, nnz as usize, host)?;
+        let a = direct::Csr { n: mu, rp, ci, v };
+        let rhs = read_vec(b, mu, host)?;
+        let r = match method {
+            Method::Qr => direct::qr_solve(&a, &rhs, tol),
+            Method::Chol => direct::chol_solve(&a, &rhs, tol),
+            Method::Lu => direct::lu_solve(&a, &rhs, tol),
+        };
+        match r {
+            Ok(x_) => {
+                write_vec(x, &x_, host)?;
+                *sing = -1;
+                return Ok(());
+            }
+            // the dense routine reports the singularity in A's own order, where its workspace fits
+            Err(step) if (mu as u64).pow(2) * std::mem::size_of::<T::N>() as u64 > 1 << 30 => {
+                *sing = step as c_int;
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+    }
     let mut a = dense::<T>(m, nnz, descr, vals, rowptr, colind, host)?;
-    let mu = m as usize;
     let mut v = read_vec(b, mu, host)?;
     let r = match method {
         Method::Qr => qr_solve(mu, &mut a, &mut v, tol),
@@ -612,3 +640,4 @@ entry! {
 
 mod more;
 mod low;
+mod direct;

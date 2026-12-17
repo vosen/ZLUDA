@@ -652,9 +652,16 @@ eigenvalues, 0.67 s with the vectors.
 The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
 `csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
-changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64: the CSR matrix into a dense
-workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR, Cholesky of the lower triangle, or LU
-with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect.
+changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64. Above 32 rows the three
+linear solvers factor sparsely (`src/solver/sp/direct.rs`): a nested-dissection ordering, then up-looking Cholesky
+(from the lower triangle), left-looking LU with partial pivoting (Gilbert-Peierls), or Givens QR row by row
+(George-Heath, R's structure from the elimination tree of A^T A), so cost and memory follow the fill. One thread, 5-point 2D
+Laplacians of 90000 rows: Cholesky 0.4 s, LU 1.3 s, QR 3.1 s; 7-point 3D, 27000 rows: 1.4 s, 7.3 s and 20 s (scipy's
+SuperLU: 3.4 s for the LU). Smaller matrices, `csreigvsi`, and a solve meeting a pivot at or below tol use the dense
+routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
+Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
+own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
+effect (the sparse path always orders).
 `src/solver/sp/more.rs` (`tests/solver/test_solver_sp_more.py`) adds `csrqrsvBatched` with `Create/DestroyCsrqrInfo`,
 `XcsrqrAnalysisBatched` and `csrqrBufferInfoBatched` (one pattern, per-matrix least squares by Householder QR, m >= n),
 `csrlsqvqrHost` (QR with column pivoting: rank from tol, the basic solution, `p` with A(:, p) = QR, `min_norm`

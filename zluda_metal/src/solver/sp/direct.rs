@@ -1,0 +1,534 @@
+//! Sparse direct factorizations for csrlsvqr / csrlsvchol / csrlsvlu (device and Host forms) of matrices above
+//! `SPARSE_MIN` rows, so that memory and time follow the factors' fill instead of m^2 and m^3:
+//!
+//! * the fill-reducing ordering is sp/more.rs's nested dissection (level-structure separators, minimum degree on
+//!   small parts), of the graph of A + A^T (Cholesky, LU) or of A^T A (QR; A + A^T when A^T A would be large)
+//! * Cholesky: up-looking, one row of L per step from the elimination tree's reach (P A P^T = L L^H, from A's lower
+//!   triangle as the dense routine)
+//! * LU: left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
+//!   on L's graph) with partial pivoting, A Q = P^T L U
+//! * QR: Givens rotations row by row (George and Heath): R's structure first (that of the Cholesky factor of
+//!   (A Q)^T A Q, from its elimination tree, found from A Q without forming the product), then each row of A Q,
+//!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b)
+//!
+//! A pivot at or below tol (or a matrix that is not positive definite for Cholesky) returns `Err(step)` and the
+//! caller repeats the dense routine, which reports the singularity in the matrix's own column order; the steps
+//! here are in the permuted order.
+
+use super::*;
+
+/// Matrices with at most this many rows use the dense routines
+pub(super) const SPARSE_MIN: usize = 32;
+
+/// A CSR matrix read once: (row offsets, column indices, values), duplicates still separate
+pub(super) struct Csr<N> {
+    pub(super) n: usize,
+    pub(super) rp: Vec<usize>,
+    pub(super) ci: Vec<usize>,
+    pub(super) v: Vec<N>,
+}
+
+fn inverse(p: &[usize]) -> Vec<usize> {
+    let mut q = vec![0; p.len()];
+    for (k, &i) in p.iter().enumerate() {
+        q[i] = k;
+    }
+    q
+}
+
+/// The columns of a matrix given as (row, column, value) triples, sorted by row with duplicates summed and exact
+/// zeros kept (they are structure)
+fn columns<N: Sc>(n: usize, trip: impl Iterator<Item = (usize, usize, N)>) -> Vec<Vec<(usize, N)>> {
+    let mut cols: Vec<Vec<(usize, N)>> = vec![Vec::new(); n];
+    for (i, j, v) in trip {
+        cols[j].push((i, v));
+    }
+    for c in cols.iter_mut() {
+        c.sort_by_key(|e| e.0);
+        let mut out: Vec<(usize, N)> = Vec::with_capacity(c.len());
+        for &(i, v) in c.iter() {
+            match out.last_mut() {
+                Some(l) if l.0 == i => l.1 = l.1 + v,
+                _ => out.push((i, v)),
+            }
+        }
+        *c = out;
+    }
+    cols
+}
+
+// ---------------------------------------------------------------------------------------------------- Cholesky
+
+/// x = A^-1 b with A Hermitian positive definite, from its lower triangle; Err(step) when not
+pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    let n = a.n;
+    let lower = || {
+        (0..n).flat_map(move |i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))).filter(|e| e.1 <= e.0)
+    };
+    // the ordering, of the full symmetric pattern
+    let mut adj = vec![Vec::new(); n];
+    for (i, j, _) in lower() {
+        if i != j {
+            adj[i].push(j);
+            adj[j].push(i);
+        }
+    }
+    for l in adj.iter_mut() {
+        l.sort_unstable();
+        l.dedup();
+    }
+    let p = more::nested_dissection(&adj);
+    drop(adj);
+    let pinv = inverse(&p);
+    // B = P A P^T's upper triangle by columns: B(r, c) with r <= c: B(P i, P j) = A(i, j) (i >= j), B(P j, P i) its conjugate
+    let up = columns(n, lower().map(|(i, j, v)| {
+        let (r, c) = (pinv[i], pinv[j]);
+        if r <= c { (r, c, v) } else { (c, r, v.conj()) }
+    }));
+    // the elimination tree, with path compression through `anc`
+    let none = usize::MAX;
+    let mut parent = vec![none; n];
+    let mut anc = vec![none; n];
+    for k in 0..n {
+        for &(i, _) in &up[k] {
+            let mut i = i;
+            while i != none && i < k {
+                let next = anc[i];
+                anc[i] = k;
+                if next == none {
+                    parent[i] = k;
+                }
+                i = next;
+            }
+        }
+    }
+    // up-looking numeric factorization: L by columns (rows in increasing order), its diagonal apart
+    let mut lc: Vec<Vec<(usize, N)>> = vec![Vec::new(); n];
+    let mut diag = vec![0.0f64; n];
+    let mut x = vec![N::ZERO; n];
+    let mut mark = vec![none; n];
+    let mut pat = Vec::new();
+    for k in 0..n {
+        // the pattern of row k of L: the etree paths from B(0..k, k)'s rows up to k
+        pat.clear();
+        mark[k] = k;
+        let mut bkk = 0.0;
+        for &(i, v) in &up[k] {
+            if i == k {
+                bkk = v.real();
+                continue;
+            }
+            x[i] = v;
+            let mut i = i;
+            while mark[i] != k {
+                mark[i] = k;
+                pat.push(i);
+                i = parent[i];
+            }
+        }
+        // increasing order is topological (a parent comes after its children)
+        pat.sort_unstable();
+        let mut d = bkk;
+        for &i in &pat {
+            let y = x[i].scale(1.0 / diag[i]);
+            x[i] = N::ZERO;
+            for &(r, l) in &lc[i] {
+                x[r] = x[r] - l * y;
+            }
+            d -= y.abs().powi(2);
+            lc[i].push((k, y.conj()));
+        }
+        if d.is_nan() || d <= 0.0 || d.sqrt() <= tol {
+            return Err(k);
+        }
+        diag[k] = d.sqrt();
+    }
+    // L y = P b, L^H z = y, x = P^T z
+    let mut z: Vec<N> = p.iter().map(|&i| b[i]).collect();
+    for j in 0..n {
+        z[j] = z[j].scale(1.0 / diag[j]);
+        let zj = z[j];
+        for &(r, l) in &lc[j] {
+            z[r] = z[r] - l * zj;
+        }
+    }
+    for j in (0..n).rev() {
+        let mut s = z[j];
+        for &(r, l) in &lc[j] {
+            s = s - l.conj() * z[r];
+        }
+        z[j] = s.scale(1.0 / diag[j]);
+    }
+    let mut out = vec![N::ZERO; n];
+    for (k, &i) in p.iter().enumerate() {
+        out[i] = z[k];
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------- LU
+
+/// x = A^-1 b by sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol
+pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    let n = a.n;
+    let q = more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci));
+    let acol = columns(n, (0..n).flat_map(|i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))));
+    let none = usize::MAX;
+    let mut pinv = vec![none; n]; // original row -> pivot step
+    let mut prow = vec![0; n]; // pivot step -> original row
+    let mut lcols: Vec<Vec<(usize, N)>> = Vec::with_capacity(n); // below the unit diagonal, original rows
+    let mut ucols: Vec<Vec<(usize, N)>> = Vec::with_capacity(n); // steps above the diagonal
+    let mut udiag = Vec::with_capacity(n);
+    let mut x = vec![N::ZERO; n];
+    let mut seen = vec![none; n]; // rows in this column's pattern
+    let mut visited = vec![none; n]; // steps reached by the depth-first search
+    let mut rows = Vec::new();
+    let mut topo = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for k in 0..n {
+        rows.clear();
+        topo.clear();
+        for &(r, v) in &acol[q[k]] {
+            x[r] = v;
+            if seen[r] != k {
+                seen[r] = k;
+                rows.push(r);
+            }
+        }
+        // the steps reachable in L's graph from the pivoted rows, in postorder (reversed: topological)
+        for t in 0..rows.len() {
+            let s = pinv[rows[t]];
+            if s == none || visited[s] == k {
+                continue;
+            }
+            visited[s] = k;
+            stack.push((s, 0));
+            while let Some(&(j, start)) = stack.last() {
+                let col = &lcols[j];
+                let mut pos = start;
+                let mut next = none;
+                while pos < col.len() {
+                    let r = col[pos].0;
+                    pos += 1;
+                    if seen[r] != k {
+                        seen[r] = k;
+                        rows.push(r);
+                    }
+                    let s2 = pinv[r];
+                    if s2 != none && visited[s2] != k {
+                        next = s2;
+                        break;
+                    }
+                }
+                stack.last_mut().unwrap().1 = pos;
+                if next != none {
+                    visited[next] = k;
+                    stack.push((next, 0));
+                } else {
+                    topo.push(j);
+                    stack.pop();
+                }
+            }
+        }
+        // the triangular solve over those steps
+        let mut ucol = Vec::with_capacity(topo.len());
+        for &j in topo.iter().rev() {
+            let u = x[prow[j]];
+            x[prow[j]] = N::ZERO;
+            ucol.push((j, u));
+            if u.abs() == 0.0 {
+                continue;
+            }
+            for &(r, l) in &lcols[j] {
+                x[r] = x[r] - l * u;
+            }
+        }
+        // the pivot: the largest of the rows not yet pivoted
+        let mut piv = none;
+        let mut best = -1.0;
+        for &r in &rows {
+            if pinv[r] == none && x[r].abs() > best {
+                best = x[r].abs();
+                piv = r;
+            }
+        }
+        if piv == none || best <= tol {
+            for &r in &rows {
+                x[r] = N::ZERO;
+            }
+            return Err(k);
+        }
+        let d = x[piv];
+        let mut lcol = Vec::new();
+        for &r in &rows {
+            if pinv[r] == none && r != piv && x[r].abs() != 0.0 {
+                lcol.push((r, x[r].div(d)));
+            }
+            x[r] = N::ZERO;
+        }
+        pinv[piv] = k;
+        prow[k] = piv;
+        lcols.push(lcol);
+        ucols.push(ucol);
+        udiag.push(d);
+    }
+    // L y = P b (rows in original numbering), U z = y, x(q) = z
+    let mut w = b.to_vec();
+    let mut y = vec![N::ZERO; n];
+    for j in 0..n {
+        let yj = w[prow[j]];
+        y[j] = yj;
+        for &(r, l) in &lcols[j] {
+            w[r] = w[r] - l * yj;
+        }
+    }
+    let mut out = vec![N::ZERO; n];
+    for k in (0..n).rev() {
+        let zk = y[k].div(udiag[k]);
+        out[q[k]] = zk;
+        for &(j, u) in &ucols[k] {
+            y[j] = y[j] - u * zk;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------- QR
+
+/// A rotated entry at most this times the sum of its two terms' moduli is taken as zero
+const CANCEL: f64 = 8.0 * f64::EPSILON;
+
+/// Above this many entries in A^T A's pattern (counted with repeats), QR orders A + A^T instead
+const ATA_LIMIT: usize = 1 << 25;
+
+/// x = A^-1 b by Givens QR of A Q; Err(step) when |R(step, step)| is at or below tol (or R has no row there)
+pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    let n = a.n;
+    let work: usize = (0..n).map(|i| (a.rp[i + 1] - a.rp[i]).pow(2)).sum();
+    let q = if work <= ATA_LIMIT {
+        // the column intersection graph: columns sharing a row
+        let mut adj = vec![Vec::new(); n];
+        for i in 0..n {
+            let cs = &a.ci[a.rp[i]..a.rp[i + 1]];
+            for &c in cs {
+                adj[c].extend(cs.iter().copied().filter(|&d| d != c));
+            }
+        }
+        for l in adj.iter_mut() {
+            l.sort_unstable();
+            l.dedup();
+        }
+        more::nested_dissection(&adj)
+    } else {
+        more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci))
+    };
+    let qinv = inverse(&q);
+    let none = usize::MAX;
+    // the rows of A Q: sorted, duplicates summed, exact zeros dropped
+    let rows: Vec<Vec<(usize, N)>> = (0..n)
+        .map(|i| {
+            let mut r: Vec<(usize, N)> = (a.rp[i]..a.rp[i + 1]).map(|k| (qinv[a.ci[k]], a.v[k])).collect();
+            r.sort_by_key(|e| e.0);
+            let mut out: Vec<(usize, N)> = Vec::with_capacity(r.len());
+            for (c, v) in r {
+                match out.last_mut() {
+                    Some(l) if l.0 == c => l.1 = l.1 + v,
+                    _ => out.push((c, v)),
+                }
+            }
+            out.retain(|e| e.1.abs() != 0.0);
+            out
+        })
+        .collect();
+    let leftmost: Vec<usize> = rows.iter().map(|r| r.first().map(|e| e.0).unwrap_or(none)).collect();
+    // A Q by columns (row numbers)
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, r) in rows.iter().enumerate() {
+        for &(c, _) in r {
+            cols[c].push(i);
+        }
+    }
+    // the elimination tree of (A Q)^T (A Q), from A Q (Liu): a row links its columns in order
+    let mut parent = vec![none; n];
+    let mut anc = vec![none; n];
+    let mut prev = vec![none; n];
+    for k in 0..n {
+        for &i in &cols[k] {
+            let mut j = prev[i];
+            while j != none && j != k {
+                let next = anc[j];
+                anc[j] = k;
+                if next == none {
+                    parent[j] = k;
+                }
+                j = next;
+            }
+            prev[i] = k;
+        }
+    }
+    // R's row patterns (George and Heath: those of the Cholesky factor of A^T A transposed): R(j, k) != 0 for j on
+    // the tree path from leftmost(i) up to k, for each row i with a column k
+    let mut pat: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut mark = vec![none; n];
+    for k in 0..n {
+        pat[k].push(k);
+        mark[k] = k;
+        for &i in &cols[k] {
+            let mut j = leftmost[i];
+            while j != none && mark[j] != k {
+                mark[j] = k;
+                pat[j].push(k);
+                j = parent[j];
+            }
+        }
+    }
+    drop(cols);
+    let mut val: Vec<Vec<N>> = pat.iter().map(|p| vec![N::ZERO; p.len()]).collect();
+    let mut filled = vec![false; n];
+    let mut c = vec![N::ZERO; n]; // Q^H b
+    let mut w = vec![N::ZERO; n]; // the row being rotated, scattered
+    let small = |v: N, t1: N, t2: N| v.abs() <= CANCEL * (t1.abs() + t2.abs());
+    // rows in order of their first column
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| leftmost[i]);
+    for i in order {
+        let mut j = leftmost[i];
+        if j == none {
+            continue;
+        }
+        for &(col, v) in &rows[i] {
+            w[col] = v;
+        }
+        let mut beta = b[i];
+        while j != none {
+            let (pj, vj) = (&pat[j], &mut val[j]);
+            if !filled[j] {
+                for (t, &col) in pj.iter().enumerate() {
+                    vj[t] = w[col];
+                    w[col] = N::ZERO;
+                }
+                c[j] = beta;
+                filled[j] = true;
+                break;
+            }
+            // [u'; w'] = [conj(r) conj(s); -s r] [u; w] / |(r, s)|: w'(j) = 0, u'(j) = |(r, s)|. An entry that
+            // cancels to within a few ulps of its terms is rounding residue of an exact zero: kept, it would lead
+            // its row into R with a diagonal of noise, whose rotations shrink it until 1 / |(r, s)| overflows
+            let (r, s) = (vj[0], w[j]);
+            // hypot: such residue can be far below 1e-154, whose square underflows
+            let nrm = r.abs().hypot(s.abs());
+            let inv = 1.0 / nrm;
+            w[j] = N::ZERO;
+            let mut next = none;
+            if inv.is_finite() {
+                let (ca, cb) = (r.conj().scale(inv), s.conj().scale(inv));
+                let (cc, cd) = (s.scale(-inv), r.scale(inv));
+                vj[0] = N::re(nrm);
+                for t in 1..pj.len() {
+                    let col = pj[t];
+                    let (uv, wv) = (vj[t], w[col]);
+                    if wv.abs() == 0.0 {
+                        if uv.abs() != 0.0 {
+                            vj[t] = ca * uv;
+                            let x = cc * uv;
+                            w[col] = x;
+                            if next == none && x.abs() != 0.0 {
+                                next = col;
+                            }
+                        }
+                        continue;
+                    }
+                    let (t1, t2) = (ca * uv, cb * wv);
+                    let x = t1 + t2;
+                    vj[t] = if small(x, t1, t2) { N::ZERO } else { x };
+                    let (t1, t2) = (cc * uv, cd * wv);
+                    let x = t1 + t2;
+                    let x = if small(x, t1, t2) { N::ZERO } else { x };
+                    w[col] = x;
+                    if next == none && x.abs() != 0.0 {
+                        next = col;
+                    }
+                }
+                let (cj, cbeta) = (ca * c[j] + cb * beta, cc * c[j] + cd * beta);
+                c[j] = cj;
+                beta = cbeta;
+            } else {
+                // r and s both below the smallest normal: residue, dropped
+                next = pj[1..].iter().copied().find(|&col| w[col].abs() != 0.0).unwrap_or(none);
+            }
+            j = next;
+        }
+    }
+    for j in 0..n {
+        if !filled[j] || val[j][0].abs() <= tol {
+            return Err(j);
+        }
+    }
+    let mut z = c;
+    for j in (0..n).rev() {
+        let mut s = z[j];
+        for t in 1..pat[j].len() {
+            s = s - val[j][t] * z[pat[j][t]];
+        }
+        z[j] = s.div(val[j][0]);
+    }
+    let mut out = vec![N::ZERO; n];
+    for (k, &col) in q.iter().enumerate() {
+        out[col] = z[k];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(k: usize, shift: f64, skew: f64) -> Csr<f64> {
+        let n = k * k;
+        let (mut rp, mut ci, mut v) = (vec![0], Vec::new(), Vec::new());
+        for i in 0..n {
+            let (x, y) = (i % k, i / k);
+            let mut push = |j: usize, a: f64| {
+                ci.push(j);
+                v.push(a);
+            };
+            if y > 0 {
+                push(i - k, -1.0 - skew);
+            }
+            if x > 0 {
+                push(i - 1, -1.0 + skew);
+            }
+            push(i, 4.0 + shift);
+            if x + 1 < k {
+                push(i + 1, -1.0 - skew);
+            }
+            if y + 1 < k {
+                push(i + k, -1.0 + skew);
+            }
+            rp.push(ci.len());
+        }
+        Csr { n, rp, ci, v }
+    }
+
+    fn residual(a: &Csr<f64>, x: &[f64], b: &[f64]) -> f64 {
+        (0..a.n)
+            .map(|i| ((a.rp[i]..a.rp[i + 1]).map(|k| a.v[k] * x[a.ci[k]]).sum::<f64>() - b[i]).abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn grid_solves() {
+        let a = grid(30, 0.1, 0.0);
+        let b: Vec<f64> = (0..a.n).map(|i| ((i * 7919) % 101) as f64 / 50.0 - 1.0).collect();
+        for x in [chol_solve(&a, &b, 0.0), lu_solve(&a, &b, 0.0), qr_solve(&a, &b, 0.0)] {
+            let x = x.unwrap();
+            assert!(residual(&a, &x, &b) < 1e-10);
+        }
+        let a = grid(25, 0.0, 0.3);
+        for x in [lu_solve(&a, &b[..a.n], 0.0), qr_solve(&a, &b[..a.n], 0.0)] {
+            assert!(residual(&a, &x.unwrap(), &b[..a.n]) < 1e-10);
+        }
+        // not positive definite
+        assert!(chol_solve(&grid(10, -8.0, 0.0), &b[..100], 0.0).is_err());
+    }
+}

@@ -259,7 +259,7 @@ where
 // ------------------------------------------------------------------------------------------------ graphs
 
 /// The adjacency lists (sorted, no self loops) of A + A^T
-fn sym_graph(n: usize, rp: &[usize], ci: &[usize]) -> Vec<Vec<usize>> {
+pub(super) fn sym_graph(n: usize, rp: &[usize], ci: &[usize]) -> Vec<Vec<usize>> {
     let mut adj = vec![Vec::new(); n];
     for i in 0..n {
         for &j in &ci[rp[i]..rp[i + 1]] {
@@ -395,7 +395,7 @@ fn min_degree_of(adj: &[Vec<usize>], vs: &[usize], local: &mut [usize]) -> Vec<u
 /// Nested dissection: parts of at most this many vertices are ordered by minimum degree
 const ND_LEAF: usize = 64;
 
-fn nested_dissection(adj: &[Vec<usize>]) -> Vec<usize> {
+pub(super) fn nested_dissection(adj: &[Vec<usize>]) -> Vec<usize> {
     let n = adj.len();
     let mut part = vec![0u32; n]; // the id of the part a vertex is in
     let mut mark = vec![0u32; n];
