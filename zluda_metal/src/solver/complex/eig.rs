@@ -146,7 +146,7 @@ unsafe fn store_real<T: Elem>(v: &[f64], p: u64) -> R {
 
 /// The Hermitian eigenproblem of A's `uplo` triangle (the diagonal's imaginary parts ignored): W ascending (real),
 /// with jobz the eigenvectors in A. o: the Jacobi options, the sweeps and residual of the embedding's
-unsafe fn heev<T: CElem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
+pub(in crate::solver) unsafe fn heev<T: CElem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
                          o: &mut JOpts) -> R {
     if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);

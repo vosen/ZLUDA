@@ -7,7 +7,8 @@
 //! forms potrfBatched / potrsBatched), QR (geqrf, orgqr, ormqr), the symmetric eigenproblem (syevd) and the SVD
 //! (gesvd), plus the 64-bit generic forms (cusolverDnX*) of getrf, getrs, potrf, potrs, geqrf and syevd.
 //! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr, heevd, heevj, gesvd,
-//! gesvdj and their batched and 64-bit forms.
+//! gesvdj and their batched and 64-bit forms. For all four (src/solver/extra.rs): sygvd / hegvd, sygvj / hegvj,
+//! potri, the iterative-refinement API's <t1><t2>gesv / gels, cuBLAS's gelsBatched.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -1844,3 +1845,4 @@ cublas_sd! {
 }
 
 mod complex;
+mod extra;

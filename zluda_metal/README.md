@@ -494,7 +494,13 @@ zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). The Hermitian
 eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`gesvd`, `gesvdj`, `gesvdjBatched`,
 complex `Xgesvd`) through the real Jacobi routines on the real embedding [[Re, -Im], [Im, Re]], whose values come in
 pairs: of each group of equal values the complex vectors are picked by pivoted Gram-Schmidt on the host
-(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`. Not implemented: `sytrf`.
+(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`.
+
+For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem
+`sygvd` / `hegvd` and `sygvj` / `hegvj` (types 1 to 3, as LAPACK's sygv: B's Cholesky factor, the standard problem,
+the vectors transformed back), `potri`, the iterative-refinement API `cusolverDn<t1><t2>gesv` / `gels` (every
+precision pair, solved directly at t1's precision: the answer refinement converges to, 0 iterations reported), and
+cuBLAS's `gelsBatched` and complex `geqrfBatched`. Not implemented: `sytrf`, `syevdx` / `heevdx`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

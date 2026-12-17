@@ -45,7 +45,7 @@ unsafe fn laswp<T: CElem>(piv: &[i32], n: c_int, b: u64, ldb: c_int, rev: bool) 
     ])
 }
 
-unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
+pub(super) unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -95,7 +95,7 @@ unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c
     Ok((piv, info))
 }
 
-unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, piv: Option<&[i32]>,
+pub(super) unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, piv: Option<&[i32]>,
                           b: u64, ldb: c_int) -> R {
     if !matches!(trans, OP_N | OP_T | OP_C) || n < 0 || nrhs < 0 || lda < n.max(1) || ldb < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
@@ -121,7 +121,7 @@ unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_in
 }
 
 /// potrf: A = L L^H (lower) or U^H U (upper) in place; info = the order of the first non-positive leading minor
-unsafe fn potrf<T: CElem>(h: &mut Handle, uplo: c_int, n: c_int, a: u64, lda: c_int) -> R<c_int> {
+pub(super) unsafe fn potrf<T: CElem>(h: &mut Handle, uplo: c_int, n: c_int, a: u64, lda: c_int) -> R<c_int> {
     if !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -516,7 +516,7 @@ unsafe fn taus<T: CElem>(tau: u64, k: c_int) -> R<Vec<Cx<T>>> {
 
 /// geqrf: A = Q R, the reflectors' v below the diagonal (v(j) = 1 implied), tau[j]; panels of 32 columns by
 /// {q}geqr2, the trailing matrix by Q_panel^H in blocked form
-unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R {
+pub(super) unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R {
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -583,7 +583,7 @@ unsafe fn ungqr<T: CElem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, 
 }
 
 /// unmqr: C = op(Q) C (left) or C op(Q) (right), op N or C (conjugate transpose), Q from geqrf's k reflectors
-unsafe fn unmqr<T: CElem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int,
+pub(super) unsafe fn unmqr<T: CElem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int,
                           tau: u64, c: u64, ldc: c_int) -> R {
     let nq = if side == LEFT { m } else { n };
     if !matches!(side, LEFT | RIGHT) || !matches!(trans, OP_N | OP_C) || m < 0 || n < 0 || k < 0 || k > nq
@@ -653,4 +653,4 @@ cz! {
 }
 
 mod eig;
-pub(super) use eig::{syevd_entry, xgesvd};
+pub(super) use eig::{heev, syevd_entry, xgesvd};
