@@ -16,7 +16,8 @@
 //! (src/sparse/sddmm.rs); the tridiagonal and pentadiagonal solvers gtsv2 / gtsv*Batch / gpsvInterleavedBatch
 //! (src/sparse/band.rs); the legacy helpers (sorting, nnz / compress, csrgeam2, gemvi, csrilu02 / csric02) on the
 //! host (src/sparse/extra/legacy.rs) and the BSR routines (conversions, bsrmv / bsrxmv / bsrmm, bsrsv2 / bsrsm2,
-//! bsrilu02 / bsric02; src/sparse/extra/legacy/bsr.rs).
+//! bsrilu02 / bsric02; src/sparse/extra/legacy/bsr.rs), and prune / csru2csr / csrcolor / Rot / the logger
+//! (src/sparse/extra/legacy/more.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};

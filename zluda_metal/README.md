@@ -365,8 +365,14 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   the blocks (every value of a stored block an entry), the factorizations as ILU(0) / IC(0) on that pattern, which is
   block ILU(0) / IC(0) with unpivoted diagonal blocks. `tests/sparse/test_sparse_bsr.py` checks them against
   scipy.sparse's bsr_matrix and numpy (4 cases)
-* not implemented: mixed-precision data, batches, the generic API's BSR / blocked-ELL / sliced-ELL descriptors, the
-  rest of the legacy (pre-12) API (prune*, csrcolor, csru2csr)
+* the rest of the legacy helpers on the host (`src/sparse/extra/legacy/more.rs`): the prune family for H / S / D
+  (`prune{Dense2csr, Csr2csr}{, ByPercentage}` with their `Nnz` and `_bufferSizeExt`, `Create/DestroyPruneInfo`;
+  kept: |value| > threshold, the threshold of a percentage as cuSPARSE documents it, the sorted magnitudes' entry
+  ceil(count percentage / 100) - 1), `csru2csr / csr2csru` (+ `_bufferSizeExt`, the info keeping the permutation),
+  `csrcolor` (a greedy coloring of every row, colors from 0, the reordering grouped by color), `Rot`, and the logger
+  (nothing logged). `tests/sparse/test_sparse_more.py` (5 cases, every f16 bit pattern through the H path)
+* not implemented: mixed-precision data, batches, the generic API's BSR / blocked-ELL / sliced-ELL descriptors,
+  SpGEAM, SpMMOp
 
 ### cuBLASLt (`src/blaslt.rs`)
 
