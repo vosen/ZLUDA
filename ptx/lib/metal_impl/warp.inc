@@ -25,27 +25,18 @@
     bool FUNC(warp_vote_pred)(bool p, uint32_t mask, uint32_t kind) { return warp_vote(p, mask, kind) != 0; }
     uint32_t FUNC(warp_vote_ballot)(bool p, uint32_t mask, uint32_t kind) { return warp_vote(p, mask, kind); }
 
-    // the lanes of `part` whose value equals v
-    static inline uint32_t same_lanes(uint64_t v, uint32_t part, bool wide)
-    {
-        uint32_t r = 0;
-        for (uint16_t l = 0; l < 32; l++)
-        {
-            uint32_t lo = air_simd_shuffle((uint32_t)v, l);
-            uint32_t hi = wide ? air_simd_shuffle((uint32_t)(v >> 32), l) : 0;
-            uint64_t o = wide ? (((uint64_t)hi << 32) | lo) : lo;
-            if (((part >> l) & 1) && o == v)
-                r |= 1u << l;
-        }
-        return r;
-    }
     uint32_t FUNC(warp_match_any_32)(uint32_t a, uint32_t mask) { return same_lanes(a, coll_lanes(mask), false); }
     uint32_t FUNC(warp_match_any_64)(uint64_t a, uint32_t mask) { return same_lanes(a, coll_lanes(mask), true); }
-    // match.all: "d is set to mask corresponding to non-exited threads in membermask" when all values agree
+    // match.all: "d is set to mask corresponding to non-exited threads in membermask" when all values agree (every
+    // lane of the part equal to its lowest lane's value)
     static inline B32Pred match_all(uint64_t a, uint32_t mask, bool wide)
     {
         uint32_t part = coll_lanes(mask);
-        bool ok = same_lanes(a, part, wide) == part;
+        const uint16_t ld = (uint16_t)(part ? __builtin_ctz(part) : 0);
+        const uint32_t lo = air_simd_shuffle((uint32_t)a, ld);
+        const uint32_t hi = wide ? air_simd_shuffle((uint32_t)(a >> 32), ld) : 0u;
+        const bool eq = (wide ? (((uint64_t)hi << 32) | lo) : (uint64_t)lo) == (wide ? a : (uint64_t)(uint32_t)a);
+        bool ok = (ballot32(eq) & part) == part;
         return B32Pred{ok ? part : 0u, (uint32_t)ok};
     }
     B32Pred FUNC(warp_match_all_32)(uint32_t a, uint32_t mask) { return match_all(a, mask, false); }
@@ -88,6 +79,20 @@
     uint32_t FUNC(warp_redux)(uint32_t a, uint32_t mask, uint32_t ctrl)
     {
         uint32_t part = coll_lanes(mask);
+        const uint32_t op = ctrl & 15, ty = (ctrl >> 4) & 15;
+        // integer operations over every active lane (the membermask holds them all): one hardware reduction
+        if (ty != 3 && part == ballot32(true))
+        {
+            switch (op)
+            {
+            case 0: return air_simd_sum_u32(a);
+            case 1: return ty == 1 ? air_simd_min_s32(a) : air_simd_min_u32(a);
+            case 2: return ty == 1 ? air_simd_max_s32(a) : air_simd_max_u32(a);
+            case 3: return air_simd_and_u32(a);
+            case 4: return air_simd_or_u32(a);
+            default: return air_simd_xor_u32(a);
+            }
+        }
         if (((ctrl >> 4) & 15) == 3 && ((ctrl >> 8) & 1))
             a &= 0x7FFFFFFFu;
         uint32_t acc = 0;
