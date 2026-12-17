@@ -25,6 +25,8 @@ const R_32F: u32 = 0;
 const R_64F: u32 = 1;
 const R_16F: u32 = 2;
 const R_16BF: u32 = 14;
+const R_8I: u32 = 3;
+const R_32I: u32 = 10;
 
 // cublasLtOrder_t
 const ORDER_COL: i32 = 0;
@@ -168,6 +170,8 @@ fn type_name(t: u32) -> Option<&'static str> {
         R_64F => Some("f64"),
         R_16F => Some("f16"),
         R_16BF => Some("bf16"),
+        R_8I => Some("i8"),
+        R_32I => Some("i32"),
         _ => None,
     }
 }
@@ -175,7 +179,8 @@ fn type_name(t: u32) -> Option<&'static str> {
 fn elem_size(t: u32) -> u64 {
     match t {
         R_64F => 8,
-        R_32F => 4,
+        R_32F | R_32I => 4,
+        R_8I => 1,
         _ => 2,
     }
 }
@@ -198,8 +203,9 @@ unsafe fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// alpha / beta as the GEMM kernels take them: f64 for f64 data, else f32
-unsafe fn scale_bytes(desc: &MatmulDesc, p: *const c_void, f64_gemm: bool) -> Result<Vec<u8>, Status> {
+/// alpha / beta as the GEMM kernels take them: f64 for f64 data, i32 for the int8 GEMM (scale type R_32I only),
+/// else f32
+unsafe fn scale_bytes(desc: &MatmulDesc, p: *const c_void, f64_gemm: bool, int_gemm: bool) -> Result<Vec<u8>, Status> {
     if p.is_null() {
         return Err(CUBLAS_STATUS_INVALID_VALUE);
     }
@@ -213,6 +219,9 @@ unsafe fn scale_bytes(desc: &MatmulDesc, p: *const c_void, f64_gemm: bool) -> Re
         std::ptr::copy_nonoverlapping(hp, raw.as_mut_ptr(), size);
     } else {
         std::ptr::copy_nonoverlapping(p as *const u8, raw.as_mut_ptr(), size);
+    }
+    if int_gemm {
+        return if desc.scale == R_32I { Ok(raw) } else { Err(CUBLAS_STATUS_NOT_SUPPORTED) };
     }
     let v: f64 = match desc.scale {
         R_64F => f64::from_le_bytes(raw[..8].try_into().unwrap()),
@@ -264,11 +273,14 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
         (R_16F, R_16F, R_32F, R_32F) => "gemm_f16_f32",
         (R_16BF, R_16BF, R_16BF, R_16BF) => "gemm_bf16_bf16",
         (R_16BF, R_16BF, R_32F, R_32F) => "gemm_bf16_f32",
+        // int8 operands, int32 C / D and arithmetic (CUBLAS_COMPUTE_32I; torch._int_mm's matmul)
+        (R_8I, R_8I, R_32I, R_32I) => "gemm_i8_i32",
         _ => {
             return Err(fail(format!("cublasLtMatmul: data types A {} B {} C {} D {} are not supported", al.ty, bl.ty,
                                     cl.ty, dl.ty), CUBLAS_STATUS_NOT_SUPPORTED))
         }
     };
+    let int_gemm = name == "gemm_i8_i32";
     let dt = type_name(dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
     if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
         return Err(CUBLAS_STATUS_INVALID_VALUE);
@@ -298,9 +310,13 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
     if has_bias && desc.bias == 0 {
         return Err(CUBLAS_STATUS_INVALID_VALUE);
     }
+    if int_gemm && mode != 0 {
+        return Err(fail("cublasLtMatmul: epilogues on int32 results are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
     let f64g = name == "dgemm";
-    let (alb, beb) = (scale_bytes(desc, alpha, f64g)?, scale_bytes(desc, beta, f64g)?);
-    let beta_zero = beb.iter().all(|&x| x == 0) || (!f64g && f32::from_le_bytes(beb[..4].try_into().unwrap()) == 0.0);
+    let (alb, beb) = (scale_bytes(desc, alpha, f64g, int_gemm)?, scale_bytes(desc, beta, f64g, int_gemm)?);
+    let beta_zero = beb.iter().all(|&x| x == 0)
+        || (!f64g && !int_gemm && f32::from_le_bytes(beb[..4].try_into().unwrap()) == 0.0);
     // D's stored (column-major) shape, and the operands of the column-major GEMM
     let row = dl.order == ORDER_ROW;
     let (gm, gn) = if row { (n, m) } else { (m, n) };
@@ -318,11 +334,25 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
     }
     // C -> D when beta reads it from another matrix
     if !beta_zero && c != d {
-        epilogue(dt, gm, gn, batch, (c, 1, cl.ld, batch_stride(cl)), (d, 1, dl.ld, batch_stride(dl)), 0, 0, 0, 0)?;
+        if int_gemm {
+            // (the epilogue kernel computes in floats: int32 columns copied as bytes, in memory the CPU shares)
+            let es = elem_size(dl.ty);
+            for bi in 0..batch as i64 {
+                for j in 0..gn {
+                    let at = |p: u64, l: &Layout| p + ((bi * batch_stride(l) + j * l.ld) as u64) * es;
+                    let (sp, _) = agx::host_pointer(at(c, cl)).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+                    let (dp, _) = agx::host_pointer(at(d, dl)).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+                    std::ptr::copy(sp, dp, gm as usize * es as usize);
+                }
+            }
+        } else {
+            epilogue(dt, gm, gn, batch, (c, 1, cl.ld, batch_stride(cl)), (d, 1, dl.ld, batch_stride(dl)), 0, 0, 0, 0)?;
+        }
     }
     if k == 0 {
         // alpha op(A) op(B) is empty: D = beta C (with beta 1 the copy above; other betas are not supported)
-        if !beta_zero && beb != 1f32.to_le_bytes().to_vec() && beb != 1f64.to_le_bytes().to_vec() {
+        let one = if int_gemm { 1i32.to_le_bytes().to_vec() } else if f64g { 1f64.to_le_bytes().to_vec() } else { 1f32.to_le_bytes().to_vec() };
+        if !beta_zero && beb != one {
             return Err(fail("cublasLtMatmul: k = 0 with beta other than 0 and 1", CUBLAS_STATUS_NOT_SUPPORTED));
         }
         if beta_zero {

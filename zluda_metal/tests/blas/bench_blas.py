@@ -65,6 +65,16 @@ def cases():
                                    ctypes.byref(zero), c_void_p(pc), m)
         return ("hgemm %dx%dx%d" % (m, n, k), run)
 
+    def gemm_i8(m, n, k):
+        def run(b):
+            pa = b.dev(rng.integers(-128, 128, m * k, dtype=np.int8))
+            pb = b.dev(rng.integers(-128, 128, k * n, dtype=np.int8))
+            pc = b.dev(np.zeros(m * n, np.int32))
+            al, be = ctypes.c_int32(1), ctypes.c_int32(0)
+            return b.l.cublasGemmEx(b.h, 0, 0, m, n, k, ctypes.byref(al), c_void_p(pa), 3, m, c_void_p(pb), 3, k,
+                                    ctypes.byref(be), c_void_p(pc), 10, m, 72, 0)
+        return ("gemmex i8 %dx%dx%d" % (m, n, k), run)
+
     def gemv(dt, m, n, t):
         def run(b):
             pa = b.dev(rng.standard_normal(m * n).astype(dt))
@@ -126,7 +136,8 @@ def cases():
             gemm(np.float32, 50, 41, 70), gemm(np.float32, 512, 512, 512, 1, 0),
             gemm(np.float32, 512, 512, 512, 0, 1), gemm(np.float32, 512, 512, 512, 1, 1), batched(64, 64, 64, 32),
             batched(128, 128, 64, 16), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
-            hgemm(512, 512, 512), gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
+            hgemm(512, 512, 512), gemm_i8(256, 256, 256), gemm_i8(512, 512, 512),
+            gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
             gemv(np.float64, 1000, 1000, 0), trsm(256, 256), trsm(512, 512), trsm(500, 300, 1, 1, 1), trsv(200), trsv(200, 1, 1),
             dot(1000000), nrm2(1000000), amax(1000000)]
     return out

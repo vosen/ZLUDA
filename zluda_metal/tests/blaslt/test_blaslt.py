@@ -2,7 +2,7 @@
 """ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
 against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
 outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
-strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, and the descriptor / layout / heuristic API.
+strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact), and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
 import ptxconf  # noqa: E402
 
 c_void_p, c_size_t, c_int, c_uint64, c_int64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_uint64, ctypes.c_int64
-CODES = {"f32": 0, "f64": 1, "f16": 2, "bf16": 14}
+CODES = {"f32": 0, "f64": 1, "f16": 2, "bf16": 14, "i8": 3, "i32": 10}
 COMPUTE = {"f32": 68, "f64": 70, "f16": 68, "bf16": 68}  # CUBLAS_COMPUTE_32F / 64F
 EPI = {"default": 1, "relu": 2, "bias": 4, "relu_bias": 6, "gelu": 32, "gelu_bias": 36}
 # matmul descriptor / layout attributes
@@ -199,6 +199,70 @@ for (at, ct), order, (ta, tb), epi in itertools.product(
     beta = 0.0 if i % 6 == 1 else (1.0 if i % 6 == 2 else -0.75)
     add("%s_%s_%s_t%d%d_%s_b%d" % (at, ct, "row" if order else "col", ta, tb, epi, batch), at=at, ct=ct, m=m, n=n, k=k,
         ta=ta, tb=tb, order=order, pad=pad, batch=batch, epi=epi, alpha=1.25, beta=beta, inplace=inplace, seed=i)
+
+def run_i8(lt, m, n, k, ta, tb, order, pad, batch, alpha, beta, inplace, seed, name="i8"):
+    """int8 A / B, int32 C / D, CUBLAS_COMPUTE_32I and an int32 scale type: exact; the epilogue and an f32 scale type
+    are refused (NOT_SUPPORTED)"""
+    rng = np.random.default_rng(seed)
+    A = rng.integers(-128, 128, (batch,) + ((m, k) if not ta else (k, m))).astype(np.float64)
+    B = rng.integers(-128, 128, (batch,) + ((k, n) if not tb else (n, k))).astype(np.float64)
+    C = rng.integers(-5000, 5000, (batch, m, n)).astype(np.float64)
+    lda = (A.shape[1] if order == 0 else A.shape[2]) + pad
+    ldb = (B.shape[1] if order == 0 else B.shape[2]) + pad
+    ldc = (m if order == 0 else n) + pad
+    sa = lda * (A.shape[2] if order == 0 else A.shape[1]) + 3
+    sb = ldb * (B.shape[2] if order == 0 else B.shape[1]) + 5
+    sc = ldc * (n if order == 0 else m) + 7
+    Ab = store(A, order, lda, sa).astype(np.int8).tobytes()
+    Bb = store(B, order, ldb, sb).astype(np.int8).tobytes()
+    Cb = store(C, order, ldc, sc).astype(np.int32).tobytes()
+    pa, pb, pc = lt.cu.alloc(Ab), lt.cu.alloc(Bb), lt.cu.alloc(Cb)
+    pd = pc if inplace else lt.cu.alloc(bytes(len(Cb)))
+    desc = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc), 72, CODES["i32"]), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSA, int(ta), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc, TRANSB, int(tb), ctypes.c_int32)
+    la = lt.layout("i8", A.shape[1], A.shape[2], lda, order, batch, sa)
+    lb = lt.layout("i8", B.shape[1], B.shape[2], ldb, order, batch, sb)
+    lc = lt.layout("i32", m, n, ldc, order, batch, sc)
+    pref = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)), "PrefCreate")
+    res = ctypes.create_string_buffer(96)
+    cnt = c_int()
+    lt.ok(lt.l.cublasLtMatmulAlgoGetHeuristic(lt.h, desc, la, lb, lc, lc, pref, 1, res, ctypes.byref(cnt)), "Heuristic")
+    al, be = ctypes.c_int32(alpha), ctypes.c_int32(beta)
+    lt.ok(lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(al), pa, la, pb, lb, ctypes.byref(be), pc, lc, pd, lc, res, None,
+                              0, None), "cublasLtMatmul")
+    got = load(np.frombuffer(lt.cu.read(pd, len(Cb)), np.int32).astype(np.float64), order, ldc, C.shape, sc)
+    opA = A.transpose(0, 2, 1) if ta else A
+    opB = B.transpose(0, 2, 1) if tb else B
+    want = alpha * np.einsum("bij,bjk->bik", opA.astype(np.int64), opB.astype(np.int64)) + beta * C.astype(np.int64)
+    bad = np.count_nonzero(got != want) + (cnt.value != 1)
+    # refused: an epilogue, and a float scale type
+    lt.set("cublasLtMatmulDescSetAttribute", desc, EPILOGUE, EPI["relu"], ctypes.c_uint32)
+    bad += lt.l.cublasLtMatmul(lt.h, desc, ctypes.byref(al), pa, la, pb, lb, ctypes.byref(be), pc, lc, pd, lc, None,
+                               None, 0, None) != 15
+    desc2 = c_void_p()
+    lt.ok(lt.l.cublasLtMatmulDescCreate(ctypes.byref(desc2), 72, CODES["f32"]), "DescCreate")
+    lt.set("cublasLtMatmulDescSetAttribute", desc2, TRANSA, int(ta), ctypes.c_int32)
+    lt.set("cublasLtMatmulDescSetAttribute", desc2, TRANSB, int(tb), ctypes.c_int32)
+    bad += lt.l.cublasLtMatmul(lt.h, desc2, ctypes.byref(al), pa, la, pb, lb, ctypes.byref(be), pc, lc, pd, lc, None,
+                               None, 0, None) != 15
+    for h in (la, lb, lc):
+        lt.l.cublasLtMatrixLayoutDestroy(h)
+    lt.l.cublasLtMatmulDescDestroy(desc)
+    lt.l.cublasLtMatmulDescDestroy(desc2)
+    lt.l.cublasLtMatmulPreferenceDestroy(pref)
+    return float(bad), 0.5
+
+
+for j, (order, (ta, tb)) in enumerate(itertools.product((0, 1), ((False, False), (True, False), (False, True),
+                                                                  (True, True)))):
+    m, n, k = (37, 21, 45) if j % 2 else (64, 32, 96)
+    add_i8 = lambda kw, nm: CASES.append(lambda lt, kw=kw, name=nm: run_i8(lt, **kw))
+    add_i8(dict(m=m, n=n, k=k, ta=ta, tb=tb, order=order, pad=j % 3, batch=1 if j % 3 else 2, alpha=1 + j % 2,
+                beta=(0, 1, -2)[j % 3], inplace=j == 5, seed=100 + j),
+           "i8_i32_%s_t%d%d" % ("row" if order else "col", ta, tb))
 
 
 def api(lt, name="api"):
