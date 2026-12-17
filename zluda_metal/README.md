@@ -557,6 +557,15 @@ RIGHT: P^H). LAPACK's unblocked ?sytd2 / ?hetd2 / ?gebd2 on the host in f64 / co
 (ZLARFG's) in the same places as LAPACK leaves them (sytrd / hetrd match it to rounding); Q, P^H and op(Q) C by
 applying the reflectors. n = 800: sytrd 0.35 s, gebrd 0.24 s (D), 0.61 s / 0.76 s (Z).
 
+`cusolverDnXgeev` (+ `_bufferSize`; `src/solver/geev.rs`, `tests/solver/test_solver_geev.py`), the nonsymmetric
+eigenproblem as CuPy's `linalg.eig` calls it: A real or complex (32F / 64F), W complex, VL / VR and the compute type
+A's type; right and left eigenvectors. On the host in f64 / complex f64: balancing (scaling), Hessenberg reduction,
+the Francis double-shift QR algorithm (real) or the single-shift complex QR algorithm, eigenvectors by back
+substitution in the Schur form (left ones from the same Schur form). LAPACK's output conventions: conjugate pairs
+together (positive imaginary part first), real A's vectors in LAPACK's real format, unit norm with the largest
+component real (the vectors match numpy's to rounding, up to sign). A is not changed. n = 400 real: 0.17 s for the
+eigenvalues, 0.67 s with the vectors.
+
 The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
 `csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
