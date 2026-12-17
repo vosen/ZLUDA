@@ -204,7 +204,7 @@ pub(in crate::solver) unsafe fn syevd_entry<T: CElem>(h: cusolverDnHandle_t, job
     info(inf, 0)
 }
 
-unsafe fn heevj_entry<T: CElem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+pub(in crate::solver) unsafe fn heevj_entry<T: CElem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
                                 w: *mut c_void, inf: *mut c_int, p: jacobiInfo_t, batch: c_int) -> R {
     let h = hd(h)?;
     if batch < 0 || n < 0 || lda < 0 {
@@ -342,7 +342,7 @@ pub(in crate::solver) unsafe fn xgesvd<T: CElem>(h: cusolverDnHandle_t, jobu: c_
 
 /// gesvdj: A = U S V^H for any m x n, V not transposed; econ: U m x k, V n x k, else full; with vectors the residual
 /// |A - U S V^H|_F
-unsafe fn gesvdj<T: CElem>(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64,
+pub(in crate::solver) unsafe fn gesvdj<T: CElem>(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64,
                            u: u64, ldu: c_int, v: u64, ldv: c_int, o: &mut JOpts) -> R {
     if !matches!(jobz, 0 | 1) || m < 0 || n < 0 || lda < m.max(1) || (jobz == 1 && (ldu < m.max(1) || ldv < n.max(1))) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);

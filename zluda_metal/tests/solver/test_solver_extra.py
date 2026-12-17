@@ -2,7 +2,8 @@
 """ZLUDA's cuSOLVER / cuBLAS routines built from the factorizations (src/solver/extra.rs), against numpy, for
 S / D / C / Z: the generalized eigenproblem (sygvd / hegvd and sygvj / hegvj, types 1 to 3, both triangles, with and
 without vectors, a B that is not positive definite), potri, the iterative-refinement API's gesv / gels (several
-precision pairs), cuBLAS's gelsBatched and the complex geqrfBatched.
+precision pairs), cuBLAS's gelsBatched and the complex geqrfBatched; syevdx / heevdx / sygvdx / hegvdx / Xsyevdx over
+the three eigenvalue ranges, Xtrtri and lauum, gesvdaStridedBatched / Xgesvdp / Xgesvdr and XsyevBatched.
 
   test_solver_extra.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -245,6 +246,252 @@ def cublas_gels_geqrf_batched(s):
                 h, tau = np.linalg.qr(mats[i].astype(np.complex128), mode="raw")
                 close(s.get(ap[i], (m, n), dt), h.T, tol * 4, "%sgeqrfBatched %d" % (p, i))
                 close(s.get(tp[i], (n,), dt), tau, tol * 4, "%sgeqrfBatched tau %d" % (p, i))
+
+
+CODE = {"S": 0, "D": 1, "C": 4, "Z": 5}
+RANGE_ALL, RANGE_I, RANGE_V = 1001, 1002, 1003
+
+
+def ranges(ev):
+    """(range, vl, vu, il, iu, the expected slice) for ascending eigenvalues ev"""
+    n = len(ev)
+    lo, hi = n // 4, n // 4 + max(1, n // 2)
+    vl, vu = (ev[lo - 1] + ev[lo]) / 2 if lo > 0 else ev[0] - 1, (ev[hi - 1] + ev[hi]) / 2 if hi < n else ev[-1] + 1
+    return ((RANGE_ALL, 0.0, 0.0, 0, 0, slice(0, n)), (RANGE_I, 0.0, 0.0, lo + 1, hi, slice(lo, hi)),
+            (RANGE_V, vl, vu, 0, 0, slice(lo, hi)))
+
+
+@case
+def syevdx_sygvdx(s):
+    """syevdx / heevdx and sygvdx / hegvdx (type 1) over the three ranges, both triangles; Xsyevdx"""
+    for p, dt, rt, tol, small in TYPES:
+        ct = ctypes.c_float if rt == np.float32 else ctypes.c_double
+        sy, gv = ("syevdx", "sygvdx") if p in "SD" else ("heevdx", "hegvdx")
+        n = 8 if small else 14
+        for gen in (False, True):
+            for uplo in (LOWER, UPPER):
+                a = herm(s, n, dt)
+                b = herm(s, n, dt, pd=True)
+                A, B = a.astype(np.complex128), b.astype(np.complex128)
+                if gen:
+                    L = np.linalg.cholesky(B)
+                    Li = np.linalg.inv(L)
+                    ev = np.linalg.eigvalsh(Li @ A @ Li.conj().T)
+                else:
+                    ev = np.linalg.eigvalsh(A)
+                for rng_, vl, vu, il, iu, sl in ranges(ev):
+                    what = "%s%s gen %d uplo %d range %d" % (p, gv if gen else sy, gen, uplo, rng_)
+                    pa, pb = s.put(garbage(a, uplo)), s.put(garbage(b, uplo))
+                    w, inf = s.cu.alloc(bytes(n * np.dtype(rt).itemsize)), s.info()
+                    meig, lw = c_int(-1), c_int()
+                    if gen:
+                        s.ok(s.f("cusolverDn%s%s_bufferSize" % (p, gv))(
+                            s.h, 1, 1, rng_, uplo, n, c_void_p(pa), n, c_void_p(pb), n, ct(vl), ct(vu), il, iu,
+                            ctypes.byref(meig), c_void_p(w), ctypes.byref(lw)), "bufferSize")
+                        s.ok(s.f("cusolverDn%s%s" % (p, gv))(
+                            s.h, 1, 1, rng_, uplo, n, c_void_p(pa), n, c_void_p(pb), n, ct(vl), ct(vu), il, iu,
+                            ctypes.byref(meig), c_void_p(w), None, lw, c_void_p(inf)), gv)
+                    else:
+                        s.ok(s.f("cusolverDn%s%s_bufferSize" % (p, sy))(
+                            s.h, 1, rng_, uplo, n, c_void_p(pa), n, ct(vl), ct(vu), il, iu, ctypes.byref(meig),
+                            c_void_p(w), ctypes.byref(lw)), "bufferSize")
+                        s.ok(s.f("cusolverDn%s%s" % (p, sy))(
+                            s.h, 1, rng_, uplo, n, c_void_p(pa), n, ct(vl), ct(vu), il, iu, ctypes.byref(meig),
+                            c_void_p(w), None, lw, c_void_p(inf)), sy)
+                    assert s.read_info(inf) == 0, what
+                    want = ev[sl]
+                    assert meig.value == len(want), "%s: meig %d, want %d" % (what, meig.value, len(want))
+                    k = meig.value
+                    scale = max(1.0, float(np.max(np.abs(ev))))
+                    got = s.get(w, (n,), rt)[:k].astype(np.float64)
+                    close(got / scale, want / scale, tol, what + " values")
+                    x = s.get(pa, (n, n), dt).astype(np.complex128)[:, :k]
+                    lhs = A @ x
+                    rhs = (B @ x if gen else x) * got
+                    close(lhs / scale, rhs / scale, tol * n, what + " vectors")
+        # Xsyevdx: range V, vl / vu host values of W's type
+        a = herm(s, n, dt)
+        ev = np.linalg.eigvalsh(a.astype(np.complex128))
+        _, vl, vu, _, _, sl = ranges(ev)[2]
+        pa, w, inf = s.put(a), s.cu.alloc(bytes(n * np.dtype(rt).itemsize)), s.info()
+        vlv, vuv = np.array([vl], rt), np.array([vu], rt)
+        meig = ctypes.c_int64(-1)
+        dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+        tc, tw = CODE[p], CODE["S" if rt == np.float32 else "D"]
+        s.ok(s.l.cusolverDnXsyevdx_bufferSize(s.h, None, 1, RANGE_V, LOWER, ctypes.c_int64(n), tc, c_void_p(pa),
+                                               ctypes.c_int64(n), c_void_p(vlv.ctypes.data), c_void_p(vuv.ctypes.data),
+                                               ctypes.c_int64(0), ctypes.c_int64(0), ctypes.byref(meig), tw,
+                                               c_void_p(w), tc, ctypes.byref(dev), ctypes.byref(host)), "bufferSize")
+        s.ok(s.l.cusolverDnXsyevdx(s.h, None, 1, RANGE_V, LOWER, ctypes.c_int64(n), tc, c_void_p(pa),
+                                   ctypes.c_int64(n), c_void_p(vlv.ctypes.data), c_void_p(vuv.ctypes.data),
+                                   ctypes.c_int64(0), ctypes.c_int64(0), ctypes.byref(meig), tw, c_void_p(w), tc,
+                                   None, dev, None, host, c_void_p(inf)), "Xsyevdx")
+        assert meig.value == sl.stop - sl.start, "%s Xsyevdx meig %d" % (p, meig.value)
+        scale = max(1.0, float(np.max(np.abs(ev))))
+        close(s.get(w, (n,), rt)[:meig.value].astype(np.float64) / scale, ev[sl] / scale, tol, p + " Xsyevdx")
+        # bad ranges are refused
+        pa = s.put(a)
+        r = s.f("cusolverDn%s%s" % (p, sy))(s.h, 1, RANGE_I, LOWER, n, c_void_p(pa), n, ct(0), ct(0), 3, 2,
+                                             ctypes.byref(c_int()), c_void_p(w), None, 0, c_void_p(inf))
+        assert r == 3, "%s: il > iu returned %d" % (p, r)
+
+
+@case
+def trtri_lauum(s):
+    """Xtrtri (both triangles, unit and non-unit diagonals, a zero pivot) and lauum, the other triangle untouched"""
+    for p, dt, rt, tol, small in TYPES:
+        n = 7 if small else 13
+        for uplo in (LOWER, UPPER):
+            tri = np.tril if uplo == LOWER else np.triu
+            other = np.triu_indices(n, 1) if uplo == LOWER else np.tril_indices(n, -1)
+            for diag in (0, 1):
+                a = rnd(s, n, n, dt) + 3 * np.eye(n)
+                a = a.astype(dt)
+                T = tri(a.astype(np.complex128))
+                if diag:
+                    T[np.diag_indices(n)] = 1
+                pa, inf = s.put(a), s.info()
+                dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+                s.ok(s.l.cusolverDnXtrtri_bufferSize(s.h, uplo, diag, ctypes.c_int64(n), CODE[p], c_void_p(pa),
+                                                     ctypes.c_int64(n), ctypes.byref(dev), ctypes.byref(host)), "bs")
+                s.ok(s.l.cusolverDnXtrtri(s.h, uplo, diag, ctypes.c_int64(n), CODE[p], c_void_p(pa), ctypes.c_int64(n),
+                                          None, dev, None, host, c_void_p(inf)), "Xtrtri")
+                what = "%s Xtrtri uplo %d diag %d" % (p, uplo, diag)
+                assert s.read_info(inf) == 0, what
+                got = s.get(pa, (n, n), dt).astype(np.complex128)
+                inv = np.linalg.inv(T)
+                if diag:
+                    inv[np.diag_indices(n)] = a.astype(np.complex128)[np.diag_indices(n)]
+                close(tri(got), tri(inv), tol * n, what)
+                assert np.array_equal(got[other], a.astype(np.complex128)[other]), what + ": other triangle changed"
+            # a zero on the diagonal: info, A unchanged
+            a = (rnd(s, n, n, dt) + 3 * np.eye(n)).astype(dt)
+            a[4, 4] = 0
+            pa, inf = s.put(a), s.info()
+            s.ok(s.l.cusolverDnXtrtri(s.h, uplo, 0, ctypes.c_int64(n), CODE[p], c_void_p(pa), ctypes.c_int64(n), None,
+                                      0, None, 0, c_void_p(inf)), "Xtrtri singular")
+            assert s.read_info(inf) == 5, "%s Xtrtri singular info %d" % (p, s.read_info(inf))
+            # lauum
+            a = rnd(s, n, n, dt).astype(dt)
+            T = tri(a.astype(np.complex128))
+            want = T @ T.conj().T if uplo == UPPER else T.conj().T @ T
+            pa, inf = s.put(a), s.info()
+            lw = c_int()
+            s.ok(s.f("cusolverDn%slauum_bufferSize" % p)(s.h, uplo, n, c_void_p(pa), n, ctypes.byref(lw)), "bs")
+            s.ok(s.f("cusolverDn%slauum" % p)(s.h, uplo, n, c_void_p(pa), n, None, lw, c_void_p(inf)), "lauum")
+            got = s.get(pa, (n, n), dt).astype(np.complex128)
+            close(tri(got), tri(want), tol * n, "%s lauum uplo %d" % (p, uplo))
+            assert np.array_equal(got[other], a.astype(np.complex128)[other]), "%s lauum: other triangle" % p
+
+
+def check_svd(A, S, U, V, k, tol, what, full_s=None):
+    """U (m x k) and V (n x k) orthonormal, A V = U S, S the leading singular values"""
+    sv = np.linalg.svd(A, compute_uv=False)
+    scale = max(1.0, float(sv[0]))
+    close(S / scale, sv[:k] / scale, tol, what + " values")
+    if U is not None:
+        close(U.conj().T @ U, np.eye(k), tol * 4, what + " U orthonormal")
+        close(V.conj().T @ V, np.eye(k), tol * 4, what + " V orthonormal")
+        close(A @ V / scale, U * S / scale, tol * 4, what + " A V = U S")
+
+
+@case
+def svd_forms(s):
+    """gesvdaStridedBatched (rank, batches, residual), Xgesvdp (econ and full, tall and wide), Xgesvdr (rank k)"""
+    for p, dt, rt, tol, small in TYPES:
+        sz, rsz = np.dtype(dt).itemsize, np.dtype(rt).itemsize
+        m, n, rank, batch = (8, 5, 3, 2) if small else (12, 7, 4, 3)
+        sa, su, sv = m * n + 3, m * rank + 1, n * rank + 2
+        As = [rnd(s, m, n, dt).astype(dt) for _ in range(batch)]
+        buf = np.zeros(sa * batch, dt)
+        for i, a in enumerate(As):
+            buf[i * sa:i * sa + m * n] = a.flatten(order="F")
+        pa = s.cu.alloc(buf.tobytes())
+        ps, pu, pv = (s.cu.alloc(bytes(x)) for x in (rank * batch * rsz * 2, su * batch * sz, sv * batch * sz))
+        inf = s.cu.alloc(bytes(4 * batch))
+        rn = np.zeros(batch, np.float64)
+        lw = c_int()
+        L = ctypes.c_longlong
+        s.ok(s.f("cusolverDn%sgesvdaStridedBatched_bufferSize" % p)(
+            s.h, 1, rank, m, n, c_void_p(pa), m, L(sa), c_void_p(ps), L(rank), c_void_p(pu), m, L(su), c_void_p(pv), n,
+            L(sv), ctypes.byref(lw), batch), "bufferSize")
+        s.ok(s.f("cusolverDn%sgesvdaStridedBatched" % p)(
+            s.h, 1, rank, m, n, c_void_p(pa), m, L(sa), c_void_p(ps), L(rank), c_void_p(pu), m, L(su), c_void_p(pv), n,
+            L(sv), None, lw, c_void_p(inf), c_void_p(rn.ctypes.data), batch), "gesvda")
+        S = s.get(ps, (rank * batch,), rt)
+        Ub = s.get(pu, (su * batch,), dt)
+        Vb = s.get(pv, (sv * batch,), dt)
+        for i, a in enumerate(As):
+            A = a.astype(np.complex128)
+            U = Ub[i * su:i * su + m * rank].reshape((m, rank), order="F").astype(np.complex128)
+            V = Vb[i * sv:i * sv + n * rank].reshape((n, rank), order="F").astype(np.complex128)
+            Si = S[i * rank:(i + 1) * rank].astype(np.float64)
+            check_svd(A, Si, U, V, rank, tol, "%sgesvda batch %d" % (p, i))
+            full = np.linalg.svd(A, compute_uv=False)
+            close(np.array([rn[i]]), np.array([np.sqrt(np.sum(full[rank:] ** 2))]), tol, "%sgesvda residual" % p)
+        # Xgesvdp and Xgesvdr
+        tc, tr = CODE[p], CODE["S" if rt == np.float32 else "D"]
+        I64 = ctypes.c_int64
+        for (mm, nn) in ((m, n), (n, m)):
+            k = min(mm, nn)
+            for econ in (1, 0):
+                a = rnd(s, mm, nn, dt).astype(dt)
+                cu, cv = (k, k) if econ else (mm, nn)
+                pa, ps = s.put(a), s.cu.alloc(bytes(k * rsz))
+                pu, pv, inf = s.cu.alloc(bytes(mm * cu * sz)), s.cu.alloc(bytes(nn * cv * sz)), s.info()
+                err = ctypes.c_double(-1)
+                dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+                s.ok(s.l.cusolverDnXgesvdp_bufferSize(s.h, None, 1, econ, I64(mm), I64(nn), tc, c_void_p(pa), I64(mm),
+                                                      tr, c_void_p(ps), tc, c_void_p(pu), I64(mm), tc, c_void_p(pv),
+                                                      I64(nn), tc, ctypes.byref(dev), ctypes.byref(host)), "bs")
+                s.ok(s.l.cusolverDnXgesvdp(s.h, None, 1, econ, I64(mm), I64(nn), tc, c_void_p(pa), I64(mm), tr,
+                                           c_void_p(ps), tc, c_void_p(pu), I64(mm), tc, c_void_p(pv), I64(nn), tc, None,
+                                           dev, None, host, c_void_p(inf), ctypes.byref(err)), "Xgesvdp")
+                U = s.get(pu, (mm, cu), dt).astype(np.complex128)
+                V = s.get(pv, (nn, cv), dt).astype(np.complex128)
+                S = s.get(ps, (k,), rt).astype(np.float64)
+                what = "%s Xgesvdp %dx%d econ %d" % (p, mm, nn, econ)
+                check_svd(a.astype(np.complex128), S, U[:, :k], V[:, :k], k, tol, what)
+                close(U.conj().T @ U, np.eye(cu), tol * 4, what + " full U")
+                close(V.conj().T @ V, np.eye(cv), tol * 4, what + " full V")
+                assert err.value == 0.0, what + " error estimate"
+            kk = 2
+            a = rnd(s, mm, nn, dt).astype(dt)
+            pa, ps = s.put(a), s.cu.alloc(bytes(kk * rsz))
+            pu, pv, inf = s.cu.alloc(bytes(mm * kk * sz)), s.cu.alloc(bytes(nn * kk * sz)), s.info()
+            s.ok(s.l.cusolverDnXgesvdr(s.h, None, ctypes.c_char(b"S"), ctypes.c_char(b"S"), I64(mm), I64(nn), I64(kk),
+                                       I64(2), I64(2), tc, c_void_p(pa), I64(mm), tr, c_void_p(ps), tc, c_void_p(pu),
+                                       I64(mm), tc, c_void_p(pv), I64(nn), tc, None, 0, None, 0, c_void_p(inf)),
+                 "Xgesvdr")
+            check_svd(a.astype(np.complex128), s.get(ps, (kk,), rt).astype(np.float64),
+                      s.get(pu, (mm, kk), dt).astype(np.complex128), s.get(pv, (nn, kk), dt).astype(np.complex128), kk,
+                      tol, "%s Xgesvdr %dx%d" % (p, mm, nn))
+
+
+@case
+def xsyev_batched(s):
+    for p, dt, rt, tol, small in TYPES:
+        n, batch = 5, 3
+        mats = [herm(s, n, dt) for _ in range(batch)]
+        pa = s.cu.alloc(b"".join(np.asfortranarray(a).tobytes(order="F") for a in mats))
+        w, inf = s.cu.alloc(bytes(n * batch * np.dtype(rt).itemsize)), s.cu.alloc(bytes(4 * batch))
+        tc, tr = CODE[p], CODE["S" if rt == np.float32 else "D"]
+        I64 = ctypes.c_int64
+        dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+        s.ok(s.l.cusolverDnXsyevBatched_bufferSize(s.h, None, 1, UPPER, I64(n), tc, c_void_p(pa), I64(n), tr,
+                                                   c_void_p(w), tc, ctypes.byref(dev), ctypes.byref(host), I64(batch)),
+             "bs")
+        s.ok(s.l.cusolverDnXsyevBatched(s.h, None, 1, UPPER, I64(n), tc, c_void_p(pa), I64(n), tr, c_void_p(w), tc,
+                                        None, dev, None, host, c_void_p(inf), I64(batch)), "XsyevBatched")
+        W = s.get(w, (n * batch,), rt).astype(np.float64)
+        X = s.get(pa, (n, n * batch), dt).astype(np.complex128)
+        for i, a in enumerate(mats):
+            A = np.triu(a.astype(np.complex128))
+            A = A + np.triu(A, 1).conj().T
+            ev = np.linalg.eigvalsh(A)
+            close(W[i * n:(i + 1) * n], ev, tol, "%s XsyevBatched %d values" % (p, i))
+            x = X[:, i * n:(i + 1) * n]
+            close(A @ x, x * W[i * n:(i + 1) * n], tol * n, "%s XsyevBatched %d vectors" % (p, i))
 
 
 def main():

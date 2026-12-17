@@ -518,7 +518,12 @@ For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`):
 `sygvd` / `hegvd` and `sygvj` / `hegvj` (types 1 to 3, as LAPACK's sygv: B's Cholesky factor, the standard problem,
 the vectors transformed back), `potri`, the iterative-refinement API `cusolverDn<t1><t2>gesv` / `gels` (every
 precision pair, solved directly at t1's precision: the answer refinement converges to, 0 iterations reported), and
-cuBLAS's `gelsBatched` and complex `geqrfBatched`. Not implemented: `sytrf`, `syevdx` / `heevdx`.
+cuBLAS's `gelsBatched` and complex `geqrfBatched`; the eigenvalue-range solvers `syevdx` / `heevdx`, `sygvdx` /
+`hegvdx` and `Xsyevdx` (every eigenpair, then the range: all, il..iu, or (vl, vu]), `Xtrtri` and `lauum` (triangular
+solves and products), `gesvdaStridedBatched`, `Xgesvdp` and `Xgesvdr` (the exact SVD by gesvdj, cut to the rank
+asked for; gesvda's residual is the norm of the singular values left out, gesvdp's error estimate 0) and
+`XsyevBatched` (the batched Jacobi eigensolver). Not implemented: `sytrf` / `sytrs` / `sytri`, the Householder
+reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
