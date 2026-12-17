@@ -551,7 +551,11 @@ asked for; gesvda's residual is the norm of the singular values left out, gesvdp
 (real and complex symmetric): Bunch-Kaufman as LAPACK's unblocked ?sytf2 / ?sytrs, the same pivots (LAPACK's ipiv
 convention) and factors, on the host in f64 (each step's pivot search needs the previous step's update; the memory
 is the GPU's, shared on Apple silicon; S n = 256 1.1 ms, 512 7.4, 1024 82.5), sytri as sytrs against the identity.
-Not implemented: the Householder reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
+The Householder reductions (`src/solver/hh.rs`, `tests/solver/test_solver_hh.py`), S / D / C / Z with their
+`_bufferSize`: `sytrd` / `hetrd`, `orgtr` / `ungtr`, `ormtr` / `unmtr`, `gebrd`, `orgbr` / `ungbr` (side LEFT: Q,
+RIGHT: P^H). LAPACK's unblocked ?sytd2 / ?hetd2 / ?gebd2 on the host in f64 / complex f64, the same reflectors
+(ZLARFG's) in the same places as LAPACK leaves them (sytrd / hetrd match it to rounding); Q, P^H and op(Q) C by
+applying the reflectors. n = 800: sytrd 0.35 s, gebrd 0.24 s (D), 0.61 s / 0.76 s (Z).
 
 The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),

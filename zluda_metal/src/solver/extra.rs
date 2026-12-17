@@ -146,7 +146,7 @@ fn addr<F: Field>(a: u64, lda: c_int, i: c_int, j: c_int) -> u64 {
 }
 
 /// the m x n matrix at a (lda) as f64s, K per element, column-major with leading dimension m
-unsafe fn load<F: Field>(a: u64, lda: c_int, m: c_int, n: c_int) -> R<Vec<f64>> {
+pub(super) unsafe fn load<F: Field>(a: u64, lda: c_int, m: c_int, n: c_int) -> R<Vec<f64>> {
     let mut v = Vec::with_capacity(F::K * (m * n) as usize);
     for j in 0..n {
         let col: Vec<F::E> = read_slice(addr::<F>(a, lda, 0, j), F::K * m as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
@@ -155,7 +155,7 @@ unsafe fn load<F: Field>(a: u64, lda: c_int, m: c_int, n: c_int) -> R<Vec<f64>> 
     Ok(v)
 }
 
-unsafe fn store<F: Field>(v: &[f64], a: u64, lda: c_int, m: c_int, n: c_int) -> R {
+pub(super) unsafe fn store<F: Field>(v: &[f64], a: u64, lda: c_int, m: c_int, n: c_int) -> R {
     let k = F::K * m as usize;
     for j in 0..n as usize {
         let col: Vec<F::E> = v[j * k..(j + 1) * k].iter().map(|&x| F::E::from_f64(x)).collect();

@@ -9,6 +9,8 @@
 //! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr, heevd, heevj, gesvd,
 //! gesvdj and their batched and 64-bit forms. For all four (src/solver/extra.rs): sygvd / hegvd, sygvj / hegvj,
 //! potri, the iterative-refinement API's <t1><t2>gesv / gels, cuBLAS's gelsBatched.
+//! The Householder reductions sytrd / hetrd, orgtr / ungtr, ormtr / unmtr, gebrd, orgbr / ungbr (src/solver/hh.rs)
+//! and the sparse API cusolverSp's high-level solvers (src/solver/sp.rs), on the host.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -1846,4 +1848,5 @@ cublas_sd! {
 
 mod complex;
 mod extra;
+mod hh;
 mod sp;
