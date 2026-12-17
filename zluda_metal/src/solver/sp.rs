@@ -551,7 +551,7 @@ unsafe fn eigvsi_sparse<T: El>(m: c_int, nnz: c_int, descr: Descr, vals: *const 
     }
     let tiny = f64::EPSILON * norm(&v).max(f64::MIN_POSITIVE);
     let shifted = direct::Csr { n, rp: rp2, ci: ci2, v: v2 };
-    let f = direct::lu_factor(&shifted, 0.0, Some(tiny)).map_err(|_| CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let f = direct::lu_factor(&shifted, 0.0, Some(tiny), true, 1.0).map_err(|_| CUSOLVER_STATUS_INTERNAL_ERROR)?;
     drop(shifted);
     let mut w = read_vec(x0, n, host)?;
     let n0 = norm(&w);
