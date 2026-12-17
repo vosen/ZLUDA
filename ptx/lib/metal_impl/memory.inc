@@ -268,10 +268,29 @@
 
     // ---------------------------------------------------------------- cp.async (completed at issue)
     // cp-size bytes at dst: the first src-size bytes from src, then zeros (cpSrcN: min(src-size, cp-size))
+    // Whole copies (src-size = cp-size) of 4, 8 or 16 bytes at addresses aligned to the size, as PTX requires: one
+    // access of that width instead of a byte loop; anything else bytewise.
+    typedef uint32_t cpa_u32x4 __attribute__((ext_vector_type(4)));
     void FUNC(cp_async)(SHARED_SPACE uint8_t *d, __attribute__((address_space(1))) uint8_t *s, uint32_t n, uint32_t k)
     {
         if (k > n)
             k = n;
+        const bool al = (((uint32_t)(uintptr_t)d | (uint32_t)(uintptr_t)s) & (n - 1u)) == 0u;
+        if (k == n && al && n == 16u)
+        {
+            *(SHARED_SPACE cpa_u32x4 *)d = *(__attribute__((address_space(1))) const cpa_u32x4 *)s;
+            return;
+        }
+        if (k == n && al && n == 8u)
+        {
+            *(SHARED_SPACE uint64_t *)d = *(__attribute__((address_space(1))) const uint64_t *)s;
+            return;
+        }
+        if (k == n && al && n == 4u)
+        {
+            *(SHARED_SPACE uint32_t *)d = *(__attribute__((address_space(1))) const uint32_t *)s;
+            return;
+        }
         for (uint32_t i = 0; i < n; i++)
             d[i] = i < k ? s[i] : 0;
     }
