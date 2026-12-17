@@ -9,10 +9,12 @@
 //! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr, heevd, heevj, gesvd,
 //! gesvdj and their batched and 64-bit forms. For all four (src/solver/extra.rs): sygvd / hegvd, sygvj / hegvj,
 //! potri, the iterative-refinement API's <t1><t2>gesv / gels, cuBLAS's gelsBatched; src/solver/extra/more.rs:
-//! Xsygvd / Xsygvdx / XsygvStridedBatched, the IRS objects with IRSXgesv / IRSXgels, laswp, the modes, the logger.
+//! Xsygvd / Xsygvdx / XsygvStridedBatched, the IRS objects with IRSXgesv / IRSXgels, laswp, the modes, the logger;
+//! src/solver/extra/lapack.rs: Xhetrf / Xhetrs, Xlarft, Xstedc.
 //! The Householder reductions sytrd / hetrd, orgtr / ungtr, ormtr / unmtr, gebrd, orgbr / ungbr (src/solver/hh.rs),
 //! the nonsymmetric eigenproblem Xgeev (src/solver/geev.rs) and the sparse API cusolverSp's high-level solvers
-//! (src/solver/sp.rs), on the host.
+//! (src/solver/sp.rs) with its batched QR, least squares, eigenvalue count and reorderings (src/solver/sp/more.rs)
+//! and the low-level csrqr / csrchol / csrlu info API (src/solver/sp/low.rs), on the host.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -74,6 +76,9 @@ pub struct Handle {
     /// the default's)
     det: c_int,
     math: c_int,
+    /// the emulation settings (recorded only): strategy, special values, mantissa control, max mantissa bits,
+    /// mantissa bit offset
+    emu: [c_int; 5],
 }
 pub type cusolverDnHandle_t = *mut Handle;
 
@@ -1166,7 +1171,7 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
         }
         blas::library().map_err(|_| CUSOLVER_STATUS_NOT_INITIALIZED)?;
-        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut(), det: 1, math: 1 }));
+        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut(), det: 1, math: 1, emu: [0; 5] }));
         Ok(())
     }
     fn cusolverDnDestroy(handle: cusolverDnHandle_t) {

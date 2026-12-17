@@ -14,7 +14,8 @@
 //! trsm, geam, dgmm; C/Z axpy, scal, copy, swap, dotu, dotc, nrm2, asum, rot, gemv, gemm; Hgemm, GemmEx and their
 //! batched forms for f16, bf16, f32 and f64 data; the _64 entry points. Structured matrices are expanded to dense
 //! copies (the geam kernel); float / half GEMMs run on the SIMD-group matrix kernel (zero-padded copies where its
-//! tiles do not divide the shape).
+//! tiles do not divide the shape). The mixed-precision gemv batches, rotation Ex forms, emulation settings and
+//! logger callback are in blas/more.rs, cublasXt in blas/xt.rs.
 #![allow(non_snake_case, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -48,7 +49,7 @@ const CUDA_R_32I: c_int = 10;
 
 /// A handle for the libraries built on cuBLAS (cuSOLVER): default stream, host pointer mode
 pub(crate) fn internal_handle() -> Handle {
-    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0 }
+    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0, emu: [0; 6] }
 }
 
 pub struct Handle {
@@ -57,6 +58,9 @@ pub struct Handle {
     math_mode: c_int,
     atomics_mode: c_int,
     sm_count_target: c_int,
+    /// the emulation settings (recorded only): strategy, special values, mantissa control, max mantissa bits,
+    /// mantissa bit offset, mantissa bit count pointer
+    emu: [i64; 6],
 }
 pub type cublasHandle_t = *mut Handle;
 
@@ -2778,7 +2782,7 @@ entry! {
             return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
         }
         library()?;
-        *handle = Box::into_raw(Box::new(Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0 }));
+        *handle = Box::into_raw(Box::new(Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0, emu: [0; 6] }));
         Ok(())
     }
     fn cublasDestroy_v2(handle: cublasHandle_t) {
@@ -3696,3 +3700,6 @@ entry! {
     fn cublasCtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, ap: *mut Cx<f32>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
     fn cublasZtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, ap: *mut Cx<f64>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, false) }
 }
+
+mod more;
+mod xt;

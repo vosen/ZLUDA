@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ZLUDA's cusolverSp (src/solver/sp.rs) against numpy, for S / D / C / Z and index bases 0 / 1: csrlsvqr and
 csrlsvchol (device and Host forms) and csrlsvluHost on random sparse systems (x against numpy's solve, singularity
--1), their singularity reports (the first failing pivot of a matrix singular at a known column), csreigvsi (device
+-1), the sparse factorizations on 2D grid systems (2500 and 22500 rows, the residual), their singularity reports (the
+first failing pivot of a matrix singular at a known column, at 12 and 60 rows), csreigvsi (24 and 2500 rows; device
 and Host) for an eigenvalue of a Hermitian matrix with known spectrum, and XcsrissymHost.
 
   test_solver_sp.py [--lib LIB] [-k SUBSTR] [-v]
@@ -203,6 +204,41 @@ def eigvsi(s):
 
 
 @case
+def eigvsi_sparse(s):
+    """csreigvsi above 32 rows (a sparse LU of A - mu0 I): the 5-point Laplacian of a 50 x 50 grid, whose smallest
+    eigenvalue is 4 - 4 cos(pi / 51), from mu0 = 0, device and Host"""
+    e = 0.0
+    k = 50
+    a64 = grid(k)
+    want = 4 - 4 * np.cos(np.pi / (k + 1))
+    for p, dt, rt, tol in TYPES:
+        cplx = np.issubdtype(dt, np.complexfloating)
+        m = a64.shape[0]
+        for host in (False, True):
+            v, ip, ix = a64.data.astype(dt), a64.indptr.astype(np.int32), a64.indices.astype(np.int32)
+            ptrs = [x.ctypes.data_as(c_void_p) for x in (v, ip, ix)] if host else [s.dev(x) for x in (v, ip, ix)]
+            x0v, x0p = vec(s, np.ones(m, dt), host)
+            xv, xp = vec(s, np.zeros(m, dt), host)
+            muv, mup = vec(s, np.zeros(1, dt), host)
+            d = s.descr(0)
+            fn = "cusolverSp%scsreigvsi%s" % (p, "Host" if host else "")
+            f = getattr(s.l, fn)
+            st = {"S": c_float, "D": c_double, "C": C32, "Z": C64}[p]
+            f.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, st, c_void_p, c_int, rt,
+                          c_void_p, c_void_p]
+            eps = 1e-12 if p in "DZ" else 1e-6
+            s.ok(f(s.h, m, a64.nnz, d, *ptrs, st(0.0, 0.0) if cplx else st(0.0), x0p, 200, eps, mup, xp), fn)
+            s.l.cusparseDestroyMatDescr(d)
+            mu = read(s, muv, mup, host, dt, 1)[0]
+            x = read(s, xv, xp, host, dt, m).astype(np.complex128)
+            res = np.linalg.norm(a64 @ x - mu * x) / np.linalg.norm(x)
+            if abs(mu - want) > want * (1e-8 if p in "DZ" else 1e-3) or res > 30 * np.sqrt(eps * 8):
+                print("  %s: mu %s (want %.12g), residual %.3g" % (fn, mu, want, res))
+                e = 1.0
+    return e, 0.5
+
+
+@case
 def issym(s):
     """XcsrissymHost: symmetric and non-symmetric patterns (row offsets and ends given apart)"""
     e = 0.0
@@ -223,6 +259,92 @@ def issym(s):
                col.ctypes.data_as(c_void_p), ctypes.byref(out)), "XcsrissymHost")
         s.l.cusparseDestroyMatDescr(d)
         e += float(out.value != int(sym))
+    return e, 0.5
+
+
+def grid(k, skew=0.0, shift=0.0, herm=0.0):
+    """the 5-point Laplacian on a k x k grid (scipy CSR): `skew` makes it nonsymmetric, `herm` adds i herm to the
+    off-diagonal entries below the diagonal and -i herm above (Hermitian), `shift` to the diagonal"""
+    import scipy.sparse as sp
+    d = sp.diags([-1 - skew + 1j * herm, 2 + shift / 2, -1 + skew - 1j * herm], [-1, 0, 1], shape=(k, k))
+    i = sp.identity(k)
+    a = (sp.kron(i, d) + sp.kron(d, i)).tocsr()
+    a.sort_indices()
+    return a if herm else a.real.tocsr()
+
+
+def lsv_csr(s, fn, a, b, dt, rt, host, base, tol=1e-12):
+    """lsv for a scipy CSR matrix"""
+    m = a.shape[0]
+    v, p, c = a.data.astype(dt), (a.indptr + base).astype(np.int32), (a.indices + base).astype(np.int32)
+    ptrs = [x.ctypes.data_as(c_void_p) for x in (v, p, c)] if host else [s.dev(x) for x in (v, p, c)]
+    bv, bp = vec(s, b.astype(dt), host)
+    xv, xp = vec(s, np.zeros(m, dt), host)
+    sing = c_int(-7)
+    d = s.descr(base)
+    f = getattr(s.l, fn)
+    f.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, rt, c_int, c_void_p,
+                  c_void_p]
+    s.ok(f(s.h, m, a.nnz, d, *ptrs, bp, tol, 0, xp, ctypes.byref(sing)), fn)
+    s.l.cusparseDestroyMatDescr(d)
+    return read(s, xv, xp, host, dt, m), sing.value
+
+
+@case
+def lsv_sparse_grid(s):
+    """the sparse factorizations (above 32 rows): 2D grid systems of 2500 rows for every type, method and form, the
+    relative residual |A x - b| / |b|; and 22500 rows in double (Givens QR's leading entries then underflow when
+    squared)"""
+    e = 0.0
+    for p, dt, rt, tol in TYPES:
+        cx = np.issubdtype(dt, np.complexfloating)
+        spd = grid(50, shift=0.2, herm=0.3 if cx else 0.0)
+        gen = grid(50, skew=0.4, herm=0.2 if cx else 0.0)
+        b = s.rng.standard_normal(spd.shape[0]) + (1j * s.rng.standard_normal(spd.shape[0]) if cx else 0)
+        for name, mat in (("csrlsvqr", gen), ("csrlsvqrHost", gen), ("csrlsvluHost", gen), ("csrlsvchol", spd),
+                          ("csrlsvcholHost", spd)):
+            x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), mat, b, dt, rt, name.endswith("Host"), 1)
+            m64 = mat.astype(np.complex128 if cx else np.float64)
+            r = np.max(np.abs(m64 @ x.astype(np.complex128) - b.astype(dt))) / np.max(np.abs(b))
+            if sing != -1 or not r < tol * 10:
+                print("  %s%s: singularity %d, residual %.3g" % (p, name, sing, r))
+                e = 1.0
+    big = grid(150, skew=0.3)
+    b = s.rng.standard_normal(big.shape[0])
+    for name in ("csrlsvqrHost", "csrlsvluHost"):
+        x, sing = lsv_csr(s, "cusolverSpD" + name, big, b, np.float64, c_double, True, 0)
+        r = np.max(np.abs(big @ x - b)) / np.max(np.abs(b))
+        if sing != -1 or not r < 1e-10:
+            print("  D%s 22500: singularity %d, residual %.3g" % (name, sing, r))
+            e = 1.0
+    return e, 0.5
+
+
+@case
+def lsv_sparse_singular(s):
+    """above 32 rows, a singular matrix's index is still the dense routine's (in A's own order)"""
+    import scipy.sparse as sp
+    e = 0.0
+    m = 60
+    for p, dt, rt, tol in TYPES:
+        a = sp.diags([np.full(m - 1, 0.5), np.arange(1.0, m + 1), np.full(m - 1, 0.25)], [-1, 0, 1]).tolil()
+        # column 40 zero: LU's pivot and QR's R(40, 40) vanish there
+        a[:, 40] = 0.0
+        a = a.tocsr()
+        a.eliminate_zeros()
+        b = np.ones(m)
+        for name in ("csrlsvqr", "csrlsvqrHost", "csrlsvluHost"):
+            _, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), a, b, dt, rt, name.endswith("Host"), 0)
+            if sing != 40:
+                print("  %s%s: singularity %d, want 40" % (p, name, sing))
+                e = 1.0
+        c = sp.diags([np.arange(1.0, m + 1)], [0]).tolil()
+        c[45, 45] = -3.0
+        for name in ("csrlsvchol", "csrlsvcholHost"):
+            _, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), c.tocsr(), b, dt, rt, name.endswith("Host"), 0)
+            if sing != 45:
+                print("  %s%s: singularity %d, want 45" % (p, name, sing))
+                e = 1.0
     return e, 0.5
 
 

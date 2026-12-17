@@ -250,13 +250,21 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   `CsyrkEx Csyrk3mEx CherkEx Cherk3mEx Cgemm3mEx` and `Cgemm3mBatched Cgemm3mStridedBatched` (as `Cgemm`) for
   complex f32 data; other type combinations return
   `CUBLAS_STATUS_NOT_SUPPORTED`
-* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`), except the grouped
-  gemms and the `Ex` forms added with them (`CopyEx` to `Cherk3mEx`, `HgemmBatched`)
+* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
+* `src/blas/more.rs` (`tests/blas/test_blas_more.py`): the mixed-precision gemv batches `HSH HSS TST TSS` x
+  `gemvBatched gemvStridedBatched` (and `_64`): f16 / bf16 A and x, f32 scalars and accumulation, y in the data type
+  or f32, as the GemmEx y^T = x^T op(A)^T (positive increments); `RotgEx RotmEx RotmgEx`; the emulation settings
+  (`Set/GetEmulationStrategy`, `...SpecialValuesSupport`, `Set/GetFixedPointEmulation...`: recorded on the handle,
+  nothing is emulated); `Set/GetLoggerCallback` (recorded, never called); `cublasXerbla` (the reference message)
+* cublasXt (`src/blas/xt.rs`): `Create Destroy DeviceSelect` (device 0) `GetNumBoards MaxBoards Set/GetBlockDim
+  Set/GetPinningMemMode SetCpuRoutine SetCpuRatio` (recorded) and S / D / C / Z `gemm symm syrk syr2k syrkx trsm trmm
+  spmm`, C / Z `hemm herk her2k herkx`: the 64-bit cuBLAS routine on the one device, host operands copied to scratch
+  device buffers (the output copied back), operands in device memory used in place; spmm unpacks the packed matrix
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
   the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
   and C / Z `geqrfBatched` (`src/solver/extra.rs`)
 * S / D / C / Z `tpttr trttp` (packed triangle <-> full matrix: a host copy in the shared memory)
-* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`
+* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`, `Uint8gemmBias`
 
 ### cuFFT (`src/fft.rs`)
 
@@ -268,7 +276,8 @@ distance, real input or output, the half spectrum) to and from them, and are ski
 Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py` checks it against numpy.fft
 (205 cases); `tests/fft/test_fft_api.py`, from the dreamy-clarke line, the plan API's argument and handle rules
 (a handle is made once: a second `cufftMakePlan*` answers `CUFFT_INVALID_PLAN`, and a `cufftSetAutoAllocation`
-or `cufftSetStream` made before the plan is kept).
+or `cufftSetStream` made before the plan is kept). `tests/fft/test_fft_xt_more.py` checks the Xt descriptor API (round trips against numpy.fft) and the
+other Xt entry points' statuses.
 
 * `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
@@ -278,6 +287,11 @@ or `cufftSetStream` made before the plan is kept).
   input / output / execution types: f32 and f64 real and complex, and f16 / bf16 data, which is transformed in f32
   (cuBLAS's conversion kernels on the input's and output's spans around the f32 transform)) and `cufftXtExec` (the
   plan's transform; a real transform's direction is implied)
+* the rest of cufftXt on the one device (`src/fft/xt.rs`): `cufftXtSetGPUs` (device 0; others return
+  `CUFFT_INVALID_DEVICE`), the descriptor API `cufftXtMalloc / XtFree / XtMemcpy` (host to device, device to host,
+  device to device) and `cufftXtExecDescriptor` / `ExecDescriptorC2C Z2Z R2C D2Z C2R Z2D` (a descriptor holds one
+  device buffer sized for the plan's input, output or in-place data), `cufftXtSetWorkArea`, `XtSetWorkAreaPolicy`
+  and `cufftGet / Set / ResetPlanProperty(Int64)` (recorded); `cufftXtClearCallback` succeeds
 * contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
   points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
@@ -286,7 +300,8 @@ or `cufftSetStream` made before the plan is kept).
 * real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
   post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
   launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
-* not implemented: cufftXt (multi-GPU, callbacks)
+* not implemented: callbacks (`cufftXtSetCallback`, `XtSetCallbackSharedSize`, `XtSetJITCallback` return
+  `CUFFT_NOT_SUPPORTED`: they are the application's device code or LTO-IR) and `cufftXtQueryPlan` (multi-GPU)
 
 ### cuSPARSE (`src/sparse.rs`)
 
@@ -376,10 +391,16 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   BlockedEllGet / ConstBlockedEllGet` (-1 padding blocks), `CreateSlicedEll / CreateConstSlicedEll`, with
   `SpMatGetFormat` 6 / 5 / 7. SpMV, SpMM (real and complex, every op) and SparseToDense take them: the host walks
   the stored elements row by row into the same CSR view a COO matrix gets (a permutation into the user's values;
-  stored zeros of a block kept, padding left out), so the kernels are CSR's. Other routines answer NOT_SUPPORTED.
+  stored zeros of a block kept, padding left out), so the kernels are CSR's; SpGEAM takes them as A or B. Other
+  routines answer NOT_SUPPORTED.
   `tests/sparse/test_sparse_blocked.py` (6 cases)
-* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense, SpGEAM,
-  SpMMOp
+* the generic `SpGEAM` (`src/sparse/extra/legacy/spgeam.rs`: `SpGEAM_createDescr / destroyDescr / bufferSize /
+  nnz`, `SpGEAM`): C = alpha op(A) + beta op(B) on the host with csrgeam2's row merge, A and B in any format (the
+  views SpMV takes), every op, C in CSR (either index width and base) with the union of the stored patterns, columns
+  ascending; the nnz step sets C's nnz and writes its row offsets if it has them.
+  `tests/sparse/test_sparse_spgeam.py` (5 cases)
+* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense / SpGEAM;
+  SpMMOp (its operators are LTO-IR device code made by NVIDIA's compiler, which this library cannot take)
 
 ### cuBLASLt (`src/blaslt.rs`)
 
@@ -612,8 +633,15 @@ precision picks the data type (unset precision or refinement solver: IRS_PARAMS_
 solved directly like `<t1><t2>gesv` (0 iterations; a requested residual history has no entries); `{S,D,C,Z}laswp`
 (LAPACK's row interchanges, current LAPACK's ipiv indexing for incx < 0); `Set/GetDeterministicMode` and
 `Set/GetMathMode` (kept on the handle; results are deterministic and in the data's precision whatever the mode); the
-logger's functions (nothing is logged). Not implemented: `Xhetrf` / `Xhetrs`, `Xlarft`, `Xstedc`, `Xpolar`, the
-emulation settings.
+logger's functions (nothing is logged); the emulation settings (recorded on the handle, nothing is emulated).
+Not implemented: `Xpolar`.
+
+LAPACK-shaped routines on the host (`src/solver/extra/lapack.rs`, `tests/solver/test_solver_lapack.py`):
+`cusolverDnXhetrf` / `Xhetrs` (+ `_bufferSize`; Hermitian Bunch-Kaufman as LAPACK's ?hetf2 / ?hetrs: the same
+pivots and factors, 64-bit ipiv; real data as `Xsytrf`), `Xlarft` (+ `_bufferSize`; the triangular factor of k
+reflectors, FORWARD / BACKWARD, COLUMNWISE / ROWWISE, as ?larft), `Xstedc` (+ `_bufferSize`; a symmetric
+tridiagonal eigenproblem with ?stedc's interface: COMPZ N / I / V, Z real or complex; computed by implicit QL with
+Wilkinson shifts, eigenvalues ascending).
 
 `cusolverDnXgeev` (+ `_bufferSize`; `src/solver/geev.rs`, `tests/solver/test_solver_geev.py`), the nonsymmetric
 eigenproblem as CuPy's `linalg.eig` calls it: A real or complex (32F / 64F), W complex, VL / VR and the compute type
@@ -627,10 +655,27 @@ eigenvalues, 0.67 s with the vectors.
 The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
 `csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
-changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64: the CSR matrix into a dense
-workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR, Cholesky of the lower triangle, or LU
-with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect. Not
-implemented: `csrlsqvqrHost`, `csreigsHost`, the reorderings and the low-level csrqr / csrchol / csrlu info API.
+changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64. Above 32 rows the three
+linear solvers factor sparsely (`src/solver/sp/direct.rs`): a nested-dissection ordering, then up-looking Cholesky
+(from the lower triangle), left-looking LU with partial pivoting (Gilbert-Peierls), or Givens QR row by row
+(George-Heath, R's structure from the elimination tree of A^T A), so cost and memory follow the fill. One thread, 5-point 2D
+Laplacians of 90000 rows: Cholesky 0.4 s, LU 1.3 s, QR 3.1 s; 7-point 3D, 27000 rows: 1.4 s, 7.3 s and 20 s (scipy's
+SuperLU: 3.4 s for the LU); `csreigvsi` factors A - mu0 I by the same LU. Smaller matrices and a solve meeting a
+pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
+Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
+own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
+effect (the sparse path always orders).
+`src/solver/sp/more.rs` (`tests/solver/test_solver_sp_more.py`) adds `csrqrsvBatched` with `Create/DestroyCsrqrInfo`,
+`XcsrqrAnalysisBatched` and `csrqrBufferInfoBatched` (one pattern, per-matrix least squares by Householder QR, m >= n),
+`csrlsqvqrHost` (QR with column pivoting: rank from tol, the basic solution, `p` with A(:, p) = QR, `min_norm`
+= |Ax - b|), `csreigsHost` (eigenvalues by the dense QR algorithm counted in the closed box), the reorderings
+`XcsrsymrcmHost` (reverse Cuthill-McKee), `XcsrsymmdqHost` / `XcsrsymamdHost` (minimum degree), `XcsrmetisndHost`
+(nested dissection, options ignored), `Xcsrperm(_bufferSize)Host` (B = A(p, q), map carried) and `csrzfdHost`
+(maximum matching: A(P, :) zero-free, `numnz` the structural rank). Permutations are 0-based and valid, not
+NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
+`BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
+and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
+diagonal stored), all on a dense host factorization.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
@@ -646,7 +691,11 @@ The library calls run their kernels at once on the calling thread. Each call tha
 ### Testing and profiling the libraries
 
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
---lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
+--lib target/debug/libzluda_metal.so`. `tests/libs/link/run.sh [LIB]` links a C program (built by clang, prototypes
+declared in it, no NVIDIA headers) the way an application built against the libraries is linked, by their sonames
+(`libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcufft.so.11 libcurand.so.10 libcusparse.so.12
+libcusolver.so.11 libnvidia-ml.so.1`, links to libzluda_metal.so), and checks that one buffer from `cuMemAlloc`
+serves cuBLAS, cuFFT, cuRAND, cuSPARSE and cuSOLVER calls against host references. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
 NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_AGX_STATS`) and names the
 slowest kernels; each case runs in its own process. What the simulator charges a small launch (`AGX_DEBUG_TIME=1`
 prints it): ~3 us fixed (2.3 us launch, 0.7 us when it stores), about 104 ns per distinct 64-byte line of code

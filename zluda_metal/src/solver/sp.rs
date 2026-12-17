@@ -1,13 +1,19 @@
 //! cuSOLVER's sparse API (cusolverSp) for its high-level routines: the linear solvers csrlsvqr / csrlsvchol (device
 //! and Host forms) and csrlsvluHost, the shift-inverse eigensolver csreigvsi (device and Host), and Xcsrissym, for
 //! s / d / c / z values. A is CSR (32-bit indices, the legacy descriptor's base; general matrices only), m x m.
+//! The batched QR, least squares, eigenvalue count and reorderings are in sp/more.rs, the low-level API in sp/low.rs.
 //!
 //! These run on the host, in f64 / complex f64 arithmetic whatever the data type (single precision results are
 //! rounded once): the CSR matrix is read (from device memory the CPU shares, or host memory for the Host forms)
-//! into a dense column-major workspace and factored there, Householder QR, Cholesky of the lower triangle or LU
-//! with partial pivoting, so the workspace bounds m (m^2 elements of at most 1 GiB). `reorder` is accepted and has
-//! no effect (no fill-in to reduce in the dense workspace). `singularity` is -1 when every pivot (|R(j,j)|, L(j,j)
-//! or |U(j,j)|) exceeds tol, otherwise the first j where it does not, x then left as it was.
+//! and factored. Above 32 rows the linear solvers use sparse factorizations (sp/direct.rs: a nested-dissection
+//! ordering, then up-looking Cholesky, left-looking LU with partial pivoting or Givens QR), so their cost follows
+//! the fill; when one meets a pivot at or below tol, the dense routine below repeats the solve to report it.
+//! csreigvsi above 32 rows iterates on the same sparse LU of A - mu0 I. The dense routines (smaller matrices and
+//! the singular case) read the matrix into a column-major
+//! workspace: Householder QR, Cholesky of the lower triangle or LU with partial pivoting, the workspace m^2 elements
+//! of at most 1 GiB (above that a singular matrix's index is the sparse factorization's step, in its permuted
+//! order). `reorder` is accepted and has no effect (the sparse path always orders). `singularity` is -1 when every
+//! pivot (|R(j,j)|, L(j,j) or |U(j,j)|) exceeds tol, otherwise the first j where it does not, x then left as it was.
 
 use super::*;
 use crate::agx;
@@ -201,11 +207,17 @@ unsafe fn base_of(descr: Descr) -> R<i64> {
 /// m x m CSR: (row offsets, column indices) from 0, validated
 unsafe fn structure(m: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, colind: *const c_int, host: bool)
     -> R<(Vec<usize>, Vec<usize>)> {
-    if m < 0 || nnz < 0 {
+    structure_mn(m, m, nnz, descr, rowptr, colind, host)
+}
+
+/// m x n CSR: (row offsets, column indices) from 0, validated
+unsafe fn structure_mn(m: c_int, n: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, colind: *const c_int,
+                       host: bool) -> R<(Vec<usize>, Vec<usize>)> {
+    if m < 0 || n < 0 || nnz < 0 {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     let base = base_of(descr)?;
-    let (m, nnz) = (m as usize, nnz as usize);
+    let (m, n, nnz) = (m as usize, n as usize, nnz as usize);
     let rp = std::slice::from_raw_parts(at(rowptr, m + 1, host)?, m + 1);
     let ci = std::slice::from_raw_parts(at(colind, nnz, host)?, nnz);
     let rp: Vec<i64> = rp.iter().map(|&x| x as i64 - base).collect();
@@ -213,7 +225,7 @@ unsafe fn structure(m: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, co
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     let ci: Vec<i64> = ci.iter().map(|&x| x as i64 - base).collect();
-    if ci.iter().any(|&c| c < 0 || c >= m as i64) {
+    if ci.iter().any(|&c| c < 0 || c >= n as i64) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     Ok((rp.into_iter().map(|x| x as usize).collect(), ci.into_iter().map(|x| x as usize).collect()))
@@ -412,8 +424,32 @@ unsafe fn lsv<T: El>(h: cusolverSpHandle_t, method: Method, m: c_int, nnz: c_int
     if sing.is_null() || !(0..=3).contains(&reorder) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    let mu = m.max(0) as usize;
+    if mu > direct::SPARSE_MIN {
+        let (rp, ci) = structure(m, nnz, descr, rowptr, colind, host)?;
+        let v = read_vec(vals, nnz as usize, host)?;
+        let a = direct::Csr { n: mu, rp, ci, v };
+        let rhs = read_vec(b, mu, host)?;
+        let r = match method {
+            Method::Qr => direct::qr_solve(&a, &rhs, tol),
+            Method::Chol => direct::chol_solve(&a, &rhs, tol),
+            Method::Lu => direct::lu_solve(&a, &rhs, tol),
+        };
+        match r {
+            Ok(x_) => {
+                write_vec(x, &x_, host)?;
+                *sing = -1;
+                return Ok(());
+            }
+            // the dense routine reports the singularity in A's own order, where its workspace fits
+            Err(step) if (mu as u64).pow(2) * std::mem::size_of::<T::N>() as u64 > 1 << 30 => {
+                *sing = step as c_int;
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+    }
     let mut a = dense::<T>(m, nnz, descr, vals, rowptr, colind, host)?;
-    let mu = m as usize;
     let mut v = read_vec(b, mu, host)?;
     let r = match method {
         Method::Qr => qr_solve(mu, &mut a, &mut v, tol),
@@ -449,8 +485,11 @@ unsafe fn eigvsi<T: El>(h: cusolverSpHandle_t, m: c_int, nnz: c_int, descr: Desc
     if maxite < 0 || eps < 0.0 {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    let mu_ = m.max(0) as usize;
+    if mu_ > direct::SPARSE_MIN {
+        return eigvsi_sparse::<T>(m, nnz, descr, vals, rowptr, colind, mu0, x0, maxite, eps, mu, x, host);
+    }
     let a = dense::<T>(m, nnz, descr, vals, rowptr, colind, host)?;
-    let mu_ = m as usize;
     let s = mu0.get();
     let mut b = a.clone();
     for j in 0..mu_ {
@@ -489,6 +528,60 @@ unsafe fn eigvsi<T: El>(h: cusolverSpHandle_t, m: c_int, nnz: c_int, descr: Desc
         }
     }
     write_vec(x, &v, host)?;
+    write_vec(mu, &[lam], host)
+}
+
+/// csreigvsi above SPARSE_MIN rows: the same iteration on a sparse LU of A - mu0 I (direct.rs)
+#[allow(clippy::too_many_arguments)]
+unsafe fn eigvsi_sparse<T: El>(m: c_int, nnz: c_int, descr: Descr, vals: *const T, rowptr: *const c_int,
+                               colind: *const c_int, mu0: T, x0: *const T, maxite: c_int, eps: f64, mu: *mut T,
+                               x: *mut T, host: bool) -> R {
+    let (rp, ci) = structure(m, nnz, descr, rowptr, colind, host)?;
+    let v = read_vec(vals, nnz as usize, host)?;
+    let n = m as usize;
+    let s = mu0.get();
+    // A - mu0 I: one more entry a row (duplicates are summed)
+    let (mut rp2, mut ci2, mut v2) = (vec![0usize], Vec::with_capacity(ci.len() + n), Vec::with_capacity(ci.len() + n));
+    for i in 0..n {
+        ci2.extend_from_slice(&ci[rp[i]..rp[i + 1]]);
+        v2.extend_from_slice(&v[rp[i]..rp[i + 1]]);
+        ci2.push(i);
+        v2.push(T::N::ZERO - s);
+        rp2.push(ci2.len());
+    }
+    let tiny = f64::EPSILON * norm(&v).max(f64::MIN_POSITIVE);
+    let shifted = direct::Csr { n, rp: rp2, ci: ci2, v: v2 };
+    let f = direct::lu_factor(&shifted, 0.0, Some(tiny)).map_err(|_| CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    drop(shifted);
+    let mut w = read_vec(x0, n, host)?;
+    let n0 = norm(&w);
+    if n0 == 0.0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    w.iter_mut().for_each(|e| *e = e.scale(1.0 / n0));
+    let rayleigh = |w: &[T::N]| {
+        let mut r = T::N::ZERO;
+        for i in 0..n {
+            let mut av = T::N::ZERO;
+            for k in rp[i]..rp[i + 1] {
+                av = av + v[k] * w[ci[k]];
+            }
+            r = r + w[i].conj() * av;
+        }
+        r
+    };
+    let mut lam = s;
+    for _ in 0..maxite.max(1) {
+        w = f.solve(&w);
+        let nv = norm(&w);
+        w.iter_mut().for_each(|e| *e = e.scale(1.0 / nv));
+        let prev = lam;
+        lam = rayleigh(&w);
+        if (lam - prev).abs() <= eps * lam.abs() {
+            break;
+        }
+    }
+    write_vec(x, &w, host)?;
     write_vec(mu, &[lam], host)
 }
 
@@ -602,3 +695,7 @@ entry! {
         issym(h, m, nnz, d, rp, ep, ci, out)
     }
 }
+
+mod more;
+mod low;
+mod direct;
