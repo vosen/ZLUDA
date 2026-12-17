@@ -310,7 +310,8 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
 * conversions: `Xcoo2csr Xcsr2coo`; `Csr2cscEx2` as a counting sort (count, a one-workgroup scan, a fill and a
   per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
   `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
-  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
+  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order), CSC (the CSR of the
+  transpose) and COO (the same row offsets in scratch, rows in order)
 * `SpSV` and `SpSM` (`_createDescr _destroyDescr _bufferSize _analysis _solve _updateMatrix`; `src/sparse/trsv.rs`):
   f32 and f64, every format and op(A), op(B) N / T and both dense orders, the fill mode and diagonal type set by
   `SpMatSetAttribute` (the other triangle's entries ignored). The analysis groups op(A)'s rows into level sets on the
@@ -344,7 +345,7 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
   sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
   numpy (5 cases)
-* not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+* not implemented: mixed-precision data, the SpGEMMreuse API, the rest of the legacy (pre-12)
   API
 
 ### cuBLASLt (`src/blaslt.rs`)

@@ -586,19 +586,15 @@ entry! {
         handle(h)?;
         let (a, b) = (d(a)?, d(b)?);
         let vt = VT::of(a.vtype)?;
-        if b.format != Format::Csr {
-            return Err(fail("DenseToSparse to a format other than CSR", CUSPARSE_STATUS_NOT_SUPPORTED));
-        }
         if VT::of(b.vtype)? != vt || a.rows != b.rows || a.cols != b.cols {
             return Err(CUSPARSE_STATUS_INVALID_VALUE);
         }
-        let (m, n) = (n32(a.rows)?, n32(a.cols)?);
-        let (rs, cs) = dn_rc(a)?;
-        let counts = Tmp::new((m as u64 + 1) * 4)?;
-        let v = |x: i32| i32v(x as i64);
-        launch(&format!("dense_count_{}", vt.p()), m as u64, &[v(m), v(n), ptr(a.values), v(rs), v(cs), ptr(counts.0)])?;
-        launch_g("scan", 1, 1024, &[v(m), ptr(counts.0)])?;
-        shift_i32(m + 1, counts.0, b.base, b.p0, it_of(b.p0_type)? == "i64")?;
+        // CSR, COO: the rows' counts and offsets (COO keeps only their total); CSC: the CSR of the transpose
+        let (m, n, rs, cs) = dense_view(a, b.format)?;
+        let counts = dense_offsets(vt, m, n, a.values, rs, cs)?;
+        if b.format != Format::Coo {
+            shift_i32(m + 1, counts.0, b.base, b.p0, it_of(b.p0_type)? == "i64")?;
+        }
         b.nnz = read_dev::<i32>(counts.0 + m as u64 * 4)? as i64;
         Ok(())
     }
@@ -607,23 +603,44 @@ entry! {
         handle(h)?;
         let (a, b) = (d(a)?, d(b)?);
         let vt = VT::of(a.vtype)?;
-        if b.format != Format::Csr {
-            return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
-        }
         let it = it_of(b.p0_type)?;
         if it_of(b.p1_type)? != it {
             return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
         }
-        let (m, n) = (n32(a.rows)?, n32(a.cols)?);
-        let (rs, cs) = dn_rc(a)?;
-        if b.nnz > 0 && (!valid(b.p1, 1) || !valid(b.vals, 1)) {
+        let (m, n, rs, cs) = dense_view(a, b.format)?;
+        if b.nnz > 0 && (!valid(b.p1, 1) || !valid(b.vals, 1) || (b.format == Format::Coo && !valid(b.p0, 1))) {
             return Err(CUSPARSE_STATUS_INVALID_VALUE);
         }
         let v = |x: i32| i32v(x as i64);
+        if b.format == Format::Coo {
+            // the rows' offsets again (from 0), then row and column indices in row order
+            let counts = dense_offsets(vt, m, n, a.values, rs, cs)?;
+            return launch(&format!("dense2coo_{}_{it}", vt.p()), m as u64, &[
+                v(m), v(n), ptr(a.values), v(rs), v(cs), ptr(counts.0), v(b.base), ptr(b.p0), ptr(b.p1), ptr(b.vals),
+            ]);
+        }
+        // CSR, and CSC as the CSR of the transpose (column offsets, row indices)
         launch(&format!("dense2csr_{}_{it}", vt.p()), m as u64, &[
             v(m), v(n), ptr(a.values), v(rs), v(cs), ptr(b.p0), v(b.base), ptr(b.p1), ptr(b.vals),
         ])
     }
+}
+
+/// DenseToSparse's view of the dense matrix: (rows, columns, row stride, column stride) of the matrix whose CSR is
+/// written: the matrix itself for CSR / COO, its transpose for CSC
+unsafe fn dense_view(a: &DnMat, f: Format) -> Result<(i32, i32, i32, i32), cusparseStatus_t> {
+    let (m, n) = (n32(a.rows)?, n32(a.cols)?);
+    let (rs, cs) = dn_rc(a)?;
+    Ok(if f == Format::Csc { (n, m, cs, rs) } else { (m, n, rs, cs) })
+}
+
+/// The m + 1 offsets (from 0) of the rows' non-zeros of the m x n dense view: counts, then their scan
+unsafe fn dense_offsets(vt: VT, m: i32, n: i32, values: u64, rs: i32, cs: i32) -> Result<Tmp, cusparseStatus_t> {
+    let counts = Tmp::new((m as u64 + 1) * 4)?;
+    let v = |x: i32| i32v(x as i64);
+    launch(&format!("dense_count_{}", vt.p()), m as u64, &[v(m), v(n), ptr(values), v(rs), v(cs), ptr(counts.0)])?;
+    launch_g("scan", 1, 1024, &[v(m), ptr(counts.0)])?;
+    Ok(counts)
 }
 
 /// complex SpMV / SpMM: C = alpha op(A) op(B) + beta C on op(A)'s CSR view (SpMV: B and C one column)

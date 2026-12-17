@@ -7,7 +7,7 @@ Value types s / d / c / z (complex: interleaved re, im in a buffer of the real t
 * count_I, scan, tfill_V_I, sortseg_V: the counting sort of Csr2cscEx2 (keys -> counts -> offsets -> placed
   entries -> each column's rows sorted): deterministic, integer atomics only;
 * sgather_V_I, sscatter_V_I, saxpy_V_I, spvv_V_I: sparse vector operations;
-* csr2dense_V_I, coo2dense_V_I, dense_count_V, dense2csr_V_I, toi32_I, widen, set_i32: conversions;
+* csr2dense_V_I, coo2dense_V_I, dense_count_V, dense2csr_V_I, dense2coo_V_I, toi32_I, widen, set_i32: conversions;
 * band1_V, band2_V: tridiagonal and pentadiagonal solvers (gtsv2*, gtsvInterleavedBatch, gpsvInterleavedBatch).
 """
 import os
@@ -377,6 +377,30 @@ def dense2csr(v, it):
     return k.text()
 
 
+def dense2coo(v, it):
+    """the entries of row i at rowptr[i] on (rowptr counted from 0; rows in order, columns in order within a row):
+    row and column indices + base, values"""
+    k = Kernel("dense2coo_%s_%s" % (v, it), [("m", "i32"), ("n", "i32"), ("d", vbuf(v)), ("rs", "i32"),
+                                             ("cs", "i32"), ("rowptr", buf("i32")), ("base", "i32"),
+                                             ("rowind", buf(it)), ("colind", buf(it)), ("vals", vbuf(v))])
+    e = V(k, v)
+    with k.grid_loop("m") as i:
+        lo = k.load("rowptr", i)
+        ib = k.add(i, "base")
+        ibt = ib if it == "i32" else k.cast("extsi", ib, "i64")
+        with k.for_(0, "n", 1, [lo]) as (j, (p,)):
+            x = e.load("d", k.add(k.mul(i, "rs"), k.mul(j, "cs")))
+            nz = e.is_zero(x)
+            with k.if_(k.bxor(nz, k.const(1, "i1"))):
+                jb = k.add(j, "base")
+                k.store(ibt, "rowind", p)
+                k.store(jb if it == "i32" else k.cast("extsi", jb, "i64"), "colind", p)
+                e.store(x, "vals", p)
+                k.yield_()
+            k.yield_(k.select(nz, p, k.add(p, 1)))
+    return k.text()
+
+
 def coo2dense(v, it):
     """D(row[p] - base, col[p] - base) = vals[p] (D zeroed before): D[r * rs + c * cs]"""
     k = Kernel("coo2dense_%s_%s" % (v, it), [("nnz", "i32"), ("rows", buf(it)), ("cols", buf(it)), ("vals", vbuf(v)),
@@ -675,5 +699,5 @@ def kernels():
                   spkfix(v)]
         for it in ITYPES:
             funcs += [tfill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it), spvv(v, it), csr2dense(v, it),
-                      coo2dense(v, it), dense2csr(v, it)]
+                      coo2dense(v, it), dense2csr(v, it), dense2coo(v, it)]
     return funcs
