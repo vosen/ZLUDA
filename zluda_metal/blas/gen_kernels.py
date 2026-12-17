@@ -239,11 +239,22 @@ def gemm(name, ta, tb, tc, tacc, T=4):
     """C = alpha op(A) op(B) + beta C, column-major, batched over grid z (strides in elements between matrices).
     op(A) is m x k: A(i, l) = A[ao + i ars + l acs]; op(B) k x n: B(l, j) = B[bo + l brs + j bcs];
     C(i, j) = C[co + i + j ldc]. 2D blocks; each thread computes a T x T tile of C (rows i0 + r dx, columns j0 + q dy
-    for r, q < T), accumulating in tacc."""
+    for r, q < T), accumulating in tacc. An integer tacc (i32: int8 GEMMs) sign-extends the operands and multiplies
+    and adds in integers, wrapping as two's complement."""
+    integer = tacc.startswith("i")
+
     def ld(mem, t, i):
         v = "memref.load %{m}[%{i}] : memref<?x{t}, 1>".format(m=mem, i=i, t=t)
         return v
-    ext = lambda t: "" if t == tacc else ("arith.extf %{v} : " + t + " to " + tacc)
+    ext = lambda t: "" if t == tacc else (("arith.extsi" if integer else "arith.extf") + " %{v} : " + t + " to " + tacc)
+    addf, mulf = ("arith.addi", "arith.muli") if integer else ("arith.addf", "arith.mulf")
+
+    def fma(o, x, y, z, ind):
+        """o = x y + z in tacc"""
+        if integer:
+            return "%s%%%s_p = arith.muli %%%s, %%%s : %s\n%s%%%s = arith.addi %%%s_p, %%%s : %s" % (
+                ind, o, x, y, tacc, ind, o, o, z, tacc)
+        return "%s%%%s = math.fma %%%s, %%%s, %%%s : %s" % (ind, o, x, y, z, tacc)
     lines = []
     w = lines.append
     w("""    gpu.func @{n}(%m: i32, %n: i32, %k: i32, %alpha: {acc}, %a_in: memref<{big}x{ta}, 1>, %ao: i32, %ars: i32, %acs: i32, %sa: i32, %b_in: memref<{big}x{tb}, 1>, %bo: i32, %brs: i32, %bcs: i32, %sb: i32, %beta: {acc}, %c_in: memref<{big}x{tc}, 1>, %co: i32, %ldc: i32, %sc: i32, %pa: memref<?xi64, 1>, %pb: memref<?xi64, 1>, %pc: memref<?xi64, 1>, %parr: i32) kernel {{
@@ -265,7 +276,7 @@ def gemm(name, ta, tb, tc, tacc, T=4):
       %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
       %c4 = arith.constant {T} : i32
-      %zero = arith.constant 0.0 : {acc}
+      %zero = arith.constant {zlit} : {acc}
       // the block covers T dx rows and T dy columns; thread (tx, ty) rows i0 + r dx, columns j0 + q dy
       %rb = arith.muli %bxi, %dxi : i32
       %rb4 = arith.muli %rb, %c4 : i32
@@ -278,7 +289,7 @@ def gemm(name, ta, tb, tc, tacc, T=4):
       %zsb = arith.muli %bzi, %sb_e : i32
       %bbase = arith.addi %bo, %zsb : i32
       %zsc = arith.muli %bzi, %sc_e : i32
-      %cbase = arith.addi %co, %zsc : i32""".format(n=name, ta=ta, tb=tb, tc=tc, acc=tacc, T=T, big=BIG,
+      %cbase = arith.addi %co, %zsc : i32""".format(n=name, ta=ta, tb=tb, tc=tc, acc=tacc, T=T, big=BIG, zlit="0" if integer else "0.0",
                                                  parr=parr([("a", "memref<?x%s, 1>" % ta), ("b", "memref<?x%s, 1>" % tb), ("c", "memref<?x%s, 1>" % tc)])))
     # rows and columns, clamped for the loads (results stored only in range)
     w("      %mm1 = arith.subi %m, %c1 : i32\n      %nm1 = arith.subi %n, %c1 : i32")
@@ -301,17 +312,17 @@ def gemm(name, ta, tb, tc, tacc, T=4):
     for r in range(T):
         w("        %%ai%d = arith.addi %%arow%d, %%la : i32\n        %%aix%d = arith.index_cast %%ai%d : i32 to index" % (r, r, r, r))
         w("        %%av%d_ = %s" % (r, ld("a", ta, "aix%d" % r)))
-        w("        %%av%d = %s" % (r, ext(ta).format(v="av%d_" % r)) if ext(ta) else "        %%av%d = arith.addf %%av%d_, %%zero : %s" % (r, r, tacc))
+        w("        %%av%d = %s" % (r, ext(ta).format(v="av%d_" % r)) if ext(ta) else "        %%av%d = %s %%av%d_, %%zero : %s" % (r, addf, r, tacc))
         w("        %%bi%d = arith.addi %%bcol%d, %%lb : i32\n        %%bix%d = arith.index_cast %%bi%d : i32 to index" % (r, r, r, r))
         w("        %%bv%d_ = %s" % (r, ld("b", tb, "bix%d" % r)))
-        w("        %%bv%d = %s" % (r, ext(tb).format(v="bv%d_" % r)) if ext(tb) else "        %%bv%d = arith.addf %%bv%d_, %%zero : %s" % (r, r, tacc))
+        w("        %%bv%d = %s" % (r, ext(tb).format(v="bv%d_" % r)) if ext(tb) else "        %%bv%d = %s %%bv%d_, %%zero : %s" % (r, addf, r, tacc))
     outs = []
     for r in range(T):
         for q in range(T):
-            w("        %%n%d%d = math.fma %%av%d, %%bv%d, %%s%d%d : %s" % (r, q, r, q, r, q, tacc))
+            w(fma("n%d%d" % (r, q), "av%d" % r, "bv%d" % q, "s%d%d" % (r, q), "        "))
             outs.append("%%n%d%d" % (r, q))
     w("        scf.yield %s : %s\n      }" % (", ".join(outs), ", ".join([tacc] * (T * T))))
-    w("      %bzero = arith.cmpf oeq, %beta, %zero : " + tacc)
+    w(("      %bzero = arith.cmpi eq, %beta, %zero : " if integer else "      %bzero = arith.cmpf oeq, %beta, %zero : ") + tacc)
     for r in range(T):
         for q in range(T):
             j = r * T + q
@@ -328,17 +339,20 @@ def gemm(name, ta, tb, tc, tacc, T=4):
         }} else {{
           %o_{r}{q} = memref.load %c[%cix{r}{q}] : memref<?x{tc}, 1>
           {oext}
-          %bo{r}{q} = arith.mulf %beta, %oe{r}{q} : {acc}
+          %bo{r}{q} = {mulf} %beta, %oe{r}{q} : {acc}
           scf.yield %bo{r}{q} : {acc}
         }}
-        %v{r}{q} = math.fma %alpha, %res#{j}, %old{r}{q} : {acc}
+{vfma}
         {vtrunc}
         memref.store %vt{r}{q}, %c[%cix{r}{q}] : memref<?x{tc}, 1>
-      }}""".format(r=r, q=q, j=j, acc=tacc, tc=tc,
-                   oext=("%%oe%d%d = arith.extf %%o_%d%d : %s to %s" % (r, q, r, q, tc, tacc)) if tc != tacc
-                   else ("%%oe%d%d = arith.addf %%o_%d%d, %%zero : %s" % (r, q, r, q, tacc)),
-                   vtrunc=("%%vt%d%d = arith.truncf %%v%d%d : %s to %s" % (r, q, r, q, tacc, tc)) if tc != tacc
-                   else ("%%vt%d%d = arith.addf %%v%d%d, %%zero : %s" % (r, q, r, q, tacc))))
+      }}""".format(r=r, q=q, j=j, acc=tacc, tc=tc, mulf=mulf,
+                   vfma=fma("v%d%d" % (r, q), "alpha", "res#%d" % j, "old%d%d" % (r, q), "        "),
+                   oext=("%%oe%d%d = %s %%o_%d%d : %s to %s" % (r, q, "arith.extsi" if integer else "arith.extf", r, q,
+                                                              tc, tacc)) if tc != tacc
+                   else ("%%oe%d%d = %s %%o_%d%d, %%zero : %s" % (r, q, addf, r, q, tacc)),
+                   vtrunc=("%%vt%d%d = %s %%v%d%d : %s to %s" % (r, q, "arith.trunci" if integer else "arith.truncf", r,
+                                                               q, tacc, tc)) if tc != tacc
+                   else ("%%vt%d%d = %s %%v%d%d, %%zero : %s" % (r, q, addf, r, q, tacc))))
     w("      gpu.return\n    }\n")
     return "\n".join(lines)
 
@@ -1606,9 +1620,10 @@ def cgemm(p, t, tile):
 
 
 def cvt(a, b):
-    """dst (b) = src (a) for an m x n matrix: src(i, j) = src[so + i + j sld], likewise dst (f16 / bf16 <-> f32),
-    batched over grid z (ss / ds elements apart)"""
-    conv = ("arith.extf %v : {a} to {b}" if a != "f32" else "arith.truncf %v : {a} to {b}").format(a=a, b=b)
+    """dst (b) = src (a) for an m x n matrix: src(i, j) = src[so + i + j sld], likewise dst (f16 / bf16 <-> f32, i8 ->
+    f16: exact), batched over grid z (ss / ds elements apart)"""
+    conv = ("arith.sitofp %v : {a} to {b}" if a == "i8" else
+            "arith.extf %v : {a} to {b}" if a != "f32" else "arith.truncf %v : {a} to {b}").format(a=a, b=b)
     return """    gpu.func @cvt_{a}_{b}(%m: i32, %n: i32, %s: memref<?x{a}, 1>, %so: i32, %sld: i32, %ss: i32, %d: memref<?x{b}, 1>, %do: i32, %dld: i32, %ds: i32) kernel {{
 {g2d}{bz}      %inm = arith.cmpi slt, %i, %m : i32
       scf.if %inm {{
@@ -1809,6 +1824,53 @@ def ksum(t):
       gpu.return
     }}
 """.format(gid=gid(), t=t, cl=cl, cs=cs, cv="cv" if t == "f32" else "cv0", vs="v" if t == "f32" else "vt")
+
+
+def ksum_i32():
+    """the int8 GEMM's sum (src/blas.rs gemm_i8_mma): C(i, j) = alpha sum_s int(P[s ss + z mn + i + j m]) +
+    (bf ? beta C(i, j) : 0) in wrapping int32 arithmetic, C(i, j) = c[z sc + i + j ldc] for batch z (grid z); P the S
+    f32 partial products of k-chunks whose sums are exact integers (|sum| <= 2^24); one thread per element,
+    grid-stride"""
+    return """    gpu.func @ksum_i32(%m: i32, %n: i32, %S: i32, %p: memref<?xf32, 1>, %ss: i32, %alpha: i32, %beta: i32, %bf: i32, %c: memref<?xi32, 1>, %ldc: i32, %sc: i32) kernel {{
+{gid}      %bzx = gpu.block_id z
+      %z = arith.index_cast %bzx : index to i32
+      %mn = arith.muli %m, %n : i32
+      %pz = arith.muli %z, %mn : i32
+      %cz = arith.muli %z, %sc : i32
+      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %rb = arith.cmpi ne, %bf, %c0 : i32
+      scf.for %g = %i to %mn step %stride : i32 {{
+        %pg = arith.addi %pz, %g : i32
+        %acc = scf.for %s = %c0 to %S step %c1 iter_args(%a = %c0) -> (i32) : i32 {{
+          %so = arith.muli %s, %ss : i32
+          %pi = arith.addi %so, %pg : i32
+          %px = arith.index_cast %pi : i32 to index
+          %pv = memref.load %p[%px] : memref<?xf32, 1>
+          %pq = arith.fptosi %pv : f32 to i32
+          %a1 = arith.addi %a, %pq : i32
+          scf.yield %a1 : i32
+        }}
+        %r = arith.remui %g, %m : i32
+        %q = arith.divui %g, %m : i32
+        %qo = arith.muli %q, %ldc : i32
+        %ci0 = arith.addi %qo, %r : i32
+        %ci = arith.addi %ci0, %cz : i32
+        %cx = arith.index_cast %ci : i32 to index
+        %av = arith.muli %alpha, %acc : i32
+        %v = scf.if %rb -> (i32) {{
+          %cv = memref.load %c[%cx] : memref<?xi32, 1>
+          %bv = arith.muli %beta, %cv : i32
+          %w = arith.addi %av, %bv : i32
+          scf.yield %w : i32
+        }} else {{
+          scf.yield %av : i32
+        }}
+        memref.store %v, %c[%cx] : memref<?xi32, 1>
+      }}
+      gpu.return
+    }}
+""".format(gid=gid())
 
 
 def reduce1(p, t):
@@ -2532,6 +2594,10 @@ def main():
     for a in ("f16", "bf16"):
         for c in (a, "f32"):
             out.append(gemm("gemm_%s_%s" % (a, c), a, a, c, "f32"))
+    # int8 operands, int32 C and arithmetic (CUBLAS_COMPUTE_32I)
+    out.append(gemm("gemm_i8_i32", "i8", "i8", "i32", "i32"))
+    out.append(cvt("i8", "f16"))
+    out.append(ksum_i32())
     for h in ("f16", "bf16"):
         out.append(cvt(h, "f32"))
         out.append(cvt("f32", h))

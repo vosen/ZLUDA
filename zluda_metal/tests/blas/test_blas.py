@@ -942,6 +942,148 @@ for at, ct, m, n, k in (("f16", "f16", 72, 40, 96), ("f16", "f32", 72, 40, 96), 
         return rel(got, want), (2e-5 * np.sqrt(k) if ct == "f32" else (2e-3 if at == "f16" else 1.6e-2))
 
 
+def i8_op(X, trans):
+    """op() of a column-major matrix stored as X[col, row] (rows padded to the leading dimension)"""
+    return X.T if trans == N else X
+
+
+for ta, tb, m, n, k, alpha, beta, mode in ((N, N, 40, 24, 64, 1, 0, 0), (T, N, 33, 17, 100, 2, -1, 0),
+                                          (N, T, 64, 64, 256, 1, 1, 1), (T, T, 7, 9, 5, -3, 2, 0),
+                                          (N, N, 128, 96, 300, 1, 0, 1), (T, N, 48, 32, 2049, 1, 1, 0),
+                                          (N, T, 40, 33, 1024, 1, 0, 2), (N, N, 32, 16, 1024, 1000, 3, 2),
+                                          (T, T, 17, 64, 1500, -1, 0, 2)):
+    @case
+    def gemm_ex_i8(b, ta=ta, tb=tb, m=m, n=n, k=k, alpha=alpha, beta=beta, mode=mode):
+        """cublasGemmEx with int8 A / B and an int32 C (CUDA_R_8I = 3, CUDA_R_32I = 10, CUBLAS_COMPUTE_32I = 72):
+        exact against numpy's integer product; transposes, padded leading dimensions, i32 alpha / beta from host or
+        device memory (mode 1), several k-chunks of the f16 matrix-kernel route, and (mode 2) every entry -128:
+        chunk sums of exactly 2^24, and with alpha 1000 int32 wraparound"""
+        ra, ca = (m, k) if ta == N else (k, m)
+        rb, cb = (k, n) if tb == N else (n, k)
+        lda, ldb, ldc = ra + 3, rb + 1, m + 2
+        A = rng.integers(-128, 128, (ca, lda), dtype=np.int8)
+        B = rng.integers(-128, 128, (cb, ldb), dtype=np.int8)
+        if mode == 2:
+            A[:], B[:] = -128, -128
+        C = rng.integers(-1000, 1000, (n, ldc), dtype=np.int32)
+        pa, pb = b.dev(A)[0], b.dev(B)[0]
+        pc, c0 = b.dev(C)
+        if mode == 1:
+            al, be = b.dev(np.array([alpha], np.int32))[0], b.dev(np.array([beta], np.int32))[0]
+            b.set_pointer_mode(1)
+            al, be = c_void_p(al), c_void_p(be)
+        else:
+            al, _k1 = ptr(alpha, ctypes.c_int32)
+            be, _k2 = ptr(beta, ctypes.c_int32)
+        try:
+            b.call("cublasGemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_void_p(pb), 3, ldb, be,
+                   c_void_p(pc), 10, ldc, 72, 0)
+        finally:
+            b.set_pointer_mode(0)
+        opa = i8_op(A[:, :ra].astype(np.int64), ta)  # m x k
+        opb = i8_op(B[:, :rb].astype(np.int64), tb)  # k x n
+        want = C.astype(np.int64).copy()
+        want[:, :m] = (alpha * (opa @ opb) + beta * want[:, :m].T).T
+        got = b.get(pc, c0)
+        return float(np.count_nonzero(got != (want & 0xFFFFFFFF).astype(np.uint32).view(np.int32))), 0.5
+
+
+for fn, ta, tb, m, n, k, batch in (("GemmEx", N, N, 40, 24, 64, 1), ("GemmEx", T, N, 70, 33, 200, 1),
+                                   ("SgemmEx", N, T, 64, 64, 96, 1), ("GemmEx", T, T, 9, 7, 13, 1),
+                                   ("GemmStridedBatchedEx", N, N, 48, 32, 40, 3), ("GemmEx", N, N, 32, 32, 1500, 1)):
+    @case
+    def gemm_ex_i8_f32(b, fn=fn, ta=ta, tb=tb, m=m, n=n, k=k, batch=batch):
+        """int8 A / B into an f32 C with f32 scalars and accumulation (CUBLAS_COMPUTE_32F; SgemmEx); transposes,
+        padded leading dimensions, strided batches"""
+        ra, ca = (m, k) if ta == N else (k, m)
+        rb, cb = (k, n) if tb == N else (n, k)
+        lda, ldb, ldc = ra + 1, rb + 2, m + 3
+        A = rng.integers(-128, 128, (batch, ca, lda), dtype=np.int8)
+        B = rng.integers(-128, 128, (batch, cb, ldb), dtype=np.int8)
+        C = rng.standard_normal((batch, n, ldc)).astype(np.float32)
+        pa, pb = b.dev(A)[0], b.dev(B)[0]
+        pc, c0 = b.dev(C)
+        al, _k1 = ptr(1.5, ctypes.c_float)
+        be, _k2 = ptr(-0.25, ctypes.c_float)
+        if fn == "GemmEx":
+            b.call("cublasGemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_void_p(pb), 3, ldb, be, c_void_p(pc),
+                   0, ldc, 68, 0)
+        elif fn == "SgemmEx":
+            b.call("cublasSgemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_void_p(pb), 3, ldb, be,
+                   c_void_p(pc), 0, ldc)
+        else:
+            b.call("cublasGemmStridedBatchedEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_int64(ca * lda),
+                   c_void_p(pb), 3, ldb, c_int64(cb * ldb), be, c_void_p(pc), 0, ldc, c_int64(n * ldc), batch, 68, 0)
+        want = C.astype(np.float64).copy()
+        for q in range(batch):
+            opa = i8_op(A[q, :, :ra].astype(np.float64), ta)
+            opb = i8_op(B[q, :, :rb].astype(np.float64), tb)
+            want[q, :, :m] = (1.5 * (opa @ opb) - 0.25 * want[q, :, :m].T).T
+        return rel(b.get(pc, c0), want), 1e-6
+
+
+@case
+def tpttr_trttp(b):
+    """{S,D,C,Z}tpttr / trttp: the packed triangle to and from a full matrix (padded lda); the other triangle and
+    the padding are left as they are"""
+    bad = 0
+    for p, dt in (("S", np.float32), ("D", np.float64), ("C", np.complex64), ("Z", np.complex128)):
+        for uplo in (LOWER, UPPER):
+            for n in (1, 5, 37):
+                lda = n + 3
+                full = (rng.standard_normal((n, lda)) + (1j * rng.standard_normal((n, lda)) if dt in (np.complex64, np.complex128) else 0)).astype(dt)
+                M = full[:, :n].T  # M[i, j] = full[j, i]: column-major A(i, j)
+                tri = [(i, j) for j in range(n) for i in (range(j, n) if uplo == LOWER else range(0, j + 1))]
+                packed = np.array([M[i, j] for i, j in tri], dt)
+                # trttp: A -> AP
+                pa, _ = b.dev(full)
+                pp, p0 = b.dev(np.zeros_like(packed))
+                b.call("cublas%strttp" % p, b.h, uplo, n, c_void_p(pa), lda, c_void_p(pp))
+                bad += np.count_nonzero(b.get(pp, p0) != packed)
+                # tpttr: AP -> A over a matrix of other values
+                other = (full * 2 + 1).astype(dt)
+                pa2, a0 = b.dev(other)
+                pp2, _ = b.dev(packed)
+                b.call("cublas%stpttr" % p, b.h, uplo, n, c_void_p(pp2), c_void_p(pa2), lda)
+                want = other.copy()
+                for i, j in tri:
+                    want[j, i] = M[i, j]
+                bad += np.count_nonzero(b.get(pa2, a0) != want)
+    # invalid arguments
+    f = b.l.cublasStpttr
+    bad += f(b.h, 2, 4, c_void_p(pp), c_void_p(pa), 4) != 7
+    bad += f(b.h, LOWER, 4, c_void_p(pp), c_void_p(pa), 3) != 7
+    return float(bad), 0.5
+
+
+@case
+def gemm_ex_i8_batched(b):
+    """int8 GemmStridedBatchedEx and GemmBatchedEx (pointer arrays): exact int32 results, beta 1"""
+    batch, m, n, k = 3, 24, 20, 48
+    lda, ldb, ldc = k + 4, k, m
+    A = rng.integers(-128, 128, (batch, m, lda), dtype=np.int8)  # op(A) = A^T: stored k x m
+    B = rng.integers(-128, 128, (batch, n, ldb), dtype=np.int8)
+    C = rng.integers(-50, 50, (batch, n, ldc), dtype=np.int32)
+    pa, pb = b.dev(A)[0], b.dev(B)[0]
+    want = C.astype(np.int64).copy()
+    for q in range(batch):
+        want[q] = (A[q, :, :k].astype(np.int64) @ B[q, :, :k].astype(np.int64).T + want[q].T).T
+    al, _k1 = ptr(1, ctypes.c_int32)
+    be, _k2 = ptr(1, ctypes.c_int32)
+    bad = 0
+    pc, c0 = b.dev(C)
+    b.call("cublasGemmStridedBatchedEx", b.h, T, N, m, n, k, al, c_void_p(pa), 3, lda, c_int64(m * lda),
+           c_void_p(pb), 3, ldb, c_int64(n * ldb), be, c_void_p(pc), 10, ldc, c_int64(n * ldc), batch, 72, 0)
+    bad += np.count_nonzero(b.get(pc, c0) != want)
+    pc, c0 = b.dev(C)
+    arr = lambda base, stride: b.dev(np.array([base + q * stride for q in (2, 0, 1)], np.uint64))[0]
+    xa, xb, xc = arr(pa, m * lda), arr(pb, n * ldb), arr(pc, n * ldc * 4)
+    b.call("cublasGemmBatchedEx", b.h, T, N, m, n, k, al, c_void_p(xa), 3, lda, c_void_p(xb), 3, ldb, be,
+           c_void_p(xc), 10, ldc, batch, 72, 0)
+    bad += np.count_nonzero(b.get(pc, c0) != want)
+    return float(bad), 0.5
+
+
 for at, ct in (("f32", "f32"), ("f16", "f32"), ("f16", "f16"), ("bf16", "f32"), ("bf16", "bf16")):
     @case
     def sgemm_ex(b, at=at, ct=ct):

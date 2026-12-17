@@ -339,7 +339,7 @@ def cases():
             a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
             if fn == "potrf":
                 a = a @ a.conj().T + n * np.eye(n)
-            elif fn == "heevd":
+            elif fn in ("heevd", "heevj1"):
                 a = a + a.conj().T
             elif fn == "gesvd":
                 pass
@@ -349,6 +349,13 @@ def cases():
             inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(8 * n))
             if fn == "geqrf":
                 return lambda: b.l.cusolverDnCgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(piv), None, 0, c_void_p(inf))
+            if fn == "heevj1":
+                # one Jacobi sweep: a size whose whole solve is too slow to simulate (times its sweeps)
+                info = c_void_p()
+                b.l.cusolverDnCreateSyevjInfo(ctypes.byref(info))
+                b.l.cusolverDnXsyevjSetMaxSweeps(info, 1)
+                return lambda: b.l.cusolverDnCheevj(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(piv), None, 0,
+                                                    c_void_p(inf), info)
             if fn == "heevd":
                 return lambda: b.l.cusolverDnCheevd(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(piv), None, 0,
                                                     c_void_p(inf))
@@ -369,6 +376,8 @@ def cases():
         csolver(fn, 192)
     csolver("heevd", 24)
     csolver("heevd", 40)
+    csolver("heevd", 48)
+    csolver("heevj1", 96)
     csolver("gesvd", 24)
     solver("syevd", 40)
     solver("syevd", 48)

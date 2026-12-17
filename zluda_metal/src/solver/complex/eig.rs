@@ -1,11 +1,11 @@
 //! cuSOLVER's complex Hermitian eigenproblem and SVD: heevd, heevj, heevjBatched, gesvd, gesvdj, gesvdjBatched, their
-//! buffer-size queries and the generic API's complex Xsyevd / Xgesvd. By the complex one-sided Jacobi in one
-//! workgroup (cjacobi: B and V in threadgroup memory) when they fit (cheevd 40: 1187.6 -> 458.2 us); else through
-//! the real Jacobi routines (src/solver.rs) on the real embedding [[Re, -Im], [Im, Re]] of twice the size: every
-//! eigenvalue (singular value) of the complex matrix appears there twice, the real vector [x; y] of the complex
-//! vector z = x + iy beside the one of i z. Of each group of (nearly) equal values the complex vectors are picked by
-//! Gram-Schmidt with pivoting (the most independent first) on the host, half of the group's; vectors of distinct
-//! values are orthogonal already.
+//! buffer-size queries and the generic API's complex Xsyevd / Xgesvd. By the complex one-sided Jacobi (cjacobi: in
+//! one workgroup when B and V fit its threadgroup memory, else by column blocks in device memory; cheevd 40:
+//! 1187.6 -> 458.2 us). With `ZLUDA_SOLVER_CJ=0` through the real Jacobi routines (src/solver.rs) on the real
+//! embedding [[Re, -Im], [Im, Re]] of twice the size: every eigenvalue (singular value) of the complex matrix
+//! appears there twice, the real vector [x; y] of the complex vector z = x + iy beside the one of i z. Of each group
+//! of (nearly) equal values the complex vectors are picked by Gram-Schmidt with pivoting (the most independent first)
+//! on the host, half of the group's; vectors of distinct values are orthogonal already.
 
 use super::*;
 
@@ -146,39 +146,80 @@ unsafe fn store_real<T: Elem>(v: &[f64], p: u64) -> R {
 
 // ------------------------------------------------------------------------------------------ eigenproblem
 
-/// The complex one-sided Jacobi on the device in one workgroup (solver/gen_kernels.py {p}cjsmall) if B and V fit
-/// in its threadgroup memory: B (m x n complex, interleaved, column-major) := B V with orthogonal columns, V
-/// (n x n; withv) unitary. Returns (B, V, the sweeps done), or None if they do not fit (or `ZLUDA_SOLVER_CJ=0`).
-/// A quarter of the work of the real Jacobi on the embedding of twice the size, and no grouping of the embedding's
-/// doubled values on the host
+/// The complex one-sided Jacobi on the device: B (m x n complex, interleaved, column-major) := B V with orthogonal
+/// columns, V (n x n; withv) unitary. In one workgroup if B and V fit its threadgroup memory (solver/gen_kernels.py
+/// {p}cjsmall: every sweep in one launch), else by round-robin rounds of column blocks in device memory
+/// ({p}cjblock, a workgroup per block pair, nb = 8 columns up to 256, 16 beyond). Returns (B, V, the sweeps done),
+/// or None with `ZLUDA_SOLVER_CJ=0` (the real Jacobi on the embedding then). A quarter of the work of the real
+/// Jacobi on the embedding of twice the size, and no grouping of the embedding's doubled values on the host
 unsafe fn cjacobi<T: CElem>(m: usize, n: usize, b: &[T], withv: bool, o: &JOpts) -> R<Option<(Vec<T>, Vec<T>, c_int)>> {
     let cap = if T::P == "s" { 7936 } else { 3968 };
     let off = std::env::var("ZLUDA_SOLVER_CJ").map(|v| v == "0").unwrap_or(false);
-    // V's space is kept without withv too: the rotations load V's columns before they know whether to rotate
-    if off || n == 0 || 2 * (m + n) * n > cap {
+    if off || n == 0 {
         return Ok(None);
     }
     let nn = (n + (n & 1)) as c_int;
     let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
     let tolv = T::from_f64((2.0 * eps * (m as f64).sqrt().max(4.0)).max(o.tol));
+    let tol = || crate::agx::Arg::Value(tolv.bytes());
+    let maxsw = o.max_sweeps.clamp(1, 1000);
     let sz = std::mem::size_of::<T>() as u64;
     let bt = Tmp::with(b).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
-    let vt = tmp((2 * n * n).max(1) as u64 * sz)?;
     let flag = tmp(4)?;
-    // the register-only variants when B's and V's columns fit 32 or 64 rows (ZLUDA_SOLVER_CJF=0: the base kernel)
+    // the register-only variants when B's and V's columns fit 32 or 64 rows (ZLUDA_SOLVER_CJF=0: the base kernels)
     let rows = m.max(n);
     let fit = std::env::var("ZLUDA_SOLVER_CJF").map(|v| v != "0").unwrap_or(true);
-    let name = match rows {
-        _ if !fit => format!("{}cjsmall", T::P),
-        0..=32 => format!("{}cjsmallf1", T::P),
-        33..=64 => format!("{}cjsmallf2", T::P),
-        _ => format!("{}cjsmall", T::P),
+    let (mi, ni) = (m as c_int, n as c_int);
+    let small = std::env::var("ZLUDA_SOLVER_JSMALL").map(|v| v != "0").unwrap_or(true);
+    // V's space is kept without withv too: the rotations load V's columns before they know whether to rotate
+    // (V in device memory and B in threadgroup memory lost to the blocks: cheevd 48 727.4 us against 545.9)
+    let (vt, sweeps) = if small && 2 * (m + n) * n <= cap {
+        let vt = tmp((2 * n * n) as u64 * sz)?;
+        let name = match rows {
+            _ if !fit => format!("{}cjsmall", T::P),
+            0..=32 => format!("{}cjsmallf1", T::P),
+            33..=64 => format!("{}cjsmallf2", T::P),
+            _ => format!("{}cjsmall", T::P),
+        };
+        klaunch(&name, 1, groups(&name, nn / 2), &[
+            i32a(mi), i32a(ni), i32a(nn), ptr(bt.0), ptr(vt.0), i32a(withv as i32), tol(), i32a(maxsw), ptr(flag.0),
+        ])?;
+        (vt, read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?)
+    } else {
+        let mut id = vec![T::from_f64(0.0); 2 * n * n];
+        for j in 0..n {
+            id[2 * (j + j * n)] = T::from_f64(1.0);
+        }
+        let vt = Tmp::with(&id).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+        let jb: c_int = std::env::var("ZLUDA_SOLVER_JB").ok().and_then(|v| v.parse().ok())
+            .unwrap_or(if n <= 256 { 8 } else { 16 });
+        let nblk = (ni + jb - 1) / jb;
+        let nblk = (nblk + (nblk & 1)).max(2);
+        // register-only variants for columns of up to 64 and 128 rows, where their registers allow a SIMD group a pair
+        let v = match rows {
+            _ if !fit => "",
+            0..=64 => "f2",
+            65..=128 => "f4",
+            _ => "",
+        };
+        let name = format!("{}cjblock{v}", T::P);
+        let name = if LIB.max_block(&name) >= jb.clamp(1, 32) as u32 * 32 { name } else { format!("{}cjblock", T::P) };
+        let mut done = 0;
+        for _ in 0..maxsw {
+            done += 1;
+            write(flag.0, 0i32).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+            for rnd in 0..nblk - 1 {
+                klaunch(&name, (nblk / 2) as u32, groups(&name, jb), &[
+                    i32a(mi), i32a(ni), i32a(jb), i32a(nblk), i32a(rnd), ptr(bt.0), i32a(mi), ptr(vt.0), i32a(ni),
+                    i32a(withv as i32), tol(), ptr(flag.0),
+                ])?;
+            }
+            if read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? == 0 {
+                break;
+            }
+        }
+        (vt, done)
     };
-    klaunch(&name, 1, groups(&name, nn / 2), &[
-        i32a(m as c_int), i32a(n as c_int), i32a(nn), ptr(bt.0), ptr(vt.0), i32a(withv as i32),
-        crate::agx::Arg::Value(tolv.bytes()), i32a(o.max_sweeps.clamp(1, 1000)), ptr(flag.0),
-    ])?;
-    let sweeps = read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
     let bo: Vec<T> = read_slice(bt.0, 2 * m * n).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
     let vo: Vec<T> = if withv { read_slice(vt.0, 2 * n * n).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? } else { vec![] };
     Ok(Some((bo, vo, sweeps)))
@@ -189,13 +230,10 @@ fn ccol<T: Elem>(x: &[T], rows: usize, j: usize) -> Vec<C> {
     (0..rows).map(|i| [x[2 * (i + j * rows)].to_f64(), x[2 * (i + j * rows) + 1].to_f64()]).collect()
 }
 
-/// heev by the complex Jacobi on B = A + s I (s = the largest column sum of |A|, B positive semidefinite) if it
-/// fits: V's columns are the eigenvectors and (B = (A + s I) V) lambda_j = Re(v_j^H b_j) - s. Ok(false) if not
+/// heev by the complex Jacobi on B = A + s I (s = the largest column sum of |A|, B positive semidefinite) unless
+/// it is off: V's columns are the eigenvectors and (B = (A + s I) V) lambda_j = Re(v_j^H b_j) - s. Ok(false) if not
 unsafe fn heev_native<T: CElem>(jobz: c_int, uplo: c_int, nu: usize, a: u64, lda: c_int, w: u64, o: &mut JOpts)
                                 -> R<bool> {
-    if 4 * nu * nu > if T::P == "s" { 7936 } else { 3968 } {
-        return Ok(false);
-    }
     let mut h = vec![[0.0f64; 2]; nu * nu];
     for j in 0..nu {
         let col: Vec<T> = read_slice(ca::<T>(a, lda, 0, j as c_int), 2 * nu).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
@@ -398,7 +436,7 @@ unsafe fn csvd<T: CElem>(h: &mut Handle, m: usize, n: usize, mat: &[C], vecs: bo
     Ok((s, u, v, given))
 }
 
-/// csvd (m >= n) by the complex Jacobi on B = M if it fits: B V's columns are U S, so s_j = |b_j|, u_j = b_j / s_j
+/// csvd (m >= n) by the complex Jacobi on B = M unless it is off: B V's columns are U S, so s_j = |b_j|, u_j = b_j / s_j
 unsafe fn csvd_native<T: CElem>(m: usize, n: usize, mat: &[C], vecs: bool, o: &mut JOpts)
                                 -> R<Option<(Vec<f64>, Vec<Vec<C>>, Vec<Vec<C>>, Vec<bool>)>> {
     let b: Vec<T> = mat.iter().flat_map(|v| [T::from_f64(v[0]), T::from_f64(v[1])]).collect();

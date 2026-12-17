@@ -43,6 +43,8 @@ const CUDA_R_32F: c_int = 0;
 const CUDA_R_64F: c_int = 1;
 const CUDA_R_16F: c_int = 2;
 const CUDA_R_16BF: c_int = 14;
+const CUDA_R_8I: c_int = 3;
+const CUDA_R_32I: c_int = 10;
 
 /// A handle for the libraries built on cuBLAS (cuSOLVER): default stream, host pointer mode
 pub(crate) fn internal_handle() -> Handle {
@@ -387,6 +389,7 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
             "sgemm" => (4, 4),
             "dgemm" => (8, 8),
             "gemm_f16_f32" | "gemm_bf16_f32" => (2, 4),
+            "gemm_i8_i32" => (1, 4),
             _ => (2, 2),
         };
         if let (Some((a0, ua)), Some((b0, ub)), Some((c0, uc))) = (uniform(pa as _, batch, ab, 0)?, uniform(pb as _, batch, ab, 0)?,
@@ -399,6 +402,32 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     }
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    // int8 operands into an f32 C: dense f16 copies of A and B (int8 is exact in f16), then the f16 -> f32 GEMM;
+    // pointer arrays as one GEMM per batch
+    if name == "gemm_i8_f32" {
+        if let Some(arr) = parr {
+            for i in 0..batch {
+                let p = |q: u64| dev_read::<u64>(q + 8 * i as u64);
+                gemm_launch_p(name, ta, tb, m, n, k, alpha.clone(), p(arr[0])?, lda, 0, p(arr[1])?, ldb, 0, beta.clone(),
+                              p(arr[2])?, ldc, 0, 1, None)?;
+            }
+            return Ok(());
+        }
+        if k == 0 {
+            return gemm_launch_p("gemm_f16_f32", ta, tb, m, n, 0, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, sc, batch, None);
+        }
+        let (ar, ac) = if ta == OP_N { (m, k) } else { (k, m) };
+        let (br, bc) = if tb == OP_N { (k, n) } else { (n, k) };
+        let (na, nb) = (elems(ar, ac)?, elems(br, bc)?);
+        elems(na, batch)?;
+        elems(nb, batch)?;
+        let fa = Tmp::new(na as u64 * batch as u64 * 2)?;
+        let fb = Tmp::new(nb as u64 * batch as u64 * 2)?;
+        cvt_launch("cvt_i8_f16", ar, ac, a, lda, sa as i32, fa.0, ar, na, batch)?;
+        cvt_launch("cvt_i8_f16", br, bc, b, ldb, sb as i32, fb.0, br, nb, batch)?;
+        return gemm_launch_p("gemm_f16_f32", ta, tb, m, n, k, alpha, fa.0, ar, na as i64, fb.0, br, nb as i64, beta, c, ldc,
+                             sc, batch, None);
     }
     let g = Gemm { ta, tb, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, parr };
     // tiny products (m or n under 16, a workgroup each mostly idle): one thread per element of every batch's C
@@ -421,6 +450,21 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
                 i32v(sc as i32), i32v(batch),
             ]);
         }
+    }
+    // int8: exact on the f16 SIMD-group matrix kernel (gemm_i8_mma; ZLUDA_BLAS_I8_MMA=0 keeps the int32
+    // register-tiled kernel); pointer arrays as one GEMM per batch
+    if name == "gemm_i8_i32" && m >= 16 && n >= 16 && k >= 8 && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none()
+        && std::env::var("ZLUDA_BLAS_I8_MMA").as_deref() != Ok("0")
+    {
+        if let Some(arr) = parr {
+            for i in 0..batch {
+                let p = |q: u64| dev_read::<u64>(q + 8 * i as u64);
+                gemm_launch_p(name, ta, tb, m, n, k, alpha.clone(), p(arr[0])?, lda, 0, p(arr[1])?, ldb, 0, beta.clone(),
+                              p(arr[2])?, ldc, 0, 1, None)?;
+            }
+            return Ok(());
+        }
+        return gemm_i8_mma(&g, m, n, k, &alpha, &beta);
     }
     // the SIMD-group matrix kernel: (kernel, operand type, f16 / bf16 C through f32)
     let mma = match name {
@@ -666,6 +710,46 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     Ok(())
 }
 
+/// An int8 GEMM (int32 C, wrapping int32 arithmetic) on the f16 SIMD-group matrix kernel: int8 values are exact in
+/// f16 and their products (|ab| <= 2^14) in f32, so with k-chunks of at most 1024 every partial sum the kernel forms
+/// is an integer of at most 2^24, exact in f32. A and B are copied to f16 (cvt_i8_f16), each chunk's product goes
+/// to an f32 scratch block (alpha 1, beta 0), and ksum_i32 adds the chunks as int32 with alpha and beta C
+/// (simulated: 256^3 128.9 -> 28.1 us, 512^3 253.5 -> 73.8; the register-tiled int32 kernel stays for m or n
+/// under 16 and k under 8)
+unsafe fn gemm_i8_mma(g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
+    let batch = g.batch;
+    let (ar, ac) = if g.ta == OP_N { (m, k) } else { (k, m) };
+    let (br, bc) = if g.tb == OP_N { (k, n) } else { (n, k) };
+    let (na, nb) = (elems(ar, ac)?, elems(br, bc)?);
+    elems(na, batch)?;
+    elems(nb, batch)?;
+    let fa = Tmp::new(na as u64 * batch as u64 * 2)?;
+    let fb = Tmp::new(nb as u64 * batch as u64 * 2)?;
+    cvt_launch("cvt_i8_f16", ar, ac, g.a, g.lda, g.sa as i32, fa.0, ar, na, batch)?;
+    cvt_launch("cvt_i8_f16", br, bc, g.b, g.ldb, g.sb as i32, fb.0, br, nb, batch)?;
+    let nch = (k + 1023) / 1024;
+    let kc = (k + nch - 1) / nch;
+    let mn = elems(m, n)?;
+    let tot = elems(mn, batch)?;
+    elems(tot, nch)?;
+    let p = Tmp::new(tot as u64 * nch as u64 * 4)?;
+    for s in 0..nch {
+        let k0 = s * kc;
+        let kk = kc.min(k - k0);
+        // the chunk's columns of op(A) and rows of op(B) in the dense f16 copies
+        let aoff = if g.ta == OP_N { k0 as u64 * ar as u64 } else { k0 as u64 };
+        let boff = if g.tb == OP_N { k0 as u64 } else { k0 as u64 * br as u64 };
+        let gs = Gemm { ta: g.ta, tb: g.tb, a: fa.0 + 2 * aoff, lda: ar, sa: na as i64, b: fb.0 + 2 * boff, ldb: br,
+                        sb: nb as i64, c: p.0 + 4 * s as u64 * tot as u64, ldc: m, sc: mn as i64, batch, parr: None };
+        gemm_mma("gemm_mma_f16", "f16", None, &gs, m, n, kk, &1f32.to_le_bytes(), &0f32.to_le_bytes())?;
+    }
+    let bf = beta.iter().any(|&x| x != 0) as i32;
+    launch("ksum_i32", [(mn as u32).div_ceil(256).clamp(1, 1024), 1, batch as u32], [256, 1, 1], &[
+        i32v(m), i32v(n), i32v(nch), Arg::Addr(p.0), i32v(tot), Arg::Value(alpha.to_vec()), Arg::Value(beta.to_vec()),
+        i32v(bf), Arg::Addr(g.c), i32v(g.ldc), i32v(g.sc as i32),
+    ])
+}
+
 fn grid2(m: i32, n: i32, batch: i32) -> [u32; 3] {
     [(m as u32).div_ceil(64), ((n as u32).div_ceil(4)).clamp(1, 1024), batch as u32]
 }
@@ -802,6 +886,18 @@ unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, com
         })
     };
     let name = match (at, ct) {
+        (CUDA_R_8I, CUDA_R_32I) => {
+            // int8 operands, int32 C, int32 arithmetic and scalars: CUBLAS_COMPUTE_32I (72, pedantic 73), or the
+            // legacy API's CUDA_R_32I
+            if !matches!(compute, 72 | 73 | CUDA_R_32I) {
+                return Err(fail(format!("int8 GemmEx with compute type {compute}"), CUBLAS_STATUS_NOT_SUPPORTED));
+            }
+            let (a, b) = (scalar(h, alpha as *const i32)?, scalar(h, beta as *const i32)?);
+            return Ok(("gemm_i8_i32".into(), a.to_le_bytes().to_vec(), b.to_le_bytes().to_vec()));
+        }
+        // int8 operands, f32 C, scalars and accumulation (CUBLAS_COMPUTE_32F and its fast forms, or the legacy API's
+        // CUDA_R_32F: GemmEx and SgemmEx)
+        (CUDA_R_8I, CUDA_R_32F) if matches!(compute, 68 | 69 | 74 | 75 | 76 | 77 | CUDA_R_32F) => "gemm_i8_f32".into(),
         (CUDA_R_32F, CUDA_R_32F) => "sgemm".to_string(),
         (CUDA_R_64F, CUDA_R_64F) => {
             let (a, b) = (scalar(h, alpha as *const f64)?, scalar(h, beta as *const f64)?);
@@ -3553,4 +3649,50 @@ entry! {
         let sb = ex_scalar_bytes(compute, ct);
         grouped(h, groups, sizes, |g, cnt, off| ok(cublasGemmBatchedEx(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), (alpha as *const u8).add(g * sb) as _, (a as u64 + off) as _, at, *lda.add(g), (b as u64 + off) as _, bt, *ldb.add(g), (beta as *const u8).add(g * sb) as _, (c as u64 + off) as _, ct, *ldc.add(g), cnt, compute, -1)))
     }
+}
+
+// ------------------------------------------------------------------------------------------------- tpttr / trttp
+
+/// Copy between a packed triangle (column-major: lower column j holds rows j..n-1, upper rows 0..j) and that triangle
+/// of a full n x n matrix (leading dimension lda); the full matrix's other triangle is left as it is. A copy of
+/// bytes (`es` per element) on the host, in the memory the GPU shares, after the queued work (the entry's sync).
+unsafe fn packed_copy(uplo: c_int, n: c_int, ap: u64, a: u64, lda: c_int, es: usize, to_full: bool) -> R {
+    if !uplo_ok(uplo) || n < 0 || lda < n.max(1) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let (n, lda) = (n as usize, lda as usize);
+    let (pp, lp) = agx::host_pointer(ap).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    let (pa, la) = agx::host_pointer(a).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    if (lp as usize) < n * (n + 1) / 2 * es || (la as usize) < ((n - 1) * lda + n) * es {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let mut k = 0usize;
+    for j in 0..n {
+        // the column's rows in the triangle: one contiguous run in both layouts
+        let (r0, r1) = if uplo == FILL_LOWER { (j, n) } else { (0, j + 1) };
+        let len = (r1 - r0) * es;
+        let full = pa.add((r0 + j * lda) * es);
+        let packed = pp.add(k * es);
+        if to_full {
+            std::ptr::copy(packed, full, len);
+        } else {
+            std::ptr::copy(full, packed, len);
+        }
+        k += r1 - r0;
+    }
+    Ok(())
+}
+
+entry! {
+    fn cublasStpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f32, a: *mut f32, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, true) }
+    fn cublasDtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f64, a: *mut f64, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+    fn cublasCtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f32>, a: *mut Cx<f32>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+    fn cublasZtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f64>, a: *mut Cx<f64>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, true) }
+    fn cublasStrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f32, lda: c_int, ap: *mut f32) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, false) }
+    fn cublasDtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f64, lda: c_int, ap: *mut f64) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+    fn cublasCtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, ap: *mut Cx<f32>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+    fn cublasZtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, ap: *mut Cx<f64>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, false) }
 }

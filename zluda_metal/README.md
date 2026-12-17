@@ -237,7 +237,12 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `HgemmBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
-  `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32)
+  `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32);
+  `GemmEx`, `GemmStridedBatchedEx`, `GemmBatchedEx` for int8 A / B into an int32 C (`CUBLAS_COMPUTE_32I` or
+  `_32I_PEDANTIC`, int32 alpha / beta; exact integer arithmetic, wrapping on overflow): A and B copied to f16 for
+  the SIMD-group matrix kernel in k-chunks of at most 1024 (each partial sum an integer of at most 2^24, exact in
+  f32), the chunks added as int32 (simulated 256^3 28.1 us, 512^3 73.8 us; 128.9 / 253.5 on the int32 kernel); int8 A / B into an
+  f32 C (`GemmEx` forms with `CUBLAS_COMPUTE_32F`, `SgemmEx`): f16 copies of A and B and the f16 -> f32 GEMM
 * S / D `gemmGroupedBatched` and `GemmGroupedBatchedEx` (the types of `GemmBatchedEx`): a `gemmBatched` per
   group on its stretch of the pointer arrays; the per-group arrays, alpha and beta included, are host memory
 * `Nrm2Ex DotEx DotcEx AxpyEx ScalEx CopyEx SwapEx IamaxEx IaminEx AsumEx RotEx` with every type f32, f64, complex
@@ -250,7 +255,8 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
   the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
   and C / Z `geqrfBatched` (`src/solver/extra.rs`)
-* not implemented: matrices beyond 2^31 elements, `tpttr trttp`, int8 `CsyrkEx`
+* S / D / C / Z `tpttr trttp` (packed triangle <-> full matrix: a host copy in the shared memory)
+* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`
 
 ### cuFFT (`src/fft.rs`)
 
@@ -304,7 +310,8 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
 * conversions: `Xcoo2csr Xcsr2coo`; `Csr2cscEx2` as a counting sort (count, a one-workgroup scan, a fill and a
   per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
   `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
-  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
+  `DenseToSparse` to CSR (a count per row, the scan, then each row written in order), CSC (the CSR of the
+  transpose) and COO (the same row offsets in scratch, rows in order)
 * `SpSV` and `SpSM` (`_createDescr _destroyDescr _bufferSize _analysis _solve _updateMatrix`; `src/sparse/trsv.rs`):
   f32 and f64, every format and op(A), op(B) N / T and both dense orders, the fill mode and diagonal type set by
   `SpMatSetAttribute` (the other triangle's entries ignored). The analysis groups op(A)'s rows into level sets on the
@@ -320,7 +327,9 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
   own entries join them) and lists each entry's products in A's row order; the device sums each entry's products in
   registers, a thread per entry (deterministic). Simulated compute, A A: 4000 x 4000 at 4 per row 6.0 us, 2000 x 2000
-  at 8 per row 8.1. `tests/sparse/test_spgemm.py` checks it against scipy (26 cases)
+  at 8 per row 8.1. `SpGEMMreuse` (`_workEstimation _nnz _copy _compute`) keeps the symbolic phase (C's structure is
+  op(A) op(B)'s) and runs the same kernel at each compute on the current values (beta C entry for entry).
+  `tests/sparse/test_spgemm.py` checks both against scipy (33 cases)
 * `SDDMM` (`_bufferSize _preprocess`; `src/sparse/sddmm.rs`): C = alpha (op(A) op(B)) o spy(C) + beta C, f32 and
   f64, A and B dense in either order and op, C in CSR, CSC or COO with either index width and base; beta 0 does not
   read C. The host lists C's entries; the device takes a cluster of lanes per entry along k (8 from k = 16, 4 from
@@ -338,7 +347,7 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
   sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
   numpy (5 cases)
-* not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+* not implemented: mixed-precision data, the rest of the legacy (pre-12)
   API
 
 ### cuBLASLt (`src/blaslt.rs`)
@@ -347,7 +356,7 @@ cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM
 op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
-`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
+`tests/blaslt/test_blaslt.py` checks it against numpy (309 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
@@ -355,8 +364,9 @@ the dreamy-clarke line) types, transposes and orders again.
   GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
   `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
 * data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
-  RELU_BIAS, GELU, GELU_BIAS
-* not implemented: fp8 / int8 / complex data, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
+  RELU_BIAS, GELU, GELU_BIAS; int8 A / B into an int32 C / D (`CUBLAS_COMPUTE_32I`, int32 scale type, no epilogue)
+  or an f32 C / D (`CUBLAS_COMPUTE_32F`, f32 scale type, any of the epilogues)
+* not implemented: fp8 / complex data, int8 outputs, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
   matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
 
 ### cuRAND (`src/rand.rs`)
@@ -520,9 +530,12 @@ eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`
 complex `Xgesvd`) by a complex one-sided Jacobi in one workgroup when B and V fit its threadgroup memory
 (`{p}cjsmall`: 2 (m + n) n values, n <= 44 for a square C matrix, 31 for Z): each pair's y is turned by the phase of
 x^H y, then rotated as in the real case; register-only variants for columns of up to 32 / 64 rows (cheevd 24:
-435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones through the real Jacobi routines on
-the real embedding [[Re, -Im], [Im, Re]], whose values come in pairs: of each group of equal values the complex
-vectors are picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`; `ZLUDA_SOLVER_CJ=0` always).
+435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones by column blocks in device memory
+(`{p}cjblock`, as the real `jblock`, with register-only variants for 64 and 128 rows; cheevd 48: 545.9 us, where
+the embedding's did not finish in 50 minutes of simulation; a sweep at n = 96: 282.8 us, 8 sweeps to converge,
+`cheevj1 96` in `bench_libs.py`). `ZLUDA_SOLVER_CJ=0`: the real Jacobi routines on the real embedding
+[[Re, -Im], [Im, Re]] instead, whose values come in pairs: of each group of equal values the complex vectors are
+picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`).
 `tests/solver/test_solver_complex.py`.
 
 For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem
@@ -533,8 +546,11 @@ cuBLAS's `gelsBatched` and complex `geqrfBatched`; the eigenvalue-range solvers 
 `hegvdx` and `Xsyevdx` (every eigenpair, then the range: all, il..iu, or (vl, vu]), `Xtrtri` and `lauum` (triangular
 solves and products), `gesvdaStridedBatched`, `Xgesvdp` and `Xgesvdr` (the exact SVD by gesvdj, cut to the rank
 asked for; gesvda's residual is the norm of the singular values left out, gesvdp's error estimate 0) and
-`XsyevBatched` (the batched Jacobi eigensolver). Not implemented: `sytrf` / `sytrs` / `sytri`, the Householder
-reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
+`XsyevBatched` (the batched Jacobi eigensolver); the symmetric indefinite `sytrf` / `sytri` and `Xsytrf` / `Xsytrs`
+(real and complex symmetric): Bunch-Kaufman as LAPACK's unblocked ?sytf2 / ?sytrs, the same pivots (LAPACK's ipiv
+convention) and factors, on the host in f64 (each step's pivot search needs the previous step's update; the memory
+is the GPU's, shared on Apple silicon; S n = 256 1.1 ms, 512 7.4, 1024 82.5), sytri as sytrs against the identity.
+Not implemented: the Householder reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

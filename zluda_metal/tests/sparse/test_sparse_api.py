@@ -428,6 +428,59 @@ def dense_to_sparse(s):
 
 
 @case
+def dense_to_sparse_csc_coo(s):
+    """DenseToSparse into CSC (the CSR of the transpose) and COO (rows in order), column- and row-major dense, 32- and
+    64-bit indices, bases 0 and 1"""
+    for f in ("cusparseDenseToSparse_analysis", "cusparseDenseToSparse_convert"):
+        getattr(s.l, f).argtypes = [c_void_p, c_void_p, c_void_p, c_int, c_void_p]
+    s.l.cusparseSpMatGetSize.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p]
+    s.l.cusparseCscSetPointers.argtypes = [c_void_p, u64, u64, u64]
+    s.l.cusparseCooSetPointers.argtypes = [c_void_p, u64, u64, u64]
+    for fmt, vt, it, base, order in (("csc", R32F, I32, 0, COL), ("csc", C64F, I64, 1, ROW), ("coo", R64F, I32, 1, COL),
+                                     ("coo", C32F, I64, 0, ROW), ("csc", R64F, I32, 0, COL), ("coo", R32F, I32, 0, ROW)):
+        dt = DT[vt]
+        m, n = 14, 10
+        a = rmat(m, n, 0.3, dt)
+        dense = a.toarray()
+        p = s.dev(dense.T.copy() if order == COL else dense.copy())
+        D = c_void_p()
+        s.ok(s.l.cusparseCreateDnMat(ctypes.byref(D), m, n, m if order == COL else n, p, vt, order), "dnmat")
+        idt = np.int32 if it == I32 else np.int64
+        S = c_void_p()
+        if fmt == "csc":
+            pptr = s.dev(np.zeros(n + 1, idt))
+            s.ok(s.l.cusparseCreateCsc(ctypes.byref(S), m, n, 0, pptr, 0, 0, it, it, base, vt), "csc")
+        else:
+            s.ok(s.l.cusparseCreateCoo(ctypes.byref(S), m, n, 0, 0, 0, 0, it, base, vt), "coo")
+        s.ok(s.l.cusparseDenseToSparse_analysis(s.h, D, S, 0, None), "analysis")
+        r, c, nnz = c_int64(), c_int64(), c_int64()
+        s.ok(s.l.cusparseSpMatGetSize(S, ctypes.byref(r), ctypes.byref(c), ctypes.byref(nnz)), "size")
+        assert nnz.value == a.nnz, (fmt, nnz.value, a.nnz)
+        pi, pv = s.dev(np.zeros(a.nnz, idt)), s.dev(np.zeros(a.nnz, dt))
+        if fmt == "csc":
+            s.ok(s.l.cusparseCscSetPointers(S, pptr, pi, pv), "set pointers")
+        else:
+            pr = s.dev(np.zeros(a.nnz, idt))
+            s.ok(s.l.cusparseCooSetPointers(S, pr, pi, pv), "set pointers")
+        s.ok(s.l.cusparseDenseToSparse_convert(s.h, D, S, 0, None), "convert")
+        if fmt == "csc":
+            ac = a.tocsc()
+            ac.sort_indices()
+            assert np.array_equal(s.get(pptr, idt, n + 1), ac.indptr + base), fmt
+            assert np.array_equal(s.get(pi, idt, a.nnz), ac.indices + base), fmt
+            assert np.array_equal(s.get(pv, dt, a.nnz), ac.data), fmt
+        else:
+            ar = a.tocsr()
+            ar.sort_indices()
+            co = ar.tocoo()
+            assert np.array_equal(s.get(pr, idt, a.nnz), co.row + base), fmt
+            assert np.array_equal(s.get(pi, idt, a.nnz), co.col + base), fmt
+            assert np.array_equal(s.get(pv, dt, a.nnz), co.data), fmt
+        s.l.cusparseDestroySpMat(S)
+        s.l.cusparseDestroyDnMat(D)
+
+
+@case
 def conversions(s):
     a = rmat(20, 15, 0.25, np.float32)
     for base in (0, 1):

@@ -6,7 +6,8 @@ CsrSetPointers, copy) on random matrices with empty rows and columns, A and B in
 indices and base 0 / 1, op N and T, f32 and f64; C with 32- or 64-bit indices and base 0 / 1, empty (beta 0) or
 holding entries of its own (beta nonzero: C's structure joins the product's); skewed rows; an empty product.
 Checks C's structure (sorted, the exact union) and values (relative error within f32 1e-5, f64 1e-13) and
-getNumProducts.
+getNumProducts. The SpGEMMreuse sequence (structure once, values computed again for new A / B values and
+with beta 1) on the same kinds of operands.
 
   test_spgemm.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -134,6 +135,93 @@ for dt in (np.float32, np.float64):
     case(dt, 60, 40, 50, 0.1, "csr", "csc", opa=1, opb=1, itype=I32, base=1)
     case(dt, 2000, 1500, 1800, 0.003, skew=True)
     case(dt, 50, 30, 40, 0.0)  # an empty product
+
+
+def reuse_case(dt, m, k, n, dens, fa="csr", fb="csr", opa=0, opb=0, itype=I32, base=0, cit=I32, cbase=0):
+    name = "spgemmreuse_%s_%dx%dx%d_%s%s_a%d_b%d_i%d_b%d_c%d_cb%d" % (np.dtype(dt).name, m, k, n, fa, fb, opa, opb,
+                                                                    itype, base, cit, cbase)
+
+    def run(s, name=name):
+        """SpGEMMreuse: workEstimation, nnz, CsrSetPointers, copy, then compute three times: beta 0, new values of A
+        and B (same structure, written over their values arrays), beta 1 (C's own values added)"""
+        vt = R32F if dt == np.float32 else R64F
+        oa, ob = rand(m, k, dens, dt), rand(k, n, dens, dt)
+        a, b = (oa.T.copy() if opa else oa), (ob.T.copy() if opb else ob)
+        da, ka = make_mat(s, a, fa, itype, base)
+        db, kb = make_mat(s, b, fb, itype, base)
+        dc = c_void_p()
+        s.ok(s.l.cusparseCreateCsr(ctypes.byref(dc), m, n, 0, None, None, None, cit, cit, cbase, vt), "CreateCsr")
+        sd = c_void_p()
+        s.ok(s.l.cusparseSpGEMM_createDescr(ctypes.byref(sd)), "SpGEMM_createDescr")
+        sz = [c_size_t() for _ in range(5)]
+        s.ok(s.l.cusparseSpGEMMreuse_workEstimation(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[0]), None),
+             "workEstimation size")
+        b1 = s.cu.alloc(bytes(max(sz[0].value, 1)))
+        s.ok(s.l.cusparseSpGEMMreuse_workEstimation(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[0]), c_void_p(b1)),
+             "workEstimation")
+        s.ok(s.l.cusparseSpGEMMreuse_nnz(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[1]), None,
+                                         ctypes.byref(sz[2]), None, ctypes.byref(sz[3]), None), "nnz sizes")
+        bs = [c_void_p(s.cu.alloc(bytes(max(x.value, 1)))) for x in sz[1:4]]
+        s.ok(s.l.cusparseSpGEMMreuse_nnz(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[1]), bs[0],
+                                         ctypes.byref(sz[2]), bs[1], ctypes.byref(sz[3]), bs[2]), "nnz")
+        r, c, nnz = c_int64(), c_int64(), c_int64()
+        s.ok(s.l.cusparseSpMatGetSize(dc, ctypes.byref(r), ctypes.byref(c), ctypes.byref(nnz)), "SpMatGetSize")
+        pat = sp.csr_matrix(sp.csr_matrix(oa != 0, dtype=np.float64) @ sp.csr_matrix(ob != 0, dtype=np.float64))
+        pat.sort_indices()
+        if nnz.value != pat.nnz:
+            return 1.0, tol(dt)
+        it = np.int32 if cit == I32 else np.int64
+        prp, pci = s.dev(np.zeros(m + 1, it)), s.dev(np.zeros(max(nnz.value, 1), it))
+        pcv = s.dev(np.full(max(nnz.value, 1), np.nan, dt))
+        s.ok(s.l.cusparseCsrSetPointers(dc, c_void_p(prp), c_void_p(pci), c_void_p(pcv)), "CsrSetPointers")
+        s.ok(s.l.cusparseSpGEMMreuse_copy(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[4]), None), "copy size")
+        b5 = s.cu.alloc(bytes(max(sz[4].value, 1)))
+        s.ok(s.l.cusparseSpGEMMreuse_copy(s.h, opa, opb, da, db, dc, 0, sd, ctypes.byref(sz[4]), c_void_p(b5)), "copy")
+        rp = s.get(prp, np.zeros(m + 1, it)) - cbase
+        ci = s.get(pci, np.zeros(max(nnz.value, 1), it))[:nnz.value] - cbase
+        if not (np.array_equal(rp, pat.indptr) and np.array_equal(ci, pat.indices)):
+            return 1.0, tol(dt)
+        rows = np.repeat(np.arange(m), np.diff(rp))
+
+        def values():
+            got = np.zeros((m, n))
+            got[rows, ci] = s.get(pcv, np.zeros(max(nnz.value, 1), dt))[:nnz.value]
+            return got
+
+        def err(got, want):
+            den = max(np.max(np.abs(want)) if want.size else 0, 1e-30)
+            return float(np.max(np.abs(got - want)) / den) if want.size else 0.0
+
+        al, _k1 = scal(1.25, dt, s, False)
+        zero, _k2 = scal(0.0, dt, s, False)
+        one, _k3 = scal(1.0, dt, s, False)
+        s.ok(s.l.cusparseSpGEMMreuse_compute(s.h, opa, opb, al, da, db, zero, dc, vt, 0, sd), "compute")
+        e = err(values(), 1.25 * (oa.astype(np.float64) @ ob.astype(np.float64)))
+        # new values, same structure: the values arrays rewritten in their stored order
+        oa2, ob2 = oa * 2 - 0.5 * (oa != 0), ob * -1.5
+        for o2, mat, fmt, keep, op in ((oa2, a, fa, ka, opa), (ob2, b, fb, kb, opb)):
+            src = o2.T if op else o2
+            rr, cc = (np.nonzero(mat.T)[::-1] if fmt == "csc" else np.nonzero(mat))
+            new = np.ascontiguousarray(src[rr, cc].astype(dt))
+            s.cu.check(s.cu.cuMemcpyHtoD_v2(keep[2], new.tobytes(), new.nbytes), "write values")
+        s.ok(s.l.cusparseSpGEMMreuse_compute(s.h, opa, opb, al, da, db, zero, dc, vt, 0, sd), "compute 2")
+        want2 = 1.25 * (oa2.astype(np.float64) @ ob2.astype(np.float64))
+        e = max(e, err(values(), want2))
+        s.ok(s.l.cusparseSpGEMMreuse_compute(s.h, opa, opb, al, da, db, one, dc, vt, 0, sd), "compute 3")
+        e = max(e, err(values(), 2 * want2))
+        s.l.cusparseSpGEMM_destroyDescr(sd)
+        for d in (da, db, dc):
+            s.l.cusparseDestroySpMat(d)
+        return e, tol(dt) * 2
+
+    CASES.append(run)
+
+
+for dt in (np.float32, np.float64):
+    reuse_case(dt, 7, 5, 9, 0.5)
+    reuse_case(dt, 300, 200, 250, 0.02, "csc", "coo", opa=1, itype=I64, base=1, cit=I64, cbase=1)
+    reuse_case(dt, 60, 40, 50, 0.1, "coo", "csc", opb=1, cit=I32, cbase=1)
+reuse_case(np.float64, 50, 30, 40, 0.0)  # an empty product
 
 
 def main():
