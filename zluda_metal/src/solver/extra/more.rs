@@ -439,6 +439,45 @@ entry! {
     fn cusolverDnGetMathMode(h: cusolverDnHandle_t, mode: *mut c_int) {
         out(mode, hd(h)?.math)
     }
+    // the emulation settings: recorded, without effect (nothing is emulated)
+    fn cusolverDnSetEmulationStrategy(h: cusolverDnHandle_t, v: c_int) {
+        hd(h)?.emu[0] = v;
+        Ok(())
+    }
+    fn cusolverDnGetEmulationStrategy(h: cusolverDnHandle_t, v: *mut c_int) {
+        out(v, hd(h)?.emu[0])
+    }
+    fn cusolverDnSetEmulationSpecialValuesSupport(h: cusolverDnHandle_t, v: c_int) {
+        hd(h)?.emu[1] = v;
+        Ok(())
+    }
+    fn cusolverDnGetEmulationSpecialValuesSupport(h: cusolverDnHandle_t, v: *mut c_int) {
+        out(v, hd(h)?.emu[1])
+    }
+    fn cusolverDnSetFixedPointEmulationMantissaControl(h: cusolverDnHandle_t, v: c_int) {
+        hd(h)?.emu[2] = v;
+        Ok(())
+    }
+    fn cusolverDnGetFixedPointEmulationMantissaControl(h: cusolverDnHandle_t, v: *mut c_int) {
+        out(v, hd(h)?.emu[2])
+    }
+    fn cusolverDnSetFixedPointEmulationMaxMantissaBitCount(h: cusolverDnHandle_t, v: c_int) {
+        if v < 0 {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        hd(h)?.emu[3] = v;
+        Ok(())
+    }
+    fn cusolverDnGetFixedPointEmulationMaxMantissaBitCount(h: cusolverDnHandle_t, v: *mut c_int) {
+        out(v, hd(h)?.emu[3])
+    }
+    fn cusolverDnSetFixedPointEmulationMantissaBitOffset(h: cusolverDnHandle_t, v: c_int) {
+        hd(h)?.emu[4] = v;
+        Ok(())
+    }
+    fn cusolverDnGetFixedPointEmulationMantissaBitOffset(h: cusolverDnHandle_t, v: *mut c_int) {
+        out(v, hd(h)?.emu[4])
+    }
 }
 
 /// the logger's functions: nothing is logged (they take no handle and run nothing)

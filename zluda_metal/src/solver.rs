@@ -76,6 +76,9 @@ pub struct Handle {
     /// the default's)
     det: c_int,
     math: c_int,
+    /// the emulation settings (recorded only): strategy, special values, mantissa control, max mantissa bits,
+    /// mantissa bit offset
+    emu: [c_int; 5],
 }
 pub type cusolverDnHandle_t = *mut Handle;
 
@@ -1168,7 +1171,7 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
         }
         blas::library().map_err(|_| CUSOLVER_STATUS_NOT_INITIALIZED)?;
-        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut(), det: 1, math: 1 }));
+        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut(), det: 1, math: 1, emu: [0; 5] }));
         Ok(())
     }
     fn cusolverDnDestroy(handle: cusolverDnHandle_t) {

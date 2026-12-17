@@ -250,13 +250,21 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   `CsyrkEx Csyrk3mEx CherkEx Cherk3mEx Cgemm3mEx` and `Cgemm3mBatched Cgemm3mStridedBatched` (as `Cgemm`) for
   complex f32 data; other type combinations return
   `CUBLAS_STATUS_NOT_SUPPORTED`
-* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`), except the grouped
-  gemms and the `Ex` forms added with them (`CopyEx` to `Cherk3mEx`, `HgemmBatched`)
+* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
+* `src/blas/more.rs` (`tests/blas/test_blas_more.py`): the mixed-precision gemv batches `HSH HSS TST TSS` x
+  `gemvBatched gemvStridedBatched` (and `_64`): f16 / bf16 A and x, f32 scalars and accumulation, y in the data type
+  or f32, as the GemmEx y^T = x^T op(A)^T (positive increments); `RotgEx RotmEx RotmgEx`; the emulation settings
+  (`Set/GetEmulationStrategy`, `...SpecialValuesSupport`, `Set/GetFixedPointEmulation...`: recorded on the handle,
+  nothing is emulated); `Set/GetLoggerCallback` (recorded, never called); `cublasXerbla` (the reference message)
+* cublasXt (`src/blas/xt.rs`): `Create Destroy DeviceSelect` (device 0) `GetNumBoards MaxBoards Set/GetBlockDim
+  Set/GetPinningMemMode SetCpuRoutine SetCpuRatio` (recorded) and S / D / C / Z `gemm symm syrk syr2k syrkx trsm trmm
+  spmm`, C / Z `hemm herk her2k herkx`: the 64-bit cuBLAS routine on the one device, host operands copied to scratch
+  device buffers (the output copied back), operands in device memory used in place; spmm unpacks the packed matrix
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
   the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
   and C / Z `geqrfBatched` (`src/solver/extra.rs`)
 * S / D / C / Z `tpttr trttp` (packed triangle <-> full matrix: a host copy in the shared memory)
-* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`
+* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`, `Uint8gemmBias`
 
 ### cuFFT (`src/fft.rs`)
 
@@ -615,7 +623,8 @@ precision picks the data type (unset precision or refinement solver: IRS_PARAMS_
 solved directly like `<t1><t2>gesv` (0 iterations; a requested residual history has no entries); `{S,D,C,Z}laswp`
 (LAPACK's row interchanges, current LAPACK's ipiv indexing for incx < 0); `Set/GetDeterministicMode` and
 `Set/GetMathMode` (kept on the handle; results are deterministic and in the data's precision whatever the mode); the
-logger's functions (nothing is logged). Not implemented: `Xpolar`, the emulation settings.
+logger's functions (nothing is logged); the emulation settings (recorded on the handle, nothing is emulated).
+Not implemented: `Xpolar`.
 
 LAPACK-shaped routines on the host (`src/solver/extra/lapack.rs`, `tests/solver/test_solver_lapack.py`):
 `cusolverDnXhetrf` / `Xhetrs` (+ `_bufferSize`; Hermitian Bunch-Kaufman as LAPACK's ?hetf2 / ?hetrs: the same
