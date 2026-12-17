@@ -4,12 +4,26 @@
 //! time of compute. The numeric phase is the kernel {p}spgemm (sparse/gen_kernels.py), a thread per row of C, in a
 //! fixed order (deterministic). cusparseSpGEMM_compute leaves C's nnz in its descriptor (SpMatGetSize) and the
 //! result in the SpGEMM descriptor; cusparseSpGEMM_copy writes it into C's arrays with C's index types and base.
+//! SpGEMMreuse keeps the symbolic phase: _nnz runs it (C's structure is op(A) op(B)'s), _copy writes C's structure,
+//! and each _compute launches the same kernel on the current values (beta C from C's own values, entry for entry).
 
 use super::*;
 
 pub struct SpGEMM {
     products: i64,
     result: Option<Product>,
+    reuse: Option<Reuse>,
+}
+
+/// SpGEMMreuse's plan (cusparseSpGEMMreuse_nnz): C's structure and its entries' products on the device, for any
+/// number of computes with new values of A and B (and C)
+struct Reuse {
+    crp: Vec<i32>,
+    cci: Vec<i32>,
+    pptr: Tmp,
+    pa: Tmp,
+    pb: Tmp,
+    ident: Tmp,
 }
 pub type cusparseSpGEMMDescr_t = *mut SpGEMM;
 
@@ -105,26 +119,13 @@ unsafe fn products(o: &Operands, opa: c_int, opb: c_int) -> Result<i64, cusparse
     Ok(aci.iter().map(|&k| brp[k as usize + 1] - brp[k as usize]).sum())
 }
 
-unsafe fn compute(h: &Handle, o: &mut Operands, opa: c_int, opb: c_int, alpha: *const c_void, beta: *const c_void)
-    -> Result<Product, cusparseStatus_t> {
-    let (al, be) = (scalar(h, alpha, o.e)?, scalar(h, beta, o.e)?);
-    let va = view(o.a, opa)?;
-    let vb = view(o.b, opb)?;
-    let (m, n) = (va.rows, vb.cols);
-    let (arp, aci, avi) = host_csr(&va, o.a.nnz)?;
-    let (brp, bci, bvi) = host_csr(&vb, o.b.nnz)?;
-    // C's own entries count with beta nonzero (its arrays as they are now)
-    let beta_nonzero = if o.e == 4 {
-        f32::from_le_bytes(be[..4].try_into().unwrap()) != 0.0
-    } else {
-        f64::from_le_bytes(be[..8].try_into().unwrap()) != 0.0
-    };
-    let old = if beta_nonzero && o.c.nnz > 0 && o.c.p0 != 0 {
-        let vc = view(o.c, OP_N)?;
-        Some(host_csr(&vc, o.c.nnz)?)
-    } else {
-        None
-    };
+/// The symbolic phase: C's rows (columns sorted) and each entry's products (A's and B's value indices, in A's row
+/// order) and C's own value index (-1: none), from op(A) and op(B)'s host CSR and, with `old`, C's own entries
+#[allow(clippy::type_complexity)]
+fn symbolic(m: i64, n: i64, a: &(Vec<i32>, Vec<i32>, Vec<i32>), b: &(Vec<i32>, Vec<i32>, Vec<i32>),
+            old: &Option<(Vec<i32>, Vec<i32>, Vec<i32>)>) -> Result<Sym, cusparseStatus_t> {
+    let (arp, aci, avi) = a;
+    let (brp, bci, bvi) = b;
     // the symbolic phase: each row's columns, sorted, and each entry's products (A's and B's value indices, in A's
     // row order) and C's own value index
     let nu = n as usize;
@@ -198,6 +199,39 @@ unsafe fn compute(h: &Handle, o: &mut Operands, opa: c_int, opb: c_int, alpha: *
         }
         crp.push(cci.len() as i32);
     }
+    Ok(Sym { crp, cci, pptr, pa, pb, oidx })
+}
+
+struct Sym {
+    crp: Vec<i32>,
+    cci: Vec<i32>,
+    pptr: Vec<i32>,
+    pa: Vec<i32>,
+    pb: Vec<i32>,
+    oidx: Vec<i32>,
+}
+
+unsafe fn compute(h: &Handle, o: &mut Operands, opa: c_int, opb: c_int, alpha: *const c_void, beta: *const c_void)
+    -> Result<Product, cusparseStatus_t> {
+    let (al, be) = (scalar(h, alpha, o.e)?, scalar(h, beta, o.e)?);
+    let va = view(o.a, opa)?;
+    let vb = view(o.b, opb)?;
+    let (m, n) = (va.rows, vb.cols);
+    let (arp, aci, avi) = host_csr(&va, o.a.nnz)?;
+    let (brp, bci, bvi) = host_csr(&vb, o.b.nnz)?;
+    // C's own entries count with beta nonzero (its arrays as they are now)
+    let beta_nonzero = if o.e == 4 {
+        f32::from_le_bytes(be[..4].try_into().unwrap()) != 0.0
+    } else {
+        f64::from_le_bytes(be[..8].try_into().unwrap()) != 0.0
+    };
+    let old = if beta_nonzero && o.c.nnz > 0 && o.c.p0 != 0 {
+        let vc = view(o.c, OP_N)?;
+        Some(host_csr(&vc, o.c.nnz)?)
+    } else {
+        None
+    };
+    let Sym { crp, cci, pptr, pa, pb, oidx } = symbolic(m, n, &(arp, aci, avi), &(brp, bci, bvi), &old)?;
     let nnz = cci.len() as i64;
     let cv = Tmp::new(nnz as u64 * o.e)?;
     if nnz > 0 {
@@ -221,7 +255,7 @@ entry! {
         if d.is_null() {
             return Err(CUSPARSE_STATUS_INVALID_VALUE);
         }
-        *d = Box::into_raw(Box::new(SpGEMM { products: 0, result: None }));
+        *d = Box::into_raw(Box::new(SpGEMM { products: 0, result: None, reuse: None }));
         Ok(())
     }
     fn cusparseSpGEMM_destroyDescr(d: cusparseSpGEMMDescr_t) {
@@ -316,5 +350,100 @@ entry! {
             std::ptr::copy_nonoverlapping(src, dst, bytes);
         }
         Ok(())
+    }
+    fn cusparseSpGEMMreuse_workEstimation(h: cusparseHandle_t, opa: c_int, opb: c_int, a: cusparseSpMatDescr_t,
+                                          b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t, _alg: c_int,
+                                          d: cusparseSpGEMMDescr_t, size1: *mut usize, buffer1: *mut c_void) {
+        handle(h)?;
+        let d = desc(d)?;
+        let o = operands(a, b, c, a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.vtype)?;
+        shapes(&o, opa, opb)?;
+        if size1.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        if buffer1.is_null() {
+            *size1 = BUFFER;
+            return Ok(());
+        }
+        d.products = products(&o, opa, opb)?;
+        Ok(())
+    }
+    fn cusparseSpGEMMreuse_nnz(h: cusparseHandle_t, opa: c_int, opb: c_int, a: cusparseSpMatDescr_t,
+                               b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t, _alg: c_int, d: cusparseSpGEMMDescr_t,
+                               size2: *mut usize, buffer2: *mut c_void, size3: *mut usize, buffer3: *mut c_void,
+                               size4: *mut usize, buffer4: *mut c_void) {
+        handle(h)?;
+        let d = desc(d)?;
+        let o = operands(a, b, c, a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.vtype)?;
+        shapes(&o, opa, opb)?;
+        if size2.is_null() || size3.is_null() || size4.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        if buffer2.is_null() || buffer3.is_null() || buffer4.is_null() {
+            *size2 = BUFFER;
+            *size3 = BUFFER;
+            *size4 = BUFFER;
+            return Ok(());
+        }
+        let va = view(o.a, opa)?;
+        let vb = view(o.b, opb)?;
+        let sym = symbolic(va.rows, vb.cols, &host_csr(&va, o.a.nnz)?, &host_csr(&vb, o.b.nnz)?, &None)?;
+        let nnz = sym.cci.len();
+        let ident: Vec<i32> = (0..nnz as i32).collect();
+        d.reuse = Some(Reuse { pptr: Tmp::from_i32(&sym.pptr)?, pa: Tmp::from_i32(&sym.pa)?, pb: Tmp::from_i32(&sym.pb)?,
+                               ident: Tmp::from_i32(&ident)?, crp: sym.crp, cci: sym.cci });
+        o.c.nnz = nnz as i64;
+        Ok(())
+    }
+    fn cusparseSpGEMMreuse_copy(h: cusparseHandle_t, opa: c_int, opb: c_int, a: cusparseSpMatDescr_t,
+                                b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t, _alg: c_int, d: cusparseSpGEMMDescr_t,
+                                size5: *mut usize, buffer5: *mut c_void) {
+        handle(h)?;
+        let d = desc(d)?;
+        let o = operands(a, b, c, a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.vtype)?;
+        shapes(&o, opa, opb)?;
+        if size5.is_null() {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        if buffer5.is_null() {
+            *size5 = BUFFER;
+            return Ok(());
+        }
+        let r = d.reuse.as_ref().ok_or_else(|| fail("cuSPARSE SpGEMMreuse: copy before nnz", CUSPARSE_STATUS_INVALID_VALUE))?;
+        let c = o.c;
+        if c.nnz != r.cci.len() as i64 {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        write_idx(c.p0, &r.crp, c.base, c.p0_type)?;
+        write_idx(c.p1, &r.cci, c.base, c.p1_type)
+    }
+    fn cusparseSpGEMMreuse_compute(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void,
+                                   a: cusparseSpMatDescr_t, b: cusparseSpMatDescr_t, beta: *const c_void,
+                                   c: cusparseSpMatDescr_t, compute_type: c_int, _alg: c_int, d: cusparseSpGEMMDescr_t) {
+        let h = handle(h)?;
+        let d = desc(d)?;
+        let o = operands(a, b, c, compute_type)?;
+        shapes(&o, opa, opb)?;
+        let r = d.reuse.as_ref().ok_or_else(|| fail("cuSPARSE SpGEMMreuse: compute before nnz", CUSPARSE_STATUS_INVALID_VALUE))?;
+        let nnz = r.cci.len() as i64;
+        if o.c.nnz != nnz {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        if nnz == 0 {
+            return Ok(());
+        }
+        if !agx::host_pointer(o.c.vals).is_some_and(|(_, n)| n >= nnz as u64 * o.e) {
+            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        }
+        let (al, be) = (scalar(h, alpha, o.e)?, scalar(h, beta, o.e)?);
+        let beta_nonzero = be.iter().any(|&x| x != 0)
+            && !(o.e == 4 && f32::from_le_bytes(be[..4].try_into().unwrap()) == 0.0)
+            && !(o.e == 8 && f64::from_le_bytes(be[..8].try_into().unwrap()) == 0.0);
+        // C's entry q from its own value q (each thread reads its entry before writing it)
+        launch(&format!("{}spgemm", o.p), nnz as u64, &[
+            i32v(nnz), Arg::Value(al), Arg::Value(be), Arg::Addr(r.pptr.0), Arg::Addr(r.pa.0), Arg::Addr(r.pb.0),
+            Arg::Addr(if o.a.nnz > 0 { o.a.vals } else { r.pa.0 }), Arg::Addr(if o.b.nnz > 0 { o.b.vals } else { r.pb.0 }),
+            Arg::Addr(r.ident.0), Arg::Addr(o.c.vals), i32v(beta_nonzero as i64), Arg::Addr(o.c.vals),
+        ])
     }
 }

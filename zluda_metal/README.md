@@ -327,7 +327,9 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
   own entries join them) and lists each entry's products in A's row order; the device sums each entry's products in
   registers, a thread per entry (deterministic). Simulated compute, A A: 4000 x 4000 at 4 per row 6.0 us, 2000 x 2000
-  at 8 per row 8.1. `tests/sparse/test_spgemm.py` checks it against scipy (26 cases)
+  at 8 per row 8.1. `SpGEMMreuse` (`_workEstimation _nnz _copy _compute`) keeps the symbolic phase (C's structure is
+  op(A) op(B)'s) and runs the same kernel at each compute on the current values (beta C entry for entry).
+  `tests/sparse/test_spgemm.py` checks both against scipy (33 cases)
 * `SDDMM` (`_bufferSize _preprocess`; `src/sparse/sddmm.rs`): C = alpha (op(A) op(B)) o spy(C) + beta C, f32 and
   f64, A and B dense in either order and op, C in CSR, CSC or COO with either index width and base; beta 0 does not
   read C. The host lists C's entries; the device takes a cluster of lanes per entry along k (8 from k = 16, 4 from
@@ -345,7 +347,7 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
   sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
   numpy (5 cases)
-* not implemented: mixed-precision data, the SpGEMMreuse API, the rest of the legacy (pre-12)
+* not implemented: mixed-precision data, the rest of the legacy (pre-12)
   API
 
 ### cuBLASLt (`src/blaslt.rs`)
