@@ -3407,3 +3407,150 @@ entry! {
         })
     }
 }
+
+/// bytes of a GemmEx scalar (alpha, beta) for a compute type and C type
+fn ex_scalar_bytes(compute: c_int, ct: c_int) -> usize {
+    let cx = if matches!(ct, CUDA_C_32F | CUDA_C_64F) { 2 } else { 1 };
+    match compute {
+        64 | 65 => 2,
+        70 | 71 => 8 * cx,
+        72 | 73 => 4,
+        _ => 4 * cx,
+    }
+}
+
+/// The grouped-batched gemm: group g's group_size[g] problems take the next entries of the pointer arrays. The
+/// per-group arrays (operations, sizes, leading dimensions, alpha and beta) are host memory.
+unsafe fn grouped(h: cublasHandle_t, groups: c_int, sizes: *const c_int, mut each: impl FnMut(usize, c_int, u64) -> R)
+                  -> R {
+    check(h)?;
+    if groups < 0 || (groups > 0 && sizes.is_null()) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    // alpha_array / beta_array are host arrays whatever the pointer mode
+    let mode = (*h).pointer_mode;
+    (*h).pointer_mode = 0;
+    let mut off = 0u64;
+    let mut out = Ok(());
+    for g in 0..groups as usize {
+        let n = *sizes.add(g);
+        if n < 0 {
+            out = Err(CUBLAS_STATUS_INVALID_VALUE);
+            break;
+        }
+        if n > 0 {
+            if let Err(e) = each(g, n, off) {
+                out = Err(e);
+                break;
+            }
+        }
+        off += 8 * n as u64;
+    }
+    (*h).pointer_mode = mode;
+    out
+}
+
+entry! {
+    fn cublasCopyEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int) {
+        ok(match ex_type("cublasCopyEx", &[xt, yt])? {
+            CUDA_R_32F => cublasScopy_v2(h, n, x as _, incx, y as _, incy),
+            CUDA_R_64F => cublasDcopy_v2(h, n, x as _, incx, y as _, incy),
+            CUDA_C_32F => cublasCcopy_v2(h, n, x as _, incx, y as _, incy),
+            _ => cublasZcopy_v2(h, n, x as _, incx, y as _, incy),
+        })
+    }
+    fn cublasSwapEx(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int) {
+        ok(match ex_type("cublasSwapEx", &[xt, yt])? {
+            CUDA_R_32F => cublasSswap_v2(h, n, x as _, incx, y as _, incy),
+            CUDA_R_64F => cublasDswap_v2(h, n, x as _, incx, y as _, incy),
+            CUDA_C_32F => cublasCswap_v2(h, n, x as _, incx, y as _, incy),
+            _ => cublasZswap_v2(h, n, x as _, incx, y as _, incy),
+        })
+    }
+    fn cublasIamaxEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_int) {
+        ok(match ex_type("cublasIamaxEx", &[xt])? {
+            CUDA_R_32F => cublasIsamax_v2(h, n, x as _, incx, r),
+            CUDA_R_64F => cublasIdamax_v2(h, n, x as _, incx, r),
+            CUDA_C_32F => cublasIcamax_v2(h, n, x as _, incx, r),
+            _ => cublasIzamax_v2(h, n, x as _, incx, r),
+        })
+    }
+    fn cublasIaminEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_int) {
+        ok(match ex_type("cublasIaminEx", &[xt])? {
+            CUDA_R_32F => cublasIsamin_v2(h, n, x as _, incx, r),
+            CUDA_R_64F => cublasIdamin_v2(h, n, x as _, incx, r),
+            CUDA_C_32F => cublasIcamin_v2(h, n, x as _, incx, r),
+            _ => cublasIzamin_v2(h, n, x as _, incx, r),
+        })
+    }
+    fn cublasAsumEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_void, rt: c_int, et: c_int) {
+        let t = ex_type("cublasAsumEx", &[xt, et])?;
+        if rt != real_of(t) {
+            return Err(fail(format!("cublasAsumEx: result type {rt} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        ok(match t {
+            CUDA_R_32F => cublasSasum_v2(h, n, x as _, incx, r as _),
+            CUDA_R_64F => cublasDasum_v2(h, n, x as _, incx, r as _),
+            CUDA_C_32F => cublasScasum_v2(h, n, x as _, incx, r as _),
+            _ => cublasDzasum_v2(h, n, x as _, incx, r as _),
+        })
+    }
+    fn cublasRotEx(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int, c: *const c_void, s: *const c_void, cst: c_int, et: c_int) {
+        // c is real; s has the data's type (Crot) or is real (Csrot)
+        let t = ex_type("cublasRotEx", &[xt, yt, et])?;
+        ok(match (t, cst == t, cst == real_of(t)) {
+            (CUDA_R_32F, true, _) => cublasSrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            (CUDA_R_64F, true, _) => cublasDrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            (CUDA_C_32F, true, _) => cublasCrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            (CUDA_C_64F, true, _) => cublasZrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            (CUDA_C_32F, _, true) => cublasCsrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            (CUDA_C_64F, _, true) => cublasZdrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+            _ => return Err(fail(format!("cublasRotEx: c / s type {cst} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED)),
+        })
+    }
+    fn cublasCsyrkEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
+        if at != CUDA_C_32F || ct != CUDA_C_32F {
+            return Err(fail(format!("cublasCsyrkEx: types A {at} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        ok(cublasCsyrk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc))
+    }
+    fn cublasCsyrk3mEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
+        ok(cublasCsyrkEx(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc))
+    }
+    fn cublasCherkEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
+        if at != CUDA_C_32F || ct != CUDA_C_32F {
+            return Err(fail(format!("cublasCherkEx: types A {at} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
+        }
+        ok(cublasCherk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc))
+    }
+    fn cublasCherk3mEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
+        ok(cublasCherkEx(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc))
+    }
+    fn cublasCgemm3mStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, sa: i64, b: *const Cx<f32>, ldb: c_int, sb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int, sc: i64, batch: c_int) {
+        ok(cublasCgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch))
+    }
+    fn cublasCgemm3mBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: c_int, batch: c_int) {
+        ok(cublasCgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch))
+    }
+    fn cublasCgemm3mEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
+        ok(cublasCgemmEx(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc))
+    }
+    fn cublasHgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const u16, a: *const *const u16, lda: c_int, b: *const *const u16, ldb: c_int, beta: *const u16, c: *const *mut u16, ldc: c_int, batch: c_int) {
+        check(h)?;
+        if batch < 0 {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
+        gemm_launch_p("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, 0, b as u64, ldb, 0, be.to_le_bytes().to_vec(), c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
+    }
+    fn cublasSgemmGroupedBatched(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f32, a: *const *const f32, lda: *const c_int, b: *const *const f32, ldb: *const c_int, beta: *const f32, c: *const *mut f32, ldc: *const c_int, groups: c_int, sizes: *const c_int) {
+        grouped(h, groups, sizes, |g, cnt, off| ok(cublasSgemmBatched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt)))
+    }
+    fn cublasDgemmGroupedBatched(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f64, a: *const *const f64, lda: *const c_int, b: *const *const f64, ldb: *const c_int, beta: *const f64, c: *const *mut f64, ldc: *const c_int, groups: c_int, sizes: *const c_int) {
+        grouped(h, groups, sizes, |g, cnt, off| ok(cublasDgemmBatched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt)))
+    }
+    fn cublasGemmGroupedBatchedEx(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const c_void, a: *const *const c_void, at: c_int, lda: *const c_int, b: *const *const c_void, bt: c_int, ldb: *const c_int, beta: *const c_void, c: *const *mut c_void, ct: c_int, ldc: *const c_int, groups: c_int, sizes: *const c_int, compute: c_int) {
+        let sb = ex_scalar_bytes(compute, ct);
+        grouped(h, groups, sizes, |g, cnt, off| ok(cublasGemmBatchedEx(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), (alpha as *const u8).add(g * sb) as _, (a as u64 + off) as _, at, *lda.add(g), (b as u64 + off) as _, bt, *ldb.add(g), (beta as *const u8).add(g * sb) as _, (c as u64 + off) as _, ct, *ldc.add(g), cnt, compute, -1)))
+    }
+}

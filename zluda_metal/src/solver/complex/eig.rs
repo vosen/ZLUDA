@@ -1,9 +1,11 @@
 //! cuSOLVER's complex Hermitian eigenproblem and SVD: heevd, heevj, heevjBatched, gesvd, gesvdj, gesvdjBatched, their
-//! buffer-size queries and the generic API's complex Xsyevd / Xgesvd. Through the real Jacobi routines
-//! (src/solver.rs) on the real embedding [[Re, -Im], [Im, Re]] of twice the size: every eigenvalue (singular value)
-//! of the complex matrix appears there twice, the real vector [x; y] of the complex vector z = x + iy beside the one
-//! of i z. Of each group of (nearly) equal values the complex vectors are picked by Gram-Schmidt with pivoting
-//! (the most independent first) on the host, half of the group's; vectors of distinct values are orthogonal already.
+//! buffer-size queries and the generic API's complex Xsyevd / Xgesvd. By the complex one-sided Jacobi in one
+//! workgroup (cjacobi: B and V in threadgroup memory) when they fit (cheevd 40: 1187.6 -> 458.2 us); else through
+//! the real Jacobi routines (src/solver.rs) on the real embedding [[Re, -Im], [Im, Re]] of twice the size: every
+//! eigenvalue (singular value) of the complex matrix appears there twice, the real vector [x; y] of the complex
+//! vector z = x + iy beside the one of i z. Of each group of (nearly) equal values the complex vectors are picked by
+//! Gram-Schmidt with pivoting (the most independent first) on the host, half of the group's; vectors of distinct
+//! values are orthogonal already.
 
 use super::*;
 
@@ -144,6 +146,99 @@ unsafe fn store_real<T: Elem>(v: &[f64], p: u64) -> R {
 
 // ------------------------------------------------------------------------------------------ eigenproblem
 
+/// The complex one-sided Jacobi on the device in one workgroup (solver/gen_kernels.py {p}cjsmall) if B and V fit
+/// in its threadgroup memory: B (m x n complex, interleaved, column-major) := B V with orthogonal columns, V
+/// (n x n; withv) unitary. Returns (B, V, the sweeps done), or None if they do not fit (or `ZLUDA_SOLVER_CJ=0`).
+/// A quarter of the work of the real Jacobi on the embedding of twice the size, and no grouping of the embedding's
+/// doubled values on the host
+unsafe fn cjacobi<T: CElem>(m: usize, n: usize, b: &[T], withv: bool, o: &JOpts) -> R<Option<(Vec<T>, Vec<T>, c_int)>> {
+    let cap = if T::P == "s" { 7936 } else { 3968 };
+    let off = std::env::var("ZLUDA_SOLVER_CJ").map(|v| v == "0").unwrap_or(false);
+    // V's space is kept without withv too: the rotations load V's columns before they know whether to rotate
+    if off || n == 0 || 2 * (m + n) * n > cap {
+        return Ok(None);
+    }
+    let nn = (n + (n & 1)) as c_int;
+    let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
+    let tolv = T::from_f64((2.0 * eps * (m as f64).sqrt().max(4.0)).max(o.tol));
+    let sz = std::mem::size_of::<T>() as u64;
+    let bt = Tmp::with(b).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    let vt = tmp((2 * n * n).max(1) as u64 * sz)?;
+    let flag = tmp(4)?;
+    // the register-only variants when B's and V's columns fit 32 or 64 rows (ZLUDA_SOLVER_CJF=0: the base kernel)
+    let rows = m.max(n);
+    let fit = std::env::var("ZLUDA_SOLVER_CJF").map(|v| v != "0").unwrap_or(true);
+    let name = match rows {
+        _ if !fit => format!("{}cjsmall", T::P),
+        0..=32 => format!("{}cjsmallf1", T::P),
+        33..=64 => format!("{}cjsmallf2", T::P),
+        _ => format!("{}cjsmall", T::P),
+    };
+    klaunch(&name, 1, groups(&name, nn / 2), &[
+        i32a(m as c_int), i32a(n as c_int), i32a(nn), ptr(bt.0), ptr(vt.0), i32a(withv as i32),
+        crate::agx::Arg::Value(tolv.bytes()), i32a(o.max_sweeps.clamp(1, 1000)), ptr(flag.0),
+    ])?;
+    let sweeps = read::<i32>(flag.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let bo: Vec<T> = read_slice(bt.0, 2 * m * n).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let vo: Vec<T> = if withv { read_slice(vt.0, 2 * n * n).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)? } else { vec![] };
+    Ok(Some((bo, vo, sweeps)))
+}
+
+/// column j (`rows` long) of an interleaved complex matrix on the host
+fn ccol<T: Elem>(x: &[T], rows: usize, j: usize) -> Vec<C> {
+    (0..rows).map(|i| [x[2 * (i + j * rows)].to_f64(), x[2 * (i + j * rows) + 1].to_f64()]).collect()
+}
+
+/// heev by the complex Jacobi on B = A + s I (s = the largest column sum of |A|, B positive semidefinite) if it
+/// fits: V's columns are the eigenvectors and (B = (A + s I) V) lambda_j = Re(v_j^H b_j) - s. Ok(false) if not
+unsafe fn heev_native<T: CElem>(jobz: c_int, uplo: c_int, nu: usize, a: u64, lda: c_int, w: u64, o: &mut JOpts)
+                                -> R<bool> {
+    if 4 * nu * nu > if T::P == "s" { 7936 } else { 3968 } {
+        return Ok(false);
+    }
+    let mut h = vec![[0.0f64; 2]; nu * nu];
+    for j in 0..nu {
+        let col: Vec<T> = read_slice(ca::<T>(a, lda, 0, j as c_int), 2 * nu).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        for i in 0..nu {
+            if (uplo == LOWER && i < j) || (uplo == UPPER && i > j) {
+                continue;
+            }
+            let v = [col[2 * i].to_f64(), if i == j { 0.0 } else { col[2 * i + 1].to_f64() }];
+            h[i + j * nu] = v;
+            h[j + i * nu] = [v[0], -v[1]];
+        }
+    }
+    let shift = (0..nu)
+        .map(|j| (0..nu).map(|i| { let v = h[i + j * nu]; v[0].hypot(v[1]) }).sum::<f64>())
+        .fold(0.0, f64::max);
+    let mut b = Vec::with_capacity(2 * nu * nu);
+    for (e, v) in h.iter().enumerate() {
+        let d = if e % nu == e / nu { shift } else { 0.0 };
+        b.push(T::from_f64(v[0] + d));
+        b.push(T::from_f64(v[1]));
+    }
+    let Some((bo, vo, sw)) = cjacobi::<T>(nu, nu, &b, true, o)? else { return Ok(false) };
+    o.sweeps = sw;
+    let (bc, vc): (Vec<Vec<C>>, Vec<Vec<C>>) = (0..nu).map(|j| (ccol(&bo, nu, j), ccol(&vo, nu, j))).unzip();
+    let lam: Vec<f64> = (0..nu).map(|j| cdot(&vc[j], &bc[j])[0] - shift).collect();
+    let idx = order(&lam, false);
+    store_real::<T>(&idx.iter().map(|&i| lam[i as usize]).collect::<Vec<_>>(), w)?;
+    if jobz == 1 {
+        // |A V - V L|_F = |B - V (L + s)|_F
+        let mut r = 0.0;
+        for j in 0..nu {
+            let l = lam[j] + shift;
+            for (x, y) in bc[j].iter().zip(&vc[j]) {
+                r += (x[0] - l * y[0]).powi(2) + (x[1] - l * y[1]).powi(2);
+            }
+        }
+        o.residual = r.sqrt();
+        let vecs: Vec<Vec<C>> = idx.iter().map(|&i| vc[i as usize].clone()).collect();
+        store_c::<T>(&vecs, nu, a, lda, false)?;
+    }
+    Ok(true)
+}
+
 /// The Hermitian eigenproblem of A's `uplo` triangle (the diagonal's imaginary parts ignored): W ascending (real),
 /// with jobz the eigenvectors in A. o: the Jacobi options, the sweeps and residual of the embedding's
 pub(in crate::solver) unsafe fn heev<T: CElem>(bh: cublasHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
@@ -157,6 +252,9 @@ pub(in crate::solver) unsafe fn heev<T: CElem>(bh: cublasHandle_t, jobz: c_int, 
         return Ok(());
     }
     let nu = n as usize;
+    if heev_native::<T>(jobz, uplo, nu, a, lda, w, o)? {
+        return Ok(());
+    }
     let m2 = 2 * nu;
     let zero = T::from_f64(0.0);
     let mut e = vec![zero; m2 * m2];
@@ -204,7 +302,7 @@ pub(in crate::solver) unsafe fn syevd_entry<T: CElem>(h: cusolverDnHandle_t, job
     info(inf, 0)
 }
 
-unsafe fn heevj_entry<T: CElem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+pub(in crate::solver) unsafe fn heevj_entry<T: CElem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
                                 w: *mut c_void, inf: *mut c_int, p: jacobiInfo_t, batch: c_int) -> R {
     let h = hd(h)?;
     if batch < 0 || n < 0 || lda < 0 {
@@ -241,6 +339,9 @@ unsafe fn csvd<T: CElem>(h: &mut Handle, m: usize, n: usize, mat: &[C], vecs: bo
         // V's columns always have a direction; U's (the former V) too
         let _ = given;
         return Ok((s, v, u, vec![true; m]));
+    }
+    if let Some(got) = csvd_native::<T>(m, n, mat, vecs, o)? {
+        return Ok(got);
     }
     let (r, c) = (2 * m, 2 * n);
     let zero = T::from_f64(0.0);
@@ -297,6 +398,34 @@ unsafe fn csvd<T: CElem>(h: &mut Handle, m: usize, n: usize, mat: &[C], vecs: bo
     Ok((s, u, v, given))
 }
 
+/// csvd (m >= n) by the complex Jacobi on B = M if it fits: B V's columns are U S, so s_j = |b_j|, u_j = b_j / s_j
+unsafe fn csvd_native<T: CElem>(m: usize, n: usize, mat: &[C], vecs: bool, o: &mut JOpts)
+                                -> R<Option<(Vec<f64>, Vec<Vec<C>>, Vec<Vec<C>>, Vec<bool>)>> {
+    let b: Vec<T> = mat.iter().flat_map(|v| [T::from_f64(v[0]), T::from_f64(v[1])]).collect();
+    let Some((bo, vo, sw)) = cjacobi::<T>(m, n, &b, vecs, o)? else { return Ok(None) };
+    o.sweeps = sw;
+    let bc: Vec<Vec<C>> = (0..n).map(|j| ccol(&bo, m, j)).collect();
+    let sv: Vec<f64> = bc.iter().map(|c| norm2(c).sqrt()).collect();
+    let idx = order(&sv, true);
+    let s: Vec<f64> = idx.iter().map(|&i| sv[i as usize]).collect();
+    if !vecs {
+        return Ok(Some((s, vec![], vec![], vec![])));
+    }
+    let eps = if T::P == "s" { f32::EPSILON as f64 } else { f64::EPSILON };
+    let floor = s.first().copied().unwrap_or(0.0) * eps * m as f64;
+    let mut u = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(n);
+    let mut given = Vec::with_capacity(n);
+    for &i in &idx {
+        let (i, sj) = (i as usize, sv[i as usize]);
+        let g = sj > floor && sj > 0.0;
+        u.push(if g { scaled(&bc[i], 1.0 / sj) } else { bc[i].clone() });
+        v.push(ccol(&vo, n, i));
+        given.push(g);
+    }
+    Ok(Some((s, u, v, given)))
+}
+
 /// gesvd: m >= n, U per jobu (A: m x m, S: m x n, O: in A, N: none), V^H per jobvt (A / S: n x n, O: in A)
 unsafe fn gesvd<T: CElem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: u64, lda: c_int, s: u64,
                           u: u64, ldu: c_int, vt: u64, ldvt: c_int) -> R {
@@ -342,7 +471,7 @@ pub(in crate::solver) unsafe fn xgesvd<T: CElem>(h: cusolverDnHandle_t, jobu: c_
 
 /// gesvdj: A = U S V^H for any m x n, V not transposed; econ: U m x k, V n x k, else full; with vectors the residual
 /// |A - U S V^H|_F
-unsafe fn gesvdj<T: CElem>(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64,
+pub(in crate::solver) unsafe fn gesvdj<T: CElem>(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64,
                            u: u64, ldu: c_int, v: u64, ldv: c_int, o: &mut JOpts) -> R {
     if !matches!(jobz, 0 | 1) || m < 0 || n < 0 || lda < m.max(1) || (jobz == 1 && (ldu < m.max(1) || ldv < n.max(1))) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);

@@ -6,7 +6,11 @@
 //! * potri, the inverse from a Cholesky factor;
 //! * the iterative-refinement solvers' API (cusolverDn<t1><t2>gesv / gels: LU and least squares), solved directly
 //!   in the precision of the data (t1): the result is what refinement converges to, with 0 iterations reported;
-//! * cuBLAS's gelsBatched (least squares by QR) and the complex geqrfBatched.
+//! * cuBLAS's gelsBatched (least squares by QR) and the complex geqrfBatched;
+//! * the eigensolvers of a range of eigenvalues (syevdx / heevdx, sygvdx / hegvdx, Xsyevdx: every eigenpair, then
+//!   the ones asked for), trtri (Xtrtri) and lauum by triangular solves and products, the approximate, polar and
+//!   randomized SVDs (gesvdaStridedBatched, Xgesvdp, Xgesvdr: the exact SVD by gesvdj, truncated where they
+//!   truncate) and XsyevBatched (the batched Jacobi eigensolver).
 
 use super::*;
 use crate::blas::Cx;
@@ -31,6 +35,12 @@ pub(super) trait Field {
     unsafe fn geqrf(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R;
     /// C (m x n) := Q^H C, Q from geqrf's k reflectors in A
     unsafe fn qh(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int, tau: u64, c: u64, ldc: c_int) -> R;
+    /// gesvdj: A = U S V^H for any m x n (A destroyed), V not transposed; econ: U m x k, V n x k (k = min(m, n))
+    unsafe fn svdj(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64, u: u64,
+                   ldu: c_int, v: u64, ldv: c_int) -> R;
+    /// the batched Jacobi eigensolver (syevjBatched / heevjBatched) with default options
+    unsafe fn eig_batched(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
+                          inf: *mut c_int, batch: c_int) -> R;
 }
 
 pub(super) struct Re<T>(PhantomData<T>);
@@ -69,6 +79,16 @@ impl<T: Elem> Field for Re<T> {
     unsafe fn qh(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int, tau: u64, c: u64, ldc: c_int) -> R {
         ormqr::<T>(h, LEFT, OP_T, m, n, k, a as *const T, lda, tau as *const T, c as *mut T, ldc, false)
     }
+    unsafe fn svdj(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64, u: u64,
+                   ldu: c_int, v: u64, ldv: c_int) -> R {
+        super::gesvdj::<T>(h, jobz, econ, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, v as *mut T, ldv,
+                           &mut JOpts::default())
+    }
+    unsafe fn eig_batched(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
+                          inf: *mut c_int, batch: c_int) -> R {
+        super::syevj_entry::<T>(h, jobz, uplo, n, a as *mut c_void, lda, w as *mut c_void, inf, std::ptr::null_mut(),
+                                batch)
+    }
 }
 
 impl<T: complex::CElem> Field for Co<T> {
@@ -102,6 +122,15 @@ impl<T: complex::CElem> Field for Co<T> {
     }
     unsafe fn qh(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int, tau: u64, c: u64, ldc: c_int) -> R {
         complex::unmqr::<T>(h, LEFT, OP_C, m, n, k, a, lda, tau, c, ldc)
+    }
+    unsafe fn svdj(h: &mut Handle, jobz: c_int, econ: bool, m: c_int, n: c_int, a: u64, lda: c_int, s: u64, u: u64,
+                   ldu: c_int, v: u64, ldv: c_int) -> R {
+        complex::gesvdj_c::<T>(h, jobz, econ, m, n, a, lda, s, u, ldu, v, ldv, &mut JOpts::default())
+    }
+    unsafe fn eig_batched(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: u64, lda: c_int, w: u64,
+                          inf: *mut c_int, batch: c_int) -> R {
+        complex::heevj_entry::<T>(h, jobz, uplo, n, a as *mut c_void, lda, w as *mut c_void, inf, std::ptr::null_mut(),
+                                  batch)
     }
 }
 
@@ -575,4 +604,461 @@ cublas_typed! {
         tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
     cublasZgeqrfBatched: [Co<f64>] (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
         tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
+}
+
+// ------------------------------------------------------------------ eigenvalue ranges (syevdx, sygvdx)
+
+/// cusolverEigRange_t
+const RANGE_ALL: c_int = 1001;
+const RANGE_I: c_int = 1002;
+const RANGE_V: c_int = 1003;
+
+/// the range's arguments, checked before any work
+fn range_ok(range: c_int, n: c_int, vl: f64, vu: f64, il: i64, iu: i64) -> R {
+    let ok = match range {
+        RANGE_ALL => true,
+        // LAPACK: 1 <= il <= iu <= n, or il = 1 and iu = 0 when n = 0
+        RANGE_I => if n == 0 { il == 1 && iu == 0 } else { 1 <= il && il <= iu && iu <= n as i64 },
+        RANGE_V => vl < vu,
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(CUSOLVER_STATUS_INVALID_VALUE) }
+}
+
+/// the selected eigenvalues' indices lo..hi among the ascending w: all, il..iu (1-based), or those in (vl, vu]
+fn select(range: c_int, w: &[f64], vl: f64, vu: f64, il: i64, iu: i64) -> (usize, usize) {
+    let n = w.len();
+    match range {
+        RANGE_I if n > 0 => ((il - 1) as usize, iu as usize),
+        RANGE_V => {
+            let lo = w.iter().position(|&x| x > vl).unwrap_or(n);
+            let hi = w.iter().rposition(|&x| x <= vu).map_or(0, |p| p + 1);
+            (lo, hi.max(lo))
+        }
+        RANGE_I => (0, 0),
+        _ => (0, n),
+    }
+}
+
+/// syevdx / heevdx (itype 0) and sygvdx / hegvdx (itype 1 to 3): every eigenpair as syevd / sygvd, then the selected
+/// eigenvalues in W's first entries and, with jobz, their eigenvectors in A's first columns. Returns (info, meig).
+unsafe fn evx<F: Field>(h: &mut Handle, itype: c_int, jobz: c_int, range: c_int, uplo: c_int, n: c_int, a: u64,
+                        lda: c_int, b: u64, ldb: c_int, vl: f64, vu: f64, il: i64, iu: i64, w: u64) -> R<(c_int, c_int)> {
+    if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) || w == 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    range_ok(range, n, vl, vu, il, iu)?;
+    if n == 0 {
+        return Ok((0, 0));
+    }
+    let wt = tmp(n as u64 * std::mem::size_of::<F::E>() as u64)?;
+    let mut o = JOpts::default();
+    let mut keep = None;
+    let (vecs, ldv) = if itype == 0 {
+        let c = full::<F>(a, lda, n, uplo, false)?;
+        F::eig(h.bh(), jobz, n, c.0, n, wt.0, &mut o)?;
+        let p = c.0;
+        keep = Some(c);
+        (p, n)
+    } else {
+        let r = sygv::<F>(h, itype, jobz, uplo, n, a, lda, b, ldb, wt.0, &mut o)?;
+        if r != 0 {
+            return Ok((r, 0));
+        }
+        (a, lda)
+    };
+    let wv: Vec<F::E> = read_slice(wt.0, n as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let wf: Vec<f64> = wv.iter().map(|x| x.to_f64()).collect();
+    let (lo, hi) = select(range, &wf, vl, vu, il, iu);
+    if hi > lo {
+        write_slice(w, &wv[lo..hi]).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        if jobz == 1 {
+            // column lo + j to column j: left to right, so that A's own columns move safely
+            for j in 0..hi - lo {
+                copy_to::<F>(addr::<F>(vecs, ldv, 0, (lo + j) as c_int), ldv, addr::<F>(a, lda, 0, j as c_int), lda, n,
+                             1)?;
+            }
+        }
+    }
+    drop(keep);
+    Ok((0, (hi - lo) as c_int))
+}
+
+unsafe fn evx_entry<F: Field>(h: cusolverDnHandle_t, itype: c_int, jobz: c_int, range: c_int, uplo: c_int, n: c_int,
+                              a: *mut c_void, lda: c_int, b: *mut c_void, ldb: c_int, vl: f64, vu: f64, il: i64, iu: i64,
+                              w: *mut c_void, inf: *mut c_int) -> R<c_int> {
+    let (r, m) = evx::<F>(hd(h)?, itype, jobz, range, uplo, n, a as u64, lda, b as u64, ldb, vl, vu, il, iu, w as u64)?;
+    info(inf, r)?;
+    Ok(m)
+}
+
+/// meig: host memory
+unsafe fn meig_out<T>(p: *mut T, v: T) -> R {
+    if p.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    *p = v;
+    Ok(())
+}
+
+macro_rules! evx_entries {
+    ($($ev:ident $evbs:ident $gv:ident $gvbs:ident: [$f:ty, $r:ty];)*) => {
+        entry! {$(
+            fn $evbs(h: cusolverDnHandle_t, _jobz: c_int, _range: c_int, _uplo: c_int, n: c_int, _a: *const c_void,
+                     _lda: c_int, _vl: $r, _vu: $r, _il: c_int, _iu: c_int, _meig: *mut c_int, _w: *const c_void,
+                     lw: *mut c_int) {
+                lw_n(h, n, lw)
+            }
+            fn $ev(h: cusolverDnHandle_t, jobz: c_int, range: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                   vl: $r, vu: $r, il: c_int, iu: c_int, meig: *mut c_int, w: *mut c_void, _work: *mut c_void,
+                   _lwork: c_int, inf: *mut c_int) {
+                let m = evx_entry::<$f>(h, 0, jobz, range, uplo, n, a, lda, std::ptr::null_mut(), 1, vl as f64,
+                                        vu as f64, il as i64, iu as i64, w, inf)?;
+                meig_out(meig, m)
+            }
+            fn $gvbs(h: cusolverDnHandle_t, _itype: c_int, _jobz: c_int, _range: c_int, _uplo: c_int, n: c_int,
+                     _a: *const c_void, _lda: c_int, _b: *const c_void, _ldb: c_int, _vl: $r, _vu: $r, _il: c_int,
+                     _iu: c_int, _meig: *mut c_int, _w: *const c_void, lw: *mut c_int) {
+                lw_n(h, n, lw)
+            }
+            fn $gv(h: cusolverDnHandle_t, itype: c_int, jobz: c_int, range: c_int, uplo: c_int, n: c_int,
+                   a: *mut c_void, lda: c_int, b: *mut c_void, ldb: c_int, vl: $r, vu: $r, il: c_int, iu: c_int,
+                   meig: *mut c_int, w: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int) {
+                if !(1..=3).contains(&itype) {
+                    return Err(CUSOLVER_STATUS_INVALID_VALUE);
+                }
+                let m = evx_entry::<$f>(h, itype, jobz, range, uplo, n, a, lda, b, ldb, vl as f64, vu as f64,
+                                        il as i64, iu as i64, w, inf)?;
+                meig_out(meig, m)
+            }
+        )*}
+    };
+}
+
+evx_entries! {
+    cusolverDnSsyevdx cusolverDnSsyevdx_bufferSize cusolverDnSsygvdx cusolverDnSsygvdx_bufferSize: [Re<f32>, f32];
+    cusolverDnDsyevdx cusolverDnDsyevdx_bufferSize cusolverDnDsygvdx cusolverDnDsygvdx_bufferSize: [Re<f64>, f64];
+    cusolverDnCheevdx cusolverDnCheevdx_bufferSize cusolverDnChegvdx cusolverDnChegvdx_bufferSize: [Co<f32>, f32];
+    cusolverDnZheevdx cusolverDnZheevdx_bufferSize cusolverDnZhegvdx cusolverDnZhegvdx_bufferSize: [Co<f64>, f64];
+}
+
+/// a 64-bit API size as the 32-bit one the code takes
+fn i32of(v: i64) -> R<c_int> {
+    c_int::try_from(v).map_err(|_| CUSOLVER_STATUS_NOT_SUPPORTED)
+}
+
+/// a generic API routine for the data type: f32, f64, complex f32, complex f64
+macro_rules! by_field {
+    ($dt:expr, $f:ident, $($a:expr),*) => {
+        match $dt {
+            CUDA_R_32F => $f::<Re<f32>>($($a),*),
+            CUDA_R_64F => $f::<Re<f64>>($($a),*),
+            complex::CUDA_C_32F => $f::<Co<f32>>($($a),*),
+            complex::CUDA_C_64F => $f::<Co<f64>>($($a),*),
+            _ => Err(CUSOLVER_STATUS_NOT_SUPPORTED),
+        }
+    };
+}
+
+unsafe fn xevx<F: Field>(h: cusolverDnHandle_t, jobz: c_int, range: c_int, uplo: c_int, n: i64, a: *mut c_void,
+                         lda: i64, vl: *const c_void, vu: *const c_void, il: i64, iu: i64, meig: *mut i64,
+                         w: *mut c_void, inf: *mut c_int) -> R {
+    // vl and vu: host values of W's (real) type
+    let rd = |p: *const c_void| -> f64 {
+        if p.is_null() {
+            0.0
+        } else if std::mem::size_of::<F::E>() == 4 {
+            *(p as *const f32) as f64
+        } else {
+            *(p as *const f64)
+        }
+    };
+    let (vl, vu) = if range == RANGE_V {
+        if vl.is_null() || vu.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        (rd(vl), rd(vu))
+    } else {
+        (0.0, 0.0)
+    };
+    let m = evx_entry::<F>(h, 0, jobz, range, uplo, i32of(n)?, a, i32of(lda)?, std::ptr::null_mut(), 1, vl, vu, il,
+                           iu, w, inf)?;
+    meig_out(meig, m as i64)
+}
+
+// ---------------------------------------------------------------------------------------- trtri, lauum
+
+/// trtri: the inverse of the triangular A in place (`uplo`'s triangle; with a unit diagonal its strict part only).
+/// Returns i if A(i, i) is zero (non-unit), A then unchanged.
+unsafe fn trtri<F: Field>(h: &mut Handle, uplo: c_int, diag: c_int, n: c_int, a: u64, lda: c_int) -> R<c_int> {
+    if !matches!(uplo, LOWER | UPPER) || !matches!(diag, NON_UNIT | UNIT) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut v = load::<F>(a, lda, n, n)?;
+    let (k, nu) = (F::K, n as usize);
+    let mine = |i: usize, j: usize| if uplo == LOWER { i >= j } else { i <= j };
+    if diag == NON_UNIT {
+        for i in 0..nu {
+            if v[k * (i + i * nu)..k * (i + i * nu) + k].iter().all(|&x| x == 0.0) {
+                return Ok(i as c_int + 1);
+            }
+        }
+    }
+    let mut t = vec![0.0; k * nu * nu];
+    let mut id = vec![0.0; k * nu * nu];
+    for j in 0..nu {
+        for i in 0..nu {
+            let at = k * (i + j * nu);
+            if i == j {
+                id[at] = 1.0;
+            }
+            if i == j && diag == UNIT {
+                t[at] = 1.0;
+            } else if mine(i, j) {
+                t[at..at + k].copy_from_slice(&v[at..at + k]);
+            }
+        }
+    }
+    let bytes = (k * nu * nu) as u64 * std::mem::size_of::<F::E>() as u64;
+    let (tt, x) = (tmp(bytes)?, tmp(bytes)?);
+    store::<F>(&t, tt.0, n, n, n)?;
+    store::<F>(&id, x.0, n, n, n)?;
+    F::trsm(h.bh(), LEFT, uplo, OP_N, n, n, tt.0, n, x.0, n)?;
+    let inv = load::<F>(x.0, n, n, n)?;
+    for j in 0..nu {
+        for i in 0..nu {
+            if mine(i, j) && !(i == j && diag == UNIT) {
+                let at = k * (i + j * nu);
+                v[at..at + k].copy_from_slice(&inv[at..at + k]);
+            }
+        }
+    }
+    store::<F>(&v, a, lda, n, n)?;
+    Ok(0)
+}
+
+unsafe fn xtrtri<F: Field>(h: cusolverDnHandle_t, uplo: c_int, diag: c_int, n: i64, a: *mut c_void, lda: i64,
+                           inf: *mut c_int) -> R {
+    let r = trtri::<F>(hd(h)?, uplo, diag, i32of(n)?, a as u64, i32of(lda)?)?;
+    info(inf, r)
+}
+
+/// lauum: U U^H (upper) or L^H L (lower) into `uplo`'s triangle of A, the other triangle left alone
+unsafe fn lauum<F: Field>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, inf: *mut c_int) -> R {
+    let h = hd(h)?;
+    if !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n > 0 {
+        let a = a as u64;
+        let t = full::<F>(a, lda, n, uplo, true)?;
+        let r = tmp((n * n) as u64 * esz::<F>())?;
+        if uplo == UPPER {
+            F::gemm(h.bh(), OP_N, F::H, n, n, n, t.0, n, t.0, n, r.0, n)?;
+        } else {
+            F::gemm(h.bh(), F::H, OP_N, n, n, n, t.0, n, t.0, n, r.0, n)?;
+        }
+        let (p, mut v) = (load::<F>(r.0, n, n, n)?, load::<F>(a, lda, n, n)?);
+        let (k, nu) = (F::K, n as usize);
+        for j in 0..nu {
+            for i in 0..nu {
+                if (uplo == LOWER && i >= j) || (uplo == UPPER && i <= j) {
+                    let at = k * (i + j * nu);
+                    v[at..at + k].copy_from_slice(&p[at..at + k]);
+                }
+            }
+        }
+        store::<F>(&v, a, lda, n, n)?;
+    }
+    info(inf, 0)
+}
+
+// ---------------------------------------------------------- approximate, polar and randomized SVDs
+
+/// the exact SVD's first `keep` singular values to s and, when asked, the first `keep` columns of U (m x keep) and
+/// V (n x keep); A is not changed. Returns the singular values (all min(m, n)).
+unsafe fn svd_cols<F: Field>(h: &mut Handle, m: c_int, n: c_int, a: u64, lda: c_int, keep: c_int, s: u64,
+                             u: Option<(u64, c_int)>, v: Option<(u64, c_int)>) -> R<Vec<f64>> {
+    let k = m.min(n);
+    let rsz = std::mem::size_of::<F::E>() as u64;
+    let es = esz::<F>();
+    let ac = copy::<F>(a, lda, m, n)?;
+    let st = tmp(k.max(1) as u64 * rsz)?;
+    let ut = tmp((m * k).max(1) as u64 * es)?;
+    let vt = tmp((n * k).max(1) as u64 * es)?;
+    let jobz = (u.is_some() || v.is_some()) as c_int;
+    F::svdj(h, jobz, true, m, n, ac.0, m, st.0, ut.0, m, vt.0, n)?;
+    let sv: Vec<F::E> = read_slice(st.0, k as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    if keep > 0 {
+        write_slice(s, &sv[..keep as usize]).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        if let Some((up, ldu)) = u {
+            copy_to::<F>(ut.0, m, up, ldu, m, keep)?;
+        }
+        if let Some((vp, ldv)) = v {
+            copy_to::<F>(vt.0, n, vp, ldv, n, keep)?;
+        }
+    }
+    Ok(sv.iter().map(|x| x.to_f64()).collect())
+}
+
+/// gesvdaStridedBatched: the leading `rank` singular triplets of each m x n A (m >= n): S, U (m x rank), V (n x rank),
+/// and |A - U S V^H|_F (host h_R_nrmF), the norm of the singular values left out
+unsafe fn gesvda<F: Field>(h: cusolverDnHandle_t, jobz: c_int, rank: c_int, m: c_int, n: c_int, a: *const c_void,
+                           lda: c_int, sa: i64, s: *mut c_void, ss: i64, u: *mut c_void, ldu: c_int, su: i64,
+                           v: *mut c_void, ldv: c_int, sv: i64, inf: *mut c_int, rn: *mut f64, batch: c_int) -> R {
+    let h = hd(h)?;
+    if !matches!(jobz, 0 | 1) || n < 1 || m < n || rank < 1 || rank > n || lda < m || batch < 0
+        || (jobz == 1 && (ldu < m || ldv < n))
+    {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (es, rsz) = (esz::<F>(), std::mem::size_of::<F::E>() as u64);
+    for i in 0..batch as u64 {
+        let vecs = |p: *mut c_void, ld: c_int, st: i64| (jobz == 1).then(|| (p as u64 + i * st as u64 * es, ld));
+        let sig = svd_cols::<F>(h, m, n, a as u64 + i * sa as u64 * es, lda, rank, s as u64 + i * ss as u64 * rsz,
+                                vecs(u, ldu, su), vecs(v, ldv, sv))?;
+        if !rn.is_null() {
+            *rn.add(i as usize) = sig[rank as usize..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        }
+        info(if inf.is_null() { inf } else { inf.add(i as usize) }, 0)?;
+    }
+    Ok(())
+}
+
+/// Xgesvdp: A = U S V^H (V not transposed), econ or full, any m x n; the error estimate (host) is 0
+unsafe fn xgesvdp<F: Field>(h: cusolverDnHandle_t, jobz: c_int, econ: c_int, m: i64, n: i64, a: *mut c_void, lda: i64,
+                            s: *mut c_void, u: *mut c_void, ldu: i64, v: *mut c_void, ldv: i64, inf: *mut c_int,
+                            err: *mut f64) -> R {
+    let h = hd(h)?;
+    let (m, n, lda, ldu, ldv) = (i32of(m)?, i32of(n)?, i32of(lda)?, i32of(ldu)?, i32of(ldv)?);
+    if m < 0 || n < 0 || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let ac = copy::<F>(a as u64, lda, m, n)?;
+    F::svdj(h, jobz, econ != 0, m, n, ac.0, m, s as u64, u as u64, ldu, v as u64, ldv)?;
+    if !err.is_null() {
+        *err = 0.0;
+    }
+    info(inf, 0)
+}
+
+/// Xgesvdr: the leading k singular triplets (Srand, and Urand m x k, Vrand n x k for jobu / jobv 'S'), exactly
+unsafe fn xgesvdr<F: Field>(h: cusolverDnHandle_t, jobu: c_char, jobv: c_char, m: i64, n: i64, k: i64, a: *mut c_void,
+                            lda: i64, s: *mut c_void, u: *mut c_void, ldu: i64, v: *mut c_void, ldv: i64,
+                            inf: *mut c_int) -> R {
+    let h = hd(h)?;
+    let (m, n, k, lda, ldu, ldv) = (i32of(m)?, i32of(n)?, i32of(k)?, i32of(lda)?, i32of(ldu)?, i32of(ldv)?);
+    let (ju, jv) = (jobu as u8, jobv as u8);
+    if !b"SN".contains(&ju) || !b"SN".contains(&jv) || m < 0 || n < 0 || k < 1 || k > m.min(n) || lda < m.max(1)
+        || (ju == b'S' && ldu < m.max(1)) || (jv == b'S' && ldv < n.max(1))
+    {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    svd_cols::<F>(h, m, n, a as u64, lda, k, s as u64, (ju == b'S').then(|| (u as u64, ldu)),
+                  (jv == b'S').then(|| (v as u64, ldv)))?;
+    info(inf, 0)
+}
+
+unsafe fn xsyev_batched<F: Field>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: i64, a: *mut c_void, lda: i64,
+                                  w: *mut c_void, inf: *mut c_int, batch: i64) -> R {
+    F::eig_batched(h, jobz, uplo, i32of(n)?, a as u64, i32of(lda)?, w as u64, inf, i32of(batch)?)
+}
+
+sdcz! {
+    cusolverDnSlauum_bufferSize cusolverDnDlauum_bufferSize cusolverDnClauum_bufferSize cusolverDnZlauum_bufferSize
+        (h: cusolverDnHandle_t, _uplo: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) => lw_f(h, n, lw);
+    cusolverDnSlauum cusolverDnDlauum cusolverDnClauum cusolverDnZlauum
+        (h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, _work: *mut c_void, _lwork: c_int,
+         inf: *mut c_int) => lauum(h, uplo, n, a, lda, inf);
+    cusolverDnSgesvdaStridedBatched_bufferSize cusolverDnDgesvdaStridedBatched_bufferSize
+    cusolverDnCgesvdaStridedBatched_bufferSize cusolverDnZgesvdaStridedBatched_bufferSize
+        (h: cusolverDnHandle_t, _jobz: c_int, _rank: c_int, m: c_int, _n: c_int, _a: *const c_void, _lda: c_int,
+         _sa: i64, _s: *const c_void, _ss: i64, _u: *const c_void, _ldu: c_int, _su: i64, _v: *const c_void,
+         _ldv: c_int, _sv: i64, lw: *mut c_int, _batch: c_int) => lw_f(h, m, lw);
+    cusolverDnSgesvdaStridedBatched cusolverDnDgesvdaStridedBatched cusolverDnCgesvdaStridedBatched
+    cusolverDnZgesvdaStridedBatched
+        (h: cusolverDnHandle_t, jobz: c_int, rank: c_int, m: c_int, n: c_int, a: *const c_void, lda: c_int, sa: i64,
+         s: *mut c_void, ss: i64, u: *mut c_void, ldu: c_int, su: i64, v: *mut c_void, ldv: c_int, sv: i64,
+         _work: *mut c_void, _lwork: c_int, inf: *mut c_int, rn: *mut f64, batch: c_int)
+        => gesvda(h, jobz, rank, m, n, a, lda, sa, s, ss, u, ldu, su, v, ldv, sv, inf, rn, batch);
+}
+
+entry! {
+    fn cusolverDnXsyevdx_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobz: c_int, _range: c_int,
+                                    _uplo: c_int, n: i64, _ta: c_int, _a: *const c_void, _lda: i64, _vl: *const c_void,
+                                    _vu: *const c_void, _il: i64, _iu: i64, _meig: *mut i64, _tw: c_int,
+                                    _w: *const c_void, _tc: c_int, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXsyevdx(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobz: c_int, range: c_int, uplo: c_int, n: i64,
+                         ta: c_int, a: *mut c_void, lda: i64, vl: *const c_void, vu: *const c_void, il: i64, iu: i64,
+                         meig: *mut i64, tw: c_int, w: *mut c_void, _tc: c_int, _bd: *mut c_void, _sd: usize,
+                         _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if tw != real_of(ta) {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_field!(ta, xevx, h, jobz, range, uplo, n, a, lda, vl, vu, il, iu, meig, w, inf)
+    }
+    fn cusolverDnXtrtri_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, _diag: c_int, n: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXtrtri(h: cusolverDnHandle_t, uplo: c_int, diag: c_int, n: i64, ta: c_int, a: *mut c_void, lda: i64,
+                        _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        by_field!(ta, xtrtri, h, uplo, diag, n, a, lda, inf)
+    }
+    fn cusolverDnXgesvdp_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobz: c_int, _econ: c_int, m: i64,
+                                    n: i64, _ta: c_int, _a: *const c_void, _lda: i64, _ts: c_int, _s: *const c_void,
+                                    _tu: c_int, _u: *const c_void, _ldu: i64, _tv: c_int, _v: *const c_void, _ldv: i64,
+                                    _tc: c_int, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, m.max(n).max(1) as usize * 8)
+    }
+    fn cusolverDnXgesvdp(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobz: c_int, econ: c_int, m: i64, n: i64,
+                         ta: c_int, a: *mut c_void, lda: i64, ts: c_int, s: *mut c_void, tu: c_int, u: *mut c_void,
+                         ldu: i64, tv: c_int, v: *mut c_void, ldv: i64, _tc: c_int, _bd: *mut c_void, _sd: usize,
+                         _bh: *mut c_void, _sh: usize, inf: *mut c_int, err: *mut f64) {
+        if ts != real_of(ta) || tu != ta || tv != ta {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_field!(ta, xgesvdp, h, jobz, econ, m, n, a, lda, s, u, ldu, v, ldv, inf, err)
+    }
+    fn cusolverDnXgesvdr_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobu: c_char, _jobv: c_char,
+                                    m: i64, n: i64, _k: i64, _pp: i64, _niters: i64, _ta: c_int, _a: *const c_void,
+                                    _lda: i64, _ts: c_int, _s: *const c_void, _tu: c_int, _u: *const c_void,
+                                    _ldu: i64, _tv: c_int, _v: *const c_void, _ldv: i64, _tc: c_int, dev: *mut usize,
+                                    host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, m.max(n).max(1) as usize * 8)
+    }
+    fn cusolverDnXgesvdr(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobu: c_char, jobv: c_char, m: i64, n: i64,
+                         k: i64, _pp: i64, _niters: i64, ta: c_int, a: *mut c_void, lda: i64, ts: c_int,
+                         s: *mut c_void, tu: c_int, u: *mut c_void, ldu: i64, tv: c_int, v: *mut c_void, ldv: i64,
+                         _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if ts != real_of(ta) || tu != ta || tv != ta {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_field!(ta, xgesvdr, h, jobu, jobv, m, n, k, a, lda, s, u, ldu, v, ldv, inf)
+    }
+    fn cusolverDnXsyevBatched_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobz: c_int, _uplo: c_int,
+                                         n: i64, _ta: c_int, _a: *const c_void, _lda: i64, _tw: c_int,
+                                         _w: *const c_void, _tc: c_int, dev: *mut usize, host: *mut usize,
+                                         _batch: i64) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXsyevBatched(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobz: c_int, uplo: c_int, n: i64,
+                              ta: c_int, a: *mut c_void, lda: i64, tw: c_int, w: *mut c_void, _tc: c_int,
+                              _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize, inf: *mut c_int,
+                              batch: i64) {
+        if tw != real_of(ta) {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_field!(ta, xsyev_batched, h, jobz, uplo, n, a, lda, w, inf, batch)
+    }
 }

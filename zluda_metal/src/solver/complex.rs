@@ -653,4 +653,4 @@ cz! {
 }
 
 mod eig;
-pub(super) use eig::{heev, syevd_entry, xgesvd};
+pub(super) use eig::{gesvdj as gesvdj_c, heev, heevj_entry, syevd_entry, xgesvd};

@@ -866,6 +866,182 @@ def jsmall(p, t, ru=1):
     return k.text()
 
 
+def crotate_pair(k, t, mem, bp, bq, lane, rows, valid, tol, vmem, vp, vq, vrows, wv, ru=2, fit_only=False):
+    """rotate_pair for complex columns (interleaved re, im; bp, bq, vp, vq offsets in reals): with the dots
+    al = |x|^2, be = |y|^2, g = x^H y, y is turned by conj(e), e = g / |g| (x^H y real then), and the real rotation
+    of (al, be, |g|) applied; V's columns the same. Returns whether it rotated"""
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    f = FAST and t == "f32"
+
+    def rows_at(i, n_):
+        rs = [k.add(i, 32 * u) for u in range(ru)]
+        return [k.cmpi("slt", r, n_) for r in rs], [k.mins(r, k.sub(n_, 1)) for r in rs]
+
+    def masked(m_, base, ok, rc):
+        out = []
+        for o, r in zip(ok, rc):
+            e = k.add(base, k.add(r, r))
+            out.append((k.select(o, k.load(m_, e), zero), k.select(o, k.load(m_, k.add(e, 1)), zero)))
+        return out
+
+    def dots(xs, ys, acc):
+        al, be, gr, gi = acc
+        for (xr, xi), (yr, yi) in zip(xs, ys):
+            al = k.fma(xi, xi, k.fma(xr, xr, al))
+            be = k.fma(yi, yi, k.fma(yr, yr, be))
+            gr = k.fma(xi, yi, k.fma(xr, yr, gr))
+            gi = k.fma(xr, yi, k.fma(k.neg(xi), yr, gi))
+        return al, be, gr, gi
+
+    def rotation(parts):
+        al, be, gr, gi = [k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (x, t, t), t) for x in parts]
+        ga = k.math("sqrt", k.fma(gr, gr, k.mul(gi, gi)), f)
+        big = k.band(valid, k.cmpf("ogt", ga, k.mul(tol, k.math("sqrt", k.mul(al, be), f))))
+        gs = k.select(big, ga, one)
+        rg = k.divf(one, gs, f)
+        er, ei = k.mul(gr, rg), k.mul(gi, rg)
+        zeta = k.divf(k.sub(be, al), k.add(gs, gs), f)
+        sg = k.select(k.cmpf("oge", zeta, zero), one, k.const(-1.0, t))
+        tt = k.divf(sg, k.add(k.math("absf", zeta), k.math("sqrt", k.fma(zeta, zeta, one), f)), f)
+        c = k.math("rsqrt", k.fma(tt, tt, one), f) if f else k.divf(one, k.math("sqrt", k.fma(tt, tt, one)))
+        return big, c, k.mul(c, tt), er, ei
+
+    def put(m_, p_, q_, ok, rc, xs, ys, c, sn, er, ei):
+        ns = k.neg(sn)
+        for o, r, (xr, xi), (yr, yi) in zip(ok, rc, xs, ys):
+            with k.if_(o):
+                # y~ = conj(e) y
+                tr = k.fma(er, yr, k.mul(ei, yi))
+                ti = k.fma(er, yi, k.mul(k.neg(ei), yr))
+                ep, eq = k.add(p_, k.add(r, r)), k.add(q_, k.add(r, r))
+                k.store(k.fma(c, xr, k.mul(ns, tr)), m_, ep)
+                k.store(k.fma(c, xi, k.mul(ns, ti)), m_, k.add(ep, 1))
+                k.store(k.fma(sn, xr, k.mul(c, tr)), m_, eq)
+                k.store(k.fma(sn, xi, k.mul(c, ti)), m_, k.add(eq, 1))
+                k.yield_()
+
+    z4 = (zero, zero, zero, zero)
+    if fit_only:
+        # the caller's columns always fit (rows, vrows <= 32 ru): no loop path, fewer registers
+        ok, rc = rows_at(lane, rows)
+        xs, ys = masked(mem, bp, ok, rc), masked(mem, bq, ok, rc)
+        vok, vrc = rows_at(lane, vrows)
+        vxs, vys = masked(vmem, vp, vok, vrc), masked(vmem, vq, vok, vrc)
+        big, c, sn, er, ei = rotation(dots(xs, ys, z4))
+        with k.if_(big):
+            put(mem, bp, bq, ok, rc, xs, ys, c, sn, er, ei)
+            with k.if_(wv):
+                put(vmem, vp, vq, vok, vrc, vxs, vys, c, sn, er, ei)
+                k.yield_()
+            k.yield_()
+        return big
+    cap = k.const(32 * ru, "i32")
+    fits = k.band(k.cmpi("sle", rows, cap), k.cmpi("sle", vrows, cap))
+    with k.if_(fits, ["i1"]) as fi:
+        ok, rc = rows_at(lane, rows)
+        xs, ys = masked(mem, bp, ok, rc), masked(mem, bq, ok, rc)
+        vok, vrc = rows_at(lane, vrows)
+        vxs, vys = masked(vmem, vp, vok, vrc), masked(vmem, vq, vok, vrc)
+        big, c, sn, er, ei = rotation(dots(xs, ys, z4))
+        with k.if_(big):
+            put(mem, bp, bq, ok, rc, xs, ys, c, sn, er, ei)
+            with k.if_(wv):
+                put(vmem, vp, vq, vok, vrc, vxs, vys, c, sn, er, ei)
+                k.yield_()
+            k.yield_()
+        k.yield_(big)
+        fi.else_()
+        with k.for_(lane, rows, 32 * ru, list(z4)) as (i, acc):
+            ok, rc = rows_at(i, rows)
+            k.yield_(*dots(masked(mem, bp, ok, rc), masked(mem, bq, ok, rc), acc))
+        big, c, sn, er, ei = rotation(k._last_for.results)
+        with k.if_(big):
+            def apply(m_, p_, q_, n_):
+                with k.for_(lane, n_, 32 * ru) as i:
+                    ok, rc = rows_at(i, n_)
+                    put(m_, p_, q_, ok, rc, masked(m_, p_, ok, rc), masked(m_, q_, ok, rc), c, sn, er, ei)
+
+            apply(mem, bp, bq, rows)
+            with k.if_(wv):
+                apply(vmem, vp, vq, vrows)
+                k.yield_()
+            k.yield_()
+        k.yield_(big)
+    return fi.results[0]
+
+
+def cjsmall(p, t, ru=2, fit_only=False):
+    """{p}cjsmall(m, n, nn, b, v, withv, tol, maxsw, flag): jsmall for a complex B (m x n) and V (n x n), interleaved
+    re, im (2 (m + n) n <= JCAP reals): the whole one-sided Jacobi in one workgroup; flag[0] = the sweeps done"""
+    cap = JCAP[t]
+    k = Kernel("%scjsmall%s" % (p, "f%d" % ru if fit_only else ""), [("m", "i32"), ("n", "i32"), ("nn", "i32"), ("b", buf(t)), ("v", buf(t)),
+                                 ("withv", "i32"), ("tol", t), ("maxsw", "i32"), ("flag", buf("i32"))],
+               workgroup=[("sh", "memref<%dx%s, 3>" % (cap, t)), ("gf", "memref<32xi32, 3>")])
+    k.ids()
+    tid = k.from_index(k.tid)
+    T = k.from_index(k.bdim)
+    lane = k.remu(tid, 32)
+    grp = k.divu(tid, 32)
+    ng = k.divu(T, 32)
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    n1 = k.sub("nn", 1)
+    half = k.divu("nn", 2)
+    wv = k.cmpi("ne", "withv", 0)
+    mn = k.mul(k.mul("m", "n"), 2)
+    nsq = k.mul(k.mul("n", "n"), 2)
+    m2, n2 = k.add("m", "m"), k.add("n", "n")
+    with k.for_(tid, mn, T) as e:
+        k.store(k.load("b", e), "sh", e)
+    with k.if_(wv):
+        with k.for_(tid, nsq, T) as e:
+            # real part (even e) of a diagonal entry: e / 2 = i + j n with i = j
+            h = k.divu(e, 2)
+            d = k.band(k.cmpi("eq", k.remu(e, 2), 0), k.cmpi("eq", k.remu(h, "n"), k.divu(h, "n")))
+            k.store(k.select(d, one, zero), "sh", k.add(mn, e))
+        k.yield_()
+    k.barrier()
+    with k.for_(0, "maxsw", 1, [k.const(1, "i32"), k.const(0, "i32")]) as (sw, (cont, done)):
+        with k.if_(k.cmpi("ne", cont, 0), ["i32", "i32"]) as fi:
+            with k.for_(0, n1, 1, [k.const(0, "i32")]) as (rnd, (rot0,)):
+                with k.for_(grp, half, ng, [rot0]) as (pr, (rot,)):
+                    def slot(x):
+                        return k.select(k.cmpi("eq", x, 0), k.const(0, "i32"), wrap1(k, x, rnd, n1))
+
+                    s0, s1 = slot(pr), slot(k.sub(n1, pr))
+                    pc, qc = k.mins(s0, s1), k.maxs(s0, s1)
+                    valid = k.cmpi("slt", qc, "n")
+                    qe = k.select(valid, qc, pc)
+                    big = crotate_pair(k, t, "sh", k.mul(pc, m2), k.mul(qe, m2), lane, "m", valid, "tol",
+                                       "sh", k.add(mn, k.mul(pc, n2)), k.add(mn, k.mul(qe, n2)), "n", wv, ru=ru, fit_only=fit_only)
+                    k.yield_(k.select(big, k.const(1, "i32"), rot))
+                k.barrier()
+                k.yield_(k._last_for.results[0])
+            mine = k._last_for.results[0]
+            with k.if_(k.cmpi("eq", lane, 0)):
+                k.store(mine, "gf", grp)
+                k.yield_()
+            k.barrier()
+            with k.for_(0, ng, 1, [k.const(0, "i32")]) as (g, (anyr,)):
+                k.yield_(k.bor(anyr, k.load("gf", g)))
+            anyr = k._last_for.results[0]
+            k.barrier()
+            k.yield_(anyr, k.add(done, 1))
+            fi.else_()
+            k.yield_(cont, done)
+        k.yield_(*fi.results)
+    sweeps = k._last_for.results[1]
+    with k.for_(tid, mn, T) as e:
+        k.store(k.load("sh", e), "b", e)
+    with k.if_(wv):
+        with k.for_(tid, nsq, T) as e:
+            k.store(k.load("sh", k.add(mn, e)), "v", e)
+        k.yield_()
+    with k.if_(k.cmpi("eq", tid, 0)):
+        k.store(sweeps, "flag", 0)
+        k.yield_()
+    return k.text()
+
+
 def jinit(p, t):
     """B (m x n) = A, its symmetric completion (mode 1 lower, 2 upper) or its upper triangle (3), and B2 = B too if
     dup, V = I, colsum = the column sums of |B|: a SIMD group a column, its lanes over the rows 4 at a time (the loads
@@ -962,7 +1138,8 @@ def main():
     funcs = []
     for p, t in TYPES.items():
         funcs += [getf2(p, t), getf2r(p, t), getf2r(p, t, single=True), laswp(p, t), potf2(p, t), geqr2r(p, t), geqr2r(p, t, single=True), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
-                  diagadd(p, t), coldot(p, t), permcols(p, t)]
+                  diagadd(p, t), coldot(p, t), permcols(p, t), cjsmall(p, t), cjsmall(p, t, 1, True),
+                  cjsmall(p, t, 2, True)]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import gen_extra  # the complex kernels
     funcs += gen_extra.kernels()

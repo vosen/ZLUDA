@@ -396,6 +396,39 @@ def sobol32_against_directions(r):
     assert np.array_equal(np.concatenate([a1, a2], 1), want(0, 160)), "a call continues the sequence"
 
 
+@case
+def sobol_tables(r):
+    """curandGetDirectionVectors32 / 64 and curandGetScrambleConstants32 / 64 are the generators' own tables:
+    direction b of dimension d is point 2^(b+1) - 1 (Gray code 2^b), a scramble constant is a scrambled point 0"""
+    dims, nb = 5, 12
+    for bits, ty, sty, sets, fn, dt in ((32, SOBOL32, SCRAMBLED_SOBOL32, (101, 102), "curandGenerate", np.uint32),
+                                        (64, SOBOL64, SCRAMBLED_SOBOL64, (103, 104), "curandGenerateLongLong",
+                                         np.uint64)):
+        word = ctypes.c_uint32 if bits == 32 else ctypes.c_uint64
+        for st in sets:
+            pv = ctypes.POINTER(word)()
+            r.ok(getattr(r.l, "curandGetDirectionVectors%d" % bits)(ctypes.byref(pv), st), "directions")
+            table = np.ctypeslib.as_array(pv, shape=(20000 * bits,)).reshape(20000, bits)
+            for b in range(nb):
+                g = r.gen(ty)
+                r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
+                r.ok(r.l.curandSetGeneratorOffset(g, ctypes.c_uint64((1 << (b + 1)) - 1)), "offset")
+                x = r.run(g, fn, dt, dims)
+                r.l.curandDestroyGenerator(g)
+                assert np.array_equal(x, table[:dims, b]), "%d-bit set %d direction %d: %s vs %s" % (
+                    bits, st, b, x, table[:dims, b])
+        bad = ctypes.POINTER(word)()
+        assert getattr(r.l, "curandGetDirectionVectors%d" % bits)(ctypes.byref(bad), 999) != 0, "bad set accepted"
+        pc = ctypes.POINTER(word)()
+        r.ok(getattr(r.l, "curandGetScrambleConstants%d" % bits)(ctypes.byref(pc)), "scramble constants")
+        sc = np.ctypeslib.as_array(pc, shape=(20000,))
+        g = r.gen(sty)
+        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
+        x = r.run(g, fn, dt, dims)
+        r.l.curandDestroyGenerator(g)
+        assert np.array_equal(x, sc[:dims]), "%d-bit scramble constants: %s vs %s" % (bits, x, sc[:dims])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

@@ -1041,6 +1041,207 @@ for code, dt in ((0, np.float32), (1, np.float64), (4, np.complex64), (5, np.com
         return e, (2e-5 if rdt == np.float32 else 1e-12) * np.sqrt(n)
 
 
+for code, dt in ((0, np.float32), (1, np.float64), (4, np.complex64), (5, np.complex128)):
+    @case
+    def level1_ex_more(b, code=code, dt=dt):
+        """CopyEx, SwapEx, IamaxEx, IaminEx, AsumEx, RotEx (complex data: a complex s, Crot, and a real one, Csrot)"""
+        n, incx, incy = 257, 3, 2
+        cplx = np.issubdtype(dt, np.complexfloating)
+        rdt = np.float32 if dt in (np.float32, np.complex64) else np.float64
+        rcode = 0 if rdt == np.float32 else 1
+        wide = np.complex128 if cplx else np.float64
+
+        def rnd(size):
+            v = rng.standard_normal(size)
+            if cplx:
+                v = v + 1j * rng.standard_normal(size)
+            return v.astype(dt)
+
+        x, y = rnd(n * incx), rnd(n * incy)
+        e = 0.0
+        px, _ = b.dev(x)
+        py, _ = b.dev(y)
+        b.call("cublasCopyEx", b.h, n, c_void_p(px), code, incx, c_void_p(py), code, incy)
+        want = y.copy()
+        want[::incy] = x[::incx]
+        e = max(e, crel(b.get(py, y), want))
+        py, _ = b.dev(y)
+        b.call("cublasSwapEx", b.h, n, c_void_p(px), code, incx, c_void_p(py), code, incy)
+        wx, wy = x.copy(), y.copy()
+        wx[::incx], wy[::incy] = y[::incy], x[::incx]
+        e = max(e, crel(b.get(px, x), wx), crel(b.get(py, y), wy))
+        px, _ = b.dev(x)
+        py, _ = b.dev(y)
+        xs = x[::incx].astype(wide)
+        mag = np.abs(xs.real) + np.abs(xs.imag) if cplx else np.abs(xs)
+        r = np.zeros(1, np.int32)
+        b.call("cublasIamaxEx", b.h, n, c_void_p(px), code, incx, c_void_p(r.ctypes.data))
+        e = max(e, 0.0 if r[0] == np.argmax(mag) + 1 else 1.0)
+        b.call("cublasIaminEx", b.h, n, c_void_p(px), code, incx, c_void_p(r.ctypes.data))
+        e = max(e, 0.0 if r[0] == np.argmin(mag) + 1 else 1.0)
+        a = np.zeros(1, rdt)
+        b.call("cublasAsumEx", b.h, n, c_void_p(px), code, incx, c_void_p(a.ctypes.data), rcode, code)
+        e = max(e, abs(a[0] - mag.sum()) / mag.sum())
+        ys = y[::incy].astype(wide)
+        cv, cvk = ptr_c(0.6, rdt)
+        for sv in ([0.8 + 0.3j, -0.2j] if cplx else [0.8]) + [0.8]:
+            scode = code if isinstance(sv, complex) else rcode
+            sp, spk = ptr_c(sv, dt if isinstance(sv, complex) else rdt)
+            px, _ = b.dev(x)
+            py, _ = b.dev(y)
+            b.call("cublasRotEx", b.h, n, c_void_p(px), code, incx, c_void_p(py), code, incy, cv, sp, scode, code)
+            # x' = c x + s y, y' = -conj(s) x + c y
+            wx, wy = x.astype(wide), y.astype(wide)
+            wx[::incx] = 0.6 * xs + sv * ys
+            wy[::incy] = -np.conj(sv) * xs + 0.6 * ys
+            e = max(e, crel(b.get(px, x), wx), crel(b.get(py, y), wy))
+        return e, (2e-5 if rdt == np.float32 else 1e-12) * np.sqrt(n)
+
+
+@case
+def hgemm_batched(b):
+    """HgemmBatched with the matrices in one buffer, shuffled pointer arrays"""
+    m, n, k, batch = 20, 12, 32, 4
+    A = f16(rng.standard_normal((batch, k, m)))
+    B = f16(rng.standard_normal((batch, n, k)))
+    C = f16(rng.standard_normal((batch, n, m)))
+    pa, _ = b.dev(A)
+    pb, _ = b.dev(B)
+    pc, c0 = b.dev(C)
+    order = (2, 0, 3, 1)
+    arr = lambda base, size: b.dev(np.array([base + q * size * 2 for q in order], np.uint64))[0]
+    one = np.array([1.0], np.float16).view(np.uint16)
+    half = np.array([0.5], np.float16).view(np.uint16)
+    alp, _k1 = ptr(int(one[0]), ctypes.c_uint16)
+    bep, _k2 = ptr(int(half[0]), ctypes.c_uint16)
+    b.call("cublasHgemmBatched", b.h, N, N, m, n, k, alp, c_void_p(arr(pa, k * m)), m, c_void_p(arr(pb, n * k)), k,
+           bep, c_void_p(arr(pc, n * m)), m, batch)
+    got = b.get(pc, c0).astype(np.float64)
+    e = 0.0
+    for q in range(batch):
+        want = (A[q].astype(np.float64).T @ B[q].astype(np.float64).T + 0.5 * c0[q].astype(np.float64).T).T
+        e = max(e, rel(got[q], want))
+    return e, 2e-3
+
+
+for dt in (np.float32, np.float64):
+    @case
+    def gemm_grouped_batched(b, dt=dt):
+        """Sgemm / DgemmGroupedBatched and GemmGroupedBatchedEx: two groups of different shapes, operations and
+        scalars, their problems in one pointer array each; device pointer mode does not change the host scalars"""
+        groups = [(N, N, 7, 5, 9, 1.5, 0.0, 2), (T, N, 4, 6, 3, -1.0, 0.5, 3)]
+        tot = sum(g[-1] for g in groups)
+        mats, want = [], []
+        for ta, tb, m, n, k, al, be, cnt in groups:
+            for _ in range(cnt):
+                # column-major storage: numpy arrays of shape (columns, rows)
+                A = rng.standard_normal((k, m) if ta == N else (m, k)).astype(dt)
+                B = rng.standard_normal((n, k)).astype(dt)
+                C = rng.standard_normal((n, m)).astype(dt)
+                mats.append((A, B, C))
+        e = 0.0
+        for fn in ("cublas%sgemmGroupedBatched" % P(dt), "cublasGemmGroupedBatchedEx"):
+            for mode in (0, 1):
+                ptrs_a, ptrs_b, ptrs_c, c0s = [], [], [], []
+                for A, B, C in mats:
+                    ptrs_a.append(b.dev(A)[0])
+                    ptrs_b.append(b.dev(B)[0])
+                    pc, c0 = b.dev(C)
+                    ptrs_c.append(pc)
+                    c0s.append(c0)
+                pa = b.dev(np.array(ptrs_a, np.uint64))[0]
+                pb = b.dev(np.array(ptrs_b, np.uint64))[0]
+                pcs = b.dev(np.array(ptrs_c, np.uint64))[0]
+                I = lambda vals: np.array(vals, np.int32)
+                ta_, tb_ = I([g[0] for g in groups]), I([g[1] for g in groups])
+                ms, ns, ks = I([g[2] for g in groups]), I([g[3] for g in groups]), I([g[4] for g in groups])
+                lda = I([g[2] if g[0] == N else g[4] for g in groups])
+                ldb, ldc = I([g[4] for g in groups]), I([g[2] for g in groups])
+                als, bes = np.array([g[5] for g in groups], dt), np.array([g[6] for g in groups], dt)
+                sizes = I([g[-1] for g in groups])
+                P_ = lambda v: c_void_p(v.ctypes.data)
+                b.set_pointer_mode(mode)
+                try:
+                    if fn.endswith("Ex"):
+                        tc = 0 if dt == np.float32 else 1
+                        comp = 68 if dt == np.float32 else 70
+                        b.call(fn, b.h, P_(ta_), P_(tb_), P_(ms), P_(ns), P_(ks), P_(als), c_void_p(pa), tc, P_(lda),
+                               c_void_p(pb), tc, P_(ldb), P_(bes), c_void_p(pcs), tc, P_(ldc), len(groups), P_(sizes),
+                               comp)
+                    else:
+                        b.call(fn, b.h, P_(ta_), P_(tb_), P_(ms), P_(ns), P_(ks), P_(als), c_void_p(pa), P_(lda),
+                               c_void_p(pb), P_(ldb), P_(bes), c_void_p(pcs), P_(ldc), len(groups), P_(sizes))
+                finally:
+                    b.set_pointer_mode(0)
+                q = 0
+                for ta, tb, m, n, k, al, be, cnt in groups:
+                    for _ in range(cnt):
+                        A, B, C = mats[q]
+                        Acm = A.T.astype(np.float64)
+                        opA = Acm if ta == N else Acm.T
+                        Bcm = B.T.astype(np.float64)
+                        w = al * opA @ Bcm + be * c0s[q].T.astype(np.float64)
+                        e = max(e, rel(b.get(ptrs_c[q], c0s[q]).T, w))
+                        q += 1
+        return e, tol(dt, 9)
+
+
+@case
+def cgemm3m_forms(b):
+    """Cgemm3mStridedBatched, Cgemm3mBatched and Cgemm3mEx against numpy"""
+    m, n, k, batch = 6, 5, 7, 3
+    cx = lambda *sh: (rng.standard_normal(sh) + 1j * rng.standard_normal(sh)).astype(np.complex64)
+    A, B, C = cx(batch, k, m), cx(batch, n, k), cx(batch, n, m)
+    al, be = np.array([0.5 + 1j], np.complex64), np.array([-1.0 + 0.5j], np.complex64)
+    pal, pbe = c_void_p(al.ctypes.data), c_void_p(be.ctypes.data)
+    pa, _ = b.dev(A)
+    pb, _ = b.dev(B)
+    want = [(al[0] * A[q].T.astype(np.complex128) @ B[q].T + be[0] * C[q].T).T for q in range(batch)]
+    e = 0.0
+    pc, c0 = b.dev(C)
+    b.call("cublasCgemm3mStridedBatched", b.h, N, N, m, n, k, pal, c_void_p(pa), m, c_int64(k * m), c_void_p(pb), k,
+           c_int64(n * k), pbe, c_void_p(pc), m, c_int64(n * m), batch)
+    e = max(e, max(crel(b.get(pc, c0)[q], want[q]) for q in range(batch)))
+    pc, c0 = b.dev(C)
+    arr = lambda base, size: b.dev(np.array([base + q * size * 8 for q in range(batch)], np.uint64))[0]
+    b.call("cublasCgemm3mBatched", b.h, N, N, m, n, k, pal, c_void_p(arr(pa, k * m)), m, c_void_p(arr(pb, n * k)), k,
+           pbe, c_void_p(arr(pc, n * m)), m, batch)
+    e = max(e, max(crel(b.get(pc, c0)[q], want[q]) for q in range(batch)))
+    pc, c0 = b.dev(C)
+    b.call("cublasCgemm3mEx", b.h, N, N, m, n, k, pal, c_void_p(pa), 4, m, c_void_p(pb), 4, k, pbe, c_void_p(pc), 4, m)
+    e = max(e, crel(b.get(pc, c0)[0], want[0]))
+    return e, 2e-5 * np.sqrt(k)
+
+
+@case
+def csyrk_cherk_ex(b):
+    """CsyrkEx, Csyrk3mEx, CherkEx, Cherk3mEx (complex f32 data) against numpy, the other triangle untouched"""
+    n, k = 9, 6
+    A = (rng.standard_normal((k, n)) + 1j * rng.standard_normal((k, n))).astype(np.complex64)  # col-major n x k
+    C = (rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))).astype(np.complex64)
+    pa, _ = b.dev(A)
+    Acm = A.T.astype(np.complex128)
+    e = 0.0
+    lower = np.tril(np.ones((n, n), bool))
+    for fn, herm in (("cublasCsyrkEx", False), ("cublasCsyrk3mEx", False), ("cublasCherkEx", True),
+                     ("cublasCherk3mEx", True)):
+        pc, c0 = b.dev(C)
+        if herm:
+            al, alk = ptr(0.5, ctypes.c_float)
+            be, bek = ptr(2.0, ctypes.c_float)
+            w = 0.5 * Acm @ Acm.conj().T + 2.0 * c0.T
+        else:
+            ala, be_a = np.array([0.5 - 1j], np.complex64), np.array([2.0 + 0j], np.complex64)
+            al, be = c_void_p(ala.ctypes.data), c_void_p(be_a.ctypes.data)
+            w = (0.5 - 1j) * Acm @ Acm.T + 2.0 * c0.T
+        b.call(fn, b.h, 0, N, n, k, al, c_void_p(pa), 4, n, be, c_void_p(pc), 4, n)
+        got = b.get(pc, c0).T.astype(np.complex128)
+        if herm:
+            w[np.diag_indices(n)] = w[np.diag_indices(n)].real
+        e = max(e, crel(got[lower], w[lower]), 0.0 if np.array_equal(got[~lower], c0.T[~lower]) else 1.0)
+    return e, 2e-5 * np.sqrt(k)
+
+
 for ta, tb in ((N, N), (T, T)):
     @case
     def gemm_padded_batched(b, ta=ta, tb=tb):

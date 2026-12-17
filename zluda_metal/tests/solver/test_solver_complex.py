@@ -427,7 +427,7 @@ def gesvd(s):
         fn = s.f("cusolverDn%sgesvd" % p)
         fn.argtypes = [c_void_p, ctypes.c_char, ctypes.c_char, c_int, c_int, c_void_p, c_int, c_void_p, c_void_p, c_int,
                        c_void_p, c_int, c_void_p, c_int, c_void_p, c_void_p]
-        big = ((40, 30), (70, 20), (33, 33)) if p == "C" else ((20, 14), (40, 9))
+        big = ((40, 30), (70, 20), (33, 33)) if p == "C" else ((20, 14), (40, 9), (80, 6))
         mats = [cmat(s, m, n, dt) for (m, n) in ((1, 1), (6, 4)) + big]
         mats.append(rank_def(s, 10, 7, [3, 3, 3, 1, 1, 0, 0], dt))
         mats.append(np.zeros((5, 3), dt))

@@ -235,16 +235,22 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   tpmv trsv tbsv tpsv`
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
-  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
+  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `HgemmBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
   `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32)
-* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx` with every type f32, f64, complex f32 or complex f64 (`ScalEx` also a real
-  alpha for complex data); other type combinations return `CUBLAS_STATUS_NOT_SUPPORTED`
-* the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
-* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `gelsBatched` and the complex `geqrfBatched` (the complex batched LU,
-  `getrf getrs getri matinvBatched`, is in `src/solver/complex.rs`);
-  matrices beyond 2^31 elements
+* S / D `gemmGroupedBatched` and `GemmGroupedBatchedEx` (the types of `GemmBatchedEx`): a `gemmBatched` per
+  group on its stretch of the pointer arrays; the per-group arrays, alpha and beta included, are host memory
+* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx CopyEx SwapEx IamaxEx IaminEx AsumEx RotEx` with every type f32, f64, complex
+  f32 or complex f64 (`ScalEx` also a real alpha for complex data, `RotEx` a real or complex sine);
+  `CsyrkEx Csyrk3mEx CherkEx Cherk3mEx Cgemm3mEx` and `Cgemm3mBatched Cgemm3mStridedBatched` (as `Cgemm`) for
+  complex f32 data; other type combinations return
+  `CUBLAS_STATUS_NOT_SUPPORTED`
+* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`), except the grouped
+  gemms and the `Ex` forms added with them (`CopyEx` to `Cherk3mEx`, `HgemmBatched`)
+* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
+  the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
+  and C / Z `geqrfBatched` (`src/solver/extra.rs`)
+* not implemented: matrices beyond 2^31 elements, `tpttr trttp`, int8 `CsyrkEx`
 
 ### cuFFT (`src/fft.rs`)
 
@@ -373,14 +379,18 @@ reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol ho
 kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
 dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
 bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
-moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets (13 cases).
+moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets, the Sobol tables (14 cases).
 
 * `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
   SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
 * `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
   GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
   Box-Muller)
-* not implemented: the device API (curand_kernel.h)
+* `GetDirectionVectors32 GetDirectionVectors64 GetScrambleConstants32 GetScrambleConstants64` (host tables for the
+  device API's Sobol states): this library's own direction numbers and scramble constants, those of its Sobol
+  generators, not Joe and Kuo's
+* not implemented: the device API itself (curand_kernel.h is compiled into the application's kernels), the
+  discrete-distribution objects (`CreatePoissonDistribution`), `GenerateBinomial`
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
@@ -507,15 +517,24 @@ Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 28
 rows in registers; `{q}geqr2` in device memory past the workgroup), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
 zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). The Hermitian
 eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`gesvd`, `gesvdj`, `gesvdjBatched`,
-complex `Xgesvd`) through the real Jacobi routines on the real embedding [[Re, -Im], [Im, Re]], whose values come in
-pairs: of each group of equal values the complex vectors are picked by pivoted Gram-Schmidt on the host
-(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`.
+complex `Xgesvd`) by a complex one-sided Jacobi in one workgroup when B and V fit its threadgroup memory
+(`{p}cjsmall`: 2 (m + n) n values, n <= 44 for a square C matrix, 31 for Z): each pair's y is turned by the phase of
+x^H y, then rotated as in the real case; register-only variants for columns of up to 32 / 64 rows (cheevd 24:
+435.5 -> 142.9 us, 40: 1187.6 -> 458.2; cgesvd 24: 467.7 -> 142.5). Larger ones through the real Jacobi routines on
+the real embedding [[Re, -Im], [Im, Re]], whose values come in pairs: of each group of equal values the complex
+vectors are picked by pivoted Gram-Schmidt on the host (`src/solver/complex/eig.rs`; `ZLUDA_SOLVER_CJ=0` always).
+`tests/solver/test_solver_complex.py`.
 
 For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem
 `sygvd` / `hegvd` and `sygvj` / `hegvj` (types 1 to 3, as LAPACK's sygv: B's Cholesky factor, the standard problem,
 the vectors transformed back), `potri`, the iterative-refinement API `cusolverDn<t1><t2>gesv` / `gels` (every
 precision pair, solved directly at t1's precision: the answer refinement converges to, 0 iterations reported), and
-cuBLAS's `gelsBatched` and complex `geqrfBatched`. Not implemented: `sytrf`, `syevdx` / `heevdx`.
+cuBLAS's `gelsBatched` and complex `geqrfBatched`; the eigenvalue-range solvers `syevdx` / `heevdx`, `sygvdx` /
+`hegvdx` and `Xsyevdx` (every eigenpair, then the range: all, il..iu, or (vl, vu]), `Xtrtri` and `lauum` (triangular
+solves and products), `gesvdaStridedBatched`, `Xgesvdp` and `Xgesvdr` (the exact SVD by gesvdj, cut to the rank
+asked for; gesvda's residual is the norm of the singular values left out, gesvdp's error estimate 0) and
+`XsyevBatched` (the batched Jacobi eigensolver). Not implemented: `sytrf` / `sytrs` / `sytri`, the Householder
+reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
