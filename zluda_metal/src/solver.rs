@@ -6,8 +6,9 @@
 //! S / D precision: LU (getrf with partial pivoting or none, getrs), Cholesky (potrf, potrs, potri-free batched
 //! forms potrfBatched / potrsBatched), QR (geqrf, orgqr, ormqr), the symmetric eigenproblem (syevd) and the SVD
 //! (gesvd), plus the 64-bit generic forms (cusolverDnX*) of getrf, getrs, potrf, potrs, geqrf and syevd.
-//! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr and their batched
-//! and 64-bit forms.
+//! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr, heevd, heevj, gesvd,
+//! gesvdj and their batched and 64-bit forms. For all four (src/solver/extra.rs): sygvd / hegvd, sygvj / hegvj,
+//! potri, the iterative-refinement API's <t1><t2>gesv / gels, cuBLAS's gelsBatched.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -1045,6 +1046,15 @@ unsafe fn syevd_entry<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, 
     info(inf, 0)
 }
 
+/// the real type of a cudaDataType's values (eigenvalues and singular values of complex matrices are real)
+fn real_of(t: c_int) -> c_int {
+    match t {
+        complex::CUDA_C_32F => CUDA_R_32F,
+        complex::CUDA_C_64F => CUDA_R_64F,
+        t => t,
+    }
+}
+
 fn i32of(v: i64) -> R<c_int> {
     c_int::try_from(v).map_err(|_| CUSOLVER_STATUS_NOT_SUPPORTED)
 }
@@ -1337,11 +1347,11 @@ entry! {
     fn cusolverDnXsyevd(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobz: c_int, uplo: c_int, n: i64, ta: c_int,
                         a: *mut c_void, lda: i64, tw: c_int, w: *mut c_void, _tc: c_int, _bd: *mut c_void, _sd: usize,
                         _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
-        if ta != tw {
+        if tw != real_of(ta) {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
         let (n, lda) = (i32of(n)?, i32of(lda)?);
-        by_type!(ta, syevd_entry, h, jobz, uplo, n, a, lda, w, inf)
+        by_type_c!(ta, syevd_entry, h, jobz, uplo, n, a, lda, w, inf)
     }
 }
 
@@ -1618,10 +1628,10 @@ entry! {
                         ta: c_int, a: *mut c_void, lda: i64, ts: c_int, s: *mut c_void, tu: c_int, u: *mut c_void,
                         ldu: i64, tv: c_int, vt: *mut c_void, ldvt: i64, _tc: c_int, _bd: *mut c_void, _sd: usize,
                         _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
-        if ts != ta || tu != ta || tv != ta {
+        if ts != real_of(ta) || tu != ta || tv != ta {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
-        by_type!(ta, xgesvd, h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, inf)
+        by_type_c!(ta, xgesvd, h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, inf)
     }
 }
 
@@ -1835,3 +1845,4 @@ cublas_sd! {
 }
 
 mod complex;
+mod extra;

@@ -2,7 +2,8 @@
 //! potrs, potrfBatched, potrsBatched, their buffer-size queries and the generic API's (cusolverDnX*) CUDA_C_32F /
 //! CUDA_C_64F forms. Blocked right-looking like the real ones (src/solver.rs): each 32-column panel by the kernels
 //! {q}getf2r / {q}getf2r1 / {q}getf2 and {q}potf2 (solver/gen_extra.py), the row interchanges outside it by
-//! {q}laswp, the rest by cuBLAS's complex trsm, gemm and herk (src/blas.rs).
+//! {q}laswp, the rest by cuBLAS's complex trsm, gemm and herk (src/blas.rs). QR (geqrf, ungqr, unmqr) by
+//! {q}geqr2r / {q}geqr2 panels and blocked reflectors; the eigenproblem and SVD in complex/eig.rs.
 
 use super::*;
 use crate::blas::Cx;
@@ -44,7 +45,7 @@ unsafe fn laswp<T: CElem>(piv: &[i32], n: c_int, b: u64, ldb: c_int, rev: bool) 
     ])
 }
 
-unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
+pub(super) unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -94,7 +95,7 @@ unsafe fn getrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c
     Ok((piv, info))
 }
 
-unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, piv: Option<&[i32]>,
+pub(super) unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, piv: Option<&[i32]>,
                           b: u64, ldb: c_int) -> R {
     if !matches!(trans, OP_N | OP_T | OP_C) || n < 0 || nrhs < 0 || lda < n.max(1) || ldb < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
@@ -120,7 +121,7 @@ unsafe fn getrs<T: CElem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_in
 }
 
 /// potrf: A = L L^H (lower) or U^H U (upper) in place; info = the order of the first non-positive leading minor
-unsafe fn potrf<T: CElem>(h: &mut Handle, uplo: c_int, n: c_int, a: u64, lda: c_int) -> R<c_int> {
+pub(super) unsafe fn potrf<T: CElem>(h: &mut Handle, uplo: c_int, n: c_int, a: u64, lda: c_int) -> R<c_int> {
     if !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -515,7 +516,7 @@ unsafe fn taus<T: CElem>(tau: u64, k: c_int) -> R<Vec<Cx<T>>> {
 
 /// geqrf: A = Q R, the reflectors' v below the diagonal (v(j) = 1 implied), tau[j]; panels of 32 columns by
 /// {q}geqr2, the trailing matrix by Q_panel^H in blocked form
-unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R {
+pub(super) unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R {
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
@@ -524,9 +525,16 @@ unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c
     while jj < kmin {
         let jb = NB.min(kmin - jj);
         let rows = m - jj;
-        klaunch(&format!("{}geqr2", T::Q), 1, (rows as u32).div_ceil(32).clamp(1, 32) * 32, &[
-            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a), ptr(tau),
-        ])?;
+        // a thread per row with the row in registers (geqr2r) up to the rows its registers and threadgroup buffers
+        // allow, taller panels in device memory (geqr2)
+        let reg = std::env::var("ZLUDA_SOLVER_CREG").map(|v| v != "0").unwrap_or(true)
+            && (rows as u32) <= LIB.max_block(&format!("{}geqr2r", T::Q)).min(T::GROUPS * 32);
+        let (kname, threads) = if reg {
+            (format!("{}geqr2r", T::Q), (rows as u32).div_ceil(32) * 32)
+        } else {
+            (format!("{}geqr2", T::Q), (rows as u32).div_ceil(32).clamp(1, 32) * 32)
+        };
+        klaunch(&kname, 1, threads, &[i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a), ptr(tau)])?;
         let nt = n - jj - jb;
         if nt > 0 {
             let tv = taus::<T>(tau + jj as u64 * 2 * std::mem::size_of::<T>() as u64, jb)?;
@@ -575,7 +583,7 @@ unsafe fn ungqr<T: CElem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, 
 }
 
 /// unmqr: C = op(Q) C (left) or C op(Q) (right), op N or C (conjugate transpose), Q from geqrf's k reflectors
-unsafe fn unmqr<T: CElem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int,
+pub(super) unsafe fn unmqr<T: CElem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int,
                           tau: u64, c: u64, ldc: c_int) -> R {
     let nq = if side == LEFT { m } else { n };
     if !matches!(side, LEFT | RIGHT) || !matches!(trans, OP_N | OP_C) || m < 0 || n < 0 || k < 0 || k > nq
@@ -643,3 +651,6 @@ cz! {
         a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int, _work: *mut c_void,
         _lwork: c_int, inf: *mut c_int) => unmqr_entry(h, side, trans, m, n, k, a, lda, tau, c, ldc, inf);
 }
+
+mod eig;
+pub(super) use eig::{heev, syevd_entry, xgesvd};

@@ -263,8 +263,9 @@ or `cufftSetStream` made before the plan is kept).
 * `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
   ranks 1 to 3, batches
 * the single-GPU Xt API that PyTorch plans with: `cufftXtMakePlanMany` and `cufftXtGetSizeMany` (cudaDataType_t
-  input / output / execution types: f32 and f64 real and complex; f16 and bf16 return `CUFFT_NOT_SUPPORTED`) and
-  `cufftXtExec` (the plan's transform; a real transform's direction is implied)
+  input / output / execution types: f32 and f64 real and complex, and f16 / bf16 data, which is transformed in f32
+  (cuBLAS's conversion kernels on the input's and output's spans around the f32 transform)) and `cufftXtExec` (the
+  plan's transform; a real transform's direction is implied)
 * contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
   points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
@@ -273,7 +274,7 @@ or `cufftSetStream` made before the plan is kept).
 * real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
   post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
   launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
-* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms
+* not implemented: cufftXt (multi-GPU, callbacks)
 
 ### cuSPARSE (`src/sparse.rs`)
 
@@ -320,6 +321,17 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   k = 4, else a thread; `ZLUDA_SDDMM_L`), reduced in a fixed order. Simulated, f32: 512 x 512 x 64 at 10% (Q K^T)
   10.3 us (43.7 with a thread per entry), column-major 12.6, 4000 x 4000 x 32 at 0.1% 8.4.
   `tests/sparse/test_sddmm.py` checks it against numpy (60 cases)
+* banded solvers (`src/sparse/band.rs`, `sparse/gen_extra.py`'s `{v}band{kl}`, S/D/C/Z): `gtsv2 gtsv2_nopivot
+  gtsv2StridedBatch gtsvInterleavedBatch gpsvInterleavedBatch` with their `_bufferSizeExt`. One thread per system
+  keeps a window of the band in registers (kl + 1 rows), eliminates with partial pivoting (none for `_nopivot` and
+  algo 0 of `gtsvInterleavedBatch`), stores U to the buffer, then substitutes back; the next row's loads are issued
+  one step ahead. One large `gtsv2` system (m >= 512, up to 8 right-hand sides) is partitioned (SPIKE): about
+  sqrt(m / 2) partitions solve their block for the right-hand sides and the two coupling spikes in parallel, the
+  partitions' end unknowns form a pentadiagonal system of 2 P rows, and a last kernel combines; a partition block
+  with a pivot under sqrt(eps) of the largest entry sends the system to the sequential kernel instead
+  (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
+  sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
+  numpy (5 cases)
 * not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
   API
 
@@ -491,10 +503,19 @@ potrf, potrs and geqrf for
 CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatched matinvBatched`), blocked the same way on cuBLAS's complex trsm, gemm and herk, with complex panel kernels
 (`solver/gen_extra.py`): LU pivoting on the largest |re| + |im| (LAPACK's icamax) with the rows in registers,
 Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
-192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2` (one workgroup, the
-panel in device memory), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
-zlarft) in three complex gemms (cgeqrf 192: 3048.6 us). `tests/solver/test_solver_complex.py`. Not implemented:
-complex eigen and singular value routines, `sytrf`.
+192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2r` (a thread per row, the
+rows in registers; `{q}geqr2` in device memory past the workgroup), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
+zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). The Hermitian
+eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`gesvd`, `gesvdj`, `gesvdjBatched`,
+complex `Xgesvd`) through the real Jacobi routines on the real embedding [[Re, -Im], [Im, Re]], whose values come in
+pairs: of each group of equal values the complex vectors are picked by pivoted Gram-Schmidt on the host
+(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`.
+
+For all four types (`src/solver/extra.rs`, `tests/solver/test_solver_extra.py`): the generalized eigenproblem
+`sygvd` / `hegvd` and `sygvj` / `hegvj` (types 1 to 3, as LAPACK's sygv: B's Cholesky factor, the standard problem,
+the vectors transformed back), `potri`, the iterative-refinement API `cusolverDn<t1><t2>gesv` / `gels` (every
+precision pair, solved directly at t1's precision: the answer refinement converges to, 0 iterations reported), and
+cuBLAS's `gelsBatched` and complex `geqrfBatched`. Not implemented: `sytrf`, `syevdx` / `heevdx`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

@@ -257,6 +257,30 @@ def cases():
     sddmm(512, 512, 64, 0.1, row=False)
     sddmm(4000, 4000, 32, 1e-3)
 
+    def gtsv(kind, m, batch):
+        """tridiagonal solves: gtsv2 (one system, pivoting), a strided batch, an interleaved batch (algo 0)"""
+        def run(b):
+            n = m * batch
+            dl, d, du = (b.dev(rng.standard_normal(n).astype(np.float32)) for _ in range(3))
+            d = b.dev((rng.standard_normal(n) + 4).astype(np.float32))
+            x = b.dev(rng.standard_normal(n).astype(np.float32))
+            V = c_void_p
+            sz = ctypes.c_size_t()
+            if kind == "gtsv2":
+                assert b.l.cusparseSgtsv2_bufferSizeExt(b.sh, m, batch, V(dl), V(d), V(du), V(x), m,
+                                                        ctypes.byref(sz)) == 0
+            w = b.cu.alloc(bytes(max(sz.value, 4 * 4 * n + 256)))
+            if kind == "gtsv2":
+                return lambda: b.l.cusparseSgtsv2(b.sh, m, batch, V(dl), V(d), V(du), V(x), m, V(w))
+            if kind == "strided":
+                return lambda: b.l.cusparseSgtsv2StridedBatch(b.sh, m, V(dl), V(d), V(du), V(x), batch, m, V(w))
+            return lambda: b.l.cusparseSgtsvInterleavedBatch(b.sh, 0, m, V(dl), V(d), V(du), V(x), batch, V(w))
+        out.append(("gtsv %s m=%d x%d" % (kind, m, batch), run))
+
+    gtsv("gtsv2", 4096, 1)
+    gtsv("strided", 256, 256)
+    gtsv("interleaved", 256, 256)
+
     spgemm(4000, 1e-3)
     spgemm(2000, 4e-3)
     spgemm(4000, 1e-3, skew=True)
@@ -310,17 +334,31 @@ def cases():
         solver(fn, 64)
         solver(fn, 192)
     def csolver(fn, n):
-        """complex64 getrf / potrf / geqrf"""
+        """complex64 getrf / potrf / geqrf / heevd / gesvd"""
         def run(b):
             a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
             if fn == "potrf":
                 a = a @ a.conj().T + n * np.eye(n)
+            elif fn == "heevd":
+                a = a + a.conj().T
+            elif fn == "gesvd":
+                pass
             else:
                 a += n * 0.25 * np.eye(n)
             pa = b.dev(np.asfortranarray(a.astype(np.complex64)).tobytes(order="F"))
             inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(8 * n))
             if fn == "geqrf":
                 return lambda: b.l.cusolverDnCgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(piv), None, 0, c_void_p(inf))
+            if fn == "heevd":
+                return lambda: b.l.cusolverDnCheevd(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(piv), None, 0,
+                                                    c_void_p(inf))
+            if fn == "gesvd":
+                from ctypes import c_char, c_int as ci
+                b.l.cusolverDnCgesvd.argtypes = [c_void_p, c_char, c_char, ci, ci, c_void_p, ci, c_void_p, c_void_p,
+                                                 ci, c_void_p, ci, c_void_p, ci, c_void_p, c_void_p]
+                pu, pvt = b.cu.alloc(bytes(8 * n * n)), b.cu.alloc(bytes(8 * n * n))
+                return lambda: b.l.cusolverDnCgesvd(b.dn, b"S", b"S", n, n, pa, n, piv, pu, n, pvt, n, None, 0, None,
+                                                    inf)
             if fn == "getrf":
                 return lambda: b.l.cusolverDnCgetrf(b.dn, n, n, c_void_p(pa), n, None, c_void_p(piv), c_void_p(inf))
             return lambda: b.l.cusolverDnCpotrf(b.dn, 0, n, c_void_p(pa), n, None, 0, c_void_p(inf))
@@ -329,6 +367,9 @@ def cases():
     for fn in ("getrf", "potrf", "geqrf"):
         csolver(fn, 64)
         csolver(fn, 192)
+    csolver("heevd", 24)
+    csolver("heevd", 40)
+    csolver("gesvd", 24)
     solver("syevd", 40)
     solver("syevd", 48)
     solver("syevd", 160)

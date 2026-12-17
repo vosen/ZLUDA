@@ -335,7 +335,7 @@ for double in (False, True):
         @case
         def xt(f, double=double, dims=dims, name="xt_%s_%s" % ("d" if double else "s", "x".join(map(str, dims)))):
             """cufftXtMakePlanMany (64-bit sizes, embeds and cudaDataType_t types, as PyTorch plans) and cufftXtExec for
-            C2C both ways, R2C and C2R; half-precision types refused (CUFFT_NOT_SUPPORTED), mixed ones invalid"""
+            C2C both ways, R2C and C2R; mixed precisions and real in with real out invalid"""
             ll = ctypes.c_longlong
             batch, rank = 3, len(dims)
             R, C = (1, 5) if double else (0, 4)
@@ -381,14 +381,103 @@ for double in (False, True):
             xexec(h, ph, pr, FWD)
             e = max(e, rel(f.get(pr, xr.size, xr.dtype).reshape(xr.shape), xr * n_c))
             f.destroy(h.value)
-            # refusals: f16 data, and real in with real out
-            h, r16 = plan(6, 6, 6, dims, dims)
+            # refusals: f16 data with a complex64 execution type, and real in with real out
+            h, r16 = plan(6, 6, 4, dims, dims)
             f.destroy(h.value)
             h, rbad = plan(R, R, R, dims, dims)
             f.destroy(h.value)
-            if r16 != 16 or rbad != 3:
+            if r16 != 3 or rbad != 3:
                 return 1.0, 0.0
             return e, tol(double, n_c)
+
+
+def to_half(x, bf):
+    """float32 values as f16 (numpy) or bf16 (uint16 bits, round to nearest even)"""
+    x = np.asarray(x, np.float32)
+    if not bf:
+        return x.astype(np.float16)
+    b = x.view(np.uint32).astype(np.uint64)
+    return ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def from_half(h, bf):
+    if not bf:
+        return np.asarray(h, np.float16).astype(np.float32)
+    return (np.asarray(h, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+for bf in (False, True):
+    for dims in ((64,), (16, 8)):
+        @case
+        def xt_half(f, bf=bf, dims=dims, name="xt_%s_%s" % ("bf16" if bf else "f16", "x".join(map(str, dims)))):
+            """half-precision data (CUDA_R_16F / CUDA_C_16F, or the bf16 types) through cufftXtMakePlanMany /
+            cufftXtExec: C2C out of place (gaps between transforms kept) and in place, R2C and C2R"""
+            ll = ctypes.c_longlong
+            batch, rank = 3, len(dims)
+            R, C = (14, 15) if bf else (2, 6)
+            hn = dims[:-1] + (dims[-1] // 2 + 1,)
+            n_c, n_h = int(np.prod(dims)), int(np.prod(hn))
+            axes = tuple(range(1, rank + 1))
+
+            def plan(it, ot, ie, oe, idist, odist):
+                h = c_int()
+                f.ok(f.l.cufftCreate(ctypes.byref(h)), "cufftCreate")
+                ws = ctypes.c_size_t()
+                r = f.l.cufftXtMakePlanMany(h, rank, (ll * rank)(*dims), (ll * rank)(*ie), ll(1), ll(idist), it,
+                                            (ll * rank)(*oe), ll(1), ll(odist), ot, ll(batch), ctypes.byref(ws), C)
+                f.ok(r, "cufftXtMakePlanMany")
+                return h
+
+            def xexec(h, i, o, d):
+                f.ok(f.l.cufftXtExec(h, c_void_p(i), c_void_p(o), d), "cufftXtExec")
+
+            def halfc(z):
+                """complex values as interleaved half scalars, and the values they hold"""
+                il = np.stack([z.real, z.imag], -1).astype(np.float32)
+                hb = to_half(il, bf)
+                v = from_half(hb, bf)
+                return hb, v[..., 0] + 1j * v[..., 1]
+
+            def readc(p, count):
+                v = from_half(f.get(p, 2 * count, np.uint16 if bf else np.float16), bf)
+                return v[0::2] + 1j * v[1::2]
+
+            e = 0.0
+            # C2C out of place, the output's transforms 5 elements apart beyond their own: the gaps must be kept
+            hb, x = halfc(cplx((batch,) + dims, False))
+            gap = n_c + 5
+            h = plan(C, C, dims, dims, n_c, gap)
+            pi = f.dev(hb)
+            fill = to_half(np.full(2 * batch * gap, 3.0, np.float32), bf)
+            po = f.dev(fill)
+            xexec(h, pi, po, FWD)
+            got = readc(po, batch * gap).reshape(batch, gap)
+            want = np.fft.fftn(x, axes=axes).reshape(batch, n_c)
+            e = max(e, rel(got[:, :n_c], want))
+            if not np.all(got[:, n_c:] == 3 + 3j):
+                return 1.0, 0.0
+            f.destroy(h.value)
+            # C2C in place, inverse
+            h = plan(C, C, dims, dims, n_c, n_c)
+            pio = f.dev(hb)
+            xexec(h, pio, pio, INV)
+            e = max(e, rel(readc(pio, batch * n_c).reshape((batch,) + dims), np.fft.ifftn(x, axes=axes) * n_c))
+            f.destroy(h.value)
+            # R2C, then C2R of the result
+            xr = from_half(to_half(real((batch,) + dims, False), bf), bf)
+            h = plan(R, C, dims, hn, n_c, n_h)
+            pr, ph = f.dev(to_half(xr, bf)), f.dev(to_half(np.zeros(2 * batch * n_h, np.float32), bf))
+            xexec(h, pr, ph, FWD)
+            X = readc(ph, batch * n_h).reshape((batch,) + hn)
+            e = max(e, rel(X, np.fft.rfftn(xr, axes=axes)))
+            f.destroy(h.value)
+            h = plan(C, R, hn, dims, n_h, n_c)
+            xexec(h, ph, pr, INV)
+            back = from_half(f.get(pr, batch * n_c, np.uint16 if bf else np.float16), bf).reshape(xr.shape)
+            e = max(e, rel(back, np.fft.irfftn(X, s=dims, axes=axes) * n_c))
+            f.destroy(h.value)
+            # the halves' rounding of the outputs (8 bits of mantissa for bf16, 11 for f16), and of f32 inside
+            return e, (2 ** -7 if bf else 2 ** -10) * 2
 
 
 def main():

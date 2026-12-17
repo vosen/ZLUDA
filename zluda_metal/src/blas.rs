@@ -680,7 +680,7 @@ unsafe fn pad_launch(name: &str, mp: i32, np: i32, m: i32, n: i32, src: u64, srs
 }
 
 /// f16 / bf16 <-> f32 copy of an m x n matrix, per batch
-unsafe fn cvt_launch(name: &str, m: i32, n: i32, src: u64, sld: i32, ss: i32, dst: u64, dld: i32, ds: i32, batch: i32) -> R {
+pub(crate) unsafe fn cvt_launch(name: &str, m: i32, n: i32, src: u64, sld: i32, ss: i32, dst: u64, dld: i32, ds: i32, batch: i32) -> R {
     launch(name, grid2(m, n, batch), [64, 4, 1], &[
         i32v(m), i32v(n), Arg::Addr(src), i32v(0), i32v(sld), i32v(ss), Arg::Addr(dst), i32v(0), i32v(dld), i32v(ds),
     ])
