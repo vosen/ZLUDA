@@ -47,6 +47,10 @@ class Rand:
                          ("curandGenerateLogNormalDouble", [c_double, c_double]),
                          ("curandGeneratePoisson", [c_double])):
             getattr(l, f).argtypes = [c_void_p, c_uint64, c_size_t] + extra
+        l.curandGeneratePoissonMethod.argtypes = [c_void_p, c_uint64, c_size_t, c_double, ctypes.c_int]
+        l.curandGenerateBinomial.argtypes = [c_void_p, c_uint64, c_size_t, ctypes.c_uint, c_double]
+        l.curandGenerateBinomialMethod.argtypes = [c_void_p, c_uint64, c_size_t, ctypes.c_uint, c_double,
+                                                   ctypes.c_int]
         l.curandSetPseudoRandomGeneratorSeed.argtypes = [c_void_p, c_uint64]
         l.curandSetGeneratorOffset.argtypes = [c_void_p, c_uint64]
         l.curandSetQuasiRandomGeneratorDimensions.argtypes = [c_void_p, ctypes.c_uint]
@@ -321,6 +325,88 @@ def poisson_lambdas(r):
         want = math.exp(-0.7) * 0.7 ** kk / math.factorial(kk)
         got = float(np.mean(x == kk))
         assert abs(got - want) < 5 * math.sqrt(want * (1 - want) / len(x)), "P(%d) = %g, expected %g" % (kk, got, want)
+    r.l.curandDestroyGenerator(g)
+
+
+def binom_logpmf(k, n, p):
+    """log of the binomial pmf (k an array), by log-gamma"""
+    lg = np.vectorize(math.lgamma)
+    k = np.asarray(k, dtype=np.float64)
+    return lg(n + 1.0) - lg(k + 1.0) - lg(n - k + 1.0) + k * math.log(p) + (n - k) * math.log1p(-p)
+
+
+def chi_square_binomial(x, n, p, what):
+    """a chi-square test of the counts against the pmf, cells with fewer than 20 expected merged into the tails"""
+    mean, sd = n * p, math.sqrt(n * p * (1 - p))
+    lo, hi = max(0, int(mean - 8 * sd) - 2), min(n, int(mean + 8 * sd) + 2)
+    ks = np.arange(lo, hi + 1)
+    pm = np.exp(binom_logpmf(ks, n, p))
+    exp_c = pm * len(x)
+    got = np.array([np.count_nonzero(x == k) for k in ks], dtype=np.float64)
+    assert np.all((x >= 0) & (x <= n)), "%s: a value outside [0, n]" % what
+    # merge cells from both ends towards the middle until each expects 20
+    cells_e, cells_g, ae, ag = [], [], 0.0, 0.0
+    for e, g in zip(exp_c, got):
+        ae += e
+        ag += g
+        if ae >= 20:
+            cells_e.append(ae)
+            cells_g.append(ag)
+            ae = ag = 0.0
+    cells_e[-1] += ae + len(x) * max(0.0, 1 - pm.sum())
+    cells_g[-1] += ag + np.count_nonzero((x < lo) | (x > hi))
+    e, g = np.array(cells_e), np.array(cells_g)
+    chi2 = float(((g - e) ** 2 / e).sum())
+    dof = len(e) - 1
+    # a generous bound: dof + 6 sqrt(2 dof)
+    assert chi2 < dof + 6 * math.sqrt(2 * dof) + 10, "%s: chi-square %g with %d cells" % (what, chi2, len(e))
+
+
+@case
+def binomial(r):
+    """the distribution on both sides of the method switch (n p' = 10, the tabulated CDF below, BTRS above), with
+    p above 1/2 (n - x of the mirror), large n, the degenerate cases, host = device, continuation, argument errors"""
+    g = r.gen(PSEUDO["philox"], 11)
+    N = 1 << 16
+    for n, p in ((1, 0.5), (5, 0.3), (40, 0.2), (20, 0.499), (21, 0.5), (100, 0.1), (100, 0.11), (60, 0.9),
+                 (1000, 0.37), (10 ** 5, 0.5), (10 ** 6, 0.001), (10 ** 6, 0.02), (4 * 10 ** 7, 0.3),
+                 (300, 1e-4), (1 << 31, 1e-8), (3 * 10 ** 9, 0.75)):
+        x = r.run(g, "curandGenerateBinomial", np.uint32, N, ctypes.c_uint(n), c_double(p)).astype(np.int64)
+        mean, var = n * p, n * p * (1 - p)
+        if n > 1:  # (a fair coin's sample variance has no first-order spread: the chi-square covers n = 1)
+            moments(x.astype(np.float64), mean, var, "binomial(%d, %g)" % (n, p),
+                    mu4=var * (1 + 3 * (n - 2) * p * (1 - p)))
+        chi_square_binomial(x, n, p, "binomial(%d, %g)" % (n, p))
+    for n, p, want in ((0, 0.3, 0), (17, 0.0, 0), (17, 1.0, 17), ((1 << 32) - 1, 1.0, (1 << 32) - 1)):
+        x = r.run(g, "curandGenerateBinomial", np.uint32, 1000, ctypes.c_uint(n), c_double(p))
+        assert np.all(x == want), "binomial(%d, %g): %s" % (n, p, np.unique(x))
+    # the method is a hint: the same values; bad methods and probabilities are refused
+    for n, p in ((30, 0.2), (5000, 0.4)):
+        ga, gb = r.gen(PSEUDO["xorwow"], 5), r.gen(PSEUDO["xorwow"], 5)
+        a = r.run(ga, "curandGenerateBinomial", np.uint32, 4097, ctypes.c_uint(n), c_double(p))
+        b = r.run(gb, "curandGenerateBinomialMethod", np.uint32, 4097, ctypes.c_uint(n), c_double(p), 1)
+        assert np.array_equal(a, b)
+        # continuation: one call of 4097 + 999 = two calls
+        a2 = r.run(ga, "curandGenerateBinomial", np.uint32, 999, ctypes.c_uint(n), c_double(p))
+        gc = r.gen(PSEUDO["xorwow"], 5)
+        whole = r.run(gc, "curandGenerateBinomial", np.uint32, 4097 + 999, ctypes.c_uint(n), c_double(p))
+        assert np.array_equal(whole, np.concatenate([a, a2])), "binomial does not continue its stream"
+        # a host generator gives the device's values
+        h = r.gen(PSEUDO["xorwow"], 5, host=True)
+        buf = (ctypes.c_uint32 * 4097)()
+        r.ok(r.l.curandGenerateBinomial(h, ctypes.addressof(buf), 4097, ctypes.c_uint(n), c_double(p)), "host")
+        assert np.array_equal(np.frombuffer(buf, dtype=np.uint32), a), "host binomial values differ"
+        for q in (ga, gb, gc, h):
+            r.l.curandDestroyGenerator(q)
+    p = r.cu.alloc(bytes(16))
+    assert r.l.curandGenerateBinomial(g, p, 4, ctypes.c_uint(10), c_double(1.5)) == 104
+    assert r.l.curandGenerateBinomial(g, p, 4, ctypes.c_uint(10), c_double(-0.1)) == 104
+    assert r.l.curandGenerateBinomialMethod(g, p, 4, ctypes.c_uint(10), c_double(0.5), 14) == 104
+    assert r.l.curandGeneratePoissonMethod(g, p, 4, c_double(3.0), 99) == 104
+    assert r.l.curandGeneratePoissonMethod(g, p, 4, c_double(3.0), 13) == 0
+    q = r.gen(SOBOL32)
+    assert r.l.curandGenerateBinomial(q, p, 4, ctypes.c_uint(10), c_double(0.5)) == 103
+    r.l.curandDestroyGenerator(q)
     r.l.curandDestroyGenerator(g)
 
 

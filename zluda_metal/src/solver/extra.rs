@@ -549,7 +549,7 @@ unsafe fn gels_batched<F: Field>(h: cublasHandle_t, trans: c_int, m: c_int, n: c
     if bad != 0 {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
-    let mut sh = Handle { blas: ih, stream: std::ptr::null_mut() };
+    let mut sh = Handle { blas: ih, stream: std::ptr::null_mut(), det: 1, math: 1 };
     let (am, cm) = (ptrs(a, batch)?, ptrs(c, batch)?);
     for i in 0..batch as usize {
         let r = if n == 0 { 0 } else { ls::<F>(&mut sh, m, n, nrhs, am[i] as u64, lda, cm[i] as u64, ldc)? };
@@ -1682,3 +1682,5 @@ entry! {
         by_sym!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
     }
 }
+
+mod more;

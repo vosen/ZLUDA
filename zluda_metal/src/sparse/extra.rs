@@ -693,3 +693,5 @@ pub(super) unsafe fn complex_spmm(h: &Handle, opa: c_int, opb: c_int, alpha: *co
     let (cm, cn, crs, ccs) = dn_strides(c, OP_N);
     complex_mm(h, opa, opb, alpha, a, beta, vt, (bk, bn, b.values, brs, bcs), (cm, cn, c.values, crs, ccs))
 }
+
+mod legacy;

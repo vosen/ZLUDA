@@ -347,8 +347,17 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
   sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
   numpy (5 cases)
-* not implemented: mixed-precision data, the rest of the legacy (pre-12)
-  API
+* legacy helpers on the host (`src/sparse/extra/legacy.rs`, S/D/C/Z, 32-bit indices, either base):
+  `Xcsrsort Xcscsort XcoosortByRow XcoosortByColumn` (+ `_bufferSizeExt`; the permutation P carried along),
+  `CreateIdentityPermutation`, `nnz` (per row or column of a dense matrix), `nnz_compress csr2csr_compress`
+  (|value| > tol), `Xcsrgeam2Nnz csrgeam2` (C = alpha A + beta B over the union pattern), `gemvi` (dense A, sparse
+  x, N / T / C), the incomplete factorizations `csrilu02` (ILU(0)) and `csric02` (IC(0), L in the lower triangle)
+  with `_bufferSize(Ext) _analysis _numericBoost` and `Xcsrilu02_zeroPivot / Xcsric02_zeroPivot` (the first missing
+  or zero pivot, status 9), `GetMatType / FillMode / DiagType / IndexBase`, `SpVecGetIndexBase`, `CscGet`, the
+  `Const*Get*` getters, and the strided-batch calls for a batch of one. `tests/sparse/test_sparse_legacy.py` checks
+  them against numpy / scipy (ILU(0) and IC(0) by L U = A and L L^H = A on the pattern, exact for tridiagonal A)
+* not implemented: mixed-precision data, batches, BSR / blocked-ELL / sliced-ELL, the rest of the legacy (pre-12)
+  API (bsr*, gebsr*, prune*, csrcolor, csru2csr)
 
 ### cuBLASLt (`src/blaslt.rs`)
 
@@ -384,7 +393,9 @@ mixed in for the others (DEFAULT is XORWOW, as in cuRAND), so the types give dif
 this library's own (cuRAND's API and distributions, not NVIDIA's bit patterns). Host generators run the same
 algorithm on the CPU with the same results. Poisson values (`rand/gen_extra.py`) draw from their own substreams of
 the key (counter words 2 and 3 nonzero): inversion of a host-tabulated CDF (a binary search) for lambda < 12,
-otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Quasi-random: Sobol 32 / 64
+otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Binomial values likewise,
+for p' = min(p, 1 - p): the tabulated CDF when n p' < 10, otherwise BTRS (Hoermann 1993) with an acceptance test
+whose terms stay small (no log-gamma differences of large numbers). Quasi-random: Sobol 32 / 64
 and their scrambled forms, up to 20000 dimensions, with direction numbers from our own primitive polynomials and
 initial values; normals from Sobol points by the inverse normal CDF (Wichura's AS 241: PPND7 for f32, PPND16 for
 f64, each coefficient selected for the point's region and one division; f64 was Newton's method on erfc, 65536
@@ -393,18 +404,20 @@ reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol ho
 kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
 dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
 bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
-moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets, the Sobol tables (14 cases).
+moments, chi-square, stream continuation, Poisson over lambdas, binomial values (chi-square on both sides of the
+method switch, n up to 3e9, the degenerate cases), Sobol nets and offsets, the Sobol tables (15 cases).
 
 * `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
   SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
 * `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
-  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
-  Box-Muller)
+  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson GeneratePoissonMethod GenerateBinomial
+  GenerateBinomialMethod` (uniform values in (0, 1]; normal values in pairs, Box-Muller; every curandMethod_t gives
+  the same values, the method is a hint)
 * `GetDirectionVectors32 GetDirectionVectors64 GetScrambleConstants32 GetScrambleConstants64` (host tables for the
   device API's Sobol states): this library's own direction numbers and scramble constants, those of its Sobol
   generators, not Joe and Kuo's
 * not implemented: the device API itself (curand_kernel.h is compiled into the application's kernels), the
-  discrete-distribution objects (`CreatePoissonDistribution`), `GenerateBinomial`
+  discrete-distribution objects (`CreatePoissonDistribution`: device code reads their layout, the header's)
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
@@ -559,6 +572,28 @@ The Householder reductions (`src/solver/hh.rs`, `tests/solver/test_solver_hh.py`
 RIGHT: P^H). LAPACK's unblocked ?sytd2 / ?hetd2 / ?gebd2 on the host in f64 / complex f64, the same reflectors
 (ZLARFG's) in the same places as LAPACK leaves them (sytrd / hetrd match it to rounding); Q, P^H and op(Q) C by
 applying the reflectors. n = 800: sytrd 0.35 s, gebrd 0.24 s (D), 0.61 s / 0.76 s (Z).
+
+The rest of the generic and helper API (`src/solver/extra/more.rs`, `tests/solver/test_solver_more.py`):
+`cusolverDnXsygvd`, `Xsygvdx` and `XsygvStridedBatched` (+ `_bufferSize`; A, B and the compute type of one type, W
+its real type; one info per problem in the batch) on sygvd's route; the IRS objects (`IRSParamsCreate / Destroy`,
+`Set{RefinementSolver, SolverMainPrecision, SolverLowestPrecision, SolverPrecisions, Tol, TolInner, MaxIters,
+MaxItersInner}`, `GetMaxIters`, `Enable / DisableFallback`, `IRSInfosCreate / Destroy / GetNiters / GetOuterNiters /
+GetMaxIters / RequestResidual / GetResidualHistory`) and `IRSXgesv` / `IRSXgels` (+ `_bufferSize`): the main
+precision picks the data type (unset precision or refinement solver: IRS_PARAMS_NOT_INITIALIZED, as cuSOLVER),
+solved directly like `<t1><t2>gesv` (0 iterations; a requested residual history has no entries); `{S,D,C,Z}laswp`
+(LAPACK's row interchanges, current LAPACK's ipiv indexing for incx < 0); `Set/GetDeterministicMode` and
+`Set/GetMathMode` (kept on the handle; results are deterministic and in the data's precision whatever the mode); the
+logger's functions (nothing is logged). Not implemented: `Xhetrf` / `Xhetrs`, `Xlarft`, `Xstedc`, `Xpolar`, the
+emulation settings.
+
+`cusolverDnXgeev` (+ `_bufferSize`; `src/solver/geev.rs`, `tests/solver/test_solver_geev.py`), the nonsymmetric
+eigenproblem as CuPy's `linalg.eig` calls it: A real or complex (32F / 64F), W complex, VL / VR and the compute type
+A's type; right and left eigenvectors. On the host in f64 / complex f64: balancing (scaling), Hessenberg reduction,
+the Francis double-shift QR algorithm (real) or the single-shift complex QR algorithm, eigenvectors by back
+substitution in the Schur form (left ones from the same Schur form). LAPACK's output conventions: conjugate pairs
+together (positive imaginary part first), real A's vectors in LAPACK's real format, unit norm with the largest
+component real (the vectors match numpy's to rounding, up to sign). A is not changed. n = 400 real: 0.17 s for the
+eigenvalues, 0.67 s with the vectors.
 
 The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`), S / D / C / Z, CSR with 32-bit
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),

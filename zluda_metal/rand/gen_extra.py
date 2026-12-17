@@ -190,6 +190,83 @@ def prng_poisson():
     return k.text()
 
 
+def stirling_fc(k, x):
+    """log x! - ((x + 1/2) log(x + 1) - (x + 1) + log(2 pi) / 2) for an integral x >= 0 in f32: a table below 10,
+    otherwise the series 1 / (12 y) - 1 / (360 y^3) + 1 / (1260 y^5) in y = x + 1"""
+    t = "f32"
+    fc = [math.lgamma(i + 1.0) - ((i + 0.5) * math.log(i + 1.0) - (i + 1.0) + 0.5 * math.log(2 * math.pi))
+          for i in range(10)]
+    r = k.const(fc[9], t)
+    for i in range(8, -1, -1):
+        r = k.select(k.cmpf("oeq", x, k.const(float(i), t)), k.const(fc[i], t), r)
+    iy = k.divf(k.const(1.0, t), k.add(x, k.const(1.0, t)))
+    iy2 = k.mul(iy, iy)
+    ser = k.mul(iy, k.add(k.const(1.0 / 12, t), k.mul(iy2, k.add(k.const(-1.0 / 360, t),
+                                                                  k.mul(iy2, k.const(1.0 / 1260, t))))))
+    return k.select(k.cmpf("olt", x, k.const(9.5, t)), r, ser)
+
+
+def prng_binomial():
+    """Binomial(n, p) per element from its own substream (tag 0x4249), for p' = min(p, 1 - p) (flip: the result
+    is n - x). n p' < 10: inversion of the host's CDF table as for Poisson values; otherwise BTRS, the transformed
+    rejection of Hoermann ("The generation of binomial random variates", 1993) about the mode m, with the
+    acceptance test log f(k) / f(m) in terms that stay small (d = k - m):
+    d L - (k + 1) l(d / A) - (n - k + 1) l(-d / B) - d^2 (1 / A + 1 / B) + (log1p(d / A) + log1p(-d / B)) / 2
+    + fc(m) + fc(n - m) - fc(k) - fc(n - k), A = m + 1, B = n - m + 1, L = log(B p' / (A (1 - p'))),
+    l(t) = log(1 + t) - t. prm: a, b, c - m, v_r, log alpha, L, fc(m) + fc(n - m), A, B (src/rand.rs)."""
+    k = Kernel("prng_binomial", PRNG_ARGS + [("nb", "i64"), ("m", "i64"), ("big", "i32"), ("flip", "i32"),
+                                             ("prm", buf("f32")), ("cdf", buf("f32")), ("out", buf("i32"))])
+    f32 = "f32"
+    a, b, cm, vr, logalpha, L, fcm, A, B = (k.load("prm", i) for i in range(9))
+    with k.grid_loop("n") as e:
+        g = pos(k, e)
+        glo, ghi = split64(k, g)
+        tag = k.const(0x4249, "i32")
+
+        def draw(d):
+            w = philox(k, [glo, ghi, k.add(d, 1), tag], ["k0", "k1"])
+            return unif_f32(k, w[0]), unif_f32(k, w[1])
+
+        with k.if_(k.cmpi("eq", "big", 0), ["i64"]) as f:
+            u, _ = draw(k.const(0, "i32"))
+            lo = k.const(0, "i32")
+            for st in (32, 16, 8, 4, 2, 1):
+                fv = k.load("cdf", k.add(lo, st - 1))
+                lo = k.select(k.cmpf("olt", fv, u), k.add(lo, st), lo)
+            k.yield_(k.cast("extui", lo, "i64"))
+            f.else_()
+            with k.while_([k.const(0, "i32"), k.const(0, "i64"), k.const(0, "i32")]) as w:
+                it, res, done = w.args
+                w.do(k.band(k.cmpi("eq", done, 0), k.cmpi("slt", it, k.const(256, "i32"))))
+                it, res, done = w.args
+                u0, v = draw(it)
+                uu = k.sub(u0, k.const(0.5, f32))
+                us = k.sub(k.const(0.5, f32), k.math("absf", uu))
+                df = k.math("floor", k.add(k.mul(k.add(k.divf(k.mul(a, k.const(2.0, f32)), us), b), uu), cm))
+                kk = k.add("m", k.cast("fptosi", df, "i64"))
+                out = k.bor(k.cmpi("slt", kk, k.const(0, "i64")), k.cmpi("sgt", kk, "nb"))
+                quick = k.band(k.cmpf("oge", us, k.const(0.07, f32)), k.cmpf("ole", v, vr))
+                lhs = k.sub(k.add(k.math("log", v), logalpha), k.math("log", k.add(k.divf(a, k.mul(us, us)), b)))
+                t1 = k.divf(df, A)
+                t2 = k.neg(k.divf(df, B))
+                lm1, lp1 = log1p_minus(k, t1)
+                lm2, lp2 = log1p_minus(k, t2)
+                kf = k.cast("sitofp", kk, f32)
+                nkf = k.cast("sitofp", k.sub("nb", kk), f32)
+                rhs = k.sub(k.mul(df, L), k.add(k.mul(k.add(A, df), lm1), k.mul(k.sub(B, df), lm2)))
+                rhs = k.sub(rhs, k.mul(k.mul(df, df), k.add(k.divf(k.const(1.0, f32), A),
+                                                           k.divf(k.const(1.0, f32), B))))
+                rhs = k.fma(k.const(0.5, f32), k.add(lp1, lp2), rhs)
+                rhs = k.sub(k.add(rhs, fcm), k.add(stirling_fc(k, kf), stirling_fc(k, nkf)))
+                accept = k.band(k.cmpi("eq", out, 0, "i1"), k.bor(quick, k.cmpf("ole", lhs, rhs)))
+                k.yield_(k.add(it, 1), kk, k.cast("extui", accept, "i32"))
+            k.yield_(w.results[1])
+        x = f.results[0]
+        x = k.select(k.cmpi("ne", "flip", 0), k.sub("nb", x), x)
+        k.store(k.cast("trunci", x, "i32"), "out", e)
+    return k.text()
+
+
 def log1p_minus(k, t):
     """log(1 + t) - t for t > -1, without cancellation near 0 (a series for |t| < 1/4)"""
     c = k.const(0.0, "f32")
@@ -411,7 +488,7 @@ def sobol(width, out):
 
 
 def kernels():
-    out = [prng_poisson()]
+    out = [prng_poisson(), prng_binomial()]
     for w in (32, 64):
         for o in ("u", "f32", "f64"):
             out.append(sobol(w, o))

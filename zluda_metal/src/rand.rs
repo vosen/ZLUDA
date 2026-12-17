@@ -7,7 +7,7 @@
 //! except for PHILOX4_32_10, so the types give different streams): the sequences are this library's own, with
 //! cuRAND's distributions and API semantics (an offset advanced by each call, uniform values in (0, 1], normal
 //! values in pairs), not NVIDIA's bit patterns. Host generators (curandCreateGeneratorHost) run the same algorithm
-//! here, with the same results. Poisson values draw from substreams of the same Philox key (rand/gen_extra.py).
+//! here, with the same results. Poisson and binomial values draw from substreams of the same Philox key (rand/gen_extra.py).
 //! Quasi-random generators are Sobol sequences (32 and 64 bit, scrambled or not, up to 20000 dimensions) with
 //! direction numbers from our own table: primitive polynomials in increasing order (found by search) and odd initial
 //! values from a fixed generator. Host generators of Poisson and Sobol values run the device kernels into a
@@ -16,7 +16,8 @@
 //! Implemented (README, cuRAND): curandCreateGenerator / CreateGeneratorHost / DestroyGenerator,
 //! SetPseudoRandomGeneratorSeed, SetGeneratorOffset, SetGeneratorOrdering, SetStream, GetVersion, GetProperty;
 //! Generate (u32), GenerateUniform, GenerateUniformDouble, GenerateNormal, GenerateNormalDouble,
-//! GenerateLogNormal, GenerateLogNormalDouble, GeneratePoisson, GenerateLongLong (Sobol 64), GenerateSeeds,
+//! GenerateLogNormal, GenerateLogNormalDouble, GeneratePoisson / PoissonMethod, GenerateBinomial / BinomialMethod,
+//! GenerateLongLong (Sobol 64), GenerateSeeds,
 //! SetQuasiRandomGeneratorDimensions; GetDirectionVectors32 / 64 and GetScrambleConstants32 / 64 (this library's
 //! own tables, see `tables`).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
@@ -430,6 +431,88 @@ unsafe fn poisson(g: &mut Generator, out: *mut c_void, n: usize, lambda: f64) ->
     Ok(())
 }
 
+/// log x! - ((x + 1/2) log(x + 1) - (x + 1) + log(2 pi) / 2) (as rand/gen_extra.py's stirling_fc, in f64)
+fn stirling_fc(x: f64) -> f64 {
+    const FC: [f64; 10] = [
+        0.08106146679532726, 0.04134069595540929, 0.02767792568499834, 0.02079067210376509, 0.01664469118982119,
+        0.01387612882307075, 0.01189670994589177, 0.01041126526197209, 0.009255462182712733, 0.008330563433362871,
+    ];
+    if x < 9.5 {
+        return FC[x as usize];
+    }
+    let iy = 1.0 / (x + 1.0);
+    let iy2 = iy * iy;
+    iy * (1.0 / 12.0 + iy2 * (-1.0 / 360.0 + iy2 / 1260.0))
+}
+
+/// Binomial(nb, p) values from the generator's key (rand/gen_extra.py's prng_binomial): for p' = min(p, 1 - p),
+/// inversion of the CDF tabulated here when nb p' < 10, otherwise BTRS; each value advances the stream offset by
+/// one word
+unsafe fn binomial(g: &mut Generator, out: *mut c_void, n: usize, nb: u32, p: f64) -> R {
+    if !(0.0..=1.0).contains(&p) {
+        return Err(CURAND_STATUS_OUT_OF_RANGE);
+    }
+    if quasi(g.ty) {
+        return Err(CURAND_STATUS_TYPE_ERROR);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let nn = i32::try_from(n).map_err(|_| CURAND_STATUS_OUT_OF_RANGE)?;
+    if g.host && !crate::backend::use_agx() {
+        return Err(fail("cuRAND's binomial values need ZLUDA_METAL_BACKEND=agx", CURAND_STATUS_INITIALIZATION_FAILED));
+    }
+    let flip = p > 0.5;
+    let p = if flip { 1.0 - p } else { p };
+    let q = 1.0 - p;
+    let nf = nb as f64;
+    let big = nf * p >= 10.0;
+    let mut cdf = [2f32; 64];
+    let mut prm = [0f32; 9];
+    let mut m = 0i64;
+    if big {
+        let spq = (nf * p * q).sqrt();
+        let b = 1.15 + 2.53 * spq;
+        let a = -0.0873 + 0.0248 * b + 0.01 * p;
+        let c = nf * p + 0.5;
+        let vr = 0.92 - 4.2 / b;
+        let alpha = (2.83 + 5.1 / b) * spq;
+        let mf = ((nf + 1.0) * p).floor();
+        m = mf as i64;
+        let (ca, cb) = (mf + 1.0, nf - mf + 1.0);
+        let l = (cb * p / (ca * q)).ln();
+        let fcm = stirling_fc(mf) + stirling_fc(nf - mf);
+        prm = [a, b, c - mf, vr, alpha.ln(), l, fcm, ca, cb].map(|x| x as f32);
+    } else {
+        // F(0) .. F(min(nb, 62)) in f64 (the pmf by its recurrence), 2 from nb on and at 63: above any uniform
+        let (mut pk, mut f) = ((nf * (-p).ln_1p()).exp(), 0.0);
+        for k in 0..63usize.min(nb as usize) {
+            f += pk;
+            cdf[k] = f as f32;
+            pk *= (nf - k as f64) / (k + 1) as f64 * (p / q);
+        }
+    }
+    let t = Tmp::with(&cdf).map_err(|e| fail(e, CURAND_STATUS_ALLOCATION_FAILED))?;
+    let tp = Tmp::with(&prm).map_err(|e| fail(e, CURAND_STATUS_ALLOCATION_FAILED))?;
+    let mut args = vec![i32a(nn), i32a(g.key() as u32 as i32), i32a((g.key() >> 32) as u32 as i32), i64a(g.offset as i64),
+                        i64a(nb as i64), i64a(m), i32a(big as i32), i32a(flip as i32), ptr(tp.0), ptr(t.0)];
+    g.device_out(out, n as u64 * 4, |o| {
+        args.push(ptr(o));
+        launch("prng_binomial", n as u64, &args)
+    })?;
+    g.offset = g.offset.wrapping_add(n as u64);
+    Ok(())
+}
+
+/// curandMethod_t: CHOOSE_BEST (0) .. POISSON (13); every method gives this library's values (a hint only)
+fn method(m: c_int) -> R {
+    if (0..=13).contains(&m) {
+        Ok(())
+    } else {
+        Err(CURAND_STATUS_OUT_OF_RANGE)
+    }
+}
+
 // ================================================================================================= Sobol directions
 
 fn splitmix(x: &mut u64) -> u64 {
@@ -660,6 +743,17 @@ entry! {
     }
     fn curandGeneratePoisson(g: curandGenerator_t, out: *mut u32, n: usize, lambda: f64) {
         poisson(gen(g)?, out as *mut c_void, n, lambda)
+    }
+    fn curandGeneratePoissonMethod(g: curandGenerator_t, out: *mut u32, n: usize, lambda: f64, m: c_int) {
+        method(m)?;
+        poisson(gen(g)?, out as *mut c_void, n, lambda)
+    }
+    fn curandGenerateBinomial(g: curandGenerator_t, out: *mut u32, num: usize, nb: u32, p: f64) {
+        binomial(gen(g)?, out as *mut c_void, num, nb, p)
+    }
+    fn curandGenerateBinomialMethod(g: curandGenerator_t, out: *mut u32, num: usize, nb: u32, p: f64, m: c_int) {
+        method(m)?;
+        binomial(gen(g)?, out as *mut c_void, num, nb, p)
     }
     fn curandSetStream(g: curandGenerator_t, s: *mut c_void) {
         gen(g)?.stream = s;
