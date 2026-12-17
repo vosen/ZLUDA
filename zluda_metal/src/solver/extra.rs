@@ -1076,6 +1076,9 @@ trait Num: Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + 
     fn abs1(self) -> f64;
     fn from(v: &[f64]) -> Self;
     fn put(self, v: &mut [f64]);
+    fn conj(self) -> Self;
+    fn real(self) -> f64;
+    fn of_real(x: f64) -> Self;
 }
 
 impl Num for f64 {
@@ -1092,6 +1095,15 @@ impl Num for f64 {
     }
     fn put(self, v: &mut [f64]) {
         v[0] = self;
+    }
+    fn conj(self) -> Self {
+        self
+    }
+    fn real(self) -> f64 {
+        self
+    }
+    fn of_real(x: f64) -> Self {
+        x
     }
 }
 
@@ -1141,6 +1153,15 @@ impl Num for Cn {
     fn put(self, v: &mut [f64]) {
         v[0] = self.0;
         v[1] = self.1;
+    }
+    fn conj(self) -> Self {
+        Cn(self.0, -self.1)
+    }
+    fn real(self) -> f64 {
+        self.0
+    }
+    fn of_real(x: f64) -> Self {
+        Cn(x, 0.0)
     }
 }
 
@@ -1684,3 +1705,4 @@ entry! {
 }
 
 mod more;
+mod lapack;

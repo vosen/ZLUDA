@@ -615,8 +615,14 @@ precision picks the data type (unset precision or refinement solver: IRS_PARAMS_
 solved directly like `<t1><t2>gesv` (0 iterations; a requested residual history has no entries); `{S,D,C,Z}laswp`
 (LAPACK's row interchanges, current LAPACK's ipiv indexing for incx < 0); `Set/GetDeterministicMode` and
 `Set/GetMathMode` (kept on the handle; results are deterministic and in the data's precision whatever the mode); the
-logger's functions (nothing is logged). Not implemented: `Xhetrf` / `Xhetrs`, `Xlarft`, `Xstedc`, `Xpolar`, the
-emulation settings.
+logger's functions (nothing is logged). Not implemented: `Xpolar`, the emulation settings.
+
+LAPACK-shaped routines on the host (`src/solver/extra/lapack.rs`, `tests/solver/test_solver_lapack.py`):
+`cusolverDnXhetrf` / `Xhetrs` (+ `_bufferSize`; Hermitian Bunch-Kaufman as LAPACK's ?hetf2 / ?hetrs: the same
+pivots and factors, 64-bit ipiv; real data as `Xsytrf`), `Xlarft` (+ `_bufferSize`; the triangular factor of k
+reflectors, FORWARD / BACKWARD, COLUMNWISE / ROWWISE, as ?larft), `Xstedc` (+ `_bufferSize`; a symmetric
+tridiagonal eigenproblem with ?stedc's interface: COMPZ N / I / V, Z real or complex; computed by implicit QL with
+Wilkinson shifts, eigenvalues ascending).
 
 `cusolverDnXgeev` (+ `_bufferSize`; `src/solver/geev.rs`, `tests/solver/test_solver_geev.py`), the nonsymmetric
 eigenproblem as CuPy's `linalg.eig` calls it: A real or complex (32F / 64F), W complex, VL / VR and the compute type

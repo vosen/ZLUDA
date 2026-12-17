@@ -9,7 +9,8 @@
 //! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr, heevd, heevj, gesvd,
 //! gesvdj and their batched and 64-bit forms. For all four (src/solver/extra.rs): sygvd / hegvd, sygvj / hegvj,
 //! potri, the iterative-refinement API's <t1><t2>gesv / gels, cuBLAS's gelsBatched; src/solver/extra/more.rs:
-//! Xsygvd / Xsygvdx / XsygvStridedBatched, the IRS objects with IRSXgesv / IRSXgels, laswp, the modes, the logger.
+//! Xsygvd / Xsygvdx / XsygvStridedBatched, the IRS objects with IRSXgesv / IRSXgels, laswp, the modes, the logger;
+//! src/solver/extra/lapack.rs: Xhetrf / Xhetrs, Xlarft, Xstedc.
 //! The Householder reductions sytrd / hetrd, orgtr / ungtr, ormtr / unmtr, gebrd, orgbr / ungbr (src/solver/hh.rs),
 //! the nonsymmetric eigenproblem Xgeev (src/solver/geev.rs) and the sparse API cusolverSp's high-level solvers
 //! (src/solver/sp.rs), on the host.
