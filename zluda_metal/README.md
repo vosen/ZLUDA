@@ -646,7 +646,10 @@ with partial pivoting; `singularity` the first pivot at or below tol (-1: none),
 `XcsrsymrcmHost` (reverse Cuthill-McKee), `XcsrsymmdqHost` / `XcsrsymamdHost` (minimum degree), `XcsrmetisndHost`
 (nested dissection, options ignored), `Xcsrperm(_bufferSize)Host` (B = A(p, q), map carried) and `csrzfdHost`
 (maximum matching: A(P, :) zero-free, `numnz` the structural rank). Permutations are 0-based and valid, not
-NVIDIA's exact ones. Not implemented: the low-level csrqr / csrchol / csrlu info API.
+NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
+`BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
+and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
+diagonal stored), all on a dense host factorization.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

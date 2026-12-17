@@ -3,7 +3,9 @@
 XcsrqrAnalysisBatched, csrqrBufferInfoBatched) on batches of tall least-squares problems, csrlsqvqrHost on full
 rank and rank-deficient matrices, csreigsHost's eigenvalue count in a box, the Host reorderings (symrcm: bandwidth;
 symmdq / symamd / metisnd: Cholesky fill against the natural order), XcsrpermHost (B = A(p, q) and map) and
-csrzfdHost (zero-free diagonal, structural rank), for S / D / C / Z and index bases 0 / 1 where they apply.
+csrzfdHost (zero-free diagonal, structural rank), and the low-level csrqr (device and Host: Setup with a shift,
+Factor, ZeroPivot, Solve), csrchol (device and Host, Diag) and csrluHost (Factor, Solve, Nnz, Extract) info APIs,
+for S / D / C / Z and index bases 0 / 1 where they apply.
 
   test_solver_sp_more.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -297,6 +299,195 @@ def zfd(s):
                 if full:
                     bad += not diag.all()
     return float(bad), 0.0
+
+
+def scalar(dt, rt, v):
+    if np.issubdtype(dt, np.complexfloating):
+        return (C32 if rt is c_float else C64)(v.real, v.imag), (C32 if rt is c_float else C64)
+    return rt(v.real), rt
+
+
+def ptrs(s, host, *xs):
+    return [hp(x) if host else s.dev(x) for x in xs]
+
+
+def fetch(s, host, x, p):
+    return x.copy() if host else s.get(p, x.dtype, len(x))
+
+
+@case
+def qr_low(s):
+    """csrqr Analysis / BufferInfo / Setup (shift mu) / Factor (with b) / ZeroPivot / Solve against lstsq"""
+    e = 0.0
+    bad = 0
+    for p, dt, rt, tol in TYPES:
+        for host in (False, True):
+            for base in (0, 1):
+                hs = "Host" if host else ""
+                m, n = 29, 18
+                a = cplx(s, s.rng.standard_normal((m, n)) * (s.rng.random((m, n)) < 0.3), dt)
+                a[np.arange(n), np.arange(n)] += 3
+                mu = complex(s.rng.standard_normal(), s.rng.standard_normal() if np.issubdtype(dt, np.complexfloating) else 0)
+                v, ptr, col = csr(a, base)
+                v = v.astype(dt)
+                b = cplx(s, s.rng.standard_normal(m), dt).astype(dt)
+                b2 = cplx(s, s.rng.standard_normal(m), dt).astype(dt)
+                x, x2 = np.zeros(n, dt), np.zeros(n, dt)
+                pv, pp, pc, pb, pb2, px, px2 = ptrs(s, host, v, ptr, col, b, b2, x, x2)
+                d = s.descr(base)
+                info = c_void_p()
+                s.ok(getattr(s.l, "cusolverSpCreateCsrqrInfo" + hs)(ctypes.byref(info)), "CreateCsrqrInfo")
+                s.ok(getattr(s.l, "cusolverSpXcsrqrAnalysis" + hs)(s.h, m, n, len(v), d, pp, pc, info), "Analysis")
+                internal, work = c_size_t(), c_size_t()
+                s.ok(getattr(s.l, "cusolverSp%scsrqrBufferInfo%s" % (p, hs))(
+                    s.h, m, n, len(v), d, pv, pp, pc, info, ctypes.byref(internal), ctypes.byref(work)), "BufferInfo")
+                buf = ptrs(s, host, np.zeros(max(work.value, 1), np.uint8))[0]
+                muv, mt = scalar(dt, rt, mu)
+                f = getattr(s.l, "cusolverSp%scsrqrSetup%s" % (p, hs))
+                f.argtypes = [c_void_p, c_int, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, mt, c_void_p]
+                s.ok(f(s.h, m, n, len(v), d, pv, pp, pc, muv, info), "Setup")
+                s.ok(getattr(s.l, "cusolverSp%scsrqrFactor%s" % (p, hs))(s.h, m, n, len(v), pb, px, info, buf), "Factor")
+                pos = c_int(-7)
+                zp = getattr(s.l, "cusolverSp%scsrqrZeroPivot%s" % (p, hs))
+                zp.argtypes = [c_void_p, c_void_p, rt, c_void_p]
+                s.ok(zp(s.h, info, 1e-6, ctypes.byref(pos)), "ZeroPivot")
+                bad += pos.value != -1
+                s.ok(getattr(s.l, "cusolverSp%scsrqrSolve%s" % (p, hs))(s.h, m, n, pb2, px2, info, buf), "Solve")
+                sh = a.astype(np.complex128)
+                sh[np.arange(n), np.arange(n)] -= mu if np.issubdtype(dt, np.complexfloating) else mu.real
+                for xv, xp, bv in ((x, px, b), (x2, px2, b2)):
+                    got = fetch(s, host, xv, xp)
+                    ref = np.linalg.lstsq(sh, bv.astype(np.complex128), rcond=None)[0]
+                    e = max(e, np.abs(got - ref).max() / np.abs(ref).max() / tol)
+                # a zero column j: R(j, j) = 0 without a shift
+                z = a.copy()
+                z[:, 5] = 0
+                zv, zptr, zcol = csr(z, base)
+                zv = zv.astype(dt)
+                pv, pp, pc = ptrs(s, host, zv, zptr, zcol)
+                s.ok(getattr(s.l, "cusolverSpXcsrqrAnalysis" + hs)(s.h, m, n, len(zv), d, pp, pc, info), "Analysis")
+                s.ok(f(s.h, m, n, len(zv), d, pv, pp, pc, scalar(dt, rt, 0j)[0], info), "Setup")
+                s.ok(getattr(s.l, "cusolverSp%scsrqrFactor%s" % (p, hs))(s.h, m, n, len(zv), None, None, info, buf),
+                     "Factor")
+                s.ok(zp(s.h, info, 1e-6, ctypes.byref(pos)), "ZeroPivot")
+                bad += pos.value != 5
+                s.ok(getattr(s.l, "cusolverSpDestroyCsrqrInfo" + hs)(info), "DestroyCsrqrInfo")
+                s.l.cusparseDestroyMatDescr(d)
+    return e + 1000 * bad, 50.0
+
+
+@case
+def chol_low(s):
+    """csrchol Analysis / BufferInfo / Factor / ZeroPivot / Solve / Diag against numpy; an indefinite matrix's
+    failing column"""
+    e = 0.0
+    bad = 0
+    for p, dt, rt, tol in TYPES:
+        for host in (False, True):
+            for base in (0, 1):
+                hs = "Host" if host else ""
+                n = 26
+                g = cplx(s, s.rng.standard_normal((n, n)) * (s.rng.random((n, n)) < 0.2), dt)
+                a = g @ g.conj().T + n * np.eye(n)
+                v, ptr, col = csr(a, base)
+                v = v.astype(dt)
+                b = cplx(s, s.rng.standard_normal(n), dt).astype(dt)
+                x = np.zeros(n, dt)
+                pv, pp, pc, pb, px = ptrs(s, host, v, ptr, col, b, x)
+                d = s.descr(base)
+                info = c_void_p()
+                s.ok(getattr(s.l, "cusolverSpCreateCsrcholInfo" + hs)(ctypes.byref(info)), "CreateCsrcholInfo")
+                s.ok(getattr(s.l, "cusolverSpXcsrcholAnalysis" + hs)(s.h, n, len(v), d, pp, pc, info), "Analysis")
+                internal, work = c_size_t(), c_size_t()
+                s.ok(getattr(s.l, "cusolverSp%scsrcholBufferInfo%s" % (p, hs))(
+                    s.h, n, len(v), d, pv, pp, pc, info, ctypes.byref(internal), ctypes.byref(work)), "BufferInfo")
+                buf = ptrs(s, host, np.zeros(max(work.value, 1), np.uint8))[0]
+                fac = getattr(s.l, "cusolverSp%scsrcholFactor%s" % (p, hs))
+                s.ok(fac(s.h, n, len(v), d, pv, pp, pc, info, buf), "Factor")
+                zp = getattr(s.l, "cusolverSp%scsrcholZeroPivot%s" % (p, hs))
+                zp.argtypes = [c_void_p, c_void_p, rt, c_void_p]
+                pos = c_int(-7)
+                s.ok(zp(s.h, info, 1e-6, ctypes.byref(pos)), "ZeroPivot")
+                bad += pos.value != -1
+                s.ok(getattr(s.l, "cusolverSp%scsrcholSolve%s" % (p, hs))(s.h, n, pb, px, info, buf), "Solve")
+                ref = np.linalg.solve(a.astype(np.complex128), b.astype(np.complex128))
+                e = max(e, np.abs(fetch(s, host, x, px) - ref).max() / np.abs(ref).max() / tol)
+                if not host:
+                    rdt = np.float32 if rt is c_float else np.float64
+                    pd = s.dev(np.zeros(n, rdt))
+                    s.ok(getattr(s.l, "cusolverSp%scsrcholDiag" % p)(s.h, info, pd), "Diag")
+                    ld = np.diag(np.linalg.cholesky(a.astype(np.complex128))).real
+                    e = max(e, np.abs(s.get(pd, rdt, n) - ld).max() / ld.max() / tol)
+                # indefinite at column 3
+                ind = np.diag(np.array([4, 4, 4, -1] + [4] * (n - 4), float)).astype(dt)
+                iv, iptr, icol = csr(ind, base)
+                iv = iv.astype(dt)
+                pv, pp, pc = ptrs(s, host, iv, iptr, icol)
+                s.ok(getattr(s.l, "cusolverSpXcsrcholAnalysis" + hs)(s.h, n, len(iv), d, pp, pc, info), "Analysis")
+                s.ok(fac(s.h, n, len(iv), d, pv, pp, pc, info, buf), "Factor")
+                s.ok(zp(s.h, info, 0.0, ctypes.byref(pos)), "ZeroPivot")
+                bad += pos.value != 3
+                s.ok(getattr(s.l, "cusolverSpDestroyCsrcholInfo" + hs)(info), "DestroyCsrcholInfo")
+                s.l.cusparseDestroyMatDescr(d)
+    return e + 1000 * bad, 50.0
+
+
+@case
+def lu_low(s):
+    """csrluHost Analysis / BufferInfo / Factor / ZeroPivot / Solve / Nnz / Extract (L U = A(P, :))"""
+    e = 0.0
+    bad = 0
+    for p, dt, rt, tol in TYPES:
+        for base in (0, 1):
+            for thr in (1.0, 0.1):
+                n = 31
+                a = cplx(s, s.rng.standard_normal((n, n)) * (s.rng.random((n, n)) < 0.25), dt) + np.eye(n)
+                v, ptr, col = csr(a, base)
+                v = v.astype(dt)
+                b = cplx(s, s.rng.standard_normal(n), dt).astype(dt)
+                x = np.zeros(n, dt)
+                d = s.descr(base)
+                info = c_void_p()
+                s.ok(s.l.cusolverSpCreateCsrluInfoHost(ctypes.byref(info)), "CreateCsrluInfoHost")
+                s.ok(s.l.cusolverSpXcsrluAnalysisHost(s.h, n, len(v), d, hp(ptr), hp(col), info), "Analysis")
+                internal, work = c_size_t(), c_size_t()
+                s.ok(getattr(s.l, "cusolverSp%scsrluBufferInfoHost" % p)(
+                    s.h, n, len(v), d, hp(v), hp(ptr), hp(col), info, ctypes.byref(internal), ctypes.byref(work)),
+                    "BufferInfo")
+                buf = np.zeros(max(work.value, 1), np.uint8)
+                fac = getattr(s.l, "cusolverSp%scsrluFactorHost" % p)
+                fac.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, rt, c_void_p]
+                s.ok(fac(s.h, n, len(v), d, hp(v), hp(ptr), hp(col), info, thr, hp(buf)), "Factor")
+                zp = getattr(s.l, "cusolverSp%scsrluZeroPivotHost" % p)
+                zp.argtypes = [c_void_p, c_void_p, rt, c_void_p]
+                pos = c_int(-7)
+                s.ok(zp(s.h, info, 1e-7, ctypes.byref(pos)), "ZeroPivot")
+                bad += pos.value != -1
+                s.ok(getattr(s.l, "cusolverSp%scsrluSolveHost" % p)(s.h, n, hp(b), hp(x), info, hp(buf)), "Solve")
+                ref = np.linalg.solve(a.astype(np.complex128), b.astype(np.complex128))
+                e = max(e, np.abs(x - ref).max() / np.abs(ref).max() / tol)
+                nl, nu = c_int(), c_int()
+                s.ok(s.l.cusolverSpXcsrluNnzHost(s.h, ctypes.byref(nl), ctypes.byref(nu), info), "Nnz")
+                P, Q = np.zeros(n, np.int32), np.zeros(n, np.int32)
+                lv, lp, lc = np.zeros(nl.value, dt), np.zeros(n + 1, np.int32), np.zeros(nl.value, np.int32)
+                uv, up, uc = np.zeros(nu.value, dt), np.zeros(n + 1, np.int32), np.zeros(nu.value, np.int32)
+                dl, du = s.descr(base), s.descr(base)
+                s.ok(getattr(s.l, "cusolverSp%scsrluExtractHost" % p)(
+                    s.h, hp(P), hp(Q), dl, hp(lv), hp(lp), hp(lc), du, hp(uv), hp(up), hp(uc), info, hp(buf)),
+                    "Extract")
+                L = sps.csr_matrix((lv, lc - base, lp - base), shape=(n, n)).toarray()
+                U = sps.csr_matrix((uv, uc - base, up - base), shape=(n, n)).toarray()
+                bad += not (np.allclose(np.tril(L), L) and np.allclose(np.triu(U), U) and np.allclose(np.diag(L), 1))
+                bad += sorted(P) != list(range(n)) or list(Q) != list(range(n))
+                pa = a[P][:, Q].astype(np.complex128)
+                e = max(e, np.abs(L @ U - pa).max() / np.abs(pa).max() / tol)
+                if thr == 1.0:
+                    # partial pivoting: |L| <= 1
+                    bad += np.abs(L).max() > 1 + 1e-6
+                for x_ in (d, dl, du):
+                    s.l.cusparseDestroyMatDescr(x_)
+                s.ok(s.l.cusolverSpDestroyCsrluInfoHost(info), "DestroyCsrluInfoHost")
+    return e + 1000 * bad, 50.0
 
 
 def main():

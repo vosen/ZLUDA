@@ -16,7 +16,7 @@ use std::cmp::Reverse;
 // ------------------------------------------------------------------------------------------------ dense helpers
 
 /// The dense column-major m x n copy of an m x n CSR matrix (duplicates summed), values from `v`
-fn dense_of<T: El>(m: usize, n: usize, rp: &[usize], ci: &[usize], v: &[T]) -> Vec<T::N> {
+pub(super) fn dense_of<T: El>(m: usize, n: usize, rp: &[usize], ci: &[usize], v: &[T]) -> Vec<T::N> {
     let mut a = vec![T::N::ZERO; m * n];
     for i in 0..m {
         for k in rp[i]..rp[i + 1] {
@@ -27,20 +27,22 @@ fn dense_of<T: El>(m: usize, n: usize, rp: &[usize], ci: &[usize], v: &[T]) -> V
     a
 }
 
-fn check_size(m: usize, n: usize, elem: usize) -> R {
+pub(super) fn check_size(m: usize, n: usize, elem: usize) -> R {
     if (m as u64) * (n as u64) * elem as u64 > 1 << 30 {
         return Err(CUSOLVER_STATUS_ALLOC_FAILED);
     }
     Ok(())
 }
 
-/// Householder QR (with column pivoting if `pivot`) of the m x n (m >= n) column-major A, applied to b (b := Q^H b).
-/// Returns (perm, rank): A(:, perm) = Q R; rank is the number of leading pivots |R(j, j)| > tol when pivoting, n
+/// Householder QR (with column pivoting if `pivot`) of the m x n (m >= n) column-major A, in place: R in the upper
+/// triangle, reflector j's v (v(j) = 1) below the diagonal, H_j = I - tau_j v v^H. Returns (perm, rank, tau):
+/// A(:, perm) = Q R; rank is the number of leading pivots |R(j, j)| > tol when pivoting (no reflectors past it), n
 /// otherwise
-fn qr_ls<N: Sc>(m: usize, n: usize, a: &mut [N], b: &mut [N], pivot: bool, tol: f64) -> (Vec<usize>, usize) {
+pub(super) fn qr_factor<N: Sc>(m: usize, n: usize, a: &mut [N], pivot: bool, tol: f64) -> (Vec<usize>, usize, Vec<N>) {
     let mut perm: Vec<usize> = (0..n).collect();
+    let mut taus = vec![N::ZERO; n];
     let mut rank = n;
-    let mut cn: Vec<f64> = (0..n).map(|k| (0..m).map(|i| a[i + k * m].abs().powi(2)).sum()).collect();
+    let mut cn = vec![0.0f64; n];
     for j in 0..n {
         if pivot {
             // the remaining column of largest norm (recomputed: no downdating error)
@@ -78,6 +80,7 @@ fn qr_ls<N: Sc>(m: usize, n: usize, a: &mut [N], b: &mut [N], pivot: bool, tol: 
             a[col(i)] = a[col(i)].div(v0);
         }
         let tau = (beta - alpha).div(beta);
+        taus[j] = tau;
         a[col(j)] = beta;
         let v = |a: &[N], i: usize| if i == j { N::ONE } else { a[col(i)] };
         for k in j + 1..n {
@@ -90,20 +93,37 @@ fn qr_ls<N: Sc>(m: usize, n: usize, a: &mut [N], b: &mut [N], pivot: bool, tol: 
                 a[i + k * m] = a[i + k * m] - v(a, i) * f;
             }
         }
+    }
+    (perm, rank, taus)
+}
+
+/// b := Q^H b with the reflectors qr_factor left in a (tau 0: none)
+pub(super) fn apply_qh<N: Sc>(m: usize, a: &[N], taus: &[N], b: &mut [N]) {
+    for (j, &tau) in taus.iter().enumerate() {
+        if tau.abs() == 0.0 {
+            continue;
+        }
+        let v = |i: usize| if i == j { N::ONE } else { a[i + j * m] };
         let mut s = N::ZERO;
         for i in j..m {
-            s = s + v(a, i).conj() * b[i];
+            s = s + v(i).conj() * b[i];
         }
         let f = tau.conj() * s;
         for i in j..m {
-            b[i] = b[i] - v(a, i) * f;
+            b[i] = b[i] - v(i) * f;
         }
     }
+}
+
+/// qr_factor, then b := Q^H b: (perm, rank)
+fn qr_ls<N: Sc>(m: usize, n: usize, a: &mut [N], b: &mut [N], pivot: bool, tol: f64) -> (Vec<usize>, usize) {
+    let (perm, rank, taus) = qr_factor(m, n, a, pivot, tol);
+    apply_qh(m, a, &taus, b);
     (perm, rank)
 }
 
 /// z = R(0..r, 0..r)^-1 c(0..r) after qr_ls, scattered through perm into x (n), zeros past the rank
-fn back_solve<N: Sc>(m: usize, n: usize, a: &[N], c: &[N], perm: &[usize], r: usize) -> Vec<N> {
+pub(super) fn back_solve<N: Sc>(m: usize, n: usize, a: &[N], c: &[N], perm: &[usize], r: usize) -> Vec<N> {
     let mut z: Vec<N> = c[..r].to_vec();
     for j in (0..r).rev() {
         z[j] = z[j].div(a[j + j * m]);
@@ -120,10 +140,7 @@ fn back_solve<N: Sc>(m: usize, n: usize, a: &[N], c: &[N], perm: &[usize], r: us
 
 // ------------------------------------------------------------------------------------------------ batched QR
 
-pub struct CsrqrInfo {
-    /// (m, n, nnz) of the analysed pattern
-    dims: Option<(c_int, c_int, c_int)>,
-}
+pub use super::low::Info as CsrqrInfo;
 pub type csrqrInfo_t = *mut CsrqrInfo;
 
 unsafe fn analysed(info: csrqrInfo_t, m: c_int, n: c_int, nnz: c_int) -> R {
@@ -701,7 +718,7 @@ entry! {
         if info.is_null() {
             return Err(CUSOLVER_STATUS_INVALID_VALUE);
         }
-        *info = Box::into_raw(Box::new(CsrqrInfo { dims: None }));
+        *info = Box::into_raw(Box::new(CsrqrInfo::new()));
         Ok(())
     }
     fn cusolverSpDestroyCsrqrInfo(info: csrqrInfo_t) {
@@ -721,7 +738,7 @@ entry! {
             return Err(CUSOLVER_STATUS_INVALID_VALUE);
         }
         structure_mn(m, n, nnz, d, rp, ci, false)?;
-        info.dims = Some((m, n, nnz));
+        info.analyse(m, n, nnz);
         Ok(())
     }
     fn cusolverSpXcsrsymrcmHost(h: cusolverSpHandle_t, n: c_int, nnz: c_int, d: Descr, rp: *const c_int,

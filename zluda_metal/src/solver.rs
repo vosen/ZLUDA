@@ -13,8 +13,8 @@
 //! src/solver/extra/lapack.rs: Xhetrf / Xhetrs, Xlarft, Xstedc.
 //! The Householder reductions sytrd / hetrd, orgtr / ungtr, ormtr / unmtr, gebrd, orgbr / ungbr (src/solver/hh.rs),
 //! the nonsymmetric eigenproblem Xgeev (src/solver/geev.rs) and the sparse API cusolverSp's high-level solvers
-//! (src/solver/sp.rs) with its batched QR, least squares, eigenvalue count and reorderings (src/solver/sp/more.rs),
-//! on the host.
+//! (src/solver/sp.rs) with its batched QR, least squares, eigenvalue count and reorderings (src/solver/sp/more.rs)
+//! and the low-level csrqr / csrchol / csrlu info API (src/solver/sp/low.rs), on the host.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).

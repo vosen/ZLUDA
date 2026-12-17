@@ -1,7 +1,7 @@
 //! cuSOLVER's sparse API (cusolverSp) for its high-level routines: the linear solvers csrlsvqr / csrlsvchol (device
 //! and Host forms) and csrlsvluHost, the shift-inverse eigensolver csreigvsi (device and Host), and Xcsrissym, for
 //! s / d / c / z values. A is CSR (32-bit indices, the legacy descriptor's base; general matrices only), m x m.
-//! The batched QR, least squares, eigenvalue count and reorderings are in sp/more.rs.
+//! The batched QR, least squares, eigenvalue count and reorderings are in sp/more.rs, the low-level API in sp/low.rs.
 //!
 //! These run on the host, in f64 / complex f64 arithmetic whatever the data type (single precision results are
 //! rounded once): the CSR matrix is read (from device memory the CPU shares, or host memory for the Host forms)
@@ -611,3 +611,4 @@ entry! {
 }
 
 mod more;
+mod low;
