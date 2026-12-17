@@ -393,7 +393,9 @@ mixed in for the others (DEFAULT is XORWOW, as in cuRAND), so the types give dif
 this library's own (cuRAND's API and distributions, not NVIDIA's bit patterns). Host generators run the same
 algorithm on the CPU with the same results. Poisson values (`rand/gen_extra.py`) draw from their own substreams of
 the key (counter words 2 and 3 nonzero): inversion of a host-tabulated CDF (a binary search) for lambda < 12,
-otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Quasi-random: Sobol 32 / 64
+otherwise PTRS (Hoermann 1993), in f32, each value's loop ending when it has its value. Binomial values likewise,
+for p' = min(p, 1 - p): the tabulated CDF when n p' < 10, otherwise BTRS (Hoermann 1993) with an acceptance test
+whose terms stay small (no log-gamma differences of large numbers). Quasi-random: Sobol 32 / 64
 and their scrambled forms, up to 20000 dimensions, with direction numbers from our own primitive polynomials and
 initial values; normals from Sobol points by the inverse normal CDF (Wichura's AS 241: PPND7 for f32, PPND16 for
 f64, each coefficient selected for the point's region and one division; f64 was Newton's method on erfc, 65536
@@ -402,18 +404,20 @@ reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol ho
 kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
 dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
 bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
-moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets, the Sobol tables (14 cases).
+moments, chi-square, stream continuation, Poisson over lambdas, binomial values (chi-square on both sides of the
+method switch, n up to 3e9, the degenerate cases), Sobol nets and offsets, the Sobol tables (15 cases).
 
 * `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
   SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
 * `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
-  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
-  Box-Muller)
+  GenerateLogNormal GenerateLogNormalDouble GeneratePoisson GeneratePoissonMethod GenerateBinomial
+  GenerateBinomialMethod` (uniform values in (0, 1]; normal values in pairs, Box-Muller; every curandMethod_t gives
+  the same values, the method is a hint)
 * `GetDirectionVectors32 GetDirectionVectors64 GetScrambleConstants32 GetScrambleConstants64` (host tables for the
   device API's Sobol states): this library's own direction numbers and scramble constants, those of its Sobol
   generators, not Joe and Kuo's
 * not implemented: the device API itself (curand_kernel.h is compiled into the application's kernels), the
-  discrete-distribution objects (`CreatePoissonDistribution`), `GenerateBinomial`
+  discrete-distribution objects (`CreatePoissonDistribution`: device code reads their layout, the header's)
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
