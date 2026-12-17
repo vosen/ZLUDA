@@ -681,7 +681,11 @@ The library calls run their kernels at once on the calling thread. Each call tha
 ### Testing and profiling the libraries
 
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
---lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
+--lib target/debug/libzluda_metal.so`. `tests/libs/link/run.sh [LIB]` links a C program (built by clang, prototypes
+declared in it, no NVIDIA headers) the way an application built against the libraries is linked, by their sonames
+(`libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcufft.so.11 libcurand.so.10 libcusparse.so.12
+libcusolver.so.11 libnvidia-ml.so.1`, links to libzluda_metal.so), and checks that one buffer from `cuMemAlloc`
+serves cuBLAS, cuFFT, cuRAND, cuSPARSE and cuSOLVER calls against host references. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
 NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_AGX_STATS`) and names the
 slowest kernels; each case runs in its own process. What the simulator charges a small launch (`AGX_DEBUG_TIME=1`
 prints it): ~3 us fixed (2.3 us launch, 0.7 us when it stores), about 104 ns per distinct 64-byte line of code
