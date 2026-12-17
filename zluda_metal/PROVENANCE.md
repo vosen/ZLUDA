@@ -44,6 +44,8 @@ NVIDIA's headers:
 | cuSOLVER precisions 1201, 1203, 1204, 1213, 1214, 1218; refinements 1100 .. 1106 | `src/solver/extra/more.rs` | nvmath-python (Apache-2.0); CUDA.jl (MIT) |
 | cuSPARSE ZERO_PIVOT 9, directions 0 / 1, formats BLOCKED_ELL 5, BSR 6, SLICED_ELLPACK 7 | `src/sparse/` | `cuda_types/src/cusparse.rs`; nvmath-python `nvmath/bindings/cycusparse.pxd` (Apache-2.0); CUDA.jl (MIT) |
 | cuBLASLt descriptor sizes: matmul 256, layout 112, preference 96, transform 64, emulation 64 bytes | `src/blaslt/more.rs` | CUDA.jl `lib/cublas/src/libcublasLt.jl` (MIT); the matmul descriptor's and transform's sizes also in `cuda_types/src/cublaslt.rs` |
+| cuSOLVER direct modes FORWARD 0 / BACKWARD 1, storev COLUMNWISE 0 / ROWWISE 1, eigen-comp N 10 / I 11 / V 12 | `src/solver/extra/lapack.rs` | nvmath-python `nvmath/bindings/cycusolver.pxd` (Apache-2.0); CUDA.jl (MIT) |
+| cuFFT INVALID_DEVICE 11; cufftXt subformats 0 .. 6, the descriptor (64 GPUs) | `src/fft/xt.rs` | `cuda_types/src/cufft.rs` |
 
 ## Test and benchmark kernels
 
