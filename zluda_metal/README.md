@@ -347,8 +347,17 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
   sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
   numpy (5 cases)
-* not implemented: mixed-precision data, the rest of the legacy (pre-12)
-  API
+* legacy helpers on the host (`src/sparse/extra/legacy.rs`, S/D/C/Z, 32-bit indices, either base):
+  `Xcsrsort Xcscsort XcoosortByRow XcoosortByColumn` (+ `_bufferSizeExt`; the permutation P carried along),
+  `CreateIdentityPermutation`, `nnz` (per row or column of a dense matrix), `nnz_compress csr2csr_compress`
+  (|value| > tol), `Xcsrgeam2Nnz csrgeam2` (C = alpha A + beta B over the union pattern), `gemvi` (dense A, sparse
+  x, N / T / C), the incomplete factorizations `csrilu02` (ILU(0)) and `csric02` (IC(0), L in the lower triangle)
+  with `_bufferSize(Ext) _analysis _numericBoost` and `Xcsrilu02_zeroPivot / Xcsric02_zeroPivot` (the first missing
+  or zero pivot, status 9), `GetMatType / FillMode / DiagType / IndexBase`, `SpVecGetIndexBase`, `CscGet`, the
+  `Const*Get*` getters, and the strided-batch calls for a batch of one. `tests/sparse/test_sparse_legacy.py` checks
+  them against numpy / scipy (ILU(0) and IC(0) by L U = A and L L^H = A on the pattern, exact for tridiagonal A)
+* not implemented: mixed-precision data, batches, BSR / blocked-ELL / sliced-ELL, the rest of the legacy (pre-12)
+  API (bsr*, gebsr*, prune*, csrcolor, csru2csr)
 
 ### cuBLASLt (`src/blaslt.rs`)
 
