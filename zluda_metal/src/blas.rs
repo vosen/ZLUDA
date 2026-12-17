@@ -3650,3 +3650,49 @@ entry! {
         grouped(h, groups, sizes, |g, cnt, off| ok(cublasGemmBatchedEx(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), (alpha as *const u8).add(g * sb) as _, (a as u64 + off) as _, at, *lda.add(g), (b as u64 + off) as _, bt, *ldb.add(g), (beta as *const u8).add(g * sb) as _, (c as u64 + off) as _, ct, *ldc.add(g), cnt, compute, -1)))
     }
 }
+
+// ------------------------------------------------------------------------------------------------- tpttr / trttp
+
+/// Copy between a packed triangle (column-major: lower column j holds rows j..n-1, upper rows 0..j) and that triangle
+/// of a full n x n matrix (leading dimension lda); the full matrix's other triangle is left as it is. A copy of
+/// bytes (`es` per element) on the host, in the memory the GPU shares, after the queued work (the entry's sync).
+unsafe fn packed_copy(uplo: c_int, n: c_int, ap: u64, a: u64, lda: c_int, es: usize, to_full: bool) -> R {
+    if !uplo_ok(uplo) || n < 0 || lda < n.max(1) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let (n, lda) = (n as usize, lda as usize);
+    let (pp, lp) = agx::host_pointer(ap).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    let (pa, la) = agx::host_pointer(a).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    if (lp as usize) < n * (n + 1) / 2 * es || (la as usize) < ((n - 1) * lda + n) * es {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let mut k = 0usize;
+    for j in 0..n {
+        // the column's rows in the triangle: one contiguous run in both layouts
+        let (r0, r1) = if uplo == FILL_LOWER { (j, n) } else { (0, j + 1) };
+        let len = (r1 - r0) * es;
+        let full = pa.add((r0 + j * lda) * es);
+        let packed = pp.add(k * es);
+        if to_full {
+            std::ptr::copy(packed, full, len);
+        } else {
+            std::ptr::copy(full, packed, len);
+        }
+        k += r1 - r0;
+    }
+    Ok(())
+}
+
+entry! {
+    fn cublasStpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f32, a: *mut f32, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, true) }
+    fn cublasDtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f64, a: *mut f64, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+    fn cublasCtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f32>, a: *mut Cx<f32>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+    fn cublasZtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f64>, a: *mut Cx<f64>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, true) }
+    fn cublasStrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f32, lda: c_int, ap: *mut f32) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, false) }
+    fn cublasDtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f64, lda: c_int, ap: *mut f64) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+    fn cublasCtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, ap: *mut Cx<f32>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+    fn cublasZtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, ap: *mut Cx<f64>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, false) }
+}

@@ -255,7 +255,8 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
   the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
   and C / Z `geqrfBatched` (`src/solver/extra.rs`)
-* not implemented: matrices beyond 2^31 elements, `tpttr trttp`, int8 `CsyrkEx`
+* S / D / C / Z `tpttr trttp` (packed triangle <-> full matrix: a host copy in the shared memory)
+* not implemented: matrices beyond 2^31 elements, int8 `CsyrkEx`
 
 ### cuFFT (`src/fft.rs`)
 

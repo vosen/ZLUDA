@@ -1023,6 +1023,40 @@ for fn, ta, tb, m, n, k, batch in (("GemmEx", N, N, 40, 24, 64, 1), ("GemmEx", T
 
 
 @case
+def tpttr_trttp(b):
+    """{S,D,C,Z}tpttr / trttp: the packed triangle to and from a full matrix (padded lda); the other triangle and
+    the padding are left as they are"""
+    bad = 0
+    for p, dt in (("S", np.float32), ("D", np.float64), ("C", np.complex64), ("Z", np.complex128)):
+        for uplo in (LOWER, UPPER):
+            for n in (1, 5, 37):
+                lda = n + 3
+                full = (rng.standard_normal((n, lda)) + (1j * rng.standard_normal((n, lda)) if dt in (np.complex64, np.complex128) else 0)).astype(dt)
+                M = full[:, :n].T  # M[i, j] = full[j, i]: column-major A(i, j)
+                tri = [(i, j) for j in range(n) for i in (range(j, n) if uplo == LOWER else range(0, j + 1))]
+                packed = np.array([M[i, j] for i, j in tri], dt)
+                # trttp: A -> AP
+                pa, _ = b.dev(full)
+                pp, p0 = b.dev(np.zeros_like(packed))
+                b.call("cublas%strttp" % p, b.h, uplo, n, c_void_p(pa), lda, c_void_p(pp))
+                bad += np.count_nonzero(b.get(pp, p0) != packed)
+                # tpttr: AP -> A over a matrix of other values
+                other = (full * 2 + 1).astype(dt)
+                pa2, a0 = b.dev(other)
+                pp2, _ = b.dev(packed)
+                b.call("cublas%stpttr" % p, b.h, uplo, n, c_void_p(pp2), c_void_p(pa2), lda)
+                want = other.copy()
+                for i, j in tri:
+                    want[j, i] = M[i, j]
+                bad += np.count_nonzero(b.get(pa2, a0) != want)
+    # invalid arguments
+    f = b.l.cublasStpttr
+    bad += f(b.h, 2, 4, c_void_p(pp), c_void_p(pa), 4) != 7
+    bad += f(b.h, LOWER, 4, c_void_p(pp), c_void_p(pa), 3) != 7
+    return float(bad), 0.5
+
+
+@case
 def gemm_ex_i8_batched(b):
     """int8 GemmStridedBatchedEx and GemmBatchedEx (pointer arrays): exact int32 results, beta 1"""
     batch, m, n, k = 3, 24, 20, 48
