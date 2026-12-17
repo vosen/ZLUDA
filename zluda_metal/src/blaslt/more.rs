@@ -48,6 +48,9 @@ static CACHE_CAPACITY: AtomicUsize = AtomicUsize::new(8192);
 /// The CPU instruction mask as set (the host code has no instruction-set dispatch)
 static CPU_MASK: AtomicU32 = AtomicU32::new(0);
 
+// the opaque descriptor sizes (bytes), as in CUDA.jl's open-source bindings (MIT,
+// lib/cublas/src/libcublasLt.jl; the matmul descriptor's 256 also in this repository's cuda_types); see
+// zluda_metal/PROVENANCE.md
 const MATMUL_DESC_OPAQUE: usize = 256;
 const LAYOUT_OPAQUE: usize = 112;
 const PREFERENCE_OPAQUE: usize = 96;
