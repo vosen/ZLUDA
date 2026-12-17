@@ -356,8 +356,17 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   or zero pivot, status 9), `GetMatType / FillMode / DiagType / IndexBase`, `SpVecGetIndexBase`, `CscGet`, the
   `Const*Get*` getters, and the strided-batch calls for a batch of one. `tests/sparse/test_sparse_legacy.py` checks
   them against numpy / scipy (ILU(0) and IC(0) by L U = A and L L^H = A on the pattern, exact for tridiagonal A)
-* not implemented: mixed-precision data, batches, BSR / blocked-ELL / sliced-ELL, the rest of the legacy (pre-12)
-  API (bsr*, gebsr*, prune*, csrcolor, csru2csr)
+* BSR on the host (`src/sparse/extra/legacy/bsr.rs`, S/D/C/Z, either block direction and base): `Xcsr2bsrNnz
+  csr2bsr bsr2csr`, `Xcsr2gebsrNnz csr2gebsr Xgebsr2csr gebsr2csr gebsr2gebsc Xgebsr2gebsrNnz gebsr2gebsr` (+
+  `_bufferSize(Ext)`; a block wherever an entry falls, padded to whole blocks), `bsrmv` (N / T / C), `bsrxmv` (masked
+  block rows), `bsrmm` (op(A), op(B) N / T / C; 4096 x 4096, 16 x 16 blocks, 5 % of them, times 4096 x 256 in f32:
+  0.11 s), `bsrsv2 / bsrsm2` (lower / upper, unit / non-unit, N / T / C, transXY), `bsrilu02 / bsric02` with their
+  infos, `_analysis`, `_numericBoost` and `X*_zeroPivot` (the block row). Each works on the element-level CSR view of
+  the blocks (every value of a stored block an entry), the factorizations as ILU(0) / IC(0) on that pattern, which is
+  block ILU(0) / IC(0) with unpivoted diagonal blocks. `tests/sparse/test_sparse_bsr.py` checks them against
+  scipy.sparse's bsr_matrix and numpy (4 cases)
+* not implemented: mixed-precision data, batches, the generic API's BSR / blocked-ELL / sliced-ELL descriptors, the
+  rest of the legacy (pre-12) API (prune*, csrcolor, csru2csr)
 
 ### cuBLASLt (`src/blaslt.rs`)
 
