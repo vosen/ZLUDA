@@ -371,8 +371,15 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   ceil(count percentage / 100) - 1), `csru2csr / csr2csru` (+ `_bufferSizeExt`, the info keeping the permutation),
   `csrcolor` (a greedy coloring of every row, colors from 0, the reordering grouped by color), `Rot`, and the logger
   (nothing logged). `tests/sparse/test_sparse_more.py` (5 cases, every f16 bit pattern through the H path)
-* not implemented: mixed-precision data, batches, the generic API's BSR / blocked-ELL / sliced-ELL descriptors,
-  SpGEAM, SpMMOp
+* the generic API's blocked formats (`src/sparse/blocked.rs`): `CreateBsr / CreateConstBsr` (either block order,
+  rectangular blocks; `BsrSetStridedBatch` of one matrix), `CreateBlockedEll / CreateConstBlockedEll /
+  BlockedEllGet / ConstBlockedEllGet` (-1 padding blocks), `CreateSlicedEll / CreateConstSlicedEll`, with
+  `SpMatGetFormat` 6 / 5 / 7. SpMV, SpMM (real and complex, every op) and SparseToDense take them: the host walks
+  the stored elements row by row into the same CSR view a COO matrix gets (a permutation into the user's values;
+  stored zeros of a block kept, padding left out), so the kernels are CSR's. Other routines answer NOT_SUPPORTED.
+  `tests/sparse/test_sparse_blocked.py` (6 cases)
+* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense, SpGEAM,
+  SpMMOp
 
 ### cuBLASLt (`src/blaslt.rs`)
 
