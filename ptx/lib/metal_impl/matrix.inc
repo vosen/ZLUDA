@@ -1482,20 +1482,52 @@ extern "C++"
         const uint32_t sb = stride * (uint32_t)(ew / 8), pa = (uint32_t)(uintptr_t)p | sb;                \
         if ((sh = mx_wm_words(ew, cols, (int)nel, col, pa)) == 2)                                         \
         {                                                                                                 \
-            /* whole 32-bit registers: per consecutive elements of one row, adjacent in memory */         \
-            for (int j = 0; j < (int)nel / per; j++)                                                      \
+            /* whole 32-bit registers: per consecutive elements of one row, adjacent in memory (at most   */ \
+            /* 8 registers; unrolled here, as nel is a constant only once inlined: a loop would insert    */ \
+            /* each register by a runtime index)                                                          */ \
+            MX_UNROLL for (int j = 0; j < 8; j++)                                                         \
             {                                                                                             \
+                if (j >= (int)nel / per) continue;                                                        \
                 int r, c;                                                                                 \
                 mx_wmPos(rows, cols, (int)nel, mx_lane(), j * per, r, c);                                 \
                 d = mx_put8(d, j, *(const uint32_t SPACE *)(p + ((uint64_t)r * sb + (uint32_t)(c * (ew / 8)))));                  \
             }                                                                                             \
             return d;                                                                                     \
         }                                                                                                 \
+        if (sh == 1 && col && ew == 16 && nel % 4 == 0 && nel <= 16 && cols == (int)nel &&                 \
+            (rows & 1) == 0 && (uint32_t)air_simd_ballot((pa & 3u) != 0u) == 0u)                         \
+        {                                                                                                 \
+            /* 16-bit elements, column-major, a lane holding a whole row r (nel == cols: f16 A / B of     */ \
+            /* m16n16k16, A of m32n8k16 and m8n32k16): row r ^ 1 is lane l ^ 1, and column c's two halves */ \
+            /* one aligned word. The even row's lane loads the words of the low half of the columns, the  */ \
+            /* odd row's the high half; each keeps its own row's halves and passes the other row's to its */ \
+            /* partner (one shuffle per two columns): nel / 2 loads in flight, not nel. (Two lanes a row, */ \
+            /* bf16 m16n16k16 with partner l ^ 2, also works but pushed that kernel past 128 GPRs.)       */ \
+            const int l = mx_lane(), hn = (int)nel / 2;                                                   \
+            int r, c0;                                                                                    \
+            mx_wmPos(rows, cols, (int)nel, l, 0, r, c0);                                                  \
+            const bool odd = r & 1;                                                                       \
+            const uint8_t SPACE *q0 = p + (uint64_t)(c0 + (odd ? hn : 0)) * sb + (uint32_t)((r & ~1) * 2); \
+            uint32_t w[8];                                                                                \
+            MX_UNROLL for (int j = 0; j < 8; j++)                                                         \
+                if (j < hn) w[j] = *(const uint32_t SPACE *)(q0 + (uint64_t)j * sb);                      \
+            MX_UNROLL for (int j = 0; j < 4; j++)                                                         \
+            {                                                                                             \
+                if (2 * j >= hn) continue;                                                                \
+                const uint32_t lo = (w[2 * j] & 0xFFFFu) | (w[2 * j + 1] << 16);                          \
+                const uint32_t hi = (w[2 * j] >> 16) | (w[2 * j + 1] & 0xFFFF0000u);                      \
+                const uint32_t got = mx_shfl(odd ? lo : hi, l ^ (cols / (int)nel));                       \
+                d = mx_put8(d, j, odd ? got : lo);                                                        \
+                d = mx_put8(d, hn / 2 + j, odd ? hi : got);                                               \
+            }                                                                                             \
+            return d;                                                                                     \
+        }                                                                                                 \
         if (sh == 1)                                                                                      \
         {                                                                                                 \
-            /* one 16- or 32-bit access per element */                                                    \
-            for (int i = 0; i < (int)nel; i++)                                                            \
+            /* one 16- or 32-bit access per element (at most 16) */                                       \
+            MX_UNROLL for (int i = 0; i < 16; i++)                                                        \
             {                                                                                             \
+                if (i >= (int)nel) continue;                                                              \
                 int r, c;                                                                                 \
                 mx_wmPos(rows, cols, (int)nel, mx_lane(), i, r, c);                                       \
                 const uint8_t SPACE *q = p + (col ? (uint64_t)c * sb + (uint32_t)(r * (ew / 8)) : (uint64_t)r * sb + (uint32_t)(c * (ew / 8)));       \
@@ -1526,8 +1558,9 @@ extern "C++"
         const uint32_t sb = stride * (uint32_t)(ew / 8), pa = (uint32_t)(uintptr_t)p | sb;                \
         if ((sh = mx_wm_words(ew, cols, (int)nel, col, pa)) == 2)                                         \
         {                                                                                                 \
-            for (int j = 0; j < (int)nel / per; j++)                                                      \
+            MX_UNROLL for (int j = 0; j < 8; j++)                                                         \
             {                                                                                             \
+                if (j >= (int)nel / per) continue;                                                        \
                 int r, c;                                                                                 \
                 mx_wmPos(rows, cols, (int)nel, mx_lane(), j * per, r, c);                                 \
                 *(uint32_t SPACE *)(p + ((uint64_t)r * sb + (uint32_t)(c * (ew / 8)))) = mx_pick8(v, j);                          \
@@ -1536,8 +1569,9 @@ extern "C++"
         }                                                                                                 \
         if (sh == 1)                                                                                      \
         {                                                                                                 \
-            for (int i = 0; i < (int)nel; i++)                                                            \
+            MX_UNROLL for (int i = 0; i < 16; i++)                                                        \
             {                                                                                             \
+                if (i >= (int)nel) continue;                                                              \
                 int r, c;                                                                                 \
                 mx_wmPos(rows, cols, (int)nel, mx_lane(), i, r, c);                                       \
                 uint8_t SPACE *q = p + (col ? (uint64_t)c * sb + (uint32_t)(r * (ew / 8)) : (uint64_t)r * sb + (uint32_t)(c * (ew / 8)));             \
