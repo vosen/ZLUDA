@@ -10,7 +10,8 @@
 //! transposes, epilogues DEFAULT / RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS with the bias pointer and batch
 //! stride), matrix layouts (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
 //! preferences, AlgoGetHeuristic, Matmul for f32, f64, and f16 / bf16 data with f32 accumulation (C / D in the data
-//! type or f32).
+//! type or f32). src/blaslt/more.rs: the *Init functions (descriptors in the caller's storage), GetProperty, the
+//! heuristics cache and CPU mask settings, AlgoGetHeuristicForStream, the emulation descriptor.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -99,10 +100,10 @@ pub struct Layout {
 }
 pub type cublasLtMatrixLayout_t = *mut Layout;
 
+/// Fits cublasLtMatmulPreferenceOpaque_t (96 bytes), which cublasLtMatmulPreferenceInit fills in place
 pub struct Preference {
-    workspace: u64,
-    /// every attribute as set (cublasLtMatmulPreferenceGetAttribute reads them back)
-    attrs: [i64; 16],
+    /// every attribute as set (cublasLtMatmulPreferenceGetAttribute reads them back), in pref_width's slots
+    attrs: [i64; 12],
 }
 pub type cublasLtMatmulPreference_t = *mut Preference;
 
@@ -560,6 +561,26 @@ unsafe fn transform(d: &TransformDesc, alpha: *const c_void, a: u64, al: &Layout
     Ok(())
 }
 
+/// cublasLtMatmulAlgoGetHeuristic(ForStream): one algorithm for what Matmul runs, none (NOT_SUPPORTED) for what
+/// it refuses
+unsafe fn heuristic(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, l: [cublasLtMatrixLayout_t; 4], requested: c_int,
+                    results: *mut HeuristicResult, count: *mut c_int) -> R {
+    if h.is_null() {
+        return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+    }
+    if desc.is_null() || l.iter().any(|p| p.is_null()) || requested < 1 || results.is_null() || count.is_null() {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    if let Err(e) = check(&*desc, &*l[0], &*l[1], &*l[2], &*l[3]) {
+        *count = 0;
+        return Err(e);
+    }
+    *results = HeuristicResult { algo: [0; ALGO_WORDS], workspace_size: 0, state: CUBLAS_STATUS_SUCCESS,
+                                 waves_count: 1.0, reserved: [0; 4] };
+    *count = 1;
+    Ok(())
+}
+
 // ================================================================================================= entry points
 
 macro_rules! entry {
@@ -697,7 +718,7 @@ entry! {
         if p.is_null() {
             return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
-        *p = Box::into_raw(Box::new(Preference { workspace: 0, attrs: [0; 16] }));
+        *p = Box::into_raw(Box::new(Preference { attrs: [0; 12] }));
         Ok(())
     }
     fn cublasLtMatmulPreferenceDestroy(p: cublasLtMatmulPreference_t) {
@@ -710,12 +731,8 @@ entry! {
                                             size: usize) {
         let p = p.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
         let v = read_attr(buf, size)?;
-        pref_width(attr)?;
-        // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES; the others (search mode, alignments, ...) without effect
-        if attr == 1 {
-            p.workspace = v as u64;
-        }
-        p.attrs[attr as usize] = v;
+        // kept for GetAttribute; none has an effect (heuristics return one algorithm with no workspace)
+        p.attrs[pref_width(attr)?.0] = v;
         Ok(())
     }
     fn cublasLtMatmulPreferenceGetAttribute(p: cublasLtMatmulPreference_t, attr: c_int, buf: *mut c_void, size: usize,
@@ -727,24 +744,7 @@ entry! {
                                       b: cublasLtMatrixLayout_t, c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
                                       _pref: cublasLtMatmulPreference_t, requested: c_int,
                                       results: *mut HeuristicResult, count: *mut c_int) {
-        if h.is_null() {
-            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
-        }
-        if desc.is_null() || a.is_null() || b.is_null() || c.is_null() || d.is_null() || requested < 1
-            || results.is_null() || count.is_null()
-        {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        // one algorithm for what Matmul runs, none (NOT_SUPPORTED) for what it refuses
-        let (desc, l) = (&*desc, [&*a, &*b, &*c, &*d]);
-        if let Err(e) = check(desc, l[0], l[1], l[2], l[3]) {
-            *count = 0;
-            return Err(e);
-        }
-        *results = HeuristicResult { algo: [0; ALGO_WORDS], workspace_size: 0, state: CUBLAS_STATUS_SUCCESS,
-                                     waves_count: 1.0, reserved: [0; 4] };
-        *count = 1;
-        Ok(())
+        heuristic(h, desc, [a, b, c, d], requested, results, count)
     }
     fn cublasLtMatmulAlgoGetIds(h: cublasLtHandle_t, _compute: c_int, _scale: u32, at: u32, bt: u32, ct: u32, dt: u32,
                                 requested: c_int, ids: *mut c_int, count: *mut c_int) {
@@ -944,7 +944,10 @@ pub unsafe extern "system" fn cublasLtGetStatusString(st: cublasStatus_t) -> *co
 fn pref_width(attr: c_int) -> Result<(usize, usize), cublasStatus_t> {
     match attr {
         0 | 3 | 5 | 6 | 7 | 8 | 9 => Ok((attr as usize, 4)),
-        1 | 12 => Ok((attr as usize, 8)),
+        1 => Ok((1, 8)),
+        12 => Ok((2, 8)), // slot 2: attribute 2 is not defined
         _ => Err(CUBLAS_STATUS_INVALID_VALUE),
     }
 }
+
+mod more;

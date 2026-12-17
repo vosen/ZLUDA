@@ -468,7 +468,14 @@ unsafe fn ilu0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const 
     let base = base_of(descr)?;
     let (ptr, ind) = csr(rp, ci, m, nnz, base)?;
     let mut v = rv(vt, val, nnz as usize)?;
-    let mu = m as usize;
+    inf.pos = ilu0_core(&ptr, &ind, &mut v, inf.boost).map_or(-1, |i| i as i32 + base);
+    wv(vt, val, &v)
+}
+
+/// ILU(0) of the CSR matrix (offsets and indices without the base) in v; the first row with a zero (or missing)
+/// pivot
+fn ilu0_core(ptr: &[usize], ind: &[i32], v: &mut [Cx], boost: Option<(f64, Cx)>) -> Option<usize> {
+    let mu = ptr.len() - 1;
     let mut diag = vec![usize::MAX; mu];
     for i in 0..mu {
         for k in ptr[i]..ptr[i + 1] {
@@ -477,7 +484,7 @@ unsafe fn ilu0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const 
             }
         }
     }
-    let mut pos = -1i32;
+    let mut pos = None;
     let mut at = vec![usize::MAX; mu.max(1)];
     for i in 0..mu {
         for k in ptr[i]..ptr[i + 1] {
@@ -511,20 +518,17 @@ unsafe fn ilu0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const 
         }
         // the pivot U(i, i): boosted, or a zero pivot
         if diag[i] == usize::MAX {
-            if pos < 0 {
-                pos = i as i32 + base;
-            }
+            pos = pos.or(Some(i));
         } else {
             let d = v[diag[i]];
-            match inf.boost {
+            match boost {
                 Some((t, b)) if d.abs() <= t => v[diag[i]] = b,
-                _ if d.is_zero() && pos < 0 => pos = i as i32 + base,
+                _ if d.is_zero() => pos = pos.or(Some(i)),
                 _ => {}
             }
         }
     }
-    inf.pos = pos;
-    wv(vt, val, &v)
+    pos
 }
 
 /// IC(0) in place: L (A ~ L L^H) over A's lower triangle and diagonal; the upper triangle is not changed
@@ -535,8 +539,14 @@ unsafe fn ic0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const M
     let base = base_of(descr)?;
     let (ptr, ind) = csr(rp, ci, m, nnz, base)?;
     let mut v = rv(vt, val, nnz as usize)?;
-    let mu = m as usize;
-    let mut pos = -1i32;
+    inf.pos = ic0_core(&ptr, &ind, &mut v, inf.boost).map_or(-1, |i| i as i32 + base);
+    wv(vt, val, &v)
+}
+
+/// IC(0) of the CSR matrix in v (its lower triangle); the first row whose pivot is not positive (or missing)
+fn ic0_core(ptr: &[usize], ind: &[i32], v: &mut [Cx], boost: Option<(f64, Cx)>) -> Option<usize> {
+    let mu = ptr.len() - 1;
+    let mut pos = None;
     // row i's lower entries by column
     let mut w = vec![usize::MAX; mu.max(1)];
     let mut diag = vec![usize::MAX; mu];
@@ -565,20 +575,18 @@ unsafe fn ic0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const M
             v[k] = if diag[c] == usize::MAX { s } else { s.div(v[diag[c]]) };
         }
         if diag[i] == usize::MAX {
-            if pos < 0 {
-                pos = i as i32 + base;
-            }
+            pos = pos.or(Some(i));
         } else {
             let mut d = v[diag[i]].0;
             for &k in &lower {
                 d -= v[k].abs().powi(2);
             }
-            match inf.boost {
+            match boost {
                 Some((t, b)) if d.abs() <= t => d = b.0,
                 _ => {}
             }
-            if !(d > 0.0) && pos < 0 {
-                pos = i as i32 + base;
+            if !(d > 0.0) {
+                pos = pos.or(Some(i));
             }
             v[diag[i]] = Cx(d.sqrt(), 0.0);
         }
@@ -589,8 +597,7 @@ unsafe fn ic0(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const M
             }
         }
     }
-    inf.pos = pos;
-    wv(vt, val, &v)
+    pos
 }
 
 // ------------------------------------------------------------------------------------------------ entries
@@ -893,3 +900,6 @@ entry! {
                      rpc as u64, tol.re)
     }
 }
+
+mod bsr;
+mod more;

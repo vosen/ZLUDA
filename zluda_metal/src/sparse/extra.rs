@@ -259,6 +259,9 @@ fn format_code(f: Format) -> c_int {
         Format::Csr => FORMAT_CSR,
         Format::Csc => FORMAT_CSC,
         Format::Coo => FORMAT_COO,
+        Format::BlockedEll => 5,
+        Format::Bsr => 6,
+        Format::SlicedEll => 7,
     }
 }
 
@@ -556,6 +559,9 @@ entry! {
         }
         let (rs, cs) = dn_rc(b)?;
         scale(vt, n32(a.rows)?, n32(a.cols)?, rs, cs, (0.0, 0.0), b.values)?;
+        if a.format.blocked() {
+            return super::blocked::to_dense(a, b.values, rs as i64, cs as i64);
+        }
         if a.nnz == 0 {
             return Ok(());
         }
@@ -577,6 +583,7 @@ entry! {
                 i32v(n32(a.nnz)? as i64), ptr(a.p0), ptr(a.p1), ptr(a.vals), i32v(base), ptr(b.values),
                 i32v(rs as i64), i32v(cs as i64),
             ]),
+            Format::Bsr | Format::BlockedEll | Format::SlicedEll => Err(CUSPARSE_STATUS_INTERNAL_ERROR),
         }
     }
     fn cusparseDenseToSparse_bufferSize(h: cusparseHandle_t, a: cusparseDnMatDescr_t, b: cusparseSpMatDescr_t,
@@ -634,6 +641,9 @@ entry! {
 /// DenseToSparse's view of the dense matrix: (rows, columns, row stride, column stride) of the matrix whose CSR is
 /// written: the matrix itself for CSR / COO, its transpose for CSC
 unsafe fn dense_view(a: &DnMat, f: Format) -> Result<(i32, i32, i32, i32), cusparseStatus_t> {
+    if f.blocked() {
+        return Err(fail("cuSPARSE DenseToSparse: blocked formats are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+    }
     let (m, n) = (n32(a.rows)?, n32(a.cols)?);
     let (rs, cs) = dn_rc(a)?;
     Ok(if f == Format::Csc { (n, m, cs, rs) } else { (m, n, rs, cs) })
@@ -652,7 +662,7 @@ unsafe fn dense_offsets(vt: VT, m: i32, n: i32, values: u64, rs: i32, cs: i32) -
 #[allow(clippy::too_many_arguments)]
 unsafe fn complex_mm(h: &Handle, opa: c_int, opb: c_int, alpha: *const c_void, a: &SpMat, beta: *const c_void,
                      vt: VT, b: (i64, i64, u64, i64, i64), c: (i64, i64, u64, i64, i64)) -> R {
-    let v = view(a, opa)?;
+    let v = view_any(a, opa)?;
     let (bk, bn, bv, brs, bcs) = b;
     let (cm, cn, cv, crs, ccs) = c;
     if bk != v.cols || cm != v.rows || cn != bn {

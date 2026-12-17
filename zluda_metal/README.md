@@ -356,8 +356,30 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   or zero pivot, status 9), `GetMatType / FillMode / DiagType / IndexBase`, `SpVecGetIndexBase`, `CscGet`, the
   `Const*Get*` getters, and the strided-batch calls for a batch of one. `tests/sparse/test_sparse_legacy.py` checks
   them against numpy / scipy (ILU(0) and IC(0) by L U = A and L L^H = A on the pattern, exact for tridiagonal A)
-* not implemented: mixed-precision data, batches, BSR / blocked-ELL / sliced-ELL, the rest of the legacy (pre-12)
-  API (bsr*, gebsr*, prune*, csrcolor, csru2csr)
+* BSR on the host (`src/sparse/extra/legacy/bsr.rs`, S/D/C/Z, either block direction and base): `Xcsr2bsrNnz
+  csr2bsr bsr2csr`, `Xcsr2gebsrNnz csr2gebsr Xgebsr2csr gebsr2csr gebsr2gebsc Xgebsr2gebsrNnz gebsr2gebsr` (+
+  `_bufferSize(Ext)`; a block wherever an entry falls, padded to whole blocks), `bsrmv` (N / T / C), `bsrxmv` (masked
+  block rows), `bsrmm` (op(A), op(B) N / T / C; 4096 x 4096, 16 x 16 blocks, 5 % of them, times 4096 x 256 in f32:
+  0.11 s), `bsrsv2 / bsrsm2` (lower / upper, unit / non-unit, N / T / C, transXY), `bsrilu02 / bsric02` with their
+  infos, `_analysis`, `_numericBoost` and `X*_zeroPivot` (the block row). Each works on the element-level CSR view of
+  the blocks (every value of a stored block an entry), the factorizations as ILU(0) / IC(0) on that pattern, which is
+  block ILU(0) / IC(0) with unpivoted diagonal blocks. `tests/sparse/test_sparse_bsr.py` checks them against
+  scipy.sparse's bsr_matrix and numpy (4 cases)
+* the rest of the legacy helpers on the host (`src/sparse/extra/legacy/more.rs`): the prune family for H / S / D
+  (`prune{Dense2csr, Csr2csr}{, ByPercentage}` with their `Nnz` and `_bufferSizeExt`, `Create/DestroyPruneInfo`;
+  kept: |value| > threshold, the threshold of a percentage as cuSPARSE documents it, the sorted magnitudes' entry
+  ceil(count percentage / 100) - 1), `csru2csr / csr2csru` (+ `_bufferSizeExt`, the info keeping the permutation),
+  `csrcolor` (a greedy coloring of every row, colors from 0, the reordering grouped by color), `Rot`, and the logger
+  (nothing logged). `tests/sparse/test_sparse_more.py` (5 cases, every f16 bit pattern through the H path)
+* the generic API's blocked formats (`src/sparse/blocked.rs`): `CreateBsr / CreateConstBsr` (either block order,
+  rectangular blocks; `BsrSetStridedBatch` of one matrix), `CreateBlockedEll / CreateConstBlockedEll /
+  BlockedEllGet / ConstBlockedEllGet` (-1 padding blocks), `CreateSlicedEll / CreateConstSlicedEll`, with
+  `SpMatGetFormat` 6 / 5 / 7. SpMV, SpMM (real and complex, every op) and SparseToDense take them: the host walks
+  the stored elements row by row into the same CSR view a COO matrix gets (a permutation into the user's values;
+  stored zeros of a block kept, padding left out), so the kernels are CSR's. Other routines answer NOT_SUPPORTED.
+  `tests/sparse/test_sparse_blocked.py` (6 cases)
+* not implemented: mixed-precision data, batches, the blocked formats outside SpMV / SpMM / SparseToDense, SpGEAM,
+  SpMMOp
 
 ### cuBLASLt (`src/blaslt.rs`)
 
@@ -366,7 +388,8 @@ op(B) + beta C). Row-major layouts are computed as the column-major transposes, 
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
 `tests/blaslt/test_blaslt.py` checks it against numpy (311 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
-the dreamy-clarke line) types, transposes and orders again.
+the dreamy-clarke line) types, transposes and orders again, `tests/blaslt/test_blaslt_more.py` (5 cases) the helper
+API of `src/blaslt/more.rs`.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
   scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
@@ -376,6 +399,12 @@ the dreamy-clarke line) types, transposes and orders again.
   CapGetAttribute ConfigSet/GetAttribute` (configuration attributes kept in the algorithm, not used);
   `MatrixTransformDescCreate/Init/Destroy/Set/GetAttribute`, `MatrixTransform` (C = alpha op(A) + beta op(B), f32 / f64,
   COL / ROW orders: an order conversion with B absent; batched; cuBLAS's geam kernel)
+* descriptors in the caller's opaque storage, used like created ones (no Destroy): `MatmulDescInit(_internal)`,
+  `MatrixLayoutInit(_internal)`, `MatmulPreferenceInit(_internal)`, `MatrixTransformDescInit(_internal)`;
+  `MatmulAlgoGetHeuristicForStream`, `GetProperty`, `HeuristicsCacheGet/SetCapacity` (kept; nothing is cached),
+  `DisableCpuInstructionsSetMask` (kept, no effect), `EmulationDescCreate/Init(_internal)/Destroy/Set/GetAttribute`
+  (attributes kept; Matmul computes in the compute type and never emulates); `GroupedMatrixLayoutCreate/Init`
+  answer NOT_SUPPORTED
 * data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
   RELU_BIAS, GELU, GELU_BIAS; int8 A / B into an int32 C / D (`CUBLAS_COMPUTE_32I`, int32 scale type, no epilogue)
   or an f32 C / D (`CUBLAS_COMPUTE_32F`, f32 scale type, any of the epilogues)

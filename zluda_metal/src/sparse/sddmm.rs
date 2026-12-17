@@ -59,6 +59,7 @@ unsafe fn entries(c: &SpMat) -> Result<(Vec<i32>, Vec<i32>), cusparseStatus_t> {
             let q = read_idx(c.p1, c.nnz, c.p1_type)?.into_iter().map(|x| (x - base) as i32).collect();
             (r, q)
         }
+        Format::Bsr | Format::BlockedEll | Format::SlicedEll => return Err(CUSPARSE_STATUS_NOT_SUPPORTED),
     };
     let (rows, cols) = if c.format == Format::Csc { (inner, outer) } else { (outer, inner) };
     if rows.iter().any(|&r| r < 0 || r as i64 >= c.rows) || cols.iter().any(|&q| q < 0 || q as i64 >= c.cols) {
