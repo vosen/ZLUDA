@@ -2,7 +2,7 @@
 """ZLUDA's cusolverSp (src/solver/sp.rs) against numpy, for S / D / C / Z and index bases 0 / 1: csrlsvqr and
 csrlsvchol (device and Host forms) and csrlsvluHost on random sparse systems (x against numpy's solve, singularity
 -1), the sparse factorizations on 2D grid systems (2500 and 22500 rows, the residual), their singularity reports (the
-first failing pivot of a matrix singular at a known column, at 12 and 60 rows), csreigvsi (device
+first failing pivot of a matrix singular at a known column, at 12 and 60 rows), csreigvsi (24 and 2500 rows; device
 and Host) for an eigenvalue of a Hermitian matrix with known spectrum, and XcsrissymHost.
 
   test_solver_sp.py [--lib LIB] [-k SUBSTR] [-v]
@@ -199,6 +199,41 @@ def eigvsi(s):
             eps = 1e-12 if p in "DZ" else 1e-6
             if abs(mu - 10.5) > tol * 100 or res > 30 * np.sqrt(eps * 10.5):
                 print("  %s: mu %s, residual %.3g" % (fn, mu, res))
+                e = 1.0
+    return e, 0.5
+
+
+@case
+def eigvsi_sparse(s):
+    """csreigvsi above 32 rows (a sparse LU of A - mu0 I): the 5-point Laplacian of a 50 x 50 grid, whose smallest
+    eigenvalue is 4 - 4 cos(pi / 51), from mu0 = 0, device and Host"""
+    e = 0.0
+    k = 50
+    a64 = grid(k)
+    want = 4 - 4 * np.cos(np.pi / (k + 1))
+    for p, dt, rt, tol in TYPES:
+        cplx = np.issubdtype(dt, np.complexfloating)
+        m = a64.shape[0]
+        for host in (False, True):
+            v, ip, ix = a64.data.astype(dt), a64.indptr.astype(np.int32), a64.indices.astype(np.int32)
+            ptrs = [x.ctypes.data_as(c_void_p) for x in (v, ip, ix)] if host else [s.dev(x) for x in (v, ip, ix)]
+            x0v, x0p = vec(s, np.ones(m, dt), host)
+            xv, xp = vec(s, np.zeros(m, dt), host)
+            muv, mup = vec(s, np.zeros(1, dt), host)
+            d = s.descr(0)
+            fn = "cusolverSp%scsreigvsi%s" % (p, "Host" if host else "")
+            f = getattr(s.l, fn)
+            st = {"S": c_float, "D": c_double, "C": C32, "Z": C64}[p]
+            f.argtypes = [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, st, c_void_p, c_int, rt,
+                          c_void_p, c_void_p]
+            eps = 1e-12 if p in "DZ" else 1e-6
+            s.ok(f(s.h, m, a64.nnz, d, *ptrs, st(0.0, 0.0) if cplx else st(0.0), x0p, 200, eps, mup, xp), fn)
+            s.l.cusparseDestroyMatDescr(d)
+            mu = read(s, muv, mup, host, dt, 1)[0]
+            x = read(s, xv, xp, host, dt, m).astype(np.complex128)
+            res = np.linalg.norm(a64 @ x - mu * x) / np.linalg.norm(x)
+            if abs(mu - want) > want * (1e-8 if p in "DZ" else 1e-3) or res > 30 * np.sqrt(eps * 8):
+                print("  %s: mu %s (want %.12g), residual %.3g" % (fn, mu, want, res))
                 e = 1.0
     return e, 0.5
 

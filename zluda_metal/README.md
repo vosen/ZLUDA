@@ -657,8 +657,8 @@ linear solvers factor sparsely (`src/solver/sp/direct.rs`): a nested-dissection 
 (from the lower triangle), left-looking LU with partial pivoting (Gilbert-Peierls), or Givens QR row by row
 (George-Heath, R's structure from the elimination tree of A^T A), so cost and memory follow the fill. One thread, 5-point 2D
 Laplacians of 90000 rows: Cholesky 0.4 s, LU 1.3 s, QR 3.1 s; 7-point 3D, 27000 rows: 1.4 s, 7.3 s and 20 s (scipy's
-SuperLU: 3.4 s for the LU). Smaller matrices, `csreigvsi`, and a solve meeting a pivot at or below tol use the dense
-routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
+SuperLU: 3.4 s for the LU); `csreigvsi` factors A - mu0 I by the same LU. Smaller matrices and a solve meeting a
+pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
 Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
 own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
 effect (the sparse path always orders).

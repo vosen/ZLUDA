@@ -168,8 +168,24 @@ pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>,
 
 // ---------------------------------------------------------------------------------------------------------- LU
 
+/// A Q = P^T L U: L by columns below its unit diagonal (original row numbers), U by columns above its diagonal
+/// (steps), Q the column order, prow[k] the row pivoted at step k
+pub(super) struct Lu<N> {
+    q: Vec<usize>,
+    prow: Vec<usize>,
+    lcols: Vec<Vec<(usize, N)>>,
+    ucols: Vec<Vec<(usize, N)>>,
+    udiag: Vec<N>,
+}
+
 /// x = A^-1 b by sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol
 pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    lu_factor(a, tol, None).map(|f| f.solve(b))
+}
+
+/// Sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol (with `fix`, such a pivot
+/// is replaced by `fix` instead, as the dense routine's)
+pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>) -> Result<Lu<N>, usize> {
     let n = a.n;
     let q = more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci));
     let acol = columns(n, (0..n).flat_map(|i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))));
@@ -252,13 +268,24 @@ pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
                 piv = r;
             }
         }
+        let mut d = if piv == none { N::ZERO } else { x[piv] };
         if piv == none || best <= tol {
-            for &r in &rows {
-                x[r] = N::ZERO;
+            match fix {
+                Some(f) => {
+                    if piv == none {
+                        // an empty column: any row not yet pivoted
+                        piv = (0..n).find(|&r| pinv[r] == none).unwrap();
+                    }
+                    d = N::re(f);
+                }
+                None => {
+                    for &r in &rows {
+                        x[r] = N::ZERO;
+                    }
+                    return Err(k);
+                }
             }
-            return Err(k);
         }
-        let d = x[piv];
         let mut lcol = Vec::new();
         for &r in &rows {
             if pinv[r] == none && r != piv && x[r].abs() != 0.0 {
@@ -272,25 +299,32 @@ pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
         ucols.push(ucol);
         udiag.push(d);
     }
-    // L y = P b (rows in original numbering), U z = y, x(q) = z
-    let mut w = b.to_vec();
-    let mut y = vec![N::ZERO; n];
-    for j in 0..n {
-        let yj = w[prow[j]];
-        y[j] = yj;
-        for &(r, l) in &lcols[j] {
-            w[r] = w[r] - l * yj;
+    Ok(Lu { q, prow, lcols, ucols, udiag })
+}
+
+impl<N: Sc> Lu<N> {
+    /// x = A^-1 b: L y = P b (rows in original numbering), U z = y, x(q) = z
+    pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
+        let n = self.q.len();
+        let mut w = b.to_vec();
+        let mut y = vec![N::ZERO; n];
+        for j in 0..n {
+            let yj = w[self.prow[j]];
+            y[j] = yj;
+            for &(r, l) in &self.lcols[j] {
+                w[r] = w[r] - l * yj;
+            }
         }
-    }
-    let mut out = vec![N::ZERO; n];
-    for k in (0..n).rev() {
-        let zk = y[k].div(udiag[k]);
-        out[q[k]] = zk;
-        for &(j, u) in &ucols[k] {
-            y[j] = y[j] - u * zk;
+        let mut out = vec![N::ZERO; n];
+        for k in (0..n).rev() {
+            let zk = y[k].div(self.udiag[k]);
+            out[self.q[k]] = zk;
+            for &(j, u) in &self.ucols[k] {
+                y[j] = y[j] - u * zk;
+            }
         }
+        out
     }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------- QR
