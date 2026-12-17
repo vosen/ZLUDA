@@ -310,17 +310,31 @@ def cases():
         solver(fn, 64)
         solver(fn, 192)
     def csolver(fn, n):
-        """complex64 getrf / potrf / geqrf"""
+        """complex64 getrf / potrf / geqrf / heevd / gesvd"""
         def run(b):
             a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
             if fn == "potrf":
                 a = a @ a.conj().T + n * np.eye(n)
+            elif fn == "heevd":
+                a = a + a.conj().T
+            elif fn == "gesvd":
+                pass
             else:
                 a += n * 0.25 * np.eye(n)
             pa = b.dev(np.asfortranarray(a.astype(np.complex64)).tobytes(order="F"))
             inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(8 * n))
             if fn == "geqrf":
                 return lambda: b.l.cusolverDnCgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(piv), None, 0, c_void_p(inf))
+            if fn == "heevd":
+                return lambda: b.l.cusolverDnCheevd(b.dn, 1, 0, n, c_void_p(pa), n, c_void_p(piv), None, 0,
+                                                    c_void_p(inf))
+            if fn == "gesvd":
+                from ctypes import c_char, c_int as ci
+                b.l.cusolverDnCgesvd.argtypes = [c_void_p, c_char, c_char, ci, ci, c_void_p, ci, c_void_p, c_void_p,
+                                                 ci, c_void_p, ci, c_void_p, ci, c_void_p, c_void_p]
+                pu, pvt = b.cu.alloc(bytes(8 * n * n)), b.cu.alloc(bytes(8 * n * n))
+                return lambda: b.l.cusolverDnCgesvd(b.dn, b"S", b"S", n, n, pa, n, piv, pu, n, pvt, n, None, 0, None,
+                                                    inf)
             if fn == "getrf":
                 return lambda: b.l.cusolverDnCgetrf(b.dn, n, n, c_void_p(pa), n, None, c_void_p(piv), c_void_p(inf))
             return lambda: b.l.cusolverDnCpotrf(b.dn, 0, n, c_void_p(pa), n, None, 0, c_void_p(inf))
@@ -329,6 +343,9 @@ def cases():
     for fn in ("getrf", "potrf", "geqrf"):
         csolver(fn, 64)
         csolver(fn, 192)
+    csolver("heevd", 24)
+    csolver("heevd", 40)
+    csolver("gesvd", 24)
     solver("syevd", 40)
     solver("syevd", 48)
     solver("syevd", 160)

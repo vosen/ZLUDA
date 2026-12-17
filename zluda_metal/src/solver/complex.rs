@@ -2,7 +2,8 @@
 //! potrs, potrfBatched, potrsBatched, their buffer-size queries and the generic API's (cusolverDnX*) CUDA_C_32F /
 //! CUDA_C_64F forms. Blocked right-looking like the real ones (src/solver.rs): each 32-column panel by the kernels
 //! {q}getf2r / {q}getf2r1 / {q}getf2 and {q}potf2 (solver/gen_extra.py), the row interchanges outside it by
-//! {q}laswp, the rest by cuBLAS's complex trsm, gemm and herk (src/blas.rs).
+//! {q}laswp, the rest by cuBLAS's complex trsm, gemm and herk (src/blas.rs). QR (geqrf, ungqr, unmqr) by
+//! {q}geqr2r / {q}geqr2 panels and blocked reflectors; the eigenproblem and SVD in complex/eig.rs.
 
 use super::*;
 use crate::blas::Cx;
@@ -650,3 +651,6 @@ cz! {
         a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int, _work: *mut c_void,
         _lwork: c_int, inf: *mut c_int) => unmqr_entry(h, side, trans, m, n, k, a, lda, tau, c, ldc, inf);
 }
+
+mod eig;
+pub(super) use eig::{syevd_entry, xgesvd};

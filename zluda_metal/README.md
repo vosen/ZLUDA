@@ -490,8 +490,11 @@ CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatc
 Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
 192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2r` (a thread per row, the
 rows in registers; `{q}geqr2` in device memory past the workgroup), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
-zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). `tests/solver/test_solver_complex.py`. Not implemented:
-complex eigen and singular value routines, `sytrf`.
+zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). The Hermitian
+eigenproblem (`heevd`, `heevj`, `heevjBatched`, complex `Xsyevd`) and the SVD (`gesvd`, `gesvdj`, `gesvdjBatched`,
+complex `Xgesvd`) through the real Jacobi routines on the real embedding [[Re, -Im], [Im, Re]], whose values come in
+pairs: of each group of equal values the complex vectors are picked by pivoted Gram-Schmidt on the host
+(`src/solver/complex/eig.rs`). `tests/solver/test_solver_complex.py`. Not implemented: `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)
