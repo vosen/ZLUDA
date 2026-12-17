@@ -2,7 +2,7 @@
 """ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
 against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
 outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
-strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
+strided batches, the algorithm API (ids, init, check, attributes), the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -305,6 +305,84 @@ def api(lt, name="api"):
 
 
 CASES.append(api)
+
+
+def algos(lt, name="algos"):
+    """the algorithm API: AlgoGetIds / AlgoInit (one algorithm, id 0, for the supported types), configuration
+    attributes set and read back, capability attributes, AlgoCheck (and its refusals), Matmul run with the
+    initialized algorithm, and the heuristic's NOT_SUPPORTED for unsupported types"""
+    l, e = lt.l, 0.0
+    l.cublasLtMatmulAlgoGetIds.argtypes = [c_void_p] + [c_int] * 7 + [c_void_p, c_void_p]
+    l.cublasLtMatmulAlgoInit.argtypes = [c_void_p] + [c_int] * 7 + [c_void_p]
+    l.cublasLtMatmulAlgoCheck.argtypes = [c_void_p] * 8
+    l.cublasLtMatmulAlgoCapGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+    l.cublasLtMatmulAlgoConfigSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+    l.cublasLtMatmulAlgoConfigGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+    ids, cnt = (c_int * 4)(-1, -1, -1, -1), c_int(-1)
+    lt.ok(l.cublasLtMatmulAlgoGetIds(lt.h, 68, 0, 0, 0, 0, 0, 4, ids, ctypes.byref(cnt)), "GetIds")
+    e += float(cnt.value != 1 or ids[0] != 0)
+    lt.ok(l.cublasLtMatmulAlgoGetIds(lt.h, 68, 4, 4, 4, 4, 4, 4, ids, ctypes.byref(cnt)), "GetIds complex")
+    e += float(cnt.value != 0)
+    algo = (ctypes.c_uint64 * 8)(*([7] * 8))
+    lt.ok(l.cublasLtMatmulAlgoInit(lt.h, 68, 0, 0, 0, 0, 0, 0, algo), "AlgoInit")
+    e += float(any(algo))
+    e += float(l.cublasLtMatmulAlgoInit(lt.h, 68, 0, 0, 0, 0, 0, 3, algo) != 7)
+    # configuration: set and read back, the two 16-bit shape ids independently
+    for attr, v, ct in ((2, 4, ctypes.c_uint32), (6, 9, ctypes.c_uint32), (7, 5, ctypes.c_uint16),
+                        (8, 3, ctypes.c_uint16)):
+        lt.set("cublasLtMatmulAlgoConfigSetAttribute", algo, attr, v, ct)
+    for attr, v, ct in ((2, 4, ctypes.c_uint32), (6, 9, ctypes.c_uint32), (7, 5, ctypes.c_uint16),
+                        (8, 3, ctypes.c_uint16), (0, 0, ctypes.c_int32)):
+        x, w = ct(), c_size_t()
+        lt.ok(l.cublasLtMatmulAlgoConfigGetAttribute(algo, attr, ctypes.byref(x), ctypes.sizeof(x), ctypes.byref(w)),
+              "ConfigGet %d" % attr)
+        e += float(x.value != v or w.value != ctypes.sizeof(x))
+    bad = ctypes.c_int32(2)
+    e += float(l.cublasLtMatmulAlgoConfigSetAttribute(algo, 0, ctypes.byref(bad), 4) != 7)  # only id 0
+    # capabilities
+    w = c_size_t()
+    lt.ok(l.cublasLtMatmulAlgoCapGetAttribute(algo, 6, None, 0, ctypes.byref(w)), "TILE_IDS size")
+    e += float(w.value != 4)
+    m = ctypes.c_uint32()
+    lt.ok(l.cublasLtMatmulAlgoCapGetAttribute(algo, 12, ctypes.byref(m), 4, None), "EPILOGUE_MASK")
+    e += float(m.value != 1 | 2 | 4 | 32)
+    lt.ok(l.cublasLtMatmulAlgoCapGetAttribute(algo, 3, ctypes.byref(m), 4, None), "STRIDED_BATCH")
+    e += float(m.value != 1)
+    # AlgoCheck and Matmul with the algorithm: f32 37 x 21 x 45
+    mm, nn, kk = 37, 21, 45
+    A = np.random.default_rng(5).standard_normal((kk, mm)).astype(np.float32)
+    B = np.random.default_rng(6).standard_normal((nn, kk)).astype(np.float32)
+    pa, pb, pd = lt.cu.alloc(A.tobytes()), lt.cu.alloc(B.tobytes()), lt.cu.alloc(bytes(4 * mm * nn))
+    desc = c_void_p()
+    lt.ok(l.cublasLtMatmulDescCreate(ctypes.byref(desc), 68, 0), "DescCreate")
+    la, lb, lc = lt.layout("f32", mm, kk, mm, 0, 1, 0), lt.layout("f32", kk, nn, kk, 0, 1, 0), lt.layout("f32", mm, nn, mm, 0, 1, 0)
+    res = ctypes.create_string_buffer(96)
+    lt.ok(l.cublasLtMatmulAlgoCheck(lt.h, desc, la, lb, lc, lc, algo, res), "AlgoCheck")
+    ws = ctypes.c_size_t.from_buffer(res, 64).value
+    state = ctypes.c_int.from_buffer(res, 72).value
+    e += float(ws != 0 or state != 0 or bytes(res[:64]) != bytes(algo))
+    e += float(l.cublasLtMatmulAlgoCheck(lt.h, desc, lb, la, lc, lc, algo, res) != 7)  # mismatched shapes
+    one, zero = ctypes.c_float(1), ctypes.c_float(0)
+    lt.ok(l.cublasLtMatmul(lt.h, desc, ctypes.byref(one), pa, la, pb, lb, ctypes.byref(zero), pd, lc, pd, lc, algo, None,
+                           0, None), "Matmul with algo")
+    got = np.frombuffer(lt.cu.read(pd, 4 * mm * nn), np.float32).reshape(nn, mm).T
+    want = A.T.astype(np.float64) @ B.T.astype(np.float64)
+    e += float(np.max(np.abs(got - want)) / np.max(np.abs(want)) > 1e-5)
+    # the heuristic refuses unsupported types: no result
+    lz = lt.layout("f16", mm, nn, mm, 0, 1, 0)  # f32 A / B with an f16 C / D: not a supported combination
+    pref = c_void_p()
+    lt.ok(l.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)), "PrefCreate")
+    cnt = c_int(-1)
+    r = l.cublasLtMatmulAlgoGetHeuristic(lt.h, desc, la, lb, lz, lz, pref, 1, res, ctypes.byref(cnt))
+    e += float(r != 15 or cnt.value != 0)
+    for hh in (la, lb, lc, lz):
+        l.cublasLtMatrixLayoutDestroy(hh)
+    l.cublasLtMatmulDescDestroy(desc)
+    l.cublasLtMatmulPreferenceDestroy(pref)
+    return e, 0.0
+
+
+CASES.append(algos)
 
 
 def main():

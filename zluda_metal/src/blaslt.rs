@@ -260,13 +260,9 @@ unsafe fn epilogue(t: &str, m: i64, n: i64, batch: i32, src: (u64, i64, i64, i64
     ])
 }
 
-unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b: u64, bl: &Layout, beta: *const c_void,
-                 c: u64, cl: &Layout, d: u64, dl: &Layout) -> R {
-    if !crate::backend::use_agx() {
-        return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
-    }
-    // the kernel of the data types: (GEMM, D's element type)
-    let name = match (al.ty, bl.ty, cl.ty, dl.ty) {
+/// The GEMM kernel of the data types of A, B, C and D (None: not supported)
+fn gemm_name(a: u32, b: u32, c: u32, d: u32) -> Option<&'static str> {
+    Some(match (a, b, c, d) {
         (R_32F, R_32F, R_32F, R_32F) => "sgemm",
         (R_64F, R_64F, R_64F, R_64F) => "dgemm",
         (R_16F, R_16F, R_16F, R_16F) => "gemm_f16_f16",
@@ -277,11 +273,51 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
         (R_8I, R_8I, R_32I, R_32I) => "gemm_i8_i32",
         // int8 operands, f32 C / D (CUBLAS_COMPUTE_32F, f32 scale; any epilogue)
         (R_8I, R_8I, R_32F, R_32F) => "gemm_i8_f32",
-        _ => {
-            return Err(fail(format!("cublasLtMatmul: data types A {} B {} C {} D {} are not supported", al.ty, bl.ty,
-                                    cl.ty, dl.ty), CUBLAS_STATUS_NOT_SUPPORTED))
-        }
-    };
+        _ => return None,
+    })
+}
+
+/// What cublasLtMatmul would refuse before running: the data types, D's and C's shapes against op(A) op(B), the
+/// batch counts, the orders and the epilogue (none on int32 results)
+fn check(desc: &MatmulDesc, al: &Layout, bl: &Layout, cl: &Layout, dl: &Layout) -> R {
+    let name = gemm_name(al.ty, bl.ty, cl.ty, dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
+    if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let (m, n) = (dl.rows as i64, dl.cols as i64);
+    let k = if desc.ta == OP_N { al.cols as i64 } else { al.rows as i64 };
+    let a_ok = if desc.ta == OP_N { al.rows as i64 == m } else { al.cols as i64 == m };
+    let b_ok = if desc.tb == OP_N { bl.rows as i64 == k && bl.cols as i64 == n } else { bl.cols as i64 == k && bl.rows as i64 == n };
+    if !a_ok || !b_ok {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let batch = dl.batch.max(1);
+    if [al, bl, cl].iter().any(|l| l.batch > 1 && l.batch != batch) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    if [al, bl, cl, dl].iter().any(|l| l.order != ORDER_COL && l.order != ORDER_ROW) {
+        return Err(CUBLAS_STATUS_NOT_SUPPORTED);
+    }
+    match desc.epilogue {
+        EPI_DEFAULT => Ok(()),
+        EPI_RELU | EPI_BIAS | EPI_RELU_BIAS | EPI_GELU | EPI_GELU_BIAS if name != "gemm_i8_i32" => Ok(()),
+        _ => Err(CUBLAS_STATUS_NOT_SUPPORTED),
+    }
+}
+
+/// The one algorithm (id 0): cublasLtMatmulAlgo_t's 8 words hold the configuration attributes set on it (word k:
+/// attribute k; the inner and cluster shape ids share word 7), which Matmul does not use
+const ALGO_WORDS: usize = 8;
+
+unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b: u64, bl: &Layout, beta: *const c_void,
+                 c: u64, cl: &Layout, d: u64, dl: &Layout) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    let name = gemm_name(al.ty, bl.ty, cl.ty, dl.ty).ok_or_else(|| {
+        fail(format!("cublasLtMatmul: data types A {} B {} C {} D {} are not supported", al.ty, bl.ty, cl.ty, dl.ty),
+             CUBLAS_STATUS_NOT_SUPPORTED)
+    })?;
     let int_gemm = name == "gemm_i8_i32";
     let dt = type_name(dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
     if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
@@ -376,6 +412,51 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
         epilogue(dt, gm, gn, batch, (d, 1, dl.ld, batch_stride(dl)), (d, 1, dl.ld, batch_stride(dl)), mode, desc.bias,
                  row as i32, desc.bias_stride)?;
     }
+    Ok(())
+}
+
+/// The word, bit offset and size of a configuration attribute in cublasLtMatmulAlgo_t: ID (int32), TILE_ID,
+/// SPLITK_NUM, REDUCTION_SCHEME, CTA_SWIZZLING, CUSTOM_OPTION, STAGES_ID (uint32), INNER_SHAPE_ID and
+/// CLUSTER_SHAPE_ID (uint16, word 7)
+fn config_slot(attr: u32) -> Result<(usize, u32, usize), Status> {
+    Ok(match attr {
+        0..=6 => (attr as usize, 0, 4),
+        7 => (7, 0, 2),
+        8 => (7, 16, 2),
+        _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+    })
+}
+
+/// An attribute value of `sz` bytes into buf (with buf null and size 0: only its size into written)
+unsafe fn attr_out(v: u64, sz: usize, buf: *mut c_void, size: usize, written: *mut usize) -> R {
+    if !written.is_null() {
+        *written = sz;
+    }
+    if buf.is_null() && size == 0 {
+        return if written.is_null() { Err(CUBLAS_STATUS_INVALID_VALUE) } else { Ok(()) };
+    }
+    if buf.is_null() || size < sz {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), buf as *mut u8, sz);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn algo_check(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t, b: cublasLtMatrixLayout_t,
+                     c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t, algo: *const [u64; ALGO_WORDS],
+                     result: *mut HeuristicResult) -> R {
+    if h.is_null() {
+        return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+    }
+    if desc.is_null() || a.is_null() || b.is_null() || c.is_null() || d.is_null() || algo.is_null() || result.is_null()
+        || (*algo)[0] as u32 != 0
+    {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    check(&*desc, &*a, &*b, &*c, &*d)?;
+    *result = HeuristicResult { algo: *algo, workspace_size: 0, state: CUBLAS_STATUS_SUCCESS, waves_count: 1.0,
+                                reserved: [0; 4] };
     Ok(())
 }
 
@@ -554,10 +635,108 @@ entry! {
         {
             return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
-        *results = HeuristicResult { algo: [0; 8], workspace_size: 0, state: CUBLAS_STATUS_SUCCESS, waves_count: 1.0,
-                                     reserved: [0; 4] };
+        // one algorithm for what Matmul runs, none (NOT_SUPPORTED) for what it refuses
+        let (desc, l) = (&*desc, [&*a, &*b, &*c, &*d]);
+        if let Err(e) = check(desc, l[0], l[1], l[2], l[3]) {
+            *count = 0;
+            return Err(e);
+        }
+        *results = HeuristicResult { algo: [0; ALGO_WORDS], workspace_size: 0, state: CUBLAS_STATUS_SUCCESS,
+                                     waves_count: 1.0, reserved: [0; 4] };
         *count = 1;
         Ok(())
+    }
+    fn cublasLtMatmulAlgoGetIds(h: cublasLtHandle_t, _compute: c_int, _scale: u32, at: u32, bt: u32, ct: u32, dt: u32,
+                                requested: c_int, ids: *mut c_int, count: *mut c_int) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        if requested < 0 || count.is_null() || (requested > 0 && ids.is_null()) {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        *count = 0;
+        if requested > 0 && gemm_name(at, bt, ct, dt).is_some() {
+            *ids = 0;
+            *count = 1;
+        }
+        Ok(())
+    }
+    fn cublasLtMatmulAlgoInit(h: cublasLtHandle_t, _compute: c_int, _scale: u32, at: u32, bt: u32, ct: u32, dt: u32,
+                              id: c_int, algo: *mut [u64; ALGO_WORDS]) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        if algo.is_null() || id != 0 {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        gemm_name(at, bt, ct, dt).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
+        *algo = [0; ALGO_WORDS];
+        Ok(())
+    }
+    fn cublasLtMatmulAlgoCheck(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t,
+                               b: cublasLtMatrixLayout_t, c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
+                               algo: *const [u64; ALGO_WORDS], result: *mut HeuristicResult) {
+        algo_check(h, desc, a, b, c, d, algo, result)
+    }
+    fn cublasLtMatmulAlgoCheckForStream(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasLtMatrixLayout_t,
+                                        b: cublasLtMatrixLayout_t, c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
+                                        algo: *const [u64; ALGO_WORDS], result: *mut HeuristicResult, _stream: *mut c_void) {
+        algo_check(h, desc, a, b, c, d, algo, result)
+    }
+    fn cublasLtMatmulAlgoCapGetAttribute(algo: *const [u64; ALGO_WORDS], attr: u32, buf: *mut c_void, size: usize,
+                                         written: *mut usize) {
+        if algo.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        // the one algorithm's capabilities: (value, its size in bytes)
+        let (v, sz): (u64, usize) = match attr {
+            0 => (0, 4),                         // SPLITK_SUPPORT
+            1 => (0, 4),                         // REDUCTION_SCHEME_MASK: none
+            2 => (0, 4),                         // CTA_SWIZZLING_SUPPORT
+            3 => (1, 4),                         // STRIDED_BATCH_SUPPORT
+            4 => (1, 4),                         // OUT_OF_PLACE_RESULT_SUPPORT
+            5 => (0, 4),                         // UPLO_SUPPORT
+            6 | 13 => (0, 4),                    // TILE_IDS, STAGES_IDS: [UNDEFINED]
+            7 => (0, 4),                         // CUSTOM_OPTION_MAX
+            10 => (0, 4),                        // CUSTOM_MEMORY_ORDER
+            11 => (1 | 2, 4),                    // POINTER_MODE_MASK: host, device
+            12 => ((EPI_DEFAULT | EPI_RELU | EPI_BIAS | EPI_GELU) as u64, 4), // EPILOGUE_MASK
+            14 => (0, 4),                        // LD_NEGATIVE
+            15 => (0, 8),                        // NUMERICAL_IMPL_FLAGS
+            16..=19 => (1, 4),                   // MIN_ALIGNMENT_{A,B,C,D}_BYTES
+            21..=23 => (0, 4),                   // pointer-array batches, emulation, grouped
+            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        };
+        attr_out(v, sz, buf, size, written)
+    }
+    fn cublasLtMatmulAlgoConfigSetAttribute(algo: *mut [u64; ALGO_WORDS], attr: u32, buf: *const c_void, size: usize) {
+        if algo.is_null() || buf.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let (word, shift, sz) = config_slot(attr)?;
+        if size != sz {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let mut raw = [0u8; 8];
+        std::ptr::copy_nonoverlapping(buf as *const u8, raw.as_mut_ptr(), sz);
+        let v = u64::from_le_bytes(raw);
+        // the algorithm id: only 0
+        if attr == 0 && v != 0 {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let mask = if sz == 8 { u64::MAX } else { ((1u64 << (8 * sz)) - 1) << shift };
+        let w = &mut (*algo)[word];
+        *w = (*w & !mask) | ((v << shift) & mask);
+        Ok(())
+    }
+    fn cublasLtMatmulAlgoConfigGetAttribute(algo: *const [u64; ALGO_WORDS], attr: u32, buf: *mut c_void, size: usize,
+                                            written: *mut usize) {
+        if algo.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        let (word, shift, sz) = config_slot(attr)?;
+        let v = ((*algo)[word] >> shift) & if sz == 8 { u64::MAX } else { (1u64 << (8 * sz)) - 1 };
+        attr_out(v, sz, buf, size, written)
     }
     // logging: nothing is logged, so the logger's settings are accepted and have no effect
     fn cublasLtLoggerSetLevel(_level: c_int) { Ok(()) }
