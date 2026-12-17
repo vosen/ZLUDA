@@ -570,6 +570,19 @@ RIGHT: P^H). LAPACK's unblocked ?sytd2 / ?hetd2 / ?gebd2 on the host in f64 / co
 (ZLARFG's) in the same places as LAPACK leaves them (sytrd / hetrd match it to rounding); Q, P^H and op(Q) C by
 applying the reflectors. n = 800: sytrd 0.35 s, gebrd 0.24 s (D), 0.61 s / 0.76 s (Z).
 
+The rest of the generic and helper API (`src/solver/extra/more.rs`, `tests/solver/test_solver_more.py`):
+`cusolverDnXsygvd`, `Xsygvdx` and `XsygvStridedBatched` (+ `_bufferSize`; A, B and the compute type of one type, W
+its real type; one info per problem in the batch) on sygvd's route; the IRS objects (`IRSParamsCreate / Destroy`,
+`Set{RefinementSolver, SolverMainPrecision, SolverLowestPrecision, SolverPrecisions, Tol, TolInner, MaxIters,
+MaxItersInner}`, `GetMaxIters`, `Enable / DisableFallback`, `IRSInfosCreate / Destroy / GetNiters / GetOuterNiters /
+GetMaxIters / RequestResidual / GetResidualHistory`) and `IRSXgesv` / `IRSXgels` (+ `_bufferSize`): the main
+precision picks the data type (unset precision or refinement solver: IRS_PARAMS_NOT_INITIALIZED, as cuSOLVER),
+solved directly like `<t1><t2>gesv` (0 iterations; a requested residual history has no entries); `{S,D,C,Z}laswp`
+(LAPACK's row interchanges, current LAPACK's ipiv indexing for incx < 0); `Set/GetDeterministicMode` and
+`Set/GetMathMode` (kept on the handle; results are deterministic and in the data's precision whatever the mode); the
+logger's functions (nothing is logged). Not implemented: `Xhetrf` / `Xhetrs`, `Xlarft`, `Xstedc`, `Xpolar`, the
+emulation settings.
+
 `cusolverDnXgeev` (+ `_bufferSize`; `src/solver/geev.rs`, `tests/solver/test_solver_geev.py`), the nonsymmetric
 eigenproblem as CuPy's `linalg.eig` calls it: A real or complex (32F / 64F), W complex, VL / VR and the compute type
 A's type; right and left eigenvectors. On the host in f64 / complex f64: balancing (scaling), Hessenberg reduction,
