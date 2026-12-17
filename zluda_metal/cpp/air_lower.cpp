@@ -5383,6 +5383,39 @@ static void faultReporting(Module &m)
     }
 }
 
+// __zluda_cta_epoch() (metal_impl/warp.inc cta_count): a pointer to a variable of the kernel counting the thread's
+// CTA-wide barrier reductions, from 0 (an alloca of the kernel's entry: registers after SROA). Resolved once the helpers
+// are inlined; a call left in a function that is not a kernel gets a null pointer (the reduction's two-barrier form).
+static void resolveCtaEpoch(Module &m)
+{
+    Function *ep = m.getFunction("__zluda_cta_epoch");
+    if (!ep)
+        return;
+    std::map<Function *, Value *> vars;
+    for (User *u : make_early_inc_range(ep->users()))
+        if (auto *ci = dyn_cast<CallInst>(u))
+        {
+            Function *f = ci->getFunction();
+            auto *pt = cast<PointerType>(ci->getType());
+            Value *v = ConstantPointerNull::get(pt);
+            if (f->getCallingConv() == CallingConv::AMDGPU_KERNEL)
+            {
+                Value *&var = vars[f];
+                if (!var)
+                {
+                    IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+                    AllocaInst *a = b.CreateAlloca(b.getInt32Ty(), m.getDataLayout().getAllocaAddrSpace(), nullptr,
+                                                   "cta_epoch");
+                    b.CreateStore(b.getInt32(0), a);
+                    var = b.CreatePointerBitCastOrAddrSpaceCast(a, pt);
+                }
+                v = var;
+            }
+            ci->replaceAllUsesWith(v);
+            ci->eraseFromParent();
+        }
+}
+
 // PTX `exit` in a .func (ptx/src/pass/llvm/emit.rs: a call of the marker __zluda_ptx_exit, then unreachable) ends
 // the thread. Once every function is inlined into its kernel, each call becomes the kernel's return: the block is
 // cut at the call and returns there. A call left in a function that could not be inlined (recursion) has no
@@ -6409,6 +6442,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
+    resolveCtaEpoch(m);
     lowerThreadExit(m);
     // binary64 in software on the Metal path (after inlining: the rounding regions of the kernel are whole)
     // (the AIR writer's route and the Linux shim keep doubles: g_keep_f64)

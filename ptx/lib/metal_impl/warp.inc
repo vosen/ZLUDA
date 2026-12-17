@@ -130,12 +130,81 @@
     // and the reduction of the current and the next generation.  A warp's lowest active lane arrives for it; the warp
     // then waits (spins) until the generation changes.  Threadgroup memory starts zeroed in the AGX model.
     static SHARED_SPACE uint32_t nbar_state[16 * 4];
-    static SHARED_SPACE uint32_t nbar_full;
     static inline uint32_t nbar_need(uint32_t count)
     {
         uint32_t all = (tg_volume_core() + 31u) & ~31u;
         uint32_t n = count ? ((count + 31u) & ~31u) : all;
         return n > all ? all : n;
+    }
+    // The count of true predicates over the whole CTA (a reduction every thread of the CTA takes part in), at the AGX
+    // threadgroup barrier.  __zluda_cta_epoch() points to a variable of the kernel counting the thread's CTA-wide
+    // reductions so far (air_lower.cpp resolveCtaEpoch: registers once inlined), so it is the same k in every thread
+    // of a reduction.  Reduction k > 0 takes one barrier: each SIMD group stores (k, its count) in slot
+    // [k & 1][its group] before it, and every thread then sums the slots [k & 1][*] tagged k.
+    // A slot of that parity is stored next by reduction k + 2, after reduction k + 1's barrier, which no thread
+    // passes before every thread has read it here.  A SIMD group whose threads have all exited stores nothing: its
+    // slots keep an older tag.  Reduction 0 takes two barriers (a count that only grows, read before the first and
+    // after the second, the difference being the reduction's count whatever the memory held at the start), and
+    // between them, where no slot is stored (reduction 1 stores after the second), every SIMD group tags all the
+    // slots stale, so none left by an earlier threadgroup is read.  A null pointer (a reduction left outside a
+    // kernel) and clusters (a threadgroup of several CTAs) take two barriers every time.
+    uint32_t *__zluda_cta_epoch(void);
+    static SHARED_SPACE uint32_t nbar_full;
+    static SHARED_SPACE uint64_t cta_red_slot[64];
+    static inline uint32_t cta_count(bool p)
+    {
+        const uint32_t act = ballot32(true), mine = __builtin_popcount(ballot32(p));
+        const uint32_t lane = __zluda_ptx_impl_sreg_laneid();
+        uint32_t *ep = __zluda_cta_epoch();
+        const uint32_t k = ep ? *ep : 0;
+        if (ep)
+            *ep = k + 1;
+        volatile SHARED_SPACE uint64_t *slot = cta_red_slot + (k & 1) * 32;
+        const uint32_t sg = ((__zluda_metal_thread_position_in_threadgroup(0) +
+                              __zluda_metal_threads_per_threadgroup(0) *
+                                  (__zluda_metal_thread_position_in_threadgroup(1) +
+                                   __zluda_metal_threads_per_threadgroup(1) *
+                                       __zluda_metal_thread_position_in_threadgroup(2))) >>
+                             5) &
+                            31;
+        if (__builtin_expect(k != 0 && act == ~0u && cluster_size() == 1, 1))
+        {
+            // (every lane stores the same value; the slots of groups the CTA does not have are tagged stale)
+            slot[sg] = (uint64_t)k << 32 | mine;
+            air_wg_barrier(3, 1);
+            const uint64_t w = slot[lane];
+            return air_simd_sum_u32((uint32_t)(w >> 32) == k ? (uint32_t)w : 0u);
+        }
+        const uint32_t nsg = (tg_volume_core() + 31u) >> 5;
+        if (k == 0 || cluster_size() != 1)
+        {
+            const bool leader = __builtin_ctz(act) == lane;
+            uint32_t v0 = *(volatile SHARED_SPACE uint32_t *)&nbar_full;
+            air_wg_barrier(3, 1);
+            if (leader && mine)
+                __atomic_fetch_add(&nbar_full, mine, __ATOMIC_RELAXED);
+            if (ep)
+            {
+                // (volatile: not a memset, which the backend writes byte by byte)
+                volatile SHARED_SPACE uint64_t *all = cta_red_slot;
+                all[lane] = all[lane + 32] = ~0ull;
+                if (act != ~0u && leader)
+                    for (uint32_t j = 0; j < 64; j++)
+                        all[j] = ~0ull;
+            }
+            air_wg_barrier(3, 1);
+            return *(volatile SHARED_SPACE uint32_t *)&nbar_full - v0;
+        }
+        // a SIMD group with inactive lanes: as above, each of its threads summing every slot
+        slot[sg] = (uint64_t)k << 32 | mine;
+        air_wg_barrier(3, 1);
+        uint32_t n = 0;
+        for (uint32_t j = 0; j < nsg; j++)
+        {
+            const uint64_t x = slot[j];
+            n += (uint32_t)(x >> 32) == k ? (uint32_t)x : 0u;
+        }
+        return n;
     }
     // kind 0: popc of the predicates; 1 and; 2 or (the reduction counts the true predicates)
     static inline uint32_t nbar(uint32_t id, uint32_t count, bool p, bool wait = true)
@@ -146,18 +215,7 @@
         bool leader = __builtin_ctz(act) == __zluda_ptx_impl_sreg_laneid();
         uint32_t need = nbar_need(count);
         if (!__zluda_bar_arrive() && need >= ((tg_volume_core() + 31u) & ~31u))
-        {
-            // the whole CTA: the AGX threadgroup barrier, twice.  The count only grows (modulo 2^32): each thread reads
-            // it before the first barrier (no thread adds before every thread has arrived there) and after the second
-            // (no thread adds for the next reduction before every thread has arrived at its first barrier, after its
-            // read here), and the difference is this reduction's count, whatever the memory held at the start.
-            uint32_t v0 = *(volatile SHARED_SPACE uint32_t *)&nbar_full;
-            air_wg_barrier(3, 1);
-            if (leader && mine)
-                __atomic_fetch_add(&nbar_full, mine, __ATOMIC_RELAXED);
-            air_wg_barrier(3, 1);
-            return *(volatile SHARED_SPACE uint32_t *)&nbar_full - v0;
-        }
+            return cta_count(p); // the whole CTA
         // (the generation is read before the SIMD-group barrier: the leader may complete the barrier and advance
         // it as soon as every lane has passed the barrier, and a lane reading it later would wait for the next one)
         uint32_t g = __atomic_load_n((SHARED_SPACE uint32_t *)&s[1], __ATOMIC_SEQ_CST);

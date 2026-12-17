@@ -264,29 +264,16 @@ extern "C"
     uint32_t FUNC(redux_sync_max_u32)(uint32_t src, uint32_t) { return air_simd_max_u32(src); }
     int32_t FUNC(redux_sync_max_s32)(int32_t src, uint32_t) { return (int32_t)air_simd_max_s32((uint32_t)src); }
 
-    // bar.red.{and,or}.pred: a threadgroup-wide reduction through threadgroup memory, in two barriers.  Every thread
-    // reads the word before the first barrier (nothing writes it then); a thread whose predicate decides the result
-    // (false for and, true for or) writes that value plus one between the barriers (all such writes store the same
-    // value); after the second barrier the word has changed exactly when one did.  The next reduction's writes wait
-    // for its first barrier, which every thread reaches after its read here.
-    static SHARED_SPACE uint32_t bar_red_scratch;
-    static inline bool bar_red_any(bool p)
-    {
-        volatile SHARED_SPACE uint32_t *s = &bar_red_scratch;
-        uint32_t v0 = *s;
-        air_wg_barrier(2, 1);
-        if (p)
-            *s = v0 + 1u;
-        air_wg_barrier(2, 1);
-        return *s != v0;
-    }
+    // bar.red.{and,or}.pred of the whole CTA: the count of threads whose predicate decides the result (false for and,
+    // true for or), metal_impl/warp.inc cta_count
+    static inline uint32_t cta_count(bool p);
     bool FUNC(bar_red_and_pred)(uint32_t, bool predicate, bool invert_predicate)
     {
-        return !bar_red_any(!(predicate ^ invert_predicate));
+        return cta_count(!(predicate ^ invert_predicate)) == 0;
     }
     bool FUNC(bar_red_or_pred)(uint32_t, bool predicate, bool invert_predicate)
     {
-        return bar_red_any(predicate ^ invert_predicate);
+        return cta_count(predicate ^ invert_predicate) != 0;
     }
 
     void FUNC(__assertfail)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {}
