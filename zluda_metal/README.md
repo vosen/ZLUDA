@@ -533,8 +533,11 @@ cuBLAS's `gelsBatched` and complex `geqrfBatched`; the eigenvalue-range solvers 
 `hegvdx` and `Xsyevdx` (every eigenpair, then the range: all, il..iu, or (vl, vu]), `Xtrtri` and `lauum` (triangular
 solves and products), `gesvdaStridedBatched`, `Xgesvdp` and `Xgesvdr` (the exact SVD by gesvdj, cut to the rank
 asked for; gesvda's residual is the norm of the singular values left out, gesvdp's error estimate 0) and
-`XsyevBatched` (the batched Jacobi eigensolver). Not implemented: `sytrf` / `sytrs` / `sytri`, the Householder
-reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
+`XsyevBatched` (the batched Jacobi eigensolver); the symmetric indefinite `sytrf` / `sytri` and `Xsytrf` / `Xsytrs`
+(real and complex symmetric): Bunch-Kaufman as LAPACK's unblocked ?sytf2 / ?sytrs, the same pivots (LAPACK's ipiv
+convention) and factors, on the host in f64 (each step's pivot search needs the previous step's update; the memory
+is the GPU's, shared on Apple silicon; S n = 256 1.1 ms, 512 7.4, 1024 82.5), sytri as sytrs against the identity.
+Not implemented: the Householder reductions `sytrd` / `orgtr` / `ormtr` / `gebrd` / `orgbr`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

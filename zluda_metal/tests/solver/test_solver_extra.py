@@ -3,7 +3,8 @@
 S / D / C / Z: the generalized eigenproblem (sygvd / hegvd and sygvj / hegvj, types 1 to 3, both triangles, with and
 without vectors, a B that is not positive definite), potri, the iterative-refinement API's gesv / gels (several
 precision pairs), cuBLAS's gelsBatched and the complex geqrfBatched; syevdx / heevdx / sygvdx / hegvdx / Xsyevdx over
-the three eigenvalue ranges, Xtrtri and lauum, gesvdaStridedBatched / Xgesvdp / Xgesvdr and XsyevBatched.
+the three eigenvalue ranges, Xtrtri and lauum, gesvdaStridedBatched / Xgesvdp / Xgesvdr, XsyevBatched, and the
+symmetric indefinite sytrf / sytri / Xsytrf / Xsytrs.
 
   test_solver_extra.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -492,6 +493,87 @@ def xsyev_batched(s):
             close(W[i * n:(i + 1) * n], ev, tol, "%s XsyevBatched %d values" % (p, i))
             x = X[:, i * n:(i + 1) * n]
             close(A @ x, x * W[i * n:(i + 1) * n], tol * n, "%s XsyevBatched %d vectors" % (p, i))
+
+
+@case
+def sytrf_sytrs_sytri(s):
+    """sytrf (Bunch-Kaufman, real and complex symmetric): the pivots and factors of LAPACK's ?sytrf (unblocked sizes),
+    L D L^T = A beyond; Xsytrf / Xsytrs (64-bit pivots) solving A X = B; sytri's inverse in uplo's triangle, the
+    other triangle untouched; an exactly singular D's info"""
+    import scipy.linalg.lapack as la
+    for p, dt, rt, tol, small in TYPES:
+        cplx = p in "CZ"
+        ref = la.zsytrf if cplx else la.dsytrf
+        wide = np.complex128 if cplx else np.float64
+        for n in ((1, 2, 7, 33) if small else (1, 2, 7, 40, 90)):
+            for uplo in (LOWER, UPPER):
+                a = rnd(s, n, n, dt)
+                a = ((a + a.T) / 2).astype(dt)  # symmetric (complex: not Hermitian), indefinite
+                what = "%ssytrf n %d uplo %d" % (p, n, uplo)
+                pa, piv, inf = s.put(garbage(a, uplo)), s.cu.alloc(bytes(4 * n)), s.info()
+                lw = c_int()
+                s.ok(s.f("cusolverDn%ssytrf_bufferSize" % p)(s.h, n, c_void_p(pa), n, ctypes.byref(lw)), "bs")
+                s.ok(s.f("cusolverDn%ssytrf" % p)(s.h, uplo, n, c_void_p(pa), n, c_void_p(piv), None, lw,
+                                                  c_void_p(inf)), what)
+                assert s.read_info(inf) == 0, what
+                got = s.get(pa, (n, n), dt).astype(wide)
+                ipiv = s.get(piv, (n,), np.int32)
+                lu, rpiv, rinfo = ref(a.astype(wide), lower=int(uplo == LOWER))
+                tri = np.tril if uplo == LOWER else np.triu
+                if n <= 64:
+                    # LAPACK's unblocked sizes: the same pivots and factors
+                    assert np.array_equal(ipiv, rpiv), "%s: pivots %s, LAPACK %s" % (what, ipiv, rpiv)
+                    close(tri(got), tri(lu), tol * n, what)
+                else:
+                    assert set(np.abs(ipiv)) <= set(range(1, n + 1)), what
+                # sytri: the inverse's triangle
+                g = got.astype(dt)
+                pi, inf = s.put(g), s.info()
+                s.ok(s.f("cusolverDn%ssytri_bufferSize" % p)(s.h, uplo, n, c_void_p(pi), n, c_void_p(piv),
+                                                             ctypes.byref(lw)), "bs")
+                s.ok(s.f("cusolverDn%ssytri" % p)(s.h, uplo, n, c_void_p(pi), n, c_void_p(piv), None, lw,
+                                                  c_void_p(inf)), "sytri")
+                assert s.read_info(inf) == 0, what + " sytri"
+                inv = s.get(pi, (n, n), dt).astype(np.complex128)
+                want = np.linalg.inv(a.astype(np.complex128))
+                cond = np.linalg.cond(a.astype(np.complex128))
+                close(tri(inv), tri(want), tol * n * max(cond, 1), what + " sytri")
+                other = np.triu_indices(n, 1) if uplo == LOWER else np.tril_indices(n, -1)
+                assert np.array_equal(inv[other], g.astype(np.complex128)[other]), what + " sytri: other triangle"
+                # Xsytrf / Xsytrs
+                pa, piv8, inf = s.put(garbage(a, uplo)), s.cu.alloc(bytes(8 * n)), s.info()
+                dev, host = ctypes.c_size_t(), ctypes.c_size_t()
+                i64 = ctypes.c_int64
+                s.ok(s.l.cusolverDnXsytrf_bufferSize(s.h, None, uplo, i64(n), CODE[p], c_void_p(pa), i64(n),
+                                                     c_void_p(piv8), CODE[p], ctypes.byref(dev), ctypes.byref(host)),
+                     "Xsytrf bs")
+                s.ok(s.l.cusolverDnXsytrf(s.h, None, uplo, i64(n), CODE[p], c_void_p(pa), i64(n), c_void_p(piv8),
+                                          CODE[p], None, dev, None, host, c_void_p(inf)), "Xsytrf")
+                assert s.read_info(inf) == 0, what + " Xsytrf"
+                assert np.array_equal(s.get(piv8, (n,), np.int64), ipiv), what + " Xsytrf pivots"
+                nrhs = 3
+                b = rnd(s, n, nrhs, dt).astype(dt)
+                pb, inf = s.put(b), s.info()
+                s.ok(s.l.cusolverDnXsytrs_bufferSize(s.h, uplo, i64(n), i64(nrhs), CODE[p], c_void_p(pa), i64(n),
+                                                     c_void_p(piv8), CODE[p], c_void_p(pb), i64(n), ctypes.byref(dev),
+                                                     ctypes.byref(host)), "Xsytrs bs")
+                s.ok(s.l.cusolverDnXsytrs(s.h, uplo, i64(n), i64(nrhs), CODE[p], c_void_p(pa), i64(n), c_void_p(piv8),
+                                          CODE[p], c_void_p(pb), i64(n), None, dev, None, host, c_void_p(inf)),
+                     "Xsytrs")
+                x = s.get(pb, (n, nrhs), dt).astype(np.complex128)
+                A = a.astype(np.complex128)
+                r = np.linalg.norm(A @ x - b) / (np.linalg.norm(A) * np.linalg.norm(x) + 1e-300)
+                assert r < tol * n, "%s Xsytrs residual %g" % (what, r)
+        # an exactly singular D: info is its 1-based index, the factorization still completes
+        a = np.zeros((3, 3), dt)
+        a[0, 0] = 2
+        pa, piv, inf = s.put(a), s.cu.alloc(bytes(12)), s.info()
+        s.ok(s.f("cusolverDn%ssytrf" % p)(s.h, LOWER, 3, c_void_p(pa), 3, c_void_p(piv), None, 0, c_void_p(inf)),
+             "sytrf singular")
+        assert s.read_info(inf) == 2, "%ssytrf singular info %d" % (p, s.read_info(inf))
+        s.ok(s.f("cusolverDn%ssytri" % p)(s.h, LOWER, 3, c_void_p(pa), 3, c_void_p(piv), None, 0, c_void_p(inf)),
+             "sytri singular")
+        assert s.read_info(inf) == 2, "%ssytri singular info %d" % (p, s.read_info(inf))
 
 
 def main():

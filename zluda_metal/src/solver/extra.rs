@@ -10,7 +10,9 @@
 //! * the eigensolvers of a range of eigenvalues (syevdx / heevdx, sygvdx / hegvdx, Xsyevdx: every eigenpair, then
 //!   the ones asked for), trtri (Xtrtri) and lauum by triangular solves and products, the approximate, polar and
 //!   randomized SVDs (gesvdaStridedBatched, Xgesvdp, Xgesvdr: the exact SVD by gesvdj, truncated where they
-//!   truncate) and XsyevBatched (the batched Jacobi eigensolver).
+//!   truncate) and XsyevBatched (the batched Jacobi eigensolver);
+//! * the symmetric indefinite factorization sytrf / Xsytrf (Bunch-Kaufman, LAPACK's pivots and factors), Xsytrs
+//!   and sytri, on the host.
 
 use super::*;
 use crate::blas::Cx;
@@ -1060,5 +1062,623 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
         by_field!(ta, xsyev_batched, h, jobz, uplo, n, a, lda, w, inf, batch)
+    }
+}
+
+// ------------------------------------------------------------------- symmetric indefinite: sytrf, sytrs, sytri
+
+/// A scalar of the Bunch-Kaufman routines on the host: real, or complex (symmetric, not Hermitian: no conjugates)
+trait Num: Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self> {
+    const ZERO: Self;
+    const ONE: Self;
+    fn div(self, o: Self) -> Self;
+    /// |re| + |im| (LAPACK's cabs1: the pivot comparisons)
+    fn abs1(self) -> f64;
+    fn from(v: &[f64]) -> Self;
+    fn put(self, v: &mut [f64]);
+}
+
+impl Num for f64 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+    fn div(self, o: Self) -> Self {
+        self / o
+    }
+    fn abs1(self) -> f64 {
+        self.abs()
+    }
+    fn from(v: &[f64]) -> Self {
+        v[0]
+    }
+    fn put(self, v: &mut [f64]) {
+        v[0] = self;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cn(f64, f64);
+
+impl std::ops::Add for Cn {
+    type Output = Cn;
+    fn add(self, o: Cn) -> Cn {
+        Cn(self.0 + o.0, self.1 + o.1)
+    }
+}
+impl std::ops::Sub for Cn {
+    type Output = Cn;
+    fn sub(self, o: Cn) -> Cn {
+        Cn(self.0 - o.0, self.1 - o.1)
+    }
+}
+impl std::ops::Mul for Cn {
+    type Output = Cn;
+    fn mul(self, o: Cn) -> Cn {
+        Cn(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+    }
+}
+
+impl Num for Cn {
+    const ZERO: Self = Cn(0.0, 0.0);
+    const ONE: Self = Cn(1.0, 0.0);
+    fn div(self, o: Self) -> Self {
+        // Smith's division
+        if o.1.abs() <= o.0.abs() {
+            let r = o.1 / o.0;
+            let d = o.0 + o.1 * r;
+            Cn((self.0 + self.1 * r) / d, (self.1 - self.0 * r) / d)
+        } else {
+            let r = o.0 / o.1;
+            let d = o.0 * r + o.1;
+            Cn((self.0 * r + self.1) / d, (self.1 * r - self.0) / d)
+        }
+    }
+    fn abs1(self) -> f64 {
+        self.0.abs() + self.1.abs()
+    }
+    fn from(v: &[f64]) -> Self {
+        Cn(v[0], v[1])
+    }
+    fn put(self, v: &mut [f64]) {
+        v[0] = self.0;
+        v[1] = self.1;
+    }
+}
+
+/// a column-major n x n matrix on the host
+struct Sq<N> {
+    n: usize,
+    v: Vec<N>,
+}
+
+impl<N: Num> Sq<N> {
+    fn at(&self, i: usize, j: usize) -> N {
+        self.v[i + j * self.n]
+    }
+    fn set(&mut self, i: usize, j: usize, x: N) {
+        self.v[i + j * self.n] = x;
+    }
+    fn swap(&mut self, a: (usize, usize), b: (usize, usize)) {
+        self.v.swap(a.0 + a.1 * self.n, b.0 + b.1 * self.n);
+    }
+}
+
+/// the first index of the largest abs1 in `it` (LAPACK's i?amax), with that value
+fn amax<N: Num>(it: impl Iterator<Item = (usize, N)>) -> (usize, f64) {
+    let mut best = (0, -1.0);
+    for (i, x) in it {
+        let v = x.abs1();
+        if v > best.1 {
+            best = (i, v);
+        }
+    }
+    best
+}
+
+/// Bunch-Kaufman (diagonal pivoting) A = L D L^T or U D U^T in place, as LAPACK's ?sytf2 (the same pivots and
+/// factors, ipiv in LAPACK's convention: 1-based; a 2 x 2 block's two entries both -p). Returns the info: k + 1 for
+/// the first exactly zero D(k, k).
+fn bk_factor<N: Num>(a: &mut Sq<N>, lower: bool, ipiv: &mut [i64]) -> c_int {
+    let n = a.n;
+    let alpha = (1.0 + 17f64.sqrt()) / 8.0;
+    let mut info = 0;
+    let mut kk_ = if lower { 0isize } else { n as isize - 1 };
+    while if lower { (kk_ as usize) < n } else { kk_ >= 0 } {
+        let k = kk_ as usize;
+        let mut kstep = 1;
+        let absakk = a.at(k, k).abs1();
+        let (imax, colmax) = if lower {
+            if k + 1 < n { amax((k + 1..n).map(|i| (i, a.at(i, k)))) } else { (k, 0.0) }
+        } else if k > 0 {
+            amax((0..k).map(|i| (i, a.at(i, k))))
+        } else {
+            (k, 0.0)
+        };
+        let kp;
+        if absakk.max(colmax) == 0.0 || absakk.is_nan() {
+            if info == 0 {
+                info = k as c_int + 1;
+            }
+            kp = k;
+        } else if absakk >= alpha * colmax {
+            kp = k;
+        } else {
+            // the largest off-diagonal entry in row / column imax
+            let mut rowmax = if lower {
+                amax((k..imax).map(|j| (j, a.at(imax, j)))).1
+            } else {
+                amax((imax + 1..=k).map(|j| (j, a.at(imax, j)))).1
+            };
+            if lower && imax + 1 < n {
+                rowmax = rowmax.max(amax((imax + 1..n).map(|i| (i, a.at(i, imax)))).1);
+            } else if !lower && imax > 0 {
+                rowmax = rowmax.max(amax((0..imax).map(|i| (i, a.at(i, imax)))).1);
+            }
+            if absakk >= alpha * colmax * (colmax / rowmax) {
+                kp = k;
+            } else if a.at(imax, imax).abs1() >= alpha * rowmax {
+                kp = imax;
+            } else {
+                kp = imax;
+                kstep = 2;
+            }
+        }
+        let kk = if lower { k + kstep - 1 } else { k + 1 - kstep };
+        if kp != kk {
+            // rows and columns kk and kp of the trailing (leading) submatrix interchanged
+            if lower {
+                for i in kp + 1..n {
+                    a.swap((i, kk), (i, kp));
+                }
+                for j in kk + 1..kp {
+                    a.swap((j, kk), (kp, j));
+                }
+            } else {
+                for i in 0..kp {
+                    a.swap((i, kk), (i, kp));
+                }
+                for j in kp + 1..kk {
+                    a.swap((j, kk), (kp, j));
+                }
+            }
+            a.swap((kk, kk), (kp, kp));
+            if kstep == 2 {
+                if lower {
+                    a.swap((k + 1, k), (kp, k));
+                } else {
+                    a.swap((k - 1, k), (kp, k));
+                }
+            }
+        }
+        if kstep == 1 {
+            let rng: Vec<usize> = if lower { (k + 1..n).collect() } else { (0..k).collect() };
+            if !rng.is_empty() && a.at(k, k).abs1() != 0.0 {
+                let r1 = N::ONE.div(a.at(k, k));
+                for &j in &rng {
+                    let ajk = a.at(j, k) * r1;
+                    let (i0, i1) = if lower { (j, n) } else { (0, j + 1) };
+                    for i in i0..i1 {
+                        let x = a.at(i, j) - a.at(i, k) * ajk;
+                        a.set(i, j, x);
+                    }
+                }
+                for &i in &rng {
+                    let x = a.at(i, k) * r1;
+                    a.set(i, k, x);
+                }
+            }
+        } else if lower {
+            if k + 2 < n {
+                let d21 = a.at(k + 1, k);
+                let d11 = a.at(k + 1, k + 1).div(d21);
+                let d22 = a.at(k, k).div(d21);
+                let t = N::ONE.div(d11 * d22 - N::ONE);
+                let d21 = t.div(d21);
+                for j in k + 2..n {
+                    let wk = d21 * (d11 * a.at(j, k) - a.at(j, k + 1));
+                    let wkp1 = d21 * (d22 * a.at(j, k + 1) - a.at(j, k));
+                    for i in j..n {
+                        let x = a.at(i, j) - (a.at(i, k) * wk + a.at(i, k + 1) * wkp1);
+                        a.set(i, j, x);
+                    }
+                    a.set(j, k, wk);
+                    a.set(j, k + 1, wkp1);
+                }
+            }
+        } else if k > 1 {
+            let d12 = a.at(k - 1, k);
+            let d22 = a.at(k - 1, k - 1).div(d12);
+            let d11 = a.at(k, k).div(d12);
+            let t = N::ONE.div(d11 * d22 - N::ONE);
+            let d12 = t.div(d12);
+            for j in (0..k - 1).rev() {
+                let wkm1 = d12 * (d11 * a.at(j, k - 1) - a.at(j, k));
+                let wk = d12 * (d22 * a.at(j, k) - a.at(j, k - 1));
+                for i in 0..=j {
+                    let x = a.at(i, j) - (a.at(i, k) * wk + a.at(i, k - 1) * wkm1);
+                    a.set(i, j, x);
+                }
+                a.set(j, k, wk);
+                a.set(j, k - 1, wkm1);
+            }
+        }
+        let p = kp as i64 + 1;
+        if kstep == 1 {
+            ipiv[k] = p;
+        } else if lower {
+            ipiv[k] = -p;
+            ipiv[k + 1] = -p;
+        } else {
+            ipiv[k] = -p;
+            ipiv[k - 1] = -p;
+        }
+        kk_ += if lower { kstep as isize } else { -(kstep as isize) };
+    }
+    info
+}
+
+/// Solve A X = B (B n x nrhs, column-major, ld n) from bk_factor's factors, as LAPACK's ?sytrs
+fn bk_solve<N: Num>(a: &Sq<N>, lower: bool, ipiv: &[i64], b: &mut [N], nrhs: usize) {
+    let n = a.n;
+    let swap_rows = |b: &mut [N], r: usize, s: usize| {
+        if r != s {
+            for c in 0..nrhs {
+                b.swap(r + c * n, s + c * n);
+            }
+        }
+    };
+    // the 2 x 2 block (p, q) of D (p < q) applied inverse to rows p and q
+    let solve2 = |b: &mut [N], p: usize, q: usize| {
+        let off = if lower { a.at(q, p) } else { a.at(p, q) };
+        let dp = a.at(p, p).div(off);
+        let dq = a.at(q, q).div(off);
+        let denom = dp * dq - N::ONE;
+        for c in 0..nrhs {
+            let bp = b[p + c * n].div(off);
+            let bq = b[q + c * n].div(off);
+            b[p + c * n] = (dq * bp - bq).div(denom);
+            b[q + c * n] = (dp * bq - bp).div(denom);
+        }
+    };
+    if lower {
+        // L D X = B
+        let mut k = 0;
+        while k < n {
+            if ipiv[k] > 0 {
+                swap_rows(b, k, ipiv[k] as usize - 1);
+                for c in 0..nrhs {
+                    let bk = b[k + c * n];
+                    for i in k + 1..n {
+                        b[i + c * n] = b[i + c * n] - a.at(i, k) * bk;
+                    }
+                    b[k + c * n] = bk.div(a.at(k, k));
+                }
+                k += 1;
+            } else {
+                swap_rows(b, k + 1, (-ipiv[k]) as usize - 1);
+                for c in 0..nrhs {
+                    let (b0, b1) = (b[k + c * n], b[k + 1 + c * n]);
+                    for i in k + 2..n {
+                        b[i + c * n] = b[i + c * n] - (a.at(i, k) * b0 + a.at(i, k + 1) * b1);
+                    }
+                }
+                solve2(b, k, k + 1);
+                k += 2;
+            }
+        }
+        // L^T X = B
+        let mut k = n as isize - 1;
+        while k >= 0 {
+            let ku = k as usize;
+            let dot = |b: &[N], col: usize, c: usize| {
+                let mut s = N::ZERO;
+                for i in ku + 1..n {
+                    s = s + a.at(i, col) * b[i + c * n];
+                }
+                s
+            };
+            if ipiv[ku] > 0 {
+                for c in 0..nrhs {
+                    let s = dot(b, ku, c);
+                    b[ku + c * n] = b[ku + c * n] - s;
+                }
+                swap_rows(b, ku, ipiv[ku] as usize - 1);
+                k -= 1;
+            } else {
+                for c in 0..nrhs {
+                    let (s0, s1) = (dot(b, ku, c), dot(b, ku - 1, c));
+                    b[ku + c * n] = b[ku + c * n] - s0;
+                    b[ku - 1 + c * n] = b[ku - 1 + c * n] - s1;
+                }
+                swap_rows(b, ku, (-ipiv[ku]) as usize - 1);
+                k -= 2;
+            }
+        }
+    } else {
+        // U D X = B
+        let mut k = n as isize - 1;
+        while k >= 0 {
+            let ku = k as usize;
+            if ipiv[ku] > 0 {
+                swap_rows(b, ku, ipiv[ku] as usize - 1);
+                for c in 0..nrhs {
+                    let bk = b[ku + c * n];
+                    for i in 0..ku {
+                        b[i + c * n] = b[i + c * n] - a.at(i, ku) * bk;
+                    }
+                    b[ku + c * n] = bk.div(a.at(ku, ku));
+                }
+                k -= 1;
+            } else {
+                swap_rows(b, ku - 1, (-ipiv[ku]) as usize - 1);
+                for c in 0..nrhs {
+                    let (b0, b1) = (b[ku - 1 + c * n], b[ku + c * n]);
+                    for i in 0..ku - 1 {
+                        b[i + c * n] = b[i + c * n] - (a.at(i, ku - 1) * b0 + a.at(i, ku) * b1);
+                    }
+                }
+                solve2(b, ku - 1, ku);
+                k -= 2;
+            }
+        }
+        // U^T X = B
+        let mut k = 0;
+        while k < n {
+            let dot = |b: &[N], col: usize, c: usize| {
+                let mut s = N::ZERO;
+                for i in 0..k {
+                    s = s + a.at(i, col) * b[i + c * n];
+                }
+                s
+            };
+            if ipiv[k] > 0 {
+                for c in 0..nrhs {
+                    let s = dot(b, k, c);
+                    b[k + c * n] = b[k + c * n] - s;
+                }
+                swap_rows(b, k, ipiv[k] as usize - 1);
+                k += 1;
+            } else {
+                for c in 0..nrhs {
+                    let (s0, s1) = (dot(b, k, c), dot(b, k + 1, c));
+                    b[k + c * n] = b[k + c * n] - s0;
+                    b[k + 1 + c * n] = b[k + 1 + c * n] - s1;
+                }
+                swap_rows(b, k, (-ipiv[k]) as usize - 1);
+                k += 2;
+            }
+        }
+    }
+}
+
+unsafe fn load_n<F: Field, N: Num>(a: u64, lda: c_int, m: c_int, n: c_int) -> R<Vec<N>> {
+    Ok(load::<F>(a, lda, m, n)?.chunks(F::K).map(N::from).collect())
+}
+
+unsafe fn store_n<F: Field, N: Num>(v: &[N], a: u64, lda: c_int, m: c_int, n: c_int) -> R {
+    let mut f = vec![0.0; F::K * v.len()];
+    for (x, o) in v.iter().zip(f.chunks_mut(F::K)) {
+        x.put(o);
+    }
+    store::<F>(&f, a, lda, m, n)
+}
+
+/// the Bunch-Kaufman routines on the host for real (f64) or complex (Cn) arithmetic: A and B are read into host
+/// memory once (shared with the GPU on Apple silicon) and written back. The algorithm is sequential (the pivot
+/// search of each step needs the previous step's update), as LAPACK's unblocked one
+trait Sym: Field {
+    unsafe fn sytrf(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &mut [i64]) -> R<c_int>;
+    unsafe fn sytrs(uplo: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, ipiv: &[i64], b: u64, ldb: c_int) -> R;
+    /// the inverse's `uplo` triangle from the factors in A; Ok(k + 1) (A unchanged) if D(k, k) = 0
+    unsafe fn sytri(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &[i64]) -> R<c_int>;
+}
+
+unsafe fn sytrf_n<F: Field, N: Num>(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &mut [i64]) -> R<c_int> {
+    let mut m = Sq { n: n as usize, v: load_n::<F, N>(a, lda, n, n)? };
+    let info = bk_factor(&mut m, uplo == LOWER, ipiv);
+    store_n::<F, N>(&m.v, a, lda, n, n)?;
+    Ok(info)
+}
+
+unsafe fn sytrs_n<F: Field, N: Num>(uplo: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, ipiv: &[i64], b: u64,
+                                    ldb: c_int) -> R {
+    let m = Sq { n: n as usize, v: load_n::<F, N>(a, lda, n, n)? };
+    let mut x = load_n::<F, N>(b, ldb, n, nrhs)?;
+    bk_solve(&m, uplo == LOWER, ipiv, &mut x, nrhs as usize);
+    store_n::<F, N>(&x, b, ldb, n, nrhs)
+}
+
+unsafe fn sytri_n<F: Field, N: Num>(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &[i64]) -> R<c_int> {
+    let nu = n as usize;
+    let m = Sq { n: nu, v: load_n::<F, N>(a, lda, n, n)? };
+    for k in 0..nu {
+        if ipiv[k] > 0 && m.at(k, k).abs1() == 0.0 {
+            return Ok(k as c_int + 1);
+        }
+    }
+    let mut x = vec![N::ZERO; nu * nu];
+    for i in 0..nu {
+        x[i + i * nu] = N::ONE;
+    }
+    bk_solve(&m, uplo == LOWER, ipiv, &mut x, nu);
+    // only `uplo`'s triangle of A is written, the other keeps what it held
+    let mut out = m.v;
+    for j in 0..nu {
+        for i in 0..nu {
+            if if uplo == LOWER { i >= j } else { i <= j } {
+                out[i + j * nu] = x[i + j * nu];
+            }
+        }
+    }
+    store_n::<F, N>(&out, a, lda, n, n)?;
+    Ok(0)
+}
+
+impl<T: Elem> Sym for Re<T> {
+    unsafe fn sytrf(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &mut [i64]) -> R<c_int> {
+        sytrf_n::<Self, f64>(uplo, n, a, lda, ipiv)
+    }
+    unsafe fn sytrs(uplo: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, ipiv: &[i64], b: u64, ldb: c_int) -> R {
+        sytrs_n::<Self, f64>(uplo, n, nrhs, a, lda, ipiv, b, ldb)
+    }
+    unsafe fn sytri(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &[i64]) -> R<c_int> {
+        sytri_n::<Self, f64>(uplo, n, a, lda, ipiv)
+    }
+}
+
+impl<T: complex::CElem> Sym for Co<T> {
+    unsafe fn sytrf(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &mut [i64]) -> R<c_int> {
+        sytrf_n::<Self, Cn>(uplo, n, a, lda, ipiv)
+    }
+    unsafe fn sytrs(uplo: c_int, n: c_int, nrhs: c_int, a: u64, lda: c_int, ipiv: &[i64], b: u64, ldb: c_int) -> R {
+        sytrs_n::<Self, Cn>(uplo, n, nrhs, a, lda, ipiv, b, ldb)
+    }
+    unsafe fn sytri(uplo: c_int, n: c_int, a: u64, lda: c_int, ipiv: &[i64]) -> R<c_int> {
+        sytri_n::<Self, Cn>(uplo, n, a, lda, ipiv)
+    }
+}
+
+fn sym_ok(uplo: c_int, n: i64, lda: i64) -> R {
+    if !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    Ok(())
+}
+
+/// ipiv (device memory) of n 32-bit (wide: 64-bit) entries
+unsafe fn piv_read(p: u64, n: usize, wide: bool) -> R<Vec<i64>> {
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    if wide {
+        read_slice::<i64>(p, n).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+    } else {
+        Ok(read_slice::<i32>(p, n).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?.iter().map(|&x| x as i64).collect())
+    }
+}
+
+unsafe fn piv_write(p: u64, v: &[i64], wide: bool) -> R {
+    if v.is_empty() {
+        return Ok(());
+    }
+    if wide {
+        write_slice(p, v).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+    } else {
+        let w: Vec<i32> = v.iter().map(|&x| x as i32).collect();
+        write_slice(p, &w).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+    }
+}
+
+/// sytrf: A = L D L^T (U D U^T) with Bunch-Kaufman pivoting, as LAPACK's; info k + 1 if D(k, k) is exactly zero
+unsafe fn sytrf_entry<F: Sym>(h: cusolverDnHandle_t, uplo: c_int, n: i64, a: *mut c_void, lda: i64, ipiv: u64,
+                              wide: bool, inf: *mut c_int) -> R {
+    hd(h)?;
+    sym_ok(uplo, n, lda)?;
+    let (n, lda) = (i32of(n)?, i32of(lda)?);
+    if n > 0 && ipiv == 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let mut piv = vec![0i64; n as usize];
+    let r = if n > 0 { F::sytrf(uplo, n, a as u64, lda, &mut piv)? } else { 0 };
+    piv_write(ipiv, &piv, wide)?;
+    info(inf, r)
+}
+
+unsafe fn sytrs_entry<F: Sym>(h: cusolverDnHandle_t, uplo: c_int, n: i64, nrhs: i64, a: *const c_void, lda: i64,
+                              ipiv: u64, wide: bool, b: *mut c_void, ldb: i64, inf: *mut c_int) -> R {
+    hd(h)?;
+    sym_ok(uplo, n, lda)?;
+    if nrhs < 0 || ldb < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n > 0 && nrhs > 0 {
+        let piv = piv_read(ipiv, n as usize, wide)?;
+        if piv.iter().any(|&p| p == 0 || p.abs() > n) {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        F::sytrs(uplo, i32of(n)?, i32of(nrhs)?, a as u64, i32of(lda)?, &piv, b as u64, i32of(ldb)?)?;
+    }
+    info(inf, 0)
+}
+
+unsafe fn sytri_entry<F: Sym>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                              ipiv: *const c_int, inf: *mut c_int) -> R {
+    hd(h)?;
+    sym_ok(uplo, n as i64, lda as i64)?;
+    let mut r = 0;
+    if n > 0 {
+        let piv = piv_read(ipiv as u64, n as usize, false)?;
+        if piv.iter().any(|&p| p == 0 || p.abs() > n as i64) {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        r = F::sytri(uplo, n, a as u64, lda, &piv)?;
+    }
+    info(inf, r)
+}
+
+/// a generic API routine for the data type, of the Sym routines
+macro_rules! by_sym {
+    ($dt:expr, $f:ident, $($a:expr),*) => {
+        match $dt {
+            CUDA_R_32F => $f::<Re<f32>>($($a),*),
+            CUDA_R_64F => $f::<Re<f64>>($($a),*),
+            complex::CUDA_C_32F => $f::<Co<f32>>($($a),*),
+            complex::CUDA_C_64F => $f::<Co<f64>>($($a),*),
+            _ => Err(CUSOLVER_STATUS_NOT_SUPPORTED),
+        }
+    };
+}
+
+sdcz! {
+    cusolverDnSsytrf_bufferSize cusolverDnDsytrf_bufferSize cusolverDnCsytrf_bufferSize cusolverDnZsytrf_bufferSize
+        (h: cusolverDnHandle_t, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) => lw_f(h, n, lw);
+    cusolverDnSsytri_bufferSize cusolverDnDsytri_bufferSize cusolverDnCsytri_bufferSize cusolverDnZsytri_bufferSize
+        (h: cusolverDnHandle_t, _uplo: c_int, n: c_int, _a: *mut c_void, _lda: c_int, _ipiv: *const c_int,
+         lw: *mut c_int) => lw_f(h, n, lw);
+    cusolverDnSsytri cusolverDnDsytri cusolverDnCsytri cusolverDnZsytri
+        (h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *const c_int,
+         _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => sytri_entry(h, uplo, n, a, lda, ipiv, inf);
+}
+
+entry! {
+    fn cusolverDnSsytrf(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_int,
+                        _work: *mut c_void, _lwork: c_int, inf: *mut c_int) {
+        sytrf_entry::<Re<f32>>(h, uplo, n as i64, a, lda as i64, ipiv as u64, false, inf)
+    }
+    fn cusolverDnDsytrf(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_int,
+                        _work: *mut c_void, _lwork: c_int, inf: *mut c_int) {
+        sytrf_entry::<Re<f64>>(h, uplo, n as i64, a, lda as i64, ipiv as u64, false, inf)
+    }
+    fn cusolverDnCsytrf(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_int,
+                        _work: *mut c_void, _lwork: c_int, inf: *mut c_int) {
+        sytrf_entry::<Co<f32>>(h, uplo, n as i64, a, lda as i64, ipiv as u64, false, inf)
+    }
+    fn cusolverDnZsytrf(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_int,
+                        _work: *mut c_void, _lwork: c_int, inf: *mut c_int) {
+        sytrf_entry::<Co<f64>>(h, uplo, n as i64, a, lda as i64, ipiv as u64, false, inf)
+    }
+    fn cusolverDnXsytrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _uplo: c_int, n: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, _ipiv: *const i64, _tc: c_int, dev: *mut usize,
+                                   host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXsytrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, ta: c_int, a: *mut c_void,
+                        lda: i64, ipiv: *mut i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void,
+                        _sh: usize, inf: *mut c_int) {
+        by_sym!(ta, sytrf_entry, h, uplo, n, a, lda, ipiv as u64, true, inf)
+    }
+    fn cusolverDnXsytrs_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, n: i64, _nrhs: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, _ipiv: *const i64, _tb: c_int, _b: *const c_void,
+                                   _ldb: i64, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXsytrs(h: cusolverDnHandle_t, uplo: c_int, n: i64, nrhs: i64, ta: c_int, a: *const c_void, lda: i64,
+                        ipiv: *const i64, tb: c_int, b: *mut c_void, ldb: i64, _bd: *mut c_void, _sd: usize,
+                        _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if tb != ta {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        by_sym!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
     }
 }
