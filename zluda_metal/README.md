@@ -488,9 +488,9 @@ potrf, potrs and geqrf for
 CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatched matinvBatched`), blocked the same way on cuBLAS's complex trsm, gemm and herk, with complex panel kernels
 (`solver/gen_extra.py`): LU pivoting on the largest |re| + |im| (LAPACK's icamax) with the rows in registers,
 Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
-192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2` (one workgroup, the
-panel in device memory), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
-zlarft) in three complex gemms (cgeqrf 192: 3048.6 us). `tests/solver/test_solver_complex.py`. Not implemented:
+192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2r` (a thread per row, the
+rows in registers; `{q}geqr2` in device memory past the workgroup), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
+zlarft) in three complex gemms (cgeqrf 64: 334.9 us, 192: 1227.4). `tests/solver/test_solver_complex.py`. Not implemented:
 complex eigen and singular value routines, `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 

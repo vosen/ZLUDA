@@ -524,9 +524,16 @@ unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c
     while jj < kmin {
         let jb = NB.min(kmin - jj);
         let rows = m - jj;
-        klaunch(&format!("{}geqr2", T::Q), 1, (rows as u32).div_ceil(32).clamp(1, 32) * 32, &[
-            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a), ptr(tau),
-        ])?;
+        // a thread per row with the row in registers (geqr2r) up to the rows its registers and threadgroup buffers
+        // allow, taller panels in device memory (geqr2)
+        let reg = std::env::var("ZLUDA_SOLVER_CREG").map(|v| v != "0").unwrap_or(true)
+            && (rows as u32) <= LIB.max_block(&format!("{}geqr2r", T::Q)).min(T::GROUPS * 32);
+        let (kname, threads) = if reg {
+            (format!("{}geqr2r", T::Q), (rows as u32).div_ceil(32) * 32)
+        } else {
+            (format!("{}geqr2", T::Q), (rows as u32).div_ceil(32).clamp(1, 32) * 32)
+        };
+        klaunch(&kname, 1, threads, &[i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a), ptr(tau)])?;
         let nt = n - jj - jb;
         if nt > 0 {
             let tv = taus::<T>(tau + jj as u64 * 2 * std::mem::size_of::<T>() as u64, jb)?;
