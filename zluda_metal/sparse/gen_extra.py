@@ -423,7 +423,7 @@ def ccsrmm(v):
             k.yield_()
     return k.text()
 
-def band(v, kl):
+def band(v, kl, spike=False):
     """{v}band{kl}: gtsv / gpsv, the banded systems of bandwidth kl below and above the diagonal (1: tridiagonal, the
     bands dl d du; 2: pentadiagonal, ds dl d du dw; band entry j of row r is A(r, r - kl + j)), a thread per system:
     Gaussian elimination with partial pivoting among the kl + 1 candidate rows (piv != 0; the absolute value |re| +
@@ -432,13 +432,20 @@ def band(v, kl):
     2 kl with the interchanges) and their right-hand sides; each eliminated row of U and its right-hand side goes to
     the workspace w (2 kl + 2 fields of m x cnt values, (field m + row) cnt + system: adjacent systems adjacent).
     Thread g solves the system whose band entries of row r are at g cs + r ce and whose right-hand side / solution
-    entry r is x[g xs + r xe]: gtsv2 (cs = 0 for every right-hand side), strided and interleaved batches."""
+    entry r is x[g xs + r xe]: gtsv2 (cs = 0 for every right-hand side), strided and interleaved batches.
+
+    spike (kl = 1, {v}spike1): the partition step of gtsv2's partitioned solve. The system of mt rows is cut into
+    partitions of m rows (the last one shorter); nr + 2 threads per partition p (g = p (nr + 2) + t) factor its
+    diagonal block (rows p cs ..) and solve, for t < nr, right-hand side t (x[t xs + row xe]), for t = nr the left
+    spike (dl of the partition's first row in its first entry: the coupling to the row above) and for t = nr + 1
+    the right one (du of its last row in its last entry), into y[t mt + row]; x is not written."""
     t, cx = VTYPES[v]
     names = ("ds", "dl", "d", "du", "dw") if kl == 2 else ("dl", "d", "du")
     nb = 2 * kl + 1  # band entries per row, and the window's columns
-    k = Kernel("%sband%d" % (v, kl), [("m", "i32"), ("cnt", "i32"), ("cs", "i32"), ("ce", "i32"), ("xs", "i32"),
-                                       ("xe", "i32"), ("piv", "i32")] + [(n, buf(t)) for n in names] +
-               [("x", buf(t)), ("w", buf(t))])
+    k = Kernel("%s%s%d" % (v, "spike" if spike else "band", kl),
+               [("m", "i32"), ("cnt", "i32"), ("cs", "i32"), ("ce", "i32"), ("xs", "i32"), ("xe", "i32"),
+                ("piv", "i32")] + [(n, buf(t)) for n in names] + [("x", buf(t)), ("w", buf(t))] +
+               ([("mt", "i32"), ("nr", "i32"), ("y", buf(t))] if spike else []))
     E = V(k, v)
     zero = E.zero()
 
@@ -471,25 +478,42 @@ def band(v, kl):
         return [(names_[i * step], names_[i * step + 1] if cx else None) for i in range(n)]
 
     gi, _ = k.ids()
-    m1 = k.sub("m", 1)
     with k.if_(k.cmpi("slt", gi, "cnt")):
-        cb, xb = k.mul(gi, "cs"), k.mul(gi, "xs")
+        if spike:
+            grp = k.add("nr", 2)
+            part = k.divs(gi, grp)
+            tt = k.sub(gi, k.mul(part, grp))
+            cb = k.mul(part, "cs")
+            mm = k.mins("m", k.sub("mt", cb))
+            xb = k.add(k.mul(k.mins(tt, k.sub("nr", 1)), "xs"), k.mul(cb, "xe"))
+            m1 = k.sub(mm, 1)
+            isb = k.cmpi("slt", tt, "nr")
+            sv = sel(k.band(k.cmpi("eq", tt, "nr"), k.cmpi("sgt", part, 0)), E.load(names[0], cb), zero)
+            sw = sel(k.band(k.cmpi("eq", tt, k.add("nr", 1)), k.cmpi("slt", k.add(cb, mm), "mt")),
+                     E.load(names[2], k.add(cb, k.mul(m1, "ce"))), zero)
+        else:
+            cb, xb = k.mul(gi, "cs"), k.mul(gi, "xs")
+            mm = "m"
+            m1 = k.sub("m", 1)
 
         def row_raw(r, c0, dr):
             """row r's entries at columns c0 .. c0 + nb - 1 (r - c0 = dr: column c0 + q is band entry q - dr + kl)
             and its right-hand side as loaded, with the flags that keep them (inside the band and the matrix): the
             loads are issued here and masked by `masked` an iteration later, so that the loop does not wait on them"""
             rc = k.mins(r, m1)
-            inr = k.cmpi("slt", r, "m")
+            inr = k.cmpi("slt", r, mm)
             ci = k.add(cb, k.mul(rc, "ce"))
             vals, oks = [], []
             for q in range(nb):
                 bj = q - dr + kl
                 if not 0 <= bj < nb:
                     continue
-                oks.append(k.band(inr, k.cmpi("slt", k.add(c0, q), "m")))
+                oks.append(k.band(inr, k.cmpi("slt", k.add(c0, q), mm)))
                 vals.append(E.load(names[bj], ci))
             rhs = E.load("x", k.add(xb, k.mul(rc, "xe")))
+            if spike:
+                spk = sel(k.cmpi("eq", r, 0), sv, sel(k.cmpi("eq", r, m1), sw, zero))
+                rhs = sel(isb, rhs, spk)
             return vals, oks, rhs, inr
 
         def masked(dr, vals, oks, rhs, inr):
@@ -520,7 +544,7 @@ def band(v, kl):
         pend = row_raw(k.const(kl, "i32"), k.const(0, "i32"), kl)
         npend = len(pend[0])
         carried = flat([x for r_ in win for x in r_]) + flat(rhs) + pend_flat(*pend)
-        with k.for_(0, "m", 1, carried=carried) as (i, args):
+        with k.for_(0, mm, 1, carried=carried) as (i, args):
             per = nb * (2 if cx else 1)
             win = [unflat(args[j * per:(j + 1) * per], nb) for j in range(kl)]
             rest = args[kl * per:]
@@ -555,7 +579,7 @@ def band(v, kl):
             return [E.load("w", k.add(k.mul(k.add(k.mul(q, "m"), r), "cnt"), gi)) for q in range(nb + 1)]
 
         first = urow(m1)
-        with k.for_(0, "m", 1, carried=flat([zero] * (nb - 1)) + flat(first)) as (jj, args):
+        with k.for_(0, mm, 1, carried=flat([zero] * (nb - 1)) + flat(first)) as (jj, args):
             step = 2 if cx else 1
             xs_ = unflat(args[:(nb - 1) * step], nb - 1)
             u = unflat(args[(nb - 1) * step:], nb + 1)
@@ -565,11 +589,81 @@ def band(v, kl):
             for q in range(1, nb):
                 s_ = sub(s_, E.mul(u[q], xs_[q - 1]))
             xr = div(s_, u[0])
-            E.store(xr, "x", k.add(xb, k.mul(r, "xe")))
+            if spike:
+                E.store(xr, "y", k.add(k.mul(tt, "mt"), k.add(cb, r)))
+            else:
+                E.store(xr, "x", k.add(xb, k.mul(r, "xe")))
             k.yield_(*(flat([xr] + xs_[:-1]) + flat(nu)))
         k.yield_()
     return k.text()
 
+
+
+def spkred(v):
+    """{v}spkred: gtsv2's reduced system, a thread per partition p (rows s = p L .. e, e = min(s + L, mt) - 1). With
+    y_t, v, u the partition's solutions for right-hand side t and its left and right spikes ({v}spike1), its rows are
+    x = y_t - x[s - 1] v - x[e + 1] u; the 2 P unknowns z = (x[s_0], x[e_0], x[s_1], ...) satisfy the pentadiagonal
+    system z[2p] + v[s] z[2p - 1] + u[s] z[2p + 2] = y_t[s], z[2p + 1] + v[e] z[2p - 1] + u[e] z[2p + 2] = y_t[e].
+    Its bands go to r5 (band f of row i at f 2P + i), its right-hand sides to z (t 2P + i)."""
+    t, cx = VTYPES[v]
+    k = Kernel("%sspkred" % v, [("L", "i32"), ("mt", "i32"), ("P", "i32"), ("nr", "i32"), ("y", buf(t)),
+                                ("r5", buf(t)), ("z", buf(t))])
+    E = V(k, v)
+    zero = E.zero()
+    one = (k.const(1.0, t), k.const(0.0, t) if cx else None)
+    gi, _ = k.ids()
+    with k.if_(k.cmpi("slt", gi, "P")):
+        s_ = k.mul(gi, "L")
+        e_ = k.sub(k.mins(k.add(s_, "L"), "mt"), 1)
+        p2 = k.mul("P", 2)
+        r0 = k.mul(gi, 2)
+        r1 = k.add(r0, 1)
+        vb = k.mul("nr", "mt")
+        ub = k.add(vb, "mt")
+        rows = [(r0, [zero, E.load("y", k.add(vb, s_)), one, zero, E.load("y", k.add(ub, s_))]),
+                (r1, [E.load("y", k.add(vb, e_)), zero, one, E.load("y", k.add(ub, e_)), zero])]
+        for r, vals in rows:
+            for f, x in enumerate(vals):
+                E.store(x, "r5", k.add(k.mul(f, p2), r))
+        with k.for_(0, "nr", 1) as c:
+            E.store(E.load("y", k.add(k.mul(c, "mt"), s_)), "z", k.add(k.mul(c, p2), r0))
+            E.store(E.load("y", k.add(k.mul(c, "mt"), e_)), "z", k.add(k.mul(c, p2), r1))
+        k.yield_()
+    return k.text()
+
+
+def spkfix(v):
+    """{v}spkfix: gtsv2's partitioned solve, last step: x[t ldb + r] = y_t[r] - z[2p - 1] v[r] - z[2p + 2] u[r] for
+    row r of partition p and right-hand side t (a thread per value; z from the reduced system, see {v}spkred)"""
+    t, cx = VTYPES[v]
+    k = Kernel("%sspkfix" % v, [("L", "i32"), ("mt", "i32"), ("P", "i32"), ("nr", "i32"), ("ldb", "i32"),
+                                ("y", buf(t)), ("z", buf(t)), ("x", buf(t))])
+    E = V(k, v)
+    zero = E.zero()
+
+    def sub(a, b):
+        return (k.sub(a[0], b[0]), k.sub(a[1], b[1]) if cx else None)
+
+    def sel(c, a, b):
+        return (k.select(c, a[0], b[0]), k.select(c, a[1], b[1]) if cx else None)
+
+    gi, _ = k.ids()
+    with k.if_(k.cmpi("slt", gi, k.mul("mt", "nr"))):
+        c = k.divs(gi, "mt")
+        r = k.sub(gi, k.mul(c, "mt"))
+        p = k.divs(r, "L")
+        p2 = k.mul("P", 2)
+        zb = k.mul(c, p2)
+        zl = sel(k.cmpi("sgt", p, 0), E.load("z", k.maxs(k.sub(k.add(zb, k.mul(p, 2)), 1), 0)), zero)
+        zr = sel(k.cmpi("slt", p, k.sub("P", 1)),
+                 E.load("z", k.mins(k.add(k.add(zb, k.mul(p, 2)), 2), k.sub(k.mul("nr", p2), 1))), zero)
+        vb = k.mul("nr", "mt")
+        yv = E.load("y", k.add(k.mul(c, "mt"), r))
+        vv = E.load("y", k.add(vb, r))
+        uv = E.load("y", k.add(k.add(vb, "mt"), r))
+        E.store(sub(sub(yv, E.mul(zl, vv)), E.mul(zr, uv)), "x", k.add(k.mul(c, "ldb"), r))
+        k.yield_()
+    return k.text()
 
 
 def kernels():
@@ -577,7 +671,8 @@ def kernels():
     for it in ITYPES:
         funcs += [count(it), toi32(it)]
     for v in VTYPES:
-        funcs += [scale(v), sortseg(v), dense_count(v), band(v, 1), band(v, 2)]
+        funcs += [scale(v), sortseg(v), dense_count(v), band(v, 1), band(v, 2), band(v, 1, True), spkred(v),
+                  spkfix(v)]
         for it in ITYPES:
             funcs += [tfill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it), spvv(v, it), csr2dense(v, it),
                       coo2dense(v, it), dense2csr(v, it)]

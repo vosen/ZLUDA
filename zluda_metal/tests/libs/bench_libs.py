@@ -264,8 +264,12 @@ def cases():
             dl, d, du = (b.dev(rng.standard_normal(n).astype(np.float32)) for _ in range(3))
             d = b.dev((rng.standard_normal(n) + 4).astype(np.float32))
             x = b.dev(rng.standard_normal(n).astype(np.float32))
-            w = b.cu.alloc(bytes(4 * 4 * n + 256))
             V = c_void_p
+            sz = ctypes.c_size_t()
+            if kind == "gtsv2":
+                assert b.l.cusparseSgtsv2_bufferSizeExt(b.sh, m, batch, V(dl), V(d), V(du), V(x), m,
+                                                        ctypes.byref(sz)) == 0
+            w = b.cu.alloc(bytes(max(sz.value, 4 * 4 * n + 256)))
             if kind == "gtsv2":
                 return lambda: b.l.cusparseSgtsv2(b.sh, m, batch, V(dl), V(d), V(du), V(x), m, V(w))
             if kind == "strided":

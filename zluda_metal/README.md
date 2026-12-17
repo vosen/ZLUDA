@@ -325,8 +325,13 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   gtsv2StridedBatch gtsvInterleavedBatch gpsvInterleavedBatch` with their `_bufferSizeExt`. One thread per system
   keeps a window of the band in registers (kl + 1 rows), eliminates with partial pivoting (none for `_nopivot` and
   algo 0 of `gtsvInterleavedBatch`), stores U to the buffer, then substitutes back; the next row's loads are issued
-  one step ahead. Simulated, f32: one system of 4096 1447.4 us (sequential), 256 strided systems of 256 105.3,
-  interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against numpy (4 cases)
+  one step ahead. One large `gtsv2` system (m >= 512, up to 8 right-hand sides) is partitioned (SPIKE): about
+  sqrt(m / 2) partitions solve their block for the right-hand sides and the two coupling spikes in parallel, the
+  partitions' end unknowns form a pentadiagonal system of 2 P rows, and a last kernel combines; a partition block
+  with a pivot under sqrt(eps) of the largest entry sends the system to the sequential kernel instead
+  (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
+  sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
+  numpy (5 cases)
 * not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
   API
 

@@ -101,6 +101,43 @@ def gtsv2(s):
 
 
 @case
+def gtsv2_partitioned(s):
+    """the partitioned solve (ZLUDA_GTSV_P partitions; 0 forces the sequential kernel), and its fallback when a
+    partition's diagonal block is singular although the system is not"""
+    old = os.environ.get("ZLUDA_GTSV_P")
+    try:
+        for p, dt, tol in TYPES:
+            for parts, m, n, ldb in ((2, 5, 1, 5), (3, 64, 2, 70), (7, 1000, 1, 1000), (0, 1000, 1, 1000),
+                                     (40, 4000, 3, 4001)):
+                os.environ["ZLUDA_GTSV_P"] = str(parts)
+                run_gtsv2(s, p, dt, tol, m, n, ldb, True, False)
+                run_gtsv2(s, p, dt, tol, m, n, ldb, False, True)
+            # zero diagonal, ones beside it: even sizes are invertible, the partitions of 3 rows are not
+            os.environ["ZLUDA_GTSV_P"] = "2"
+            m = 6
+            bs, a = bands(m, 1, dt, False)
+            bs[0][1:] = 1
+            bs[1][:] = 0
+            bs[2][:-1] = 1
+            a = np.diag(np.ones(m - 1), -1) + np.diag(np.ones(m - 1), 1)
+            rhs = rnd((1, m), dt)
+            pd, px = [s.dev(b) for b in bs], s.dev(rhs)
+            sz = c_size_t()
+            s.ok(getattr(s.l, "cusparse%sgtsv2_bufferSizeExt" % p)(s.h, m, 1, *[c_void_p(x) for x in pd],
+                                                                   c_void_p(px), m, ctypes.byref(sz)), "bufferSize")
+            w = s.cu.alloc(bytes(sz.value))
+            s.ok(getattr(s.l, "cusparse%sgtsv2" % p)(s.h, m, 1, *[c_void_p(x) for x in pd], c_void_p(px), m,
+                                                     c_void_p(w)), "gtsv2 singular partitions")
+            check(s.get(px, rhs)[0].astype(np.complex128), a, rhs[0].astype(np.complex128), tol,
+                  "%sgtsv2 singular partitions" % p)
+    finally:
+        if old is None:
+            os.environ.pop("ZLUDA_GTSV_P", None)
+        else:
+            os.environ["ZLUDA_GTSV_P"] = old
+
+
+@case
 def strided_batch(s):
     for p, dt, tol in TYPES:
         for m, batch, stride in ((4, 1, 4), (33, 5, 40), (300, 17, 301)):
