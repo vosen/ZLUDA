@@ -626,8 +626,7 @@ extern "C++"
     {
         if (t == MX_F16) return true;
         if (t == MX_BF16) return mx_bf2_gran(v & 0xFFFFu);
-        v &= 0x7FFFE000u;
-        return v == 0 || v >= (74u << 23);
+        return (v & 0x7FFFE000u) - 1u >= (74u << 23) - 1u;
     }
     MX_INL float mx_hlo(uint32_t v, bool bf);
     MX_INL void mxd_init(MxDot &d, const MxCfg &cf, uint32_t cv, int ewc, bool pair = false)
@@ -786,9 +785,9 @@ extern "C++"
         bool ok = true;
         MX_UNROLL for (int j = 0; j < 8; j++)
         {
-            if (j < cf.na) ok = ok && mx_reg_gran(cf.at, a[j]);
-            if (j < cf.nbr) ok = ok && mx_reg_gran(cf.bt, b[j]);
-            if (mx_cdew(cf.ct) == 32) ok = ok && mx_f32_gran(c[j]);
+            if (j < cf.na) ok = ok & mx_reg_gran(cf.at, a[j]);
+            if (j < cf.nbr) ok = ok & mx_reg_gran(cf.bt, b[j]);
+            if (mx_cdew(cf.ct) == 32) ok = ok & mx_f32_gran(c[j]);
         }
         return ok;
     }
@@ -1236,13 +1235,27 @@ extern "C++"
         mx_acc2(d[3], e[3], mx_fmul2(nd, y0, q0), nd); mx_acc2(d[3], e[3], mx_fmul2(nd, y1, q1), nd);
     }
     // both bf16 halves of w zero or at least 2^-56 in magnitude (infinities and NaNs included): a multiple of 2^-63
-    MX_INL bool mx_bf2_gran(uint32_t w)
-    {
-        const uint32_t lo = w & 0x7FFFu, hi = (w >> 16) & 0x7FFFu;
-        return (lo == 0 || lo >= (71u << 7)) && (hi == 0 || hi >= (71u << 7));
-    }
+    // (the tests without branches: x == 0 || x >= T is x - 1 >= T - 1 unsigned, and the keys' minimum checks
+    // several values with one comparison)
+    MX_INL uint32_t mx_umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+    MX_INL uint32_t mx_bf2_key(uint32_t w) { return mx_umin((w & 0x7FFFu) - 1u, ((w >> 16) & 0x7FFFu) - 1u); }
+    MX_INL bool mx_bf2_gran(uint32_t w) { return mx_bf2_key(w) >= (71u << 7) - 1u; }
     // a binary32 zero or at least 2^-103 in magnitude: a multiple of 2^-126
-    MX_INL bool mx_f32_gran(uint32_t w) { w &= 0x7FFFFFFFu; return w == 0 || w >= (24u << 23); }
+    MX_INL uint32_t mx_f32_key(uint32_t w) { return (w & 0x7FFFFFFFu) - 1u; }
+    MX_INL bool mx_f32_gran(uint32_t w) { return mx_f32_key(w) >= (24u << 23) - 1u; }
+    // (bf) every bf16 of A / B and (f32acc) every binary32 C of an m16n8k8 / m16n8k16 fragment granular
+    MX_INL bool mx_h_gran(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, int K, bool f32acc, bool bf = true)
+    {
+        uint32_t kb = 0xFFFFFFFFu;
+        if (bf)
+            kb = mx_umin(mx_umin(mx_bf2_key(a[0]), mx_bf2_key(a[1])), mx_bf2_key(b[0]));
+        if (bf && K == 16)
+            kb = mx_umin(kb, mx_umin(mx_umin(mx_bf2_key(a[2]), mx_bf2_key(a[3])), mx_bf2_key(b[1])));
+        uint32_t kc = 0xFFFFFFFFu;
+        if (f32acc)
+            kc = mx_umin(mx_umin(mx_f32_key(c[0]), mx_f32_key(c[1])), mx_umin(mx_f32_key(c[2]), mx_f32_key(c[3])));
+        return (kb >= (71u << 7) - 1u) & (kc >= (24u << 23) - 1u);
+    }
     MX_INL mx_u32x4 mx_mma_h_sum(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc, bool nd);
     // bf16: the products are exact in binary32 but may be subnormal, so every operation of the sum would test for
     // subnormals. Where every element of the warp's A and B is zero or at least 2^-56 and every C zero or at least
@@ -1254,12 +1267,7 @@ extern "C++"
     {
         if (!bf)
             return mx_mma_h_sum(a, b, c, bf, K, f32acc, false);
-        bool ok = mx_bf2_gran(a[0]) && mx_bf2_gran(a[1]) && mx_bf2_gran(b[0]);
-        if (K == 16)
-            ok = ok && mx_bf2_gran(a[2]) && mx_bf2_gran(a[3]) && mx_bf2_gran(b[1]);
-        if (f32acc)
-            ok = ok && mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]);
-        if ((uint32_t)air_simd_ballot(!ok) != 0u)
+        if ((uint32_t)air_simd_ballot(!mx_h_gran(a, b, c, K, f32acc)) != 0u)
             return mx_mma_h_exact(a, b, c, MX_BF16, (uint32_t)K, f32acc ? 1u : 0u);
         return mx_mma_h_sum(a, b, c, bf, K, f32acc, true);
     }
@@ -1315,14 +1323,7 @@ extern "C++"
     MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc)
     {
         // (f16 accumulators: multiples of 2^-24, as the f16 products are of 2^-48)
-        bool ok = !f32acc || (mx_f32_gran(c[0]) && mx_f32_gran(c[1]) && mx_f32_gran(c[2]) && mx_f32_gran(c[3]));
-        if (bf)
-        {
-            ok = ok && mx_bf2_gran(a[0]) && mx_bf2_gran(a[1]) && mx_bf2_gran(b[0]);
-            if (K == 16)
-                ok = ok && mx_bf2_gran(a[2]) && mx_bf2_gran(a[3]) && mx_bf2_gran(b[1]);
-        }
-        if ((uint32_t)air_simd_ballot(!ok) == 0u)
+        if ((uint32_t)air_simd_ballot(!mx_h_gran(a, b, c, K, f32acc, bf)) == 0u)
         {
             const int l = mx_lane(), g = l >> 2, t = l & 3;
             const mx_f32x4 cf = __builtin_bit_cast(mx_f32x4, c);
