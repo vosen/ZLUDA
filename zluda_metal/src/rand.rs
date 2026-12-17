@@ -17,7 +17,8 @@
 //! SetPseudoRandomGeneratorSeed, SetGeneratorOffset, SetGeneratorOrdering, SetStream, GetVersion, GetProperty;
 //! Generate (u32), GenerateUniform, GenerateUniformDouble, GenerateNormal, GenerateNormalDouble,
 //! GenerateLogNormal, GenerateLogNormalDouble, GeneratePoisson, GenerateLongLong (Sobol 64), GenerateSeeds,
-//! SetQuasiRandomGeneratorDimensions.
+//! SetQuasiRandomGeneratorDimensions; GetDirectionVectors32 / 64 and GetScrambleConstants32 / 64 (this library's
+//! own tables, see `tables`).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -516,6 +517,23 @@ fn polynomials(count: usize) -> Vec<(u64, u32)> {
     v[..count].to_vec()
 }
 
+/// The host tables of curandGetDirectionVectors32 / 64 and curandGetScrambleConstants32 / 64 (for the device API's
+/// Sobol states): this library's own direction numbers and scramble constants for all 20000 dimensions, the ones
+/// its host generators use (the scrambled sets have the same directions). 32-bit: the top halves of the 64-bit
+/// directions, the low halves of the scramble constants.
+#[allow(clippy::type_complexity)]
+fn tables() -> &'static (Vec<u32>, Vec<u64>, Vec<u32>, Vec<u64>) {
+    static T: std::sync::OnceLock<(Vec<u32>, Vec<u64>, Vec<u32>, Vec<u64>)> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let d32 = directions(MAX_DIMS, false).iter().map(|&v| (v >> 32) as u32).collect();
+        let d64 = directions(MAX_DIMS, true);
+        let mut s = 0x5C0B_0123u64;
+        let s64: Vec<u64> = (0..MAX_DIMS).map(|_| splitmix(&mut s)).collect();
+        let s32 = s64.iter().map(|&v| v as u32).collect();
+        (d32, d64, s32, s64)
+    })
+}
+
 /// Direction numbers of `dims` dimensions, 64 bits each (the 32-bit sequences use the top halves): v[d * W + k]
 /// for W = 32 / 64 bits
 fn directions(dims: u32, wide: bool) -> Vec<u64> {
@@ -649,6 +667,34 @@ entry! {
     }
     fn curandGenerateSeeds(g: curandGenerator_t) {
         gen(g)?;
+        Ok(())
+    }
+    fn curandGetDirectionVectors32(v: *mut *const [u32; 32], set: c_int) {
+        if v.is_null() || !matches!(set, 101 | 102) {
+            return Err(CURAND_STATUS_OUT_OF_RANGE);
+        }
+        *v = tables().0.as_ptr() as *const [u32; 32];
+        Ok(())
+    }
+    fn curandGetDirectionVectors64(v: *mut *const [u64; 64], set: c_int) {
+        if v.is_null() || !matches!(set, 103 | 104) {
+            return Err(CURAND_STATUS_OUT_OF_RANGE);
+        }
+        *v = tables().1.as_ptr() as *const [u64; 64];
+        Ok(())
+    }
+    fn curandGetScrambleConstants32(c: *mut *const u32) {
+        if c.is_null() {
+            return Err(CURAND_STATUS_OUT_OF_RANGE);
+        }
+        *c = tables().2.as_ptr();
+        Ok(())
+    }
+    fn curandGetScrambleConstants64(c: *mut *const u64) {
+        if c.is_null() {
+            return Err(CURAND_STATUS_OUT_OF_RANGE);
+        }
+        *c = tables().3.as_ptr();
         Ok(())
     }
     fn curandGetVersion(v: *mut c_int) {

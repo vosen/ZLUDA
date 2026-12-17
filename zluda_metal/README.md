@@ -379,14 +379,18 @@ reduction, the others by an XOR scan of the one-bit steps). Poisson and Sobol ho
 kernels and copy the results. The Poisson and Sobol kernels and `tests/rand/test_rand_props.py` come from the
 dreamy-clarke line. `tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values
 bit-exact against the host generator, moment and Kolmogorov-Smirnov checks (21 cases); `test_rand_props.py`:
-moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets (13 cases).
+moments, chi-square, stream continuation, Poisson over lambdas, Sobol nets and offsets, the Sobol tables (14 cases).
 
 * `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
   SetGeneratorOrdering SetQuasiRandomGeneratorDimensions SetStream GenerateSeeds GetVersion GetProperty`
 * `Generate GenerateLongLong GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble
   GenerateLogNormal GenerateLogNormalDouble GeneratePoisson` (uniform values in (0, 1]; normal values in pairs,
   Box-Muller)
-* not implemented: the device API (curand_kernel.h)
+* `GetDirectionVectors32 GetDirectionVectors64 GetScrambleConstants32 GetScrambleConstants64` (host tables for the
+  device API's Sobol states): this library's own direction numbers and scramble constants, those of its Sobol
+  generators, not Joe and Kuo's
+* not implemented: the device API itself (curand_kernel.h is compiled into the application's kernels), the
+  discrete-distribution objects (`CreatePoissonDistribution`), `GenerateBinomial`
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
