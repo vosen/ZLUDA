@@ -134,7 +134,8 @@ struct SimdGroup
     {
         OpBarrier,
         OpShuffle,
-        OpBallot
+        OpBallot,
+        OpReduce // arg: the operation (reduceOp)
     };
     std::mutex m;
     std::condition_variable cv;
@@ -206,6 +207,9 @@ struct SimdGroup
                 case OpShuffle:
                     result[i] = (arg[i] < size && ((part >> arg[i]) & 1)) ? value[arg[i]] : value[i];
                     break;
+                case OpReduce:
+                    result[i] = reduce(part, arg[i]);
+                    break;
                 default:
                     result[i] = 0;
                 }
@@ -218,6 +222,36 @@ struct SimdGroup
         if (!left)
             starved = 0;
         cv.notify_all();
+    }
+    // the reduction of the values of the lanes of part: 0 sum, 1 umin, 2 umax, 3 smin, 4 smax, 5 and, 6 or, 7 xor
+    uint32_t reduce(uint64_t part, uint32_t k) const
+    {
+        uint32_t r = 0;
+        bool first = true;
+        for (unsigned j = 0; j < size; j++)
+        {
+            if (!((part >> j) & 1))
+                continue;
+            uint32_t x = value[j];
+            if (first)
+            {
+                r = x;
+                first = false;
+                continue;
+            }
+            switch (k)
+            {
+            case 0: r += x; break;
+            case 1: r = x < r ? x : r; break;
+            case 2: r = x > r ? x : r; break;
+            case 3: r = int32_t(x) < int32_t(r) ? x : r; break;
+            case 4: r = int32_t(x) > int32_t(r) ? x : r; break;
+            case 5: r &= x; break;
+            case 6: r |= x; break;
+            default: r ^= x; break;
+            }
+        }
+        return r;
     }
     uint64_t operate(unsigned lane, Op o, const void *at, uint32_t v, uint32_t a)
     {
@@ -300,6 +334,11 @@ extern "C"
     __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate, uint64_t site)
     {
         return t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpBallot, (const void *)(uintptr_t)site, predicate != 0, 0);
+    }
+    // air.simd_{sum,min,max,and,or,xor} of 32-bit integers over the active lanes (op: SimdGroup::reduce)
+    __attribute__((noinline)) uint32_t zsw_simd_reduce(uint32_t value, uint32_t op, uint64_t site)
+    {
+        return uint32_t(t_ctx.simd->operate(t_ctx.lane, SimdGroup::OpReduce, (const void *)(uintptr_t)site, value, op));
     }
     // air.atomic.global.{add,sub}.f32: the GPU's float atomic on device memory flushes subnormal inputs and results to
     // sign-preserving zero (PTX's atom / red .global.add.f32 without .noftz, which ZLUDA maps to it); returns the old
@@ -572,13 +611,39 @@ SmallVector<StringRef, 8> splitName(StringRef name)
     return parts;
 }
 
+// air.simd_<op>.<u|s>.i32, the integer reductions: the operation's number in SimdGroup::reduce, or -1
+static int simdReduceOp(StringRef n)
+{
+    if (!n.consume_front("air.simd_"))
+        return -1;
+    StringRef op = n.take_until([](char c) { return c == '.'; });
+    n = n.drop_front(op.size());
+    bool s = n.starts_with(".s.i32");
+    if (!s && !n.starts_with(".u.i32"))
+        return -1;
+    if (op == "sum")
+        return 0;
+    if (op == "min")
+        return s ? 3 : 1;
+    if (op == "max")
+        return s ? 4 : 2;
+    if (op == "and")
+        return 5;
+    if (op == "or")
+        return 6;
+    if (op == "xor")
+        return 7;
+    return -1;
+}
+
 // Gives an air.* declaration a host implementation
 // SIMD-group operations are told apart by their call site: every call of one gets its own copy of the air.*
 // function, named NAME.zsw.site.N, N numbering the calls in the order of the code (the lanes waiting at the same copy
 // execute it together, the earliest in the code first: see SimdGroup::tryExecute)
 static bool isSimdOp(StringRef n)
 {
-    return n == "air.simdgroup.barrier" || n.starts_with("air.simd_shuffle.") || n.starts_with("air.simd_ballot.");
+    return n == "air.simdgroup.barrier" || n.starts_with("air.simd_shuffle.") || n.starts_with("air.simd_ballot.") ||
+           simdReduceOp(n) >= 0;
 }
 static uint64_t simdSite(const Function &f)
 {
@@ -677,6 +742,12 @@ void defineAirFunction(Function &f)
         Value *p = b.CreateZExt(arg(0), b.getInt32Ty());
         Value *r = b.CreateCall(host("zsw_simd_ballot", b.getInt64Ty(), {b.getInt32Ty(), b.getInt64Ty()}),
                                 {p, b.getInt64(simdSite(f))});
+        return ret(b.CreateZExtOrTrunc(r, rt));
+    }
+    if (int k = simdReduceOp(name); k >= 0)
+    {
+        Value *r = b.CreateCall(host("zsw_simd_reduce", b.getInt32Ty(), {b.getInt32Ty(), b.getInt32Ty(), b.getInt64Ty()}),
+                                {b.CreateZExtOrTrunc(arg(0), b.getInt32Ty()), b.getInt32(k), b.getInt64(simdSite(f))});
         return ret(b.CreateZExtOrTrunc(r, rt));
     }
     if (name == "air.atomic.fence")
@@ -1372,6 +1443,7 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         def("zsw_simd_barrier", (void *)&zsw_simd_barrier);
         def("zsw_simd_shuffle", (void *)&zsw_simd_shuffle);
         def("zsw_simd_ballot", (void *)&zsw_simd_ballot);
+        def("zsw_simd_reduce", (void *)&zsw_simd_reduce);
         def("zsw_setround", (void *)&zsw_setround);
         def("zsw_atomic_fadd_ftz", (void *)&zsw_atomic_fadd_ftz);
         def("zsw_tanhf", (void *)&zsw_tanhf);
