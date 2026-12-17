@@ -2,7 +2,8 @@
 //! sharing one matrix), gtsv2_nopivot, gtsv2StridedBatch (no pivoting), gtsvInterleavedBatch (algorithm 0 without
 //! pivoting; 1 and 2, LU and QR in cuSPARSE, by LU with partial pivoting here: the same solution) and
 //! gpsvInterleavedBatch, with their buffer-size queries. One kernel per bandwidth ({v}band1, {v}band2:
-//! sparse/gen_extra.py) takes a thread per system; the workspace is the caller's buffer (2 kl + 2 values per row
+//! sparse/gen_extra.py) takes a thread per system (unpivoted tridiagonal batches small enough take {v}pcr1, parallel
+//! cyclic reduction with a workgroup per system: PCR_WORK below); the workspace is the caller's buffer (2 kl + 2 values per row
 //! and system). The band arrays are read only; the right-hand sides are overwritten by the solutions.
 //!
 //! gtsv2 with one large system (m >= 512, at most 8 right-hand sides) is partitioned: P ~ sqrt(m / 2) partitions
@@ -16,6 +17,14 @@
 use super::*;
 
 const WARP: u32 = 32;
+/// unpivoted tridiagonal systems of PCR_MIN .. Band::PCR_MAX rows take {v}pcr1 (a workgroup per system, log2 m
+/// steps) instead of {v}band1 (a thread per system, m steps) when systems x ceil(log2 m) <= PCR_WORK: then the
+/// threads of band1 cannot fill the GPU while pcr1's extra work (m log2 m a system) still fits. Simulated, f32:
+/// m 256 x 256 strided 105.3 -> 23.3 us, interleaved 143.1 -> 24.2, m 1024 x 16 375.3 -> 17.4; past the bound
+/// band1 is faster (m 32 x 8192: 52.5 against 270.9, m 64 x 4096 interleaved: 53.9 against 164.4).
+/// ZLUDA_GTSV_PCR=0 never takes pcr1, =1 always (within its sizes)
+const PCR_MIN: i64 = 32;
+const PCR_WORK: i64 = 3072;
 
 /// value prefix and real scalars per value
 fn vt<T: Band>() -> (&'static str, u64) {
@@ -30,6 +39,8 @@ pub(super) trait Band {
     const EPS: f64;
     /// |re| + |im| of the value at p (host memory is device memory)
     unsafe fn abs1(p: *const u8) -> f64;
+    /// the most rows of {v}pcr1's systems (sparse/gen_extra.py's PCR_MAX)
+    const PCR_MAX: i64 = 1024;
 }
 pub(super) struct S;
 pub(super) struct D;
@@ -61,6 +72,7 @@ impl Band for C {
     }
 }
 impl Band for Z {
+    const PCR_MAX: i64 = 512;
     const P: &'static str = "z";
     const K: u64 = 16;
     const EPS: f64 = f64::EPSILON;
@@ -104,6 +116,25 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
         return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
     }
     let (p, _) = vt::<T>();
+    let steps = 64 - (m.max(1) as u64 - 1).leading_zeros() as i64;
+    let pcr = match std::env::var("ZLUDA_GTSV_PCR").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cnt * steps <= PCR_WORK,
+    };
+    if kl == 1 && !pivot && (PCR_MIN..=T::PCR_MAX).contains(&m) && pcr {
+        // parallel cyclic reduction, a workgroup per system
+        let mut args = vec![i32v(m), i32v(cnt), i32v(cs), i32v(ce), i32v(xs), i32v(xe), i32v(steps)];
+        args.extend(bands.iter().map(|&b| Arg::Addr(b)));
+        args.push(Arg::Addr(x));
+        let block = (m as u32).div_ceil(WARP) * WARP;
+        let grid = cnt.clamp(1, 1 << 16) as u32;
+        let name = format!("{p}pcr1");
+        return match crate::cuda::launch_result(kernel(&name)?.launch_args([grid, 1, 1], [block, 1, 1], &args, 0)) {
+            0 => Ok(()),
+            e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
+        };
+    }
     let mut args = vec![i32v(m), i32v(cnt), i32v(cs), i32v(ce), i32v(xs), i32v(xe), i32v(pivot as i64)];
     args.extend(bands.iter().map(|&b| Arg::Addr(b)));
     args.push(Arg::Addr(x));

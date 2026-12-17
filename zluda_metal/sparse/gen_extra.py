@@ -8,7 +8,8 @@ Value types s / d / c / z (complex: interleaved re, im in a buffer of the real t
   entries -> each column's rows sorted): deterministic, integer atomics only;
 * sgather_V_I, sscatter_V_I, saxpy_V_I, spvv_V_I: sparse vector operations;
 * csr2dense_V_I, coo2dense_V_I, dense_count_V, dense2csr_V_I, dense2coo_V_I, toi32_I, widen, set_i32: conversions;
-* band1_V, band2_V: tridiagonal and pentadiagonal solvers (gtsv2*, gtsvInterleavedBatch, gpsvInterleavedBatch).
+* band1_V, band2_V: tridiagonal and pentadiagonal solvers (gtsv2*, gtsvInterleavedBatch, gpsvInterleavedBatch);
+  pcr1_V: tridiagonal systems without pivoting by parallel cyclic reduction, a workgroup per system.
 """
 import os
 import sys
@@ -690,13 +691,114 @@ def spkfix(v):
     return k.text()
 
 
+# the most rows of {v}pcr1's systems: a row per thread, four bands in threadgroup memory (32 KiB)
+PCR_MAX = {"s": 1024, "d": 1024, "c": 1024, "z": 512}
+
+
+def pcr(v):
+    """{v}pcr1: tridiagonal systems without pivoting (gtsv2_nopivot, gtsv2StridedBatch, gtsvInterleavedBatch
+    algorithm 0) by parallel cyclic reduction, a workgroup per system (looping over systems g = block, block + grid,
+    ...) and a thread per row: the bands and right-hand side in threadgroup memory, then `steps` = ceil(log2 m)
+    steps in each of which row i eliminates its couplings to rows i - s and i + s (s = 1, 2, 4, ...) with theirs, a
+    missing row taken as the identity: k1 = a(i) / b(i - s), k2 = c(i) / b(i + s), a'(i) = -k1 a(i - s),
+    c'(i) = -k2 c(i + s), b'(i) = b(i) - k1 c(i - s) - k2 a(i + s), d'(i) = d(i) - k1 d(i - s) - k2 d(i + s); then
+    x(i) = d(i) / b(i). Layout as {v}band1's (band entry of row r of system g at g cs + r ce, x[g xs + r xe]);
+    m <= PCR_MAX[v], the workgroup m threads rounded up to the SIMD width."""
+    t, cx = VTYPES[v]
+    n2 = PCR_MAX[v] * (2 if cx else 1)
+    wg = [(nm, "memref<%dx%s, 3>" % (n2, t)) for nm in ("ta", "tb", "tc", "td")]
+    k = Kernel("%spcr1" % v, [("m", "i32"), ("cnt", "i32"), ("cs", "i32"), ("ce", "i32"), ("xs", "i32"),
+                              ("xe", "i32"), ("steps", "i32"), ("dl", buf(t)), ("d", buf(t)), ("du", buf(t)),
+                              ("x", buf(t))], workgroup=wg)
+    E = V(k, v)
+    zero = E.zero()
+    one = (k.const(1.0, t), zero[1])
+    k.ids()
+    i = k.from_index(k.tid)
+    bid = k.from_index(k.bid)
+    gdim = k.from_index(k.gdim)
+    inm = k.cmpi("slt", i, "m")
+    types = E.types()
+
+    def div(a, b):
+        if not cx:
+            return (k.divf(a[0], b[0]), None)
+        den = k.add(k.mul(b[0], b[0]), k.mul(b[1], b[1]))
+        re = k.add(k.mul(a[0], b[0]), k.mul(a[1], b[1]))
+        im = k.sub(k.mul(a[1], b[0]), k.mul(a[0], b[1]))
+        return (k.divf(re, den), k.divf(im, den))
+
+    def sub(a, b):
+        return (k.sub(a[0], b[0]), k.sub(a[1], b[1]) if cx else None)
+
+    def neg(a):
+        return (k.neg(a[0]), k.neg(a[1]) if cx else None)
+
+    def results(f, n):
+        return [E.from_flat(f.results[j * len(types):(j + 1) * len(types)]) for j in range(n)]
+
+    with k.for_(bid, "cnt", gdim) as g:
+        # row i of system g into threadgroup memory: a(0) = c(m - 1) = 0 (dl[0], du[m - 1] not referenced)
+        with k.if_(inm):
+            bi = k.add(k.mul(g, "cs"), k.mul(i, "ce"))
+            a = E.select(k.cmpi("sgt", i, 0), E.load("dl", bi), zero)
+            c = E.select(k.cmpi("slt", i, k.sub("m", 1)), E.load("du", bi), zero)
+            E.store(a, "ta", i)
+            E.store(E.load("d", bi), "tb", i)
+            E.store(c, "tc", i)
+            E.store(E.load("x", k.add(k.mul(g, "xs"), k.mul(i, "xe"))), "td", i)
+            k.yield_()
+        k.barrier()
+        with k.for_(0, "steps", 1) as st:
+            sh = k.shl(k.const(1, "i32"), st)
+            lo = k.sub(i, sh)
+            hi = k.add(i, sh)
+            with k.if_(inm, types * 4) as f:
+                hasl = k.cmpi("sge", lo, 0)
+                hasr = k.cmpi("slt", hi, "m")
+                lc = k.select(hasl, lo, i)
+                rc = k.select(hasr, hi, i)
+                a, b, c, d = (E.load(nm, i) for nm in ("ta", "tb", "tc", "td"))
+                al = E.select(hasl, E.load("ta", lc), zero)
+                bl = E.select(hasl, E.load("tb", lc), one)
+                cl = E.select(hasl, E.load("tc", lc), zero)
+                dl_ = E.select(hasl, E.load("td", lc), zero)
+                ar = E.select(hasr, E.load("ta", rc), zero)
+                br = E.select(hasr, E.load("tb", rc), one)
+                cr = E.select(hasr, E.load("tc", rc), zero)
+                dr = E.select(hasr, E.load("td", rc), zero)
+                k1 = div(a, bl)
+                k2 = div(c, br)
+                na = neg(E.mul(k1, al))
+                nc = neg(E.mul(k2, cr))
+                nb = sub(sub(b, E.mul(k1, cl)), E.mul(k2, ar))
+                nd = sub(sub(d, E.mul(k1, dl_)), E.mul(k2, dr))
+                k.yield_(*(E.flat(na) + E.flat(nb) + E.flat(nc) + E.flat(nd)))
+                f.else_()
+                k.yield_(*(E.flat(zero) + E.flat(one) + E.flat(zero) + E.flat(zero)))
+            na, nb, nc, nd = results(f, 4)
+            k.barrier()
+            with k.if_(inm):
+                for val, nm in ((na, "ta"), (nb, "tb"), (nc, "tc"), (nd, "td")):
+                    E.store(val, nm, i)
+                k.yield_()
+            k.barrier()
+        with k.if_(inm):
+            xr = div(E.load("td", i), E.load("tb", i))
+            E.store(xr, "x", k.add(k.mul(g, "xs"), k.mul(i, "xe")))
+            k.yield_()
+        # the next system's loads overwrite threadgroup memory only after every thread has read its row
+        k.barrier()
+    return k.text()
+
+
 def kernels():
     funcs = [scan(), set_i32(), widen(), ccsrmm("c"), ccsrmm("z")]
     for it in ITYPES:
         funcs += [count(it), toi32(it)]
     for v in VTYPES:
         funcs += [scale(v), sortseg(v), dense_count(v), band(v, 1), band(v, 2), band(v, 1, True), spkred(v),
-                  spkfix(v)]
+                  spkfix(v), pcr(v)]
         for it in ITYPES:
             funcs += [tfill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it), spvv(v, it), csr2dense(v, it),
                       coo2dense(v, it), dense2csr(v, it), dense2coo(v, it)]

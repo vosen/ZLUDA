@@ -359,9 +359,13 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   sqrt(m / 2) partitions solve their block for the right-hand sides and the two coupling spikes in parallel, the
   partitions' end unknowns form a pentadiagonal system of 2 P rows, and a last kernel combines; a partition block
   with a pivot under sqrt(eps) of the largest entry sends the system to the sequential kernel instead
-  (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
-  sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
-  numpy (5 cases)
+  (`ZLUDA_GTSV_P`: the partition count, 0 never). Unpivoted tridiagonal batches (`gtsv2_nopivot`,
+  `gtsv2StridedBatch`, `gtsvInterleavedBatch` algo 0) of 32 to 1024 rows (512 for Z) with systems x ceil(log2 m) <=
+  3072 use parallel cyclic reduction instead (`{v}pcr1`: a workgroup per system, the bands in threadgroup memory,
+  log2 m steps; `ZLUDA_GTSV_PCR` 0 never, 1 always); larger batches keep a thread per system, which then fills the
+  GPU. Simulated, f32: one system of 4096 111.4 us (1447.4 sequential); 256 strided systems of 256 23.3 (105.3 a
+  thread per system), interleaved 24.2 (143.1), 16 of 1024 17.4 (375.3); 8192 of 32 52.5 (PCR 270.9).
+  `tests/sparse/test_gtsv.py` checks it against numpy (5 cases)
 * legacy helpers on the host (`src/sparse/extra/legacy.rs`, S/D/C/Z, 32-bit indices, either base):
   `Xcsrsort Xcscsort XcoosortByRow XcoosortByColumn` (+ `_bufferSizeExt`; the permutation P carried along),
   `CreateIdentityPermutation`, `nnz` (per row or column of a dense matrix), `nnz_compress csr2csr_compress`
