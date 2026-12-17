@@ -22,7 +22,8 @@
 //! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
 //! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
 //! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout); the
-//! single-GPU Xt API's XtMakePlanMany, XtGetSizeMany and XtExec (f32 / f64, and f16 / bf16 data transformed in f32).
+//! single-GPU Xt API's XtMakePlanMany, XtGetSizeMany and XtExec (f32 / f64, and f16 / bf16 data transformed in f32);
+//! the rest of the Xt API on one device (descriptors, XtSetGPUs, plan properties, work area policy) is in fft/xt.rs.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -1823,6 +1824,8 @@ entry! {
         exec_f(plan, input as u64, output as u64, dir, &[kind])
     }
 }
+
+mod xt;
 
 #[cfg(test)]
 mod tests {

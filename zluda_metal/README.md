@@ -276,7 +276,8 @@ distance, real input or output, the half spectrum) to and from them, and are ski
 Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py` checks it against numpy.fft
 (205 cases); `tests/fft/test_fft_api.py`, from the dreamy-clarke line, the plan API's argument and handle rules
 (a handle is made once: a second `cufftMakePlan*` answers `CUFFT_INVALID_PLAN`, and a `cufftSetAutoAllocation`
-or `cufftSetStream` made before the plan is kept).
+or `cufftSetStream` made before the plan is kept). `tests/fft/test_fft_xt_more.py` checks the Xt descriptor API (round trips against numpy.fft) and the
+other Xt entry points' statuses.
 
 * `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
@@ -286,6 +287,11 @@ or `cufftSetStream` made before the plan is kept).
   input / output / execution types: f32 and f64 real and complex, and f16 / bf16 data, which is transformed in f32
   (cuBLAS's conversion kernels on the input's and output's spans around the f32 transform)) and `cufftXtExec` (the
   plan's transform; a real transform's direction is implied)
+* the rest of cufftXt on the one device (`src/fft/xt.rs`): `cufftXtSetGPUs` (device 0; others return
+  `CUFFT_INVALID_DEVICE`), the descriptor API `cufftXtMalloc / XtFree / XtMemcpy` (host to device, device to host,
+  device to device) and `cufftXtExecDescriptor` / `ExecDescriptorC2C Z2Z R2C D2Z C2R Z2D` (a descriptor holds one
+  device buffer sized for the plan's input, output or in-place data), `cufftXtSetWorkArea`, `XtSetWorkAreaPolicy`
+  and `cufftGet / Set / ResetPlanProperty(Int64)` (recorded); `cufftXtClearCallback` succeeds
 * contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
   points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
@@ -294,7 +300,8 @@ or `cufftSetStream` made before the plan is kept).
 * real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
   post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
   launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
-* not implemented: cufftXt (multi-GPU, callbacks)
+* not implemented: callbacks (`cufftXtSetCallback`, `XtSetCallbackSharedSize`, `XtSetJITCallback` return
+  `CUFFT_NOT_SUPPORTED`: they are the application's device code or LTO-IR) and `cufftXtQueryPlan` (multi-GPU)
 
 ### cuSPARSE (`src/sparse.rs`)
 
