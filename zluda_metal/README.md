@@ -638,8 +638,15 @@ indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` an
 `csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
 changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64: the CSR matrix into a dense
 workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR, Cholesky of the lower triangle, or LU
-with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect. Not
-implemented: `csrlsqvqrHost`, `csreigsHost`, the reorderings and the low-level csrqr / csrchol / csrlu info API.
+with partial pivoting; `singularity` the first pivot at or below tol (-1: none), `reorder` without effect.
+`src/solver/sp/more.rs` (`tests/solver/test_solver_sp_more.py`) adds `csrqrsvBatched` with `Create/DestroyCsrqrInfo`,
+`XcsrqrAnalysisBatched` and `csrqrBufferInfoBatched` (one pattern, per-matrix least squares by Householder QR, m >= n),
+`csrlsqvqrHost` (QR with column pivoting: rank from tol, the basic solution, `p` with A(:, p) = QR, `min_norm`
+= |Ax - b|), `csreigsHost` (eigenvalues by the dense QR algorithm counted in the closed box), the reorderings
+`XcsrsymrcmHost` (reverse Cuthill-McKee), `XcsrsymmdqHost` / `XcsrsymamdHost` (minimum degree), `XcsrmetisndHost`
+(nested dissection, options ignored), `Xcsrperm(_bufferSize)Host` (B = A(p, q), map carried) and `csrzfdHost`
+(maximum matching: A(P, :) zero-free, `numnz` the structural rank). Permutations are 0-based and valid, not
+NVIDIA's exact ones. Not implemented: the low-level csrqr / csrchol / csrlu info API.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

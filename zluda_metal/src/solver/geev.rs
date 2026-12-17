@@ -977,6 +977,17 @@ fn geev_cx(a: Sq<C>, right: bool, left: bool) -> Result<(Vec<C>, Option<Vec<Vec<
     Ok((w, Some(cols), lv))
 }
 
+/// The eigenvalues (re, im) of a real n x n matrix (row-major)
+pub(super) fn eigenvalues_real(n: usize, a: Vec<f64>) -> Result<Vec<(f64, f64)>, usize> {
+    geev_real(Sq { n, v: a }, false, false).map(|(w, _, _)| w.iter().map(|c| (c.0, c.1)).collect())
+}
+
+/// The eigenvalues (re, im) of a complex n x n matrix (row-major)
+pub(super) fn eigenvalues_cx(n: usize, a: Vec<(f64, f64)>) -> Result<Vec<(f64, f64)>, usize> {
+    let v = a.into_iter().map(|(r, i)| C(r, i)).collect();
+    geev_cx(Sq { n, v }, false, false).map(|(w, _, _)| w.iter().map(|c| (c.0, c.1)).collect())
+}
+
 // ------------------------------------------------------------------------------------------------ entries
 
 pub(super) trait Geev: Field {

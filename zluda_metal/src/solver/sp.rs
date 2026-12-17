@@ -1,6 +1,7 @@
 //! cuSOLVER's sparse API (cusolverSp) for its high-level routines: the linear solvers csrlsvqr / csrlsvchol (device
 //! and Host forms) and csrlsvluHost, the shift-inverse eigensolver csreigvsi (device and Host), and Xcsrissym, for
 //! s / d / c / z values. A is CSR (32-bit indices, the legacy descriptor's base; general matrices only), m x m.
+//! The batched QR, least squares, eigenvalue count and reorderings are in sp/more.rs.
 //!
 //! These run on the host, in f64 / complex f64 arithmetic whatever the data type (single precision results are
 //! rounded once): the CSR matrix is read (from device memory the CPU shares, or host memory for the Host forms)
@@ -201,11 +202,17 @@ unsafe fn base_of(descr: Descr) -> R<i64> {
 /// m x m CSR: (row offsets, column indices) from 0, validated
 unsafe fn structure(m: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, colind: *const c_int, host: bool)
     -> R<(Vec<usize>, Vec<usize>)> {
-    if m < 0 || nnz < 0 {
+    structure_mn(m, m, nnz, descr, rowptr, colind, host)
+}
+
+/// m x n CSR: (row offsets, column indices) from 0, validated
+unsafe fn structure_mn(m: c_int, n: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, colind: *const c_int,
+                       host: bool) -> R<(Vec<usize>, Vec<usize>)> {
+    if m < 0 || n < 0 || nnz < 0 {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     let base = base_of(descr)?;
-    let (m, nnz) = (m as usize, nnz as usize);
+    let (m, n, nnz) = (m as usize, n as usize, nnz as usize);
     let rp = std::slice::from_raw_parts(at(rowptr, m + 1, host)?, m + 1);
     let ci = std::slice::from_raw_parts(at(colind, nnz, host)?, nnz);
     let rp: Vec<i64> = rp.iter().map(|&x| x as i64 - base).collect();
@@ -213,7 +220,7 @@ unsafe fn structure(m: c_int, nnz: c_int, descr: Descr, rowptr: *const c_int, co
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     let ci: Vec<i64> = ci.iter().map(|&x| x as i64 - base).collect();
-    if ci.iter().any(|&c| c < 0 || c >= m as i64) {
+    if ci.iter().any(|&c| c < 0 || c >= n as i64) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     Ok((rp.into_iter().map(|x| x as usize).collect(), ci.into_iter().map(|x| x as usize).collect()))
@@ -602,3 +609,5 @@ entry! {
         issym(h, m, nnz, d, rp, ep, ci, out)
     }
 }
+
+mod more;
