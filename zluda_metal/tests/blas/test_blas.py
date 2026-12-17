@@ -988,6 +988,40 @@ for ta, tb, m, n, k, alpha, beta, mode in ((N, N, 40, 24, 64, 1, 0, 0), (T, N, 3
         return float(np.count_nonzero(got != (want & 0xFFFFFFFF).astype(np.uint32).view(np.int32))), 0.5
 
 
+for fn, ta, tb, m, n, k, batch in (("GemmEx", N, N, 40, 24, 64, 1), ("GemmEx", T, N, 70, 33, 200, 1),
+                                   ("SgemmEx", N, T, 64, 64, 96, 1), ("GemmEx", T, T, 9, 7, 13, 1),
+                                   ("GemmStridedBatchedEx", N, N, 48, 32, 40, 3), ("GemmEx", N, N, 32, 32, 1500, 1)):
+    @case
+    def gemm_ex_i8_f32(b, fn=fn, ta=ta, tb=tb, m=m, n=n, k=k, batch=batch):
+        """int8 A / B into an f32 C with f32 scalars and accumulation (CUBLAS_COMPUTE_32F; SgemmEx); transposes,
+        padded leading dimensions, strided batches"""
+        ra, ca = (m, k) if ta == N else (k, m)
+        rb, cb = (k, n) if tb == N else (n, k)
+        lda, ldb, ldc = ra + 1, rb + 2, m + 3
+        A = rng.integers(-128, 128, (batch, ca, lda), dtype=np.int8)
+        B = rng.integers(-128, 128, (batch, cb, ldb), dtype=np.int8)
+        C = rng.standard_normal((batch, n, ldc)).astype(np.float32)
+        pa, pb = b.dev(A)[0], b.dev(B)[0]
+        pc, c0 = b.dev(C)
+        al, _k1 = ptr(1.5, ctypes.c_float)
+        be, _k2 = ptr(-0.25, ctypes.c_float)
+        if fn == "GemmEx":
+            b.call("cublasGemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_void_p(pb), 3, ldb, be, c_void_p(pc),
+                   0, ldc, 68, 0)
+        elif fn == "SgemmEx":
+            b.call("cublasSgemmEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_void_p(pb), 3, ldb, be,
+                   c_void_p(pc), 0, ldc)
+        else:
+            b.call("cublasGemmStridedBatchedEx", b.h, ta, tb, m, n, k, al, c_void_p(pa), 3, lda, c_int64(ca * lda),
+                   c_void_p(pb), 3, ldb, c_int64(cb * ldb), be, c_void_p(pc), 0, ldc, c_int64(n * ldc), batch, 68, 0)
+        want = C.astype(np.float64).copy()
+        for q in range(batch):
+            opa = i8_op(A[q, :, :ra].astype(np.float64), ta)
+            opb = i8_op(B[q, :, :rb].astype(np.float64), tb)
+            want[q, :, :m] = (1.5 * (opa @ opb) - 0.25 * want[q, :, :m].T).T
+        return rel(b.get(pc, c0), want), 1e-6
+
+
 @case
 def gemm_ex_i8_batched(b):
     """int8 GemmStridedBatchedEx and GemmBatchedEx (pointer arrays): exact int32 results, beta 1"""

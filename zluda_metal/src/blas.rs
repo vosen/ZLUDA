@@ -403,6 +403,32 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
+    // int8 operands into an f32 C: dense f16 copies of A and B (int8 is exact in f16), then the f16 -> f32 GEMM;
+    // pointer arrays as one GEMM per batch
+    if name == "gemm_i8_f32" {
+        if let Some(arr) = parr {
+            for i in 0..batch {
+                let p = |q: u64| dev_read::<u64>(q + 8 * i as u64);
+                gemm_launch_p(name, ta, tb, m, n, k, alpha.clone(), p(arr[0])?, lda, 0, p(arr[1])?, ldb, 0, beta.clone(),
+                              p(arr[2])?, ldc, 0, 1, None)?;
+            }
+            return Ok(());
+        }
+        if k == 0 {
+            return gemm_launch_p("gemm_f16_f32", ta, tb, m, n, 0, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, sc, batch, None);
+        }
+        let (ar, ac) = if ta == OP_N { (m, k) } else { (k, m) };
+        let (br, bc) = if tb == OP_N { (k, n) } else { (n, k) };
+        let (na, nb) = (elems(ar, ac)?, elems(br, bc)?);
+        elems(na, batch)?;
+        elems(nb, batch)?;
+        let fa = Tmp::new(na as u64 * batch as u64 * 2)?;
+        let fb = Tmp::new(nb as u64 * batch as u64 * 2)?;
+        cvt_launch("cvt_i8_f16", ar, ac, a, lda, sa as i32, fa.0, ar, na, batch)?;
+        cvt_launch("cvt_i8_f16", br, bc, b, ldb, sb as i32, fb.0, br, nb, batch)?;
+        return gemm_launch_p("gemm_f16_f32", ta, tb, m, n, k, alpha, fa.0, ar, na as i64, fb.0, br, nb as i64, beta, c, ldc,
+                             sc, batch, None);
+    }
     let g = Gemm { ta, tb, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, parr };
     // tiny products (m or n under 16, a workgroup each mostly idle): one thread per element of every batch's C
     // ({p}gemm_tiny; ZLUDA_BLAS_TINY=0 disables)
@@ -869,6 +895,9 @@ unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, com
             let (a, b) = (scalar(h, alpha as *const i32)?, scalar(h, beta as *const i32)?);
             return Ok(("gemm_i8_i32".into(), a.to_le_bytes().to_vec(), b.to_le_bytes().to_vec()));
         }
+        // int8 operands, f32 C, scalars and accumulation (CUBLAS_COMPUTE_32F and its fast forms, or the legacy API's
+        // CUDA_R_32F: GemmEx and SgemmEx)
+        (CUDA_R_8I, CUDA_R_32F) if matches!(compute, 68 | 69 | 74 | 75 | 76 | 77 | CUDA_R_32F) => "gemm_i8_f32".into(),
         (CUDA_R_32F, CUDA_R_32F) => "sgemm".to_string(),
         (CUDA_R_64F, CUDA_R_64F) => {
             let (a, b) = (scalar(h, alpha as *const f64)?, scalar(h, beta as *const f64)?);

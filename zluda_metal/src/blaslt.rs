@@ -275,6 +275,8 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
         (R_16BF, R_16BF, R_32F, R_32F) => "gemm_bf16_f32",
         // int8 operands, int32 C / D and arithmetic (CUBLAS_COMPUTE_32I; torch._int_mm's matmul)
         (R_8I, R_8I, R_32I, R_32I) => "gemm_i8_i32",
+        // int8 operands, f32 C / D (CUBLAS_COMPUTE_32F, f32 scale; any epilogue)
+        (R_8I, R_8I, R_32F, R_32F) => "gemm_i8_f32",
         _ => {
             return Err(fail(format!("cublasLtMatmul: data types A {} B {} C {} D {} are not supported", al.ty, bl.ty,
                                     cl.ty, dl.ty), CUBLAS_STATUS_NOT_SUPPORTED))

@@ -241,7 +241,8 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   `GemmEx`, `GemmStridedBatchedEx`, `GemmBatchedEx` for int8 A / B into an int32 C (`CUBLAS_COMPUTE_32I` or
   `_32I_PEDANTIC`, int32 alpha / beta; exact integer arithmetic, wrapping on overflow): A and B copied to f16 for
   the SIMD-group matrix kernel in k-chunks of at most 1024 (each partial sum an integer of at most 2^24, exact in
-  f32), the chunks added as int32 (simulated 256^3 28.1 us, 512^3 73.8 us; 128.9 / 253.5 on the int32 kernel)
+  f32), the chunks added as int32 (simulated 256^3 28.1 us, 512^3 73.8 us; 128.9 / 253.5 on the int32 kernel); int8 A / B into an
+  f32 C (`GemmEx` forms with `CUBLAS_COMPUTE_32F`, `SgemmEx`): f16 copies of A and B and the f16 -> f32 GEMM
 * S / D `gemmGroupedBatched` and `GemmGroupedBatchedEx` (the types of `GemmBatchedEx`): a `gemmBatched` per
   group on its stretch of the pointer arrays; the per-group arrays, alpha and beta included, are host memory
 * `Nrm2Ex DotEx DotcEx AxpyEx ScalEx CopyEx SwapEx IamaxEx IaminEx AsumEx RotEx` with every type f32, f64, complex
@@ -351,7 +352,7 @@ cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM
 op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
-`tests/blaslt/test_blaslt.py` checks it against numpy (297 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
+`tests/blaslt/test_blaslt.py` checks it against numpy (309 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
@@ -360,6 +361,7 @@ the dreamy-clarke line) types, transposes and orders again.
   `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
 * data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
   RELU_BIAS, GELU, GELU_BIAS; int8 A / B into an int32 C / D (`CUBLAS_COMPUTE_32I`, int32 scale type, no epilogue)
+  or an f32 C / D (`CUBLAS_COMPUTE_32F`, f32 scale type, any of the epilogues)
 * not implemented: fp8 / complex data, int8 outputs, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
   matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
 

@@ -2,7 +2,7 @@
 """ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
 against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
 outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
-strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact), and the descriptor / layout / heuristic API.
+strided batches, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -21,7 +21,7 @@ import ptxconf  # noqa: E402
 
 c_void_p, c_size_t, c_int, c_uint64, c_int64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_uint64, ctypes.c_int64
 CODES = {"f32": 0, "f64": 1, "f16": 2, "bf16": 14, "i8": 3, "i32": 10}
-COMPUTE = {"f32": 68, "f64": 70, "f16": 68, "bf16": 68}  # CUBLAS_COMPUTE_32F / 64F
+COMPUTE = {"f32": 68, "f64": 70, "f16": 68, "bf16": 68, "i8": 68}  # CUBLAS_COMPUTE_32F / 64F
 EPI = {"default": 1, "relu": 2, "bias": 4, "relu_bias": 6, "gelu": 32, "gelu_bias": 36}
 # matmul descriptor / layout attributes
 TRANSA, TRANSB, EPILOGUE, BIAS_POINTER, BIAS_BATCH_STRIDE = 3, 4, 7, 8, 10
@@ -31,6 +31,9 @@ ORDER, BATCH_COUNT, STRIDED_BATCH_OFFSET = 1, 5, 6
 def to_dev(x, t):
     """the bytes of x stored as t, and x rounded to t (float64)"""
     x = np.asarray(x, np.float64)
+    if t == "i8":
+        y = x.astype(np.int8)
+        return y.tobytes(), y.astype(np.float64)
     if t == "f64":
         return x.astype(np.float64).tobytes(), x
     if t == "f32":
@@ -124,6 +127,8 @@ def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, i
     B = rng.standard_normal((batch,) + ((k, n) if not tb else (n, k)))
     C = rng.standard_normal((batch, m, n))
     bias = rng.standard_normal((batch, m))
+    if at == "i8":
+        A, B = rng.integers(-128, 128, A.shape).astype(np.float64), rng.integers(-128, 128, B.shape).astype(np.float64)
     lda_rows = (A.shape[1] if order == 0 else A.shape[2]) + pad
     ldb = (B.shape[1] if order == 0 else B.shape[2]) + pad
     ldc = (m if order == 0 else n) + pad
@@ -175,7 +180,7 @@ def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, i
     lt.l.cublasLtMatmulPreferenceDestroy(pref)
     err = np.max(np.abs(got - want)) / max(1.0, np.max(np.abs(want)))
     tol = {"f64": 1e-12, "f32": 2e-5 * np.sqrt(k)}.get(ct, 2e-3 if ct == "f16" else 1.6e-2)
-    if at in ("f16", "bf16") and ct == "f32":
+    if at in ("f16", "bf16", "i8") and ct == "f32":
         tol = 2e-5 * np.sqrt(k)
     return err + (cnt.value != 1), tol
 
@@ -199,6 +204,13 @@ for (at, ct), order, (ta, tb), epi in itertools.product(
     beta = 0.0 if i % 6 == 1 else (1.0 if i % 6 == 2 else -0.75)
     add("%s_%s_%s_t%d%d_%s_b%d" % (at, ct, "row" if order else "col", ta, tb, epi, batch), at=at, ct=ct, m=m, n=n, k=k,
         ta=ta, tb=tb, order=order, pad=pad, batch=batch, epi=epi, alpha=1.25, beta=beta, inplace=inplace, seed=i)
+
+# int8 A / B into an f32 C / D (CUBLAS_COMPUTE_32F, f32 scale), epilogues included
+for j, (order, (ta, tb), epi) in enumerate(itertools.product((0, 1), ((False, False), (True, True)),
+                                                             ("default", "relu_bias", "gelu"))):
+    add("i8_f32_%s_t%d%d_%s" % ("row" if order else "col", ta, tb, epi), at="i8", ct="f32", m=(37, 64)[j % 2],
+        n=(21, 32)[j % 2], k=(45, 96)[j % 2], ta=ta, tb=tb, order=order, pad=j % 3, batch=1 if j % 4 else 2, epi=epi,
+        alpha=1.25, beta=(0.0, -0.75)[j % 2], inplace=j == 3, seed=200 + j)
 
 def run_i8(lt, m, n, k, ta, tb, order, pad, batch, alpha, beta, inplace, seed, name="i8"):
     """int8 A / B, int32 C / D, CUBLAS_COMPUTE_32I and an int32 scale type: exact; the epilogue and an f32 scale type
