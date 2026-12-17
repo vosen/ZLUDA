@@ -1524,16 +1524,23 @@ extern "C++"
         }                                                                                                 \
         if (sh == 1)                                                                                      \
         {                                                                                                 \
-            /* one 16- or 32-bit access per element (at most 16) */                                       \
-            MX_UNROLL for (int i = 0; i < 16; i++)                                                        \
-            {                                                                                             \
-                if (i >= (int)nel) continue;                                                              \
+            /* one 16- or 32-bit access per element (at most 16). Unrolled where the words or the pair    */ \
+            /* path above has the geometry (this then is their cold misaligned case); where it is the hot */ \
+            /* path, the loop leaves a kernel more registers (bf16 m16n16k16 B: 128 GPRs, spills unrolled) */ \
+            auto elt = [&](int i) {                                                                       \
                 int r, c;                                                                                 \
                 mx_wmPos(rows, cols, (int)nel, mx_lane(), i, r, c);                                       \
                 const uint8_t SPACE *q = p + (col ? (uint64_t)c * sb + (uint32_t)(r * (ew / 8)) : (uint64_t)r * sb + (uint32_t)(c * (ew / 8)));       \
                 uint32_t v = ew == 16 ? (uint32_t)*(const uint16_t SPACE *)q : *(const uint32_t SPACE *)q; \
                 d = mx_put8(d, i / per, mx_pick8(d, i / per) | (v << (ew * (i % per))));                  \
+            };                                                                                            \
+            if ((!col && cols % per == 0 && (int)nel % per == 0) ||                                       \
+                (col && ew == 16 && nel % 4 == 0 && nel <= 16 && cols == (int)nel && (rows & 1) == 0))    \
+            {                                                                                             \
+                MX_UNROLL for (int i = 0; i < 16; i++) if (i < (int)nel) elt(i);                          \
             }                                                                                             \
+            else                                                                                          \
+                for (int i = 0; i < (int)nel; i++) elt(i);                                                \
             return d;                                                                                     \
         }                                                                                                 \
         for (int i = 0; i < (int)nel; i++)                                                                \
