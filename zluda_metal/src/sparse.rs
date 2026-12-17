@@ -13,7 +13,8 @@
 //! descriptors (32- and 64-bit indices), dense vector and matrix descriptors (either order) with their getters and
 //! setters; SpMV and SpMM (with _bufferSize and _preprocess) for f32 and f64, every op(A) and op(B);
 //! cusparseXcoo2csr and cusparseXcsr2coo; SpSV and SpSM (src/sparse/trsv.rs); SpGEMM (src/sparse/spgemm.rs); SDDMM
-//! (src/sparse/sddmm.rs).
+//! (src/sparse/sddmm.rs); the tridiagonal and pentadiagonal solvers gtsv2 / gtsv*Batch / gpsvInterleavedBatch
+//! (src/sparse/band.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -1057,6 +1058,7 @@ mod tests {
 }
 
 mod extra;
+mod band;
 mod sddmm;
 mod spgemm;
 mod trsv;

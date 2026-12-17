@@ -321,6 +321,12 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   k = 4, else a thread; `ZLUDA_SDDMM_L`), reduced in a fixed order. Simulated, f32: 512 x 512 x 64 at 10% (Q K^T)
   10.3 us (43.7 with a thread per entry), column-major 12.6, 4000 x 4000 x 32 at 0.1% 8.4.
   `tests/sparse/test_sddmm.py` checks it against numpy (60 cases)
+* banded solvers (`src/sparse/band.rs`, `sparse/gen_extra.py`'s `{v}band{kl}`, S/D/C/Z): `gtsv2 gtsv2_nopivot
+  gtsv2StridedBatch gtsvInterleavedBatch gpsvInterleavedBatch` with their `_bufferSizeExt`. One thread per system
+  keeps a window of the band in registers (kl + 1 rows), eliminates with partial pivoting (none for `_nopivot` and
+  algo 0 of `gtsvInterleavedBatch`), stores U to the buffer, then substitutes back; the next row's loads are issued
+  one step ahead. Simulated, f32: one system of 4096 1447.4 us (sequential), 256 strided systems of 256 105.3,
+  interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against numpy (4 cases)
 * not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
   API
 

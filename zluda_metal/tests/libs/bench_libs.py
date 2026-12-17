@@ -257,6 +257,26 @@ def cases():
     sddmm(512, 512, 64, 0.1, row=False)
     sddmm(4000, 4000, 32, 1e-3)
 
+    def gtsv(kind, m, batch):
+        """tridiagonal solves: gtsv2 (one system, pivoting), a strided batch, an interleaved batch (algo 0)"""
+        def run(b):
+            n = m * batch
+            dl, d, du = (b.dev(rng.standard_normal(n).astype(np.float32)) for _ in range(3))
+            d = b.dev((rng.standard_normal(n) + 4).astype(np.float32))
+            x = b.dev(rng.standard_normal(n).astype(np.float32))
+            w = b.cu.alloc(bytes(4 * 4 * n + 256))
+            V = c_void_p
+            if kind == "gtsv2":
+                return lambda: b.l.cusparseSgtsv2(b.sh, m, batch, V(dl), V(d), V(du), V(x), m, V(w))
+            if kind == "strided":
+                return lambda: b.l.cusparseSgtsv2StridedBatch(b.sh, m, V(dl), V(d), V(du), V(x), batch, m, V(w))
+            return lambda: b.l.cusparseSgtsvInterleavedBatch(b.sh, 0, m, V(dl), V(d), V(du), V(x), batch, V(w))
+        out.append(("gtsv %s m=%d x%d" % (kind, m, batch), run))
+
+    gtsv("gtsv2", 4096, 1)
+    gtsv("strided", 256, 256)
+    gtsv("interleaved", 256, 256)
+
     spgemm(4000, 1e-3)
     spgemm(2000, 4e-3)
     spgemm(4000, 1e-3, skew=True)

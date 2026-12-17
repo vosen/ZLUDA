@@ -7,7 +7,8 @@ Value types s / d / c / z (complex: interleaved re, im in a buffer of the real t
 * count_I, scan, tfill_V_I, sortseg_V: the counting sort of Csr2cscEx2 (keys -> counts -> offsets -> placed
   entries -> each column's rows sorted): deterministic, integer atomics only;
 * sgather_V_I, sscatter_V_I, saxpy_V_I, spvv_V_I: sparse vector operations;
-* csr2dense_V_I, coo2dense_V_I, dense_count_V, dense2csr_V_I, toi32_I, widen, set_i32: conversions.
+* csr2dense_V_I, coo2dense_V_I, dense_count_V, dense2csr_V_I, toi32_I, widen, set_i32: conversions;
+* band1_V, band2_V: tridiagonal and pentadiagonal solvers (gtsv2*, gtsvInterleavedBatch, gpsvInterleavedBatch).
 """
 import os
 import sys
@@ -422,13 +423,161 @@ def ccsrmm(v):
             k.yield_()
     return k.text()
 
+def band(v, kl):
+    """{v}band{kl}: gtsv / gpsv, the banded systems of bandwidth kl below and above the diagonal (1: tridiagonal, the
+    bands dl d du; 2: pentadiagonal, ds dl d du dw; band entry j of row r is A(r, r - kl + j)), a thread per system:
+    Gaussian elimination with partial pivoting among the kl + 1 candidate rows (piv != 0; the absolute value |re| +
+    |im|) or none (piv = 0, the Thomas algorithm for kl = 1), then back substitution. The rows not yet eliminated
+    that reach column i live in registers: a window of kl + 1 rows by 2 kl + 1 columns (the upper bandwidth grows to
+    2 kl with the interchanges) and their right-hand sides; each eliminated row of U and its right-hand side goes to
+    the workspace w (2 kl + 2 fields of m x cnt values, (field m + row) cnt + system: adjacent systems adjacent).
+    Thread g solves the system whose band entries of row r are at g cs + r ce and whose right-hand side / solution
+    entry r is x[g xs + r xe]: gtsv2 (cs = 0 for every right-hand side), strided and interleaved batches."""
+    t, cx = VTYPES[v]
+    names = ("ds", "dl", "d", "du", "dw") if kl == 2 else ("dl", "d", "du")
+    nb = 2 * kl + 1  # band entries per row, and the window's columns
+    k = Kernel("%sband%d" % (v, kl), [("m", "i32"), ("cnt", "i32"), ("cs", "i32"), ("ce", "i32"), ("xs", "i32"),
+                                       ("xe", "i32"), ("piv", "i32")] + [(n, buf(t)) for n in names] +
+               [("x", buf(t)), ("w", buf(t))])
+    E = V(k, v)
+    zero = E.zero()
+
+    def sub(a, b):
+        return (k.sub(a[0], b[0]), k.sub(a[1], b[1]) if cx else None)
+
+    def div(a, b):
+        if not cx:
+            return (k.divf(a[0], b[0]), None)
+        den = k.add(k.mul(b[0], b[0]), k.mul(b[1], b[1]))
+        re = k.add(k.mul(a[0], b[0]), k.mul(a[1], b[1]))
+        im = k.sub(k.mul(a[1], b[0]), k.mul(a[0], b[1]))
+        return (k.divf(re, den), k.divf(im, den))
+
+    def abs1(a):
+        r = k.math("absf", a[0])
+        return k.add(r, k.math("absf", a[1])) if cx else r
+
+    def sel(c, a, b):
+        return (k.select(c, a[0], b[0]), k.select(c, a[1], b[1]) if cx else None)
+
+    def flat(vals):
+        out = []
+        for x in vals:
+            out += E.flat(x)
+        return out
+
+    def unflat(names_, n):
+        step = 2 if cx else 1
+        return [(names_[i * step], names_[i * step + 1] if cx else None) for i in range(n)]
+
+    gi, _ = k.ids()
+    m1 = k.sub("m", 1)
+    with k.if_(k.cmpi("slt", gi, "cnt")):
+        cb, xb = k.mul(gi, "cs"), k.mul(gi, "xs")
+
+        def row_raw(r, c0, dr):
+            """row r's entries at columns c0 .. c0 + nb - 1 (r - c0 = dr: column c0 + q is band entry q - dr + kl)
+            and its right-hand side as loaded, with the flags that keep them (inside the band and the matrix): the
+            loads are issued here and masked by `masked` an iteration later, so that the loop does not wait on them"""
+            rc = k.mins(r, m1)
+            inr = k.cmpi("slt", r, "m")
+            ci = k.add(cb, k.mul(rc, "ce"))
+            vals, oks = [], []
+            for q in range(nb):
+                bj = q - dr + kl
+                if not 0 <= bj < nb:
+                    continue
+                oks.append(k.band(inr, k.cmpi("slt", k.add(c0, q), "m")))
+                vals.append(E.load(names[bj], ci))
+            rhs = E.load("x", k.add(xb, k.mul(rc, "xe")))
+            return vals, oks, rhs, inr
+
+        def masked(dr, vals, oks, rhs, inr):
+            out, it = [], 0
+            for q in range(nb):
+                if not 0 <= q - dr + kl < nb:
+                    out.append(zero)
+                    continue
+                out.append(sel(oks[it], vals[it], zero))
+                it += 1
+            return out, sel(inr, rhs, zero)
+
+        def pend_flat(vals, oks, rhs, inr):
+            return flat(vals) + oks + E.flat(rhs) + [inr]
+
+        def pend_unflat(args, n):
+            step = 2 if cx else 1
+            vals = unflat(args[:n * step], n)
+            oks = args[n * step:n * step + n]
+            rhs = unflat(args[n * step + n:n * step + n + step], 1)[0]
+            return vals, oks, rhs, args[n * step + n + step]
+
+        win, rhs = [], []
+        for j in range(kl):
+            a_, b_ = masked(j, *row_raw(k.const(j, "i32"), k.const(0, "i32"), j))
+            win.append(a_)
+            rhs.append(b_)
+        pend = row_raw(k.const(kl, "i32"), k.const(0, "i32"), kl)
+        npend = len(pend[0])
+        carried = flat([x for r_ in win for x in r_]) + flat(rhs) + pend_flat(*pend)
+        with k.for_(0, "m", 1, carried=carried) as (i, args):
+            per = nb * (2 if cx else 1)
+            win = [unflat(args[j * per:(j + 1) * per], nb) for j in range(kl)]
+            rest = args[kl * per:]
+            rstep = 2 if cx else 1
+            rhs = unflat(rest[:kl * rstep], kl)
+            last, lrhs = masked(kl, *pend_unflat(rest[kl * rstep:], npend))
+            win.append(last)
+            rhs.append(lrhs)
+            # the next row's loads first: they complete while this row is eliminated
+            i1 = k.add(i, 1)
+            nxt = row_raw(k.add(i1, kl), i1, kl)
+            pv = k.cmpi("ne", "piv", 0)
+            # the largest |A(r, i)| of the candidate rows to the top (compare and swap)
+            for j in range(1, kl + 1):
+                c = k.band(pv, k.cmpf("ogt", abs1(win[j][0]), abs1(win[0][0])))
+                top, oth = win[0], win[j]
+                win[0] = [sel(c, oth[q], top[q]) for q in range(nb)]
+                win[j] = [sel(c, top[q], oth[q]) for q in range(nb)]
+                rhs[0], rhs[j] = sel(c, rhs[j], rhs[0]), sel(c, rhs[0], rhs[j])
+            for j in range(1, kl + 1):
+                f = div(win[j][0], win[0][0])
+                win[j] = [zero] + [sub(win[j][q], E.mul(f, win[0][q])) for q in range(1, nb)]
+                rhs[j] = sub(rhs[j], E.mul(f, rhs[0]))
+            for q in range(nb):
+                E.store(win[0][q], "w", k.add(k.mul(k.add(k.mul(q, "m"), i), "cnt"), gi))
+            E.store(rhs[0], "w", k.add(k.mul(k.add(k.mul(nb, "m"), i), "cnt"), gi))
+            nwin = [win[j + 1][1:] + [zero] for j in range(kl)]
+            k.yield_(*(flat([x for r_ in nwin for x in r_]) + flat(rhs[1:]) + pend_flat(*nxt)))
+
+        # back substitution, the last nb - 1 unknowns carried, each row's U entries loaded an iteration ahead
+        def urow(r):
+            return [E.load("w", k.add(k.mul(k.add(k.mul(q, "m"), r), "cnt"), gi)) for q in range(nb + 1)]
+
+        first = urow(m1)
+        with k.for_(0, "m", 1, carried=flat([zero] * (nb - 1)) + flat(first)) as (jj, args):
+            step = 2 if cx else 1
+            xs_ = unflat(args[:(nb - 1) * step], nb - 1)
+            u = unflat(args[(nb - 1) * step:], nb + 1)
+            r = k.sub(m1, jj)
+            nu = urow(k.maxs(k.sub(r, 1), 0))
+            s_ = u[nb]
+            for q in range(1, nb):
+                s_ = sub(s_, E.mul(u[q], xs_[q - 1]))
+            xr = div(s_, u[0])
+            E.store(xr, "x", k.add(xb, k.mul(r, "xe")))
+            k.yield_(*(flat([xr] + xs_[:-1]) + flat(nu)))
+        k.yield_()
+    return k.text()
+
+
 
 def kernels():
     funcs = [scan(), set_i32(), widen(), ccsrmm("c"), ccsrmm("z")]
     for it in ITYPES:
         funcs += [count(it), toi32(it)]
     for v in VTYPES:
-        funcs += [scale(v), sortseg(v), dense_count(v)]
+        funcs += [scale(v), sortseg(v), dense_count(v), band(v, 1), band(v, 2)]
         for it in ITYPES:
             funcs += [tfill(v, it), sgather(v, it), sscatter(v, it), saxpy(v, it), spvv(v, it), csr2dense(v, it),
                       coo2dense(v, it), dense2csr(v, it)]
