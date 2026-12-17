@@ -14,7 +14,8 @@ accumulator:
   11, 12 wmma m16n16k16 (the generic mma): f16 narrow, bf16 wide;
   13-15 .f16 accumulators: narrow, binary16 ties hidden by binary32 (double rounding), subnormal and overflowing
         results (m16n8k8);
-  16    wmma m16n16k16 .f16.f16: binary16 ties hidden by binary32, narrow random.
+  16    wmma m16n16k16 .f16.f16: binary16 ties hidden by binary32, narrow random;
+  17, 18 .f16 accumulators with cancellation beyond binary32's reach, mma.sync and wmma.
 Fragment layout as in gen_mma_bf16.py (lane g = l / 4, t = l % 4)."""
 import os, random
 from fractions import Fraction
@@ -547,6 +548,10 @@ tail += f16acc_case(15, 8, A, B, C)
 # 16: wmma m16n16k16 .f16.f16 (the generic mma with binary16 C / D): rows 0-7 binary16 ties hidden by binary32 as in
 # 14, rows 8-15 narrow random
 def wmma_f16_case(n):
+    return wmma_f16_emit(n, *wmma_f16_ties())
+
+
+def wmma_f16_ties():
     one = h_of(Fraction(1), False)
     A = [[0] * 16 for _ in range(16)]
     B = [[r.choice([one, h_of(Fraction(-1), False)]) for _ in range(16)] for _ in range(16)]
@@ -560,6 +565,10 @@ def wmma_f16_case(n):
     for i in range(8, 16):
         A[i] = [rnd_h(-3, 3, False) for _ in range(16)]
         C[i] = [rnd_h(-2, 4, False) for _ in range(16)]
+    return A, B, C
+
+
+def wmma_f16_emit(n, A, B, C):
     pk = lambda v: [v[2 * i] | v[2 * i + 1] << 16 for i in range(len(v) // 2)]
     av = pk([A[i][k] for i in range(16) for k in range(16)])
     bv = pk([B[k][col] for col in range(16) for k in range(16)])
@@ -586,6 +595,33 @@ def wmma_f16_case(n):
 
 
 tail += wmma_f16_case(16)
+
+
+# 17, 18: .f16 accumulators with cancellation, mma.sync m16n8k16 and wmma m16n16k16 .f16.f16: in rows 0-3,
+# 1024 a + x - 1024 a with x a random f16 in [1, 2) (B: 1024, 1, 1024 in k 0-2), whose binary32 partial sum 2^20 + x
+# loses x's low bits; the exact result is x (a plain binary32 sum would be off by up to 2^-4; strict mode's pairs and
+# fast mode's compensated sums must get it exactly). Rows 4-15 narrow random.
+def cancel_rows(nk, ncol):
+    A = [[0] * nk for _ in range(16)]
+    B = [[rnd_h(-3, 3, False) for _ in range(ncol)] for _ in range(nk)]
+    C = [[0] * ncol for _ in range(16)]
+    big = h_of(Fraction(1024), False)
+    for col in range(ncol):
+        B[0][col], B[1][col], B[2][col] = big, h_of(Fraction(1), False), big
+    for i in range(16):
+        if i < 4:
+            sg = 0x8000 if i & 1 else 0
+            A[i][0] = big | sg
+            A[i][1] = rnd_h(0, 0, False)
+            A[i][2] = big | (sg ^ 0x8000)
+        else:
+            A[i] = [rnd_h(-6, -3, False) for _ in range(nk)]
+            C[i] = [rnd_h(-2, 2, False) for _ in range(ncol)]
+    return A, B, C
+
+
+tail += f16acc_case(17, 16, *cancel_rows(16, 8))
+tail += wmma_f16_emit(18, *cancel_rows(16, 16))
 
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
