@@ -55,6 +55,8 @@ class B:
                                    c_void_p])
         _bind(l, 'cusparseSpMM', [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
                                    c_int, c_void_p])
+        _bind(l, 'cusparseSDDMM', [c_void_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int,
+                                    c_int, c_void_p])
         _bind(l, 'cusparseCsr2cscEx2', [c_void_p, c_int, c_int, c_int, u64, u64, u64, u64, u64, u64, c_int, c_int,
                                          c_int, c_int, c_void_p])
         self.sh = c_void_p()
@@ -172,6 +174,98 @@ def cases():
 
     csr2csc(4000, 4000, 1e-3)
 
+    def spsv(n, kind, cols=0):
+        """SpSV (cols 0) or SpSM of a lower triangle: rand (about 5 per row: a few dozen levels), deep (bidiagonal:
+        a level per row), wide (row r reads r - n / 4: four levels)"""
+        def run(b):
+            if kind == "rand":
+                a = sp.tril(sp.random(n, n, density=5.0 / n, random_state=rng), k=-1)
+            elif kind == "deep":
+                a = sp.eye(n, k=-1)
+            else:
+                a = sp.eye(n, k=-(n // 4))
+            a = (a * 0.1 + sp.eye(n) * 2).tocsr().astype(np.float32)
+            a.sort_indices()
+            d = c_void_p()
+            p, i, v = b.dev(a.indptr.astype(np.int32)), b.dev(a.indices.astype(np.int32)), b.dev(a.data)
+            assert b.l.cusparseCreateCsr(ctypes.byref(d), n, n, a.nnz, p, i, v, 2, 2, 0, 0) == 0
+            al = ctypes.c_float(1)
+            sd = c_void_p()
+            if cols == 0:
+                x, y = c_void_p(), c_void_p()
+                assert b.l.cusparseCreateDnVec(ctypes.byref(x), n, b.dev(rng.standard_normal(n).astype(np.float32)), 0) == 0
+                assert b.l.cusparseCreateDnVec(ctypes.byref(y), n, b.cu.alloc(bytes(4 * n)), 0) == 0
+                assert b.l.cusparseSpSV_createDescr(ctypes.byref(sd)) == 0
+                assert b.l.cusparseSpSV_analysis(b.sh, 0, ctypes.byref(al), d, x, y, 0, 0, sd, None) == 0
+                return lambda: b.l.cusparseSpSV_solve(b.sh, 0, ctypes.byref(al), d, x, y, 0, 0, sd)
+            bm, cm = c_void_p(), c_void_p()
+            assert b.l.cusparseCreateDnMat(ctypes.byref(bm), n, cols, n,
+                                           b.dev(rng.standard_normal(n * cols).astype(np.float32)), 0, 1) == 0
+            assert b.l.cusparseCreateDnMat(ctypes.byref(cm), n, cols, n, b.cu.alloc(bytes(4 * n * cols)), 0, 1) == 0
+            assert b.l.cusparseSpSM_createDescr(ctypes.byref(sd)) == 0
+            assert b.l.cusparseSpSM_analysis(b.sh, 0, 0, ctypes.byref(al), d, bm, cm, 0, 0, sd, None) == 0
+            return lambda: b.l.cusparseSpSM_solve(b.sh, 0, 0, ctypes.byref(al), d, bm, cm, 0, 0, sd)
+        out.append(("%s %s %d%s" % ("spsv" if cols == 0 else "spsm", kind, n, " x%d" % cols if cols else ""), run))
+
+    def spgemm(m, density, skew=False):
+        """SpGEMM's compute (C = A A, A m x m CSR; with skew a few full rows) on a descriptor whose work estimation
+        ran; the symbolic phase on the host is not in the simulated time"""
+        def run(b):
+            d, a, _ = csr(b, m, m, density)
+            if skew:
+                a = a.tolil()
+                for r in (3, 17, 400):
+                    a[r, :] = 1.0
+                a = a.tocsr().astype(np.float32)
+                a.sort_indices()
+                d = c_void_p()
+                p, i, v = b.dev(a.indptr.astype(np.int32)), b.dev(a.indices.astype(np.int32)), b.dev(a.data)
+                assert b.l.cusparseCreateCsr(ctypes.byref(d), m, m, a.nnz, p, i, v, 2, 2, 0, 0) == 0
+            c = c_void_p()
+            assert b.l.cusparseCreateCsr(ctypes.byref(c), m, m, 0, 0, 0, 0, 2, 2, 0, 0) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            sd = c_void_p()
+            assert b.l.cusparseSpGEMM_createDescr(ctypes.byref(sd)) == 0
+            size = ctypes.c_size_t(8)
+            buf = b.cu.alloc(bytes(64))
+            assert b.l.cusparseSpGEMM_workEstimation(b.sh, 0, 0, ctypes.byref(al), d, d, ctypes.byref(be), c, 0, 0, sd,
+                                                     ctypes.byref(size), c_void_p(buf)) == 0
+            return lambda: b.l.cusparseSpGEMM_compute(b.sh, 0, 0, ctypes.byref(al), d, d, ctypes.byref(be), c, 0, 0, sd,
+                                                      ctypes.byref(size), c_void_p(buf))
+        out.append(("spgemm %dx%d d=%g%s" % (m, m, density, " skew" if skew else ""), run))
+
+    def sddmm(m, n, k, density, row=True):
+        """SDDMM (C = (A B) o spy(C), C m x n CSR): row, A m x k and K n x k row-major with op(B) = K^T (attention's
+        Q K^T, a mask); else A and B column-major, op N"""
+        def run(b):
+            d, a, _ = csr(b, m, n, density)
+            am, bm = c_void_p(), c_void_p()
+            av = b.dev(rng.standard_normal(m * k).astype(np.float32))
+            bv = b.dev(rng.standard_normal(k * n).astype(np.float32))
+            if row:
+                assert b.l.cusparseCreateDnMat(ctypes.byref(am), m, k, k, av, 0, 2) == 0
+                assert b.l.cusparseCreateDnMat(ctypes.byref(bm), n, k, k, bv, 0, 2) == 0
+            else:
+                assert b.l.cusparseCreateDnMat(ctypes.byref(am), m, k, m, av, 0, 1) == 0
+                assert b.l.cusparseCreateDnMat(ctypes.byref(bm), k, n, k, bv, 0, 1) == 0
+            al, be = ctypes.c_float(1), ctypes.c_float(0)
+            opb = 1 if row else 0
+            return lambda: b.l.cusparseSDDMM(b.sh, 0, opb, ctypes.byref(al), am, bm, ctypes.byref(be), d, 0, 0, None)
+        out.append(("sddmm %dx%dx%d d=%g %s" % (m, n, k, density, "QK^T" if row else "NN"), run))
+
+    sddmm(512, 512, 64, 0.1)
+    sddmm(512, 512, 64, 0.1, row=False)
+    sddmm(4000, 4000, 32, 1e-3)
+
+    spgemm(4000, 1e-3)
+    spgemm(2000, 4e-3)
+    spgemm(4000, 1e-3, skew=True)
+
+    spsv(4000, "rand")
+    spsv(4000, "deep")
+    spsv(40000, "wide")
+    spsv(4000, "rand", cols=16)
+
     def solver(fn, n):
         def run(b):
             a = rng.standard_normal((n, n))
@@ -215,6 +309,26 @@ def cases():
         solver(fn, 32)
         solver(fn, 64)
         solver(fn, 192)
+    def csolver(fn, n):
+        """complex64 getrf / potrf / geqrf"""
+        def run(b):
+            a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+            if fn == "potrf":
+                a = a @ a.conj().T + n * np.eye(n)
+            else:
+                a += n * 0.25 * np.eye(n)
+            pa = b.dev(np.asfortranarray(a.astype(np.complex64)).tobytes(order="F"))
+            inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(8 * n))
+            if fn == "geqrf":
+                return lambda: b.l.cusolverDnCgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(piv), None, 0, c_void_p(inf))
+            if fn == "getrf":
+                return lambda: b.l.cusolverDnCgetrf(b.dn, n, n, c_void_p(pa), n, None, c_void_p(piv), c_void_p(inf))
+            return lambda: b.l.cusolverDnCpotrf(b.dn, 0, n, c_void_p(pa), n, None, 0, c_void_p(inf))
+        out.append(("solver c%s %d" % (fn, n), run))
+
+    for fn in ("getrf", "potrf", "geqrf"):
+        csolver(fn, 64)
+        csolver(fn, 192)
     solver("syevd", 40)
     solver("syevd", 48)
     solver("syevd", 160)

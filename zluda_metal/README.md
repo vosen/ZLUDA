@@ -236,10 +236,14 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
-  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
+  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
+  `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32)
+* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx` with every type f32, f64, complex f32 or complex f64 (`ScalEx` also a real
+  alpha for complex data); other type combinations return `CUBLAS_STATUS_NOT_SUPPORTED`
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
 * S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `gelsBatched` and the complex batched LU / QR;
+* not implemented (not exported): `gelsBatched` and the complex `geqrfBatched` (the complex batched LU,
+  `getrf getrs getri matinvBatched`, is in `src/solver/complex.rs`);
   matrices beyond 2^31 elements
 
 ### cuFFT (`src/fft.rs`)
@@ -258,6 +262,9 @@ or `cufftSetStream` made before the plan is kept).
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
 * `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
   ranks 1 to 3, batches
+* the single-GPU Xt API that PyTorch plans with: `cufftXtMakePlanMany` and `cufftXtGetSizeMany` (cudaDataType_t
+  input / output / execution types: f32 and f64 real and complex; f16 and bf16 return `CUFFT_NOT_SUPPORTED`) and
+  `cufftXtExec` (the plan's transform; a real transform's direction is implied)
 * contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
   points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
@@ -291,8 +298,30 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   per-column sort: four launches, integer atomics only, so deterministic; 4000 x 4000 at 1e-3 23.6 us);
   `SparseToDense` (CSR and CSC rows, COO entries written straight into the zeroed matrix: no sort),
   `DenseToSparse` to CSR (a count per row, the scan, then each row written in order)
-* not implemented: mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, DenseToSparse to CSC / COO, the rest of the
-  legacy (pre-12) API
+* `SpSV` and `SpSM` (`_createDescr _destroyDescr _bufferSize _analysis _solve _updateMatrix`; `src/sparse/trsv.rs`):
+  f32 and f64, every format and op(A), op(B) N / T and both dense orders, the fill mode and diagonal type set by
+  `SpMatSetAttribute` (the other triangle's entries ignored). The analysis groups op(A)'s rows into level sets on the
+  host (a row's level is one past the deepest row it reads) and numbers them in level order; each solve gathers the
+  values into that order on the host, so new values (`_updateMatrix`'s, or the matrix's own) need no new analysis. A
+  level of at least 2048 rows x columns gets a launch over the whole grid (`ZLUDA_SPSV_WIDE`); a run of narrower
+  levels is one workgroup of up to 1024 threads with a barrier between levels, pipelined (each thread's item of the
+  next level loaded before the barrier) when every level fits one item per thread. Simulated: random lower 4000 at 5
+  per row 37.2 us, a bidiagonal 4000 (a level per row) 1605.5, 40000 rows in four levels 21.5, SpSM 4000 x 16
+  columns 93.7. `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (210 cases)
+* `SpGEMM` (`_createDescr _destroyDescr _workEstimation _getNumProducts _estimateMemory _compute _copy`;
+  `src/sparse/spgemm.rs`): C = alpha op(A) op(B) + beta C, f32 and f64, A and B in any format and op, C CSR with
+  either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
+  own entries join them) and lists each entry's products in A's row order; the device sums each entry's products in
+  registers, a thread per entry (deterministic). Simulated compute, A A: 4000 x 4000 at 4 per row 6.0 us, 2000 x 2000
+  at 8 per row 8.1. `tests/sparse/test_spgemm.py` checks it against scipy (26 cases)
+* `SDDMM` (`_bufferSize _preprocess`; `src/sparse/sddmm.rs`): C = alpha (op(A) op(B)) o spy(C) + beta C, f32 and
+  f64, A and B dense in either order and op, C in CSR, CSC or COO with either index width and base; beta 0 does not
+  read C. The host lists C's entries; the device takes a cluster of lanes per entry along k (8 from k = 16, 4 from
+  k = 4, else a thread; `ZLUDA_SDDMM_L`), reduced in a fixed order. Simulated, f32: 512 x 512 x 64 at 10% (Q K^T)
+  10.3 us (43.7 with a thread per entry), column-major 12.6, 4000 x 4000 x 32 at 0.1% 8.4.
+  `tests/sparse/test_sddmm.py` checks it against numpy (60 cases)
+* not implemented: mixed-precision data, the SpGEMMreuse API, DenseToSparse to CSC / COO, the rest of the legacy (pre-12)
+  API
 
 ### cuBLASLt (`src/blaslt.rs`)
 
@@ -409,8 +438,9 @@ trsv / trsm, syrk's edge scalars and pointer-array batches.
 ### cuSOLVER (`src/solver.rs`)
 
 cuSOLVER's dense API (through a `libcusolver.so.11` link), on cuBLAS's kernels and its own panel kernels (MLIR, `solver/gen_kernels.py` on `mlir/mlirgen.py`, `solver/build.sh`, checked-in `solver/zluda_solver.agx.o`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
-syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
-`bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
+syevd gesvd syevj syevjBatched gesvdj gesvdjBatched` (with their `syevjInfo` / `gesvdjInfo` objects: tolerance,
+max sweeps, and the residual and sweeps of the last call), the 64-bit `cusolverDnX` forms of getrf, getrs, potrf,
+potrs, geqrf, syevd and gesvd, and their `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
 them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
 of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
 holding the row in registers (as many rows as the kernel's registers allow a workgroup; taller LU panels in
@@ -451,8 +481,20 @@ works on A + sI, s the largest column sum of |A| (positive semidefinite, so ±λ
 eigenvalues as the Rayleigh quotients vᵀAv; gesvd's U is the normalized columns, completed to an orthonormal basis
 on the host for job A or (numerically) zero singular values. A gesvd of m >= 2n (except U over A, job O)
 factors A = QR first, rotates R's n-row columns and takes U = Q U_R by ormqr (gesvd 48, 96 x 48: 702 -> 599 us,
-residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). Not
-implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the 64-bit `Xgesvd`.
+residual and orthogonality errors a little lower; `ZLUDA_SOLVER_GESVD_QR=0` turns it off). syevj and gesvdj
+are the same Jacobi code with the info object's tolerance (the rotation threshold is the larger of it and the dot
+products' rounding noise) and sweep limit; gesvdj takes any m x n (m < n as the SVD of Aᵀ) and returns V, and its
+residual |A - U S Vᵀ|_F is computed from a copy of A (syevj's |A V - V diag(λ)|_F from the GEMM it already does);
+the batched forms loop over the matrices. Complex (`src/solver/complex.rs`): C / Z `getrf getrs potrf potrs
+potrfBatched potrsBatched geqrf ungqr unmqr` with their `bufferSize` queries and the `cusolverDnX` getrf, getrs,
+potrf, potrs and geqrf for
+CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatched matinvBatched`), blocked the same way on cuBLAS's complex trsm, gemm and herk, with complex panel kernels
+(`solver/gen_extra.py`): LU pivoting on the largest |re| + |im| (LAPACK's icamax) with the rows in registers,
+Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
+192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2` (one workgroup, the
+panel in device memory), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
+zlarft) in three complex gemms (cgeqrf 192: 3048.6 us). `tests/solver/test_solver_complex.py`. Not implemented:
+complex eigen and singular value routines, `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

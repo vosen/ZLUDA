@@ -963,6 +963,9 @@ def main():
     for p, t in TYPES.items():
         funcs += [getf2(p, t), getf2r(p, t), getf2r(p, t, single=True), laswp(p, t), potf2(p, t), geqr2r(p, t), geqr2r(p, t, single=True), jrot(p, t), jsmall(p, t), jsmall(p, t, 2), jblock(p, t), jblock(p, t, 8), jinit(p, t),
                   diagadd(p, t), coldot(p, t), permcols(p, t)]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import gen_extra  # the complex kernels
+    funcs += gen_extra.kernels()
     print(module("zluda_solver", funcs))
 
 
