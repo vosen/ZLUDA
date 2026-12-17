@@ -131,6 +131,9 @@ entry! {
 
 // --------------------------------------------------------------------------- iterative refinement: IRS objects
 
+// ABI values (numbers only, no declarations copied). Checked against the open-source, MIT-licensed
+// CUDA.jl bindings (lib/cusolver/src/libcusolver.jl) and the public cuSOLVER documentation; no NVIDIA
+// header was read.
 const IRS_PARAMS_NOT_INITIALIZED: cusolverStatus_t = 12;
 const IRS_PARAMS_INVALID_PREC: cusolverStatus_t = 14;
 const IRS_PARAMS_INVALID_REFINE: cusolverStatus_t = 15;

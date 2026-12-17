@@ -15,6 +15,7 @@
 
 use super::*;
 
+// Same value as cusparseError_t::ZERO_PIVOT in this repository's cuda_types/src/cusparse.rs.
 const STATUS_ZERO_PIVOT: cusparseStatus_t = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
