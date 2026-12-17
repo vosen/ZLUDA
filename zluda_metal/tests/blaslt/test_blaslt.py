@@ -2,7 +2,7 @@
 """ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
 against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
 outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
-strided batches, the algorithm API (ids, init, check, attributes), the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
+strided batches, the algorithm API (ids, init, check, attributes), MatrixTransform, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -383,6 +383,74 @@ def algos(lt, name="algos"):
 
 
 CASES.append(algos)
+
+
+def transform(lt, name="matrix_transform"):
+    """cublasLtMatrixTransform: C = alpha op(A) + beta op(B) for f32 / f64 with COL / ROW layouts (an order
+    conversion with B absent), transposes, padded leading dimensions, strided batches, device scalars; the
+    descriptor's attributes read back"""
+    l, e = lt.l, 0.0
+    l.cublasLtMatrixTransformDescCreate.argtypes = [c_void_p, c_int]
+    l.cublasLtMatrixTransformDescSetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t]
+    l.cublasLtMatrixTransformDescGetAttribute.argtypes = [c_void_p, c_int, c_void_p, c_size_t, c_void_p]
+    l.cublasLtMatrixTransform.argtypes = [c_void_p] * 11
+    rng = np.random.default_rng(31)
+    for t, (ta, tb), (oa, ob, oc), with_b, batch, dev in (
+            ("f32", (0, 0), (0, 1, 1), False, 1, False), ("f64", (1, 0), (1, 0, 0), True, 1, False),
+            ("f32", (0, 1), (1, 1, 0), True, 3, True), ("f64", (1, 1), (0, 0, 1), True, 2, False)):
+        m, n = 13, 9
+        dt = np.float32 if t == "f32" else np.float64
+        A = rng.standard_normal((batch, m, n) if ta == 0 else (batch, n, m))
+        B = rng.standard_normal((batch, m, n) if tb == 0 else (batch, n, m))
+        C = rng.standard_normal((batch, m, n))
+        lda = (A.shape[1] if oa == 0 else A.shape[2]) + 2
+        ldb = (B.shape[1] if ob == 0 else B.shape[2]) + 1
+        ldc = (m if oc == 0 else n) + 3
+        sa, sb, sc = lda * (A.shape[2] if oa == 0 else A.shape[1]) + 5, ldb * (B.shape[2] if ob == 0 else B.shape[1]) + 2, ldc * (n if oc == 0 else m) + 4
+        Ab, Bb, Cb = (store(x, o, ld, s_).astype(dt) for x, o, ld, s_ in ((A, oa, lda, sa), (B, ob, ldb, sb), (C, oc, ldc, sc)))
+        pa, pb, pc = lt.cu.alloc(Ab.tobytes()), lt.cu.alloc(Bb.tobytes()), lt.cu.alloc(Cb.tobytes())
+        la = lt.layout(t, A.shape[1], A.shape[2], lda, oa, batch, sa)
+        lb = lt.layout(t, B.shape[1], B.shape[2], ldb, ob, batch, sb)
+        lc = lt.layout(t, m, n, ldc, oc, batch, sc)
+        d = c_void_p()
+        lt.ok(l.cublasLtMatrixTransformDescCreate(ctypes.byref(d), CODES[t]), "TransformDescCreate")
+        lt.set("cublasLtMatrixTransformDescSetAttribute", d, 2, ta, ctypes.c_int32)
+        lt.set("cublasLtMatrixTransformDescSetAttribute", d, 3, tb, ctypes.c_int32)
+        x, w = ctypes.c_int32(), c_size_t()
+        lt.ok(l.cublasLtMatrixTransformDescGetAttribute(d, 2, ctypes.byref(x), 4, ctypes.byref(w)), "TransformDescGet")
+        e += float(x.value != ta or w.value != 4)
+        alpha, beta = 1.5, (-0.5 if with_b else 0.0)
+        sct = ctypes.c_float if t == "f32" else ctypes.c_double
+        if dev:
+            lt.set("cublasLtMatrixTransformDescSetAttribute", d, 1, 1, ctypes.c_int32)
+            al = c_void_p(lt.cu.alloc(np.array([alpha], dt).tobytes()))
+            be = c_void_p(lt.cu.alloc(np.array([beta], dt).tobytes()))
+        else:
+            ah, bh = sct(alpha), sct(beta)
+            al, be = ctypes.cast(ctypes.byref(ah), c_void_p), ctypes.cast(ctypes.byref(bh), c_void_p)
+        lt.ok(l.cublasLtMatrixTransform(lt.h, d, al, pa, la, be, pb if with_b else None, lb if with_b else None, pc, lc,
+                                        None), "MatrixTransform")
+        got = load(np.frombuffer(lt.cu.read(pc, Cb.nbytes), dt).astype(np.float64), oc, ldc, C.shape, sc)
+        Ar = load(Ab.astype(np.float64), oa, lda, A.shape, sa)
+        Br = load(Bb.astype(np.float64), ob, ldb, B.shape, sb)
+        want = alpha * (Ar.transpose(0, 2, 1) if ta else Ar)
+        if with_b:
+            want = want + beta * (Br.transpose(0, 2, 1) if tb else Br)
+        e = max(e, float(np.max(np.abs(got - want)) / np.max(np.abs(want))) / (1e-6 if t == "f32" else 1e-14))
+        # the gaps between C's matrices are left as they were
+        mask = np.ones(Cb.size, bool)
+        for q in range(batch):
+            for i in range(m):
+                for j in range(n):
+                    mask[q * sc + (j * ldc + i if oc == 0 else i * ldc + j)] = False
+        e += float(not np.array_equal(np.frombuffer(lt.cu.read(pc, Cb.nbytes), dt)[mask], Cb[mask]))
+        for h in (la, lb, lc):
+            l.cublasLtMatrixLayoutDestroy(h)
+        l.cublasLtMatrixTransformDescDestroy(d)
+    return e, 1.0
+
+
+CASES.append(transform)
 
 
 def main():

@@ -356,7 +356,7 @@ cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM
 op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
 differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
 in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
-`tests/blaslt/test_blaslt.py` checks it against numpy (310 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
+`tests/blaslt/test_blaslt.py` checks it against numpy (311 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
@@ -364,12 +364,14 @@ the dreamy-clarke line) types, transposes and orders again.
   GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
   `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic` (NOT_SUPPORTED for what `Matmul` refuses),
   `Matmul`; the algorithm API for its one algorithm (id 0): `MatmulAlgoGetIds Init Check CheckForStream
-  CapGetAttribute ConfigSet/GetAttribute` (configuration attributes kept in the algorithm, not used)
+  CapGetAttribute ConfigSet/GetAttribute` (configuration attributes kept in the algorithm, not used);
+  `MatrixTransformDescCreate/Init/Destroy/Set/GetAttribute`, `MatrixTransform` (C = alpha op(A) + beta op(B), f32 / f64,
+  COL / ROW orders: an order conversion with B absent; batched; cuBLAS's geam kernel)
 * data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
   RELU_BIAS, GELU, GELU_BIAS; int8 A / B into an int32 C / D (`CUBLAS_COMPUTE_32I`, int32 scale type, no epilogue)
   or an f32 C / D (`CUBLAS_COMPUTE_32F`, f32 scale type, any of the epilogues)
 * not implemented: fp8 / complex data, int8 outputs, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
-  matrix transforms (`cublasLtMatrixTransform`)
+  `MatrixTransform` of f16 / bf16 / int8 data
 
 ### cuRAND (`src/rand.rs`)
 

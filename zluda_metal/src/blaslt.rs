@@ -460,6 +460,106 @@ unsafe fn algo_check(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, a: cublasL
     Ok(())
 }
 
+/// cublasLtMatrixTransformDesc: the scale type, pointer mode and the operations on A and B
+pub struct TransformDesc {
+    scale: u32,
+    pointer_mode: i32,
+    ta: i32,
+    tb: i32,
+}
+pub type cublasLtMatrixTransformDesc_t = *mut TransformDesc;
+
+/// A scale factor (of the transform's scale type) in its pointer mode, as f64
+unsafe fn transform_scalar(d: &TransformDesc, p: *const c_void) -> Result<f64, Status> {
+    if p.is_null() {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let size = elem_size(d.scale) as usize;
+    let mut raw = [0u8; 8];
+    if d.pointer_mode == 1 {
+        let (hp, n) = agx::host_pointer(p as u64).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        if (n as usize) < size {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        std::ptr::copy_nonoverlapping(hp, raw.as_mut_ptr(), size);
+    } else {
+        std::ptr::copy_nonoverlapping(p as *const u8, raw.as_mut_ptr(), size);
+    }
+    Ok(match d.scale {
+        R_64F => f64::from_le_bytes(raw),
+        R_32F => f32::from_le_bytes(raw[..4].try_into().unwrap()) as f64,
+        _ => return Err(CUBLAS_STATUS_NOT_SUPPORTED),
+    })
+}
+
+/// (row stride, column stride) of op(X)(i, j) in X's layout
+fn layout_strides(l: &Layout, op: i32) -> (i64, i64) {
+    let (rs, cs) = if l.order == ORDER_ROW { (l.ld, 1) } else { (1, l.ld) };
+    if op == OP_N {
+        (rs, cs)
+    } else {
+        (cs, rs)
+    }
+}
+
+/// C = alpha op(A) + beta op(B) for f32 / f64 matrices of any of the COL / ROW orders (an order conversion when
+/// B is absent), batched as the layouts' strides say: cuBLAS's geam kernel, a launch per batch
+#[allow(clippy::too_many_arguments)]
+unsafe fn transform(d: &TransformDesc, alpha: *const c_void, a: u64, al: &Layout, beta: *const c_void, b: u64,
+                    bl: Option<&Layout>, c: u64, cl: &Layout) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    let (m, n) = (cl.rows as i64, cl.cols as i64);
+    let shape_ok = |l: &Layout, op: i32| if op == OP_N { l.rows as i64 == m && l.cols as i64 == n } else { l.cols as i64 == m && l.rows as i64 == n };
+    if ![d.ta, d.tb].iter().all(|&o| matches!(o, 0..=2)) || !shape_ok(al, d.ta) || bl.is_some_and(|l| !shape_ok(l, d.tb)) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let ls: Vec<&Layout> = [Some(al), bl, Some(cl)].into_iter().flatten().collect();
+    if ls.iter().any(|l| l.order != ORDER_COL && l.order != ORDER_ROW) {
+        return Err(fail("cublasLtMatrixTransform: only the COL and ROW orders are supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    if ls.iter().any(|l| l.ty != cl.ty) || !matches!((cl.ty, d.scale), (R_32F, R_32F) | (R_64F, R_64F)) {
+        return Err(fail(format!("cublasLtMatrixTransform: data type {} with scale type {}", cl.ty, d.scale),
+                        CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    let batch = cl.batch.max(1);
+    if ls.iter().any(|l| l.batch > 1 && l.batch != batch) {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let al_v = transform_scalar(d, alpha)?;
+    let be_v = if bl.is_some() { transform_scalar(d, beta)? } else { 0.0 };
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    let (ars, acs) = layout_strides(al, d.ta);
+    let (brs, bcs) = bl.map_or((0, 0), |l| layout_strides(l, d.tb));
+    let (crs, ccs) = layout_strides(cl, OP_N);
+    let big = |v: i64| v > i32::MAX as i64;
+    if [m, n, ars, acs, brs, bcs, crs, ccs].iter().any(|v| big(*v)) {
+        return Err(fail("cuBLASLt: dimensions beyond 2^31 are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+    }
+    // (B not read where beta is 0: A's address stands in for an absent B)
+    let (b, bl) = match bl {
+        Some(l) if b != 0 => (b, l),
+        _ => (a, al),
+    };
+    let es = elem_size(cl.ty);
+    for q in 0..batch as i64 {
+        let at = |p: u64, l: &Layout| p + (q * batch_stride(l) * es as i64) as u64;
+        let (pa, pb, pc) = (at(a, al), at(b, bl), at(c, cl));
+        let (m, n) = (m as i32, n as i32);
+        let (ars, acs, brs, bcs, crs, ccs) = (ars as i32, acs as i32, brs as i32, bcs as i32, crs as i32, ccs as i32);
+        if cl.ty == R_64F {
+            crate::blas::geam_launch::<f64>(m, n, 0, al_v, pa, 0, ars, acs, 0, 0, be_v, pb, 0, brs, bcs, pc, 0, crs, ccs)?;
+        } else {
+            crate::blas::geam_launch::<f32>(m, n, 0, al_v as f32, pa, 0, ars, acs, 0, 0, be_v as f32, pb, 0, brs, bcs, pc,
+                                            0, crs, ccs)?;
+        }
+    }
+    Ok(())
+}
+
 // ================================================================================================= entry points
 
 macro_rules! entry {
@@ -756,6 +856,65 @@ entry! {
         let (al, bl, cl, dl) = (al.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?, bl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?,
                                 cl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?, dl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?);
         matmul(desc, alpha, a as u64, al, b as u64, bl, beta, c as u64, cl, d as u64, dl)
+    }
+    fn cublasLtMatrixTransformDescCreate(d: *mut cublasLtMatrixTransformDesc_t, scale: u32) {
+        if d.is_null() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        *d = Box::into_raw(Box::new(TransformDesc { scale, pointer_mode: 0, ta: OP_N, tb: OP_N }));
+        Ok(())
+    }
+    fn cublasLtMatrixTransformDescInit_internal(d: cublasLtMatrixTransformDesc_t, size: usize, scale: u32) {
+        // the caller's storage (cublasLtMatrixTransformDescOpaque_t, 64 bytes)
+        if d.is_null() || size < std::mem::size_of::<TransformDesc>() {
+            return Err(CUBLAS_STATUS_INVALID_VALUE);
+        }
+        std::ptr::write(d, TransformDesc { scale, pointer_mode: 0, ta: OP_N, tb: OP_N });
+        Ok(())
+    }
+    fn cublasLtMatrixTransformDescDestroy(d: cublasLtMatrixTransformDesc_t) {
+        if !d.is_null() {
+            drop(Box::from_raw(d));
+        }
+        Ok(())
+    }
+    fn cublasLtMatrixTransformDescSetAttribute(d: cublasLtMatrixTransformDesc_t, attr: c_int, buf: *const c_void,
+                                               size: usize) {
+        let d = d.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let v = read_attr(buf, size)?;
+        match attr {
+            0 => d.scale = v as u32,
+            1 => d.pointer_mode = v as i32,
+            2 => d.ta = v as i32,
+            3 => d.tb = v as i32,
+            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        }
+        Ok(())
+    }
+    fn cublasLtMatrixTransformDescGetAttribute(d: cublasLtMatrixTransformDesc_t, attr: c_int, buf: *mut c_void,
+                                               size: usize, written: *mut usize) {
+        let d = d.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let v = match attr {
+            0 => d.scale as i64,
+            1 => d.pointer_mode as i64,
+            2 => d.ta as i64,
+            3 => d.tb as i64,
+            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        };
+        write_attr(buf, size, written, v, 4)
+    }
+    fn cublasLtMatrixTransform(h: cublasLtHandle_t, d: cublasLtMatrixTransformDesc_t, alpha: *const c_void,
+                               a: *const c_void, al: cublasLtMatrixLayout_t, beta: *const c_void, b: *const c_void,
+                               bl: cublasLtMatrixLayout_t, c: *mut c_void, cl: cublasLtMatrixLayout_t,
+                               _stream: *mut c_void) {
+        if h.is_null() {
+            return Err(CUBLAS_STATUS_NOT_INITIALIZED);
+        }
+        let d = d.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let (al, cl) = (al.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?, cl.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?);
+        // B absent (a null layout or pointer): C = alpha op(A)
+        let bl = if b.is_null() { None } else { bl.as_ref() };
+        transform(d, alpha, a as u64, al, beta, b as u64, bl, c as u64, cl)
     }
 }
 
