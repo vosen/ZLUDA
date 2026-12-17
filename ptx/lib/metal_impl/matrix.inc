@@ -27,7 +27,7 @@
     typedef uint64_t mx_u64x4 __attribute__((ext_vector_type(4)));
     typedef float mx_f32x4 __attribute__((ext_vector_type(4)));
 
-    MX_INL int mx_lane() { return (int)__zluda_metal_thread_index_in_simdgroup(); }
+    MX_INL int mx_lane() { return (int)(__zluda_metal_thread_index_in_simdgroup() & 31u); }
     MX_INL uint32_t mx_shfl(uint32_t v, int lane) { return air_simd_shuffle(v, (uint16_t)(lane & 31)); }
     MX_INL uint64_t mx_shfl64(uint64_t v, int lane)
     {
@@ -1433,6 +1433,18 @@ extern "C++"
         uint64_t idx = col ? (uint64_t)c * stride + r : (uint64_t)r * stride + c;
         return idx * (uint64_t)ew;
     }
+    // how a wmma fragment of ew-bit elements can be moved, given the OR of its address and row stride in bytes
+    // (pa; a warp vote, so the choice is uniform): 2, whole 32-bit registers (a register's elements are adjacent in
+    // a row-major matrix and every row 4-byte aligned); 1, one 16- / 32-bit access per element (each aligned);
+    // 0, byte by byte
+    MX_INL int mx_wm_words(int ew, int cols, int nel, bool col, uint32_t pa)
+    {
+        if (ew != 8 && ew != 16 && ew != 32) return 0;
+        const int per = 32 / ew;
+        if (!col && cols % per == 0 && nel % per == 0 && (uint32_t)air_simd_ballot((pa & 3u) != 0u) == 0u) return 2;
+        if (ew >= 16 && (uint32_t)air_simd_ballot((pa & (uint32_t)(ew / 8 - 1)) != 0u) == 0u) return 1;
+        return 0;
+    }
 #define MX_WMMA_LDST(SPACE, SNAME)                                                                        \
     MX_INL uint64_t mx_wm_rd_##SNAME(const uint8_t SPACE *p, uint32_t stride, uint32_t ctl, uint32_t nel, \
                                      int i)                                                               \
@@ -1463,6 +1475,34 @@ extern "C++"
     {                                                                                                     \
         int ew = (ctl >> 24) & 127, per = 32 / ew;                                                        \
         mx_u32x8 d = {0, 0, 0, 0, 0, 0, 0, 0};                                                            \
+        int rows, cols, ew2, sh;                                                                          \
+        bool col;                                                                                         \
+        mx_wm_geom(ctl, rows, cols, ew2, col);                                                            \
+        const uint32_t sb = stride * (uint32_t)(ew / 8), pa = (uint32_t)(uintptr_t)p | sb;                \
+        if ((sh = mx_wm_words(ew, cols, (int)nel, col, pa)) == 2)                                         \
+        {                                                                                                 \
+            /* whole 32-bit registers: per consecutive elements of one row, adjacent in memory */         \
+            for (int j = 0; j < (int)nel / per; j++)                                                      \
+            {                                                                                             \
+                int r, c;                                                                                 \
+                mx_wmPos(rows, cols, (int)nel, mx_lane(), j * per, r, c);                                 \
+                d = mx_put8(d, j, *(const uint32_t SPACE *)(p + ((uint64_t)r * sb + (uint32_t)(c * (ew / 8)))));                  \
+            }                                                                                             \
+            return d;                                                                                     \
+        }                                                                                                 \
+        if (sh == 1)                                                                                      \
+        {                                                                                                 \
+            /* one 16- or 32-bit access per element */                                                    \
+            for (int i = 0; i < (int)nel; i++)                                                            \
+            {                                                                                             \
+                int r, c;                                                                                 \
+                mx_wmPos(rows, cols, (int)nel, mx_lane(), i, r, c);                                       \
+                const uint8_t SPACE *q = p + (col ? (uint64_t)c * sb + (uint32_t)(r * (ew / 8)) : (uint64_t)r * sb + (uint32_t)(c * (ew / 8)));       \
+                uint32_t v = ew == 16 ? (uint32_t)*(const uint16_t SPACE *)q : *(const uint32_t SPACE *)q; \
+                d = mx_put8(d, i / per, mx_pick8(d, i / per) | (v << (ew * (i % per))));                  \
+            }                                                                                             \
+            return d;                                                                                     \
+        }                                                                                                 \
         for (int i = 0; i < (int)nel; i++)                                                                \
         {                                                                                                 \
             uint32_t v = (uint32_t)mx_wm_rd_##SNAME(p, stride, ctl, nel, i) & mx_mask(ew);                \
@@ -1479,6 +1519,33 @@ extern "C++"
     void FUNC(wmma_store_##SNAME)(uint8_t SPACE * p, mx_u32x8 v, uint32_t stride, uint32_t ctl, uint32_t nel) \
     {                                                                                                     \
         int ew = (ctl >> 24) & 127, per = 32 / ew;                                                        \
+        int rows, cols, ew2, sh;                                                                          \
+        bool col;                                                                                         \
+        mx_wm_geom(ctl, rows, cols, ew2, col);                                                            \
+        const uint32_t sb = stride * (uint32_t)(ew / 8), pa = (uint32_t)(uintptr_t)p | sb;                \
+        if ((sh = mx_wm_words(ew, cols, (int)nel, col, pa)) == 2)                                         \
+        {                                                                                                 \
+            for (int j = 0; j < (int)nel / per; j++)                                                      \
+            {                                                                                             \
+                int r, c;                                                                                 \
+                mx_wmPos(rows, cols, (int)nel, mx_lane(), j * per, r, c);                                 \
+                *(uint32_t SPACE *)(p + ((uint64_t)r * sb + (uint32_t)(c * (ew / 8)))) = mx_pick8(v, j);                          \
+            }                                                                                             \
+            return;                                                                                       \
+        }                                                                                                 \
+        if (sh == 1)                                                                                      \
+        {                                                                                                 \
+            for (int i = 0; i < (int)nel; i++)                                                            \
+            {                                                                                             \
+                int r, c;                                                                                 \
+                mx_wmPos(rows, cols, (int)nel, mx_lane(), i, r, c);                                       \
+                uint8_t SPACE *q = p + (col ? (uint64_t)c * sb + (uint32_t)(r * (ew / 8)) : (uint64_t)r * sb + (uint32_t)(c * (ew / 8)));             \
+                uint32_t x = (mx_pick8(v, i / per) >> (ew * (i % per))) & mx_mask(ew);                    \
+                if (ew == 16) *(uint16_t SPACE *)q = (uint16_t)x;                                         \
+                else *(uint32_t SPACE *)q = x;                                                            \
+            }                                                                                             \
+            return;                                                                                       \
+        }                                                                                                 \
         for (int i = 0; i < (int)nel; i++)                                                                \
             mx_wm_wr_##SNAME(p, stride, ctl, nel, i, (mx_pick8(v, i / per) >> (ew * (i % per))) & mx_mask(ew)); \
     }                                                                                                     \
