@@ -235,16 +235,22 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
   tpmv trsv tbsv tpsv`
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
-  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
+  geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `HgemmBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
   `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32)
-* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx` with every type f32, f64, complex f32 or complex f64 (`ScalEx` also a real
-  alpha for complex data); other type combinations return `CUBLAS_STATUS_NOT_SUPPORTED`
-* the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
-* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
-* not implemented (not exported): `gelsBatched` and the complex `geqrfBatched` (the complex batched LU,
-  `getrf getrs getri matinvBatched`, is in `src/solver/complex.rs`);
-  matrices beyond 2^31 elements
+* S / D `gemmGroupedBatched` and `GemmGroupedBatchedEx` (the types of `GemmBatchedEx`): a `gemmBatched` per
+  group on its stretch of the pointer arrays; the per-group arrays, alpha and beta included, are host memory
+* `Nrm2Ex DotEx DotcEx AxpyEx ScalEx CopyEx SwapEx IamaxEx IaminEx AsumEx RotEx` with every type f32, f64, complex
+  f32 or complex f64 (`ScalEx` also a real alpha for complex data, `RotEx` a real or complex sine);
+  `CsyrkEx Csyrk3mEx CherkEx Cherk3mEx Cgemm3mEx` and `Cgemm3mBatched Cgemm3mStridedBatched` (as `Cgemm`) for
+  complex f32 data; other type combinations return
+  `CUBLAS_STATUS_NOT_SUPPORTED`
+* the `_64` entry points of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`), except the grouped
+  gemms and the `Ex` forms added with them (`CopyEx` to `Cherk3mEx`, `HgemmBatched`)
+* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`),
+  the complex batched LU (`getrf getrs getri matinvBatched`, `src/solver/complex.rs`), S / D / C / Z `gelsBatched`
+  and C / Z `geqrfBatched` (`src/solver/extra.rs`)
+* not implemented: matrices beyond 2^31 elements, `tpttr trttp`, int8 `CsyrkEx`
 
 ### cuFFT (`src/fft.rs`)
 
