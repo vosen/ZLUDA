@@ -22,7 +22,7 @@
 //! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
 //! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
 //! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout); the
-//! single-GPU Xt API's XtMakePlanMany, XtGetSizeMany and XtExec (f32 / f64).
+//! single-GPU Xt API's XtMakePlanMany, XtGetSizeMany and XtExec (f32 / f64, and f16 / bf16 data transformed in f32).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
@@ -468,6 +468,8 @@ pub struct Plan {
     stream: *mut c_void,
     work: u64,
     auto_alloc: bool,
+    /// the Xt API's half-precision data (HALF_F16 / HALF_BF16), transformed in f32 (0: none)
+    half: u8,
 }
 
 unsafe impl Send for Plan {}
@@ -621,6 +623,7 @@ unsafe fn make_plan(
         stream: std::ptr::null_mut(),
         work: 0,
         auto_alloc: true,
+        half: 0,
     })
 }
 
@@ -646,7 +649,15 @@ fn contiguous_complex(l: &Layout, dims: [i64; 3]) -> bool {
     l.stride == 1 && l.e1 == dims[1] && l.e2 == dims[2] && l.dist == dims.iter().product::<i64>()
 }
 
+/// The transform of a plan of f32 / f64 data (a half-precision plan's data only through cufftXtExec)
 unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_int]) -> R {
+    if with_plan(plan, |p| p.half)? != 0 {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    exec_f(plan, idata, odata, dir, want)
+}
+
+unsafe fn exec_f(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_int]) -> R {
     let g = plans().lock().unwrap();
     let p = g.get(&plan).ok_or(CUFFT_INVALID_PLAN)?;
     if !want.contains(&p.kind) {
@@ -1400,6 +1411,7 @@ fn empty_plan() -> Plan {
         stream: std::ptr::null_mut(),
         work: 0,
         auto_alloc: true,
+        half: 0,
     }
 }
 
@@ -1696,9 +1708,12 @@ entry! {
 
 // ================================================================================================= the Xt API (one GPU)
 
-/// The transform of cufftXt's (input, output, execution) cudaDataType_t: f32 / f64 real and complex (f16 data is not
-/// supported)
-fn xt_kind(it: c_int, ot: c_int, et: c_int) -> Result<c_int, cufftResult> {
+const HALF_F16: u8 = 1;
+const HALF_BF16: u8 = 2;
+
+/// The transform of cufftXt's (input, output, execution) cudaDataType_t and its half-precision kind: f32 / f64 real
+/// and complex, and f16 / bf16 data (transformed in f32, converted on the way in and out)
+fn xt_kind(it: c_int, ot: c_int, et: c_int) -> Result<(c_int, u8), cufftResult> {
     const R32: c_int = 0;
     const R64: c_int = 1;
     const R16: c_int = 2;
@@ -1707,18 +1722,67 @@ fn xt_kind(it: c_int, ot: c_int, et: c_int) -> Result<c_int, cufftResult> {
     const C16: c_int = 6;
     const BF16: c_int = 14;
     const CBF16: c_int = 15;
-    match (it, ot, et) {
-        (R32, C32, C32) => Ok(CUFFT_R2C),
-        (C32, C32, C32) => Ok(CUFFT_C2C),
-        (C32, R32, C32) => Ok(CUFFT_C2R),
-        (R64, C64, C64) => Ok(CUFFT_D2Z),
-        (C64, C64, C64) => Ok(CUFFT_Z2Z),
-        (C64, R64, C64) => Ok(CUFFT_Z2D),
-        _ if [it, ot, et].iter().any(|t| matches!(*t, R16 | C16 | BF16 | CBF16)) => {
-            Err(fail(format!("cufftXt: half-precision transforms ({it}, {ot}, {et}) are not supported"), CUFFT_NOT_SUPPORTED))
-        }
-        _ => Err(CUFFT_INVALID_TYPE),
+    Ok(match (it, ot, et) {
+        (R32, C32, C32) => (CUFFT_R2C, 0),
+        (C32, C32, C32) => (CUFFT_C2C, 0),
+        (C32, R32, C32) => (CUFFT_C2R, 0),
+        (R64, C64, C64) => (CUFFT_D2Z, 0),
+        (C64, C64, C64) => (CUFFT_Z2Z, 0),
+        (C64, R64, C64) => (CUFFT_Z2D, 0),
+        (R16, C16, C16) => (CUFFT_R2C, HALF_F16),
+        (C16, C16, C16) => (CUFFT_C2C, HALF_F16),
+        (C16, R16, C16) => (CUFFT_C2R, HALF_F16),
+        (BF16, CBF16, CBF16) => (CUFFT_R2C, HALF_BF16),
+        (CBF16, CBF16, CBF16) => (CUFFT_C2C, HALF_BF16),
+        (CBF16, BF16, CBF16) => (CUFFT_C2R, HALF_BF16),
+        _ => return Err(CUFFT_INVALID_TYPE),
+    })
+}
+
+/// The scalars (2 per complex element) from a layout's first element to its last: `last` elements on the innermost
+/// axis
+fn span(l: &Layout, dims: [i64; 3], last: i64, batch: i64, complex: bool) -> i64 {
+    let top = (batch - 1) * l.dist + (((dims[0] - 1) * l.e1 + (dims[1] - 1)) * l.e2 + (last - 1)) * l.stride + 1;
+    top * if complex { 2 } else { 1 }
+}
+
+/// f16 / bf16 <-> f32 of `count` scalars
+unsafe fn convert(half: u8, to_f32: bool, count: i64, src: u64, dst: u64) -> R {
+    let h = if half == HALF_F16 { "f16" } else { "bf16" };
+    let name = if to_f32 { format!("cvt_{h}_f32") } else { format!("cvt_f32_{h}") };
+    let c = i32::try_from(count).map_err(|_| CUFFT_INVALID_SIZE)?;
+    crate::blas::cvt_launch(&name, c, 1, src, c, 0, dst, c, 0, 1).map_err(|_| CUFFT_EXEC_FAILED)
+}
+
+/// A half-precision plan's execution: the input's span converted to f32, the f32 transform (in place if the data
+/// is), the output's span converted back. The output span is first filled from the output (exact), so elements
+/// between the transform's are kept.
+unsafe fn exec_half(plan: cufftHandle, idata: u64, odata: u64, dir: c_int) -> R {
+    let (kind, half, dims, batch, inl, outl) = with_plan(plan, |p| {
+        (p.kind, p.half, p.dims, p.batch, p.inl.map(|l| (l.stride, l.dist, l.e1, l.e2)),
+         p.outl.map(|l| (l.stride, l.dist, l.e1, l.e2)))
+    })?;
+    let lay = |l: (i64, i64, i64, i64)| Layout { stride: l.0, dist: l.1, e1: l.2, e2: l.3 };
+    let in_place = idata == odata;
+    let (in_mode, out_mode) = match kind {
+        CUFFT_R2C => (1, 2),
+        CUFFT_C2R => (2, 1),
+        _ => (0, 0),
+    };
+    let il = inl.map(lay).unwrap_or_else(|| default_layout(dims, in_mode == 2, in_mode == 1 && in_place));
+    let ol = outl.map(lay).unwrap_or_else(|| default_layout(dims, out_mode == 2, out_mode == 1 && in_place));
+    let last = |mode: i32| if mode == 2 { dims[2] / 2 + 1 } else { dims[2] };
+    let ispan = span(&il, dims, last(in_mode), batch, in_mode != 1);
+    let ospan = span(&ol, dims, last(out_mode), batch, out_mode != 1);
+    let ti = Tmp::new(ispan.max(ospan) as u64 * 4)?;
+    let to = if in_place { None } else { Some(Tmp::new(ospan as u64 * 4)?) };
+    let tout = to.as_ref().map_or(ti.0, |t| t.0);
+    if !in_place {
+        convert(half, true, ospan, odata, tout)?;
     }
+    convert(half, true, ispan, idata, ti.0)?;
+    exec_f(plan, ti.0, tout, dir, &[kind])?;
+    convert(half, false, ospan, tout, odata)
 }
 
 entry! {
@@ -1726,9 +1790,9 @@ entry! {
                            istride: c_longlong, idist: c_longlong, itype: c_int, onembed: *mut c_longlong,
                            ostride: c_longlong, odist: c_longlong, otype: c_int, batch: c_longlong, work: *mut usize,
                            etype: c_int) {
-        let kind = xt_kind(itype, otype, etype)?;
+        let (kind, half) = xt_kind(itype, otype, etype)?;
         match cufftMakePlanMany64(plan, rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
-            CUFFT_SUCCESS => Ok(()),
+            CUFFT_SUCCESS => with_plan(plan, |p| p.half = half),
             e => Err(e),
         }
     }
@@ -1736,7 +1800,7 @@ entry! {
                           istride: c_longlong, idist: c_longlong, itype: c_int, onembed: *mut c_longlong,
                           ostride: c_longlong, odist: c_longlong, otype: c_int, batch: c_longlong, work: *mut usize,
                           etype: c_int) {
-        let kind = xt_kind(itype, otype, etype)?;
+        let (kind, _) = xt_kind(itype, otype, etype)?;
         match cufftGetSizeMany64(plan, rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
             CUFFT_SUCCESS => Ok(()),
             e => Err(e),
@@ -1744,13 +1808,19 @@ entry! {
     }
     fn cufftXtExec(plan: cufftHandle, input: *mut c_void, output: *mut c_void, direction: c_int) {
         // the plan's own transform; a real-to-complex one's direction is implied
-        let kind = with_plan(plan, |p| p.kind)?;
+        let (kind, half) = with_plan(plan, |p| (p.kind, p.half))?;
         let dir = match kind {
             CUFFT_R2C | CUFFT_D2Z => CUFFT_FORWARD,
             CUFFT_C2R | CUFFT_Z2D => CUFFT_INVERSE,
             _ => direction,
         };
-        exec(plan, input as u64, output as u64, dir, &[kind])
+        if input.is_null() || output.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        if half != 0 {
+            return exec_half(plan, input as u64, output as u64, dir);
+        }
+        exec_f(plan, input as u64, output as u64, dir, &[kind])
     }
 }
 

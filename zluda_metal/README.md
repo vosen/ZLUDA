@@ -263,8 +263,9 @@ or `cufftSetStream` made before the plan is kept).
 * `ExecC2C ExecZ2Z ExecR2C ExecD2Z ExecC2R ExecZ2D`, in place (real data in cuFFT's padded layout) and out of place,
   ranks 1 to 3, batches
 * the single-GPU Xt API that PyTorch plans with: `cufftXtMakePlanMany` and `cufftXtGetSizeMany` (cudaDataType_t
-  input / output / execution types: f32 and f64 real and complex; f16 and bf16 return `CUFFT_NOT_SUPPORTED`) and
-  `cufftXtExec` (the plan's transform; a real transform's direction is implied)
+  input / output / execution types: f32 and f64 real and complex, and f16 / bf16 data, which is transformed in f32
+  (cuBLAS's conversion kernels on the input's and output's spans around the f32 transform)) and `cufftXtExec` (the
+  plan's transform; a real transform's direction is implied)
 * contiguous axes with a large prime factor use Bluestein's algorithm (a power-of-two convolution of M >= 2n - 1
   points); where M fits one `{s,d}fft_smix` workgroup (f32 M = 2048) the whole convolution is one launch
   (`fft_smix_bs`: the chirp on the load, both transforms and the kernel's spectrum in threadgroup memory, the chirp
@@ -273,7 +274,7 @@ or `cufftSetStream` made before the plan is kept).
 * real transforms of even length n = 2m whose m-point transform is one `smix` launch fold the half-spectrum
   post-pass into its store (`fft_smix_rp`, R2C) and the inverse's pre-pass into its load (`fft_smix_rq`, C2R): one
   launch instead of two. `ZLUDA_FFT_NO_RPACK_FUSE=1` turns it off
-* not implemented: cufftXt (multi-GPU, callbacks), half-precision transforms
+* not implemented: cufftXt (multi-GPU, callbacks)
 
 ### cuSPARSE (`src/sparse.rs`)
 
