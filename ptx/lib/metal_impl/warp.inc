@@ -147,17 +147,16 @@
         uint32_t need = nbar_need(count);
         if (!__zluda_bar_arrive() && need >= ((tg_volume_core() + 31u) & ~31u))
         {
-            // the whole CTA: the AGX threadgroup barrier
-            if (tg_volume_core() && __zluda_metal_thread_position_in_threadgroup(0) == 0 &&
-                __zluda_metal_thread_position_in_threadgroup(1) == 0 && __zluda_metal_thread_position_in_threadgroup(2) == 0)
-                nbar_full = 0;
+            // the whole CTA: the AGX threadgroup barrier, twice.  The count only grows (modulo 2^32): each thread reads
+            // it before the first barrier (no thread adds before every thread has arrived there) and after the second
+            // (no thread adds for the next reduction before every thread has arrived at its first barrier, after its
+            // read here), and the difference is this reduction's count, whatever the memory held at the start.
+            uint32_t v0 = *(volatile SHARED_SPACE uint32_t *)&nbar_full;
             air_wg_barrier(3, 1);
-            if (leader)
-                __atomic_fetch_add(&nbar_full, mine, __ATOMIC_SEQ_CST);
+            if (leader && mine)
+                __atomic_fetch_add(&nbar_full, mine, __ATOMIC_RELAXED);
             air_wg_barrier(3, 1);
-            uint32_t r = *(volatile SHARED_SPACE uint32_t *)&nbar_full;
-            air_wg_barrier(3, 1);
-            return r;
+            return *(volatile SHARED_SPACE uint32_t *)&nbar_full - v0;
         }
         // (the generation is read before the SIMD-group barrier: the leader may complete the barrier and advance
         // it as soon as every lane has passed the barrier, and a lane reading it later would wait for the next one)
