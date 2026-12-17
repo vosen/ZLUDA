@@ -195,7 +195,15 @@ unsafe fn cjacobi<T: CElem>(m: usize, n: usize, b: &[T], withv: bool, o: &JOpts)
             .unwrap_or(if n <= 256 { 8 } else { 16 });
         let nblk = (ni + jb - 1) / jb;
         let nblk = (nblk + (nblk & 1)).max(2);
-        let name = format!("{}cjblock{}", T::P, if fit && rows <= 64 { "f2" } else { "" });
+        // register-only variants for columns of up to 64 and 128 rows, where their registers allow a SIMD group a pair
+        let v = match rows {
+            _ if !fit => "",
+            0..=64 => "f2",
+            65..=128 => "f4",
+            _ => "",
+        };
+        let name = format!("{}cjblock{v}", T::P);
+        let name = if LIB.max_block(&name) >= jb.clamp(1, 32) as u32 * 32 { name } else { format!("{}cjblock", T::P) };
         let mut done = 0;
         for _ in 0..maxsw {
             done += 1;
