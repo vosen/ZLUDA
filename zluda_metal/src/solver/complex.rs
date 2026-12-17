@@ -429,3 +429,217 @@ cublas_sd! {
         ainv: *const *mut c_void, ldi: c_int, inf: *mut c_int, batch: c_int)
         => cmatinv_batched(h, n, a, lda, ainv, ldi, inf, batch);
 }
+
+// ------------------------------------------------------------------------------------------- QR (complex)
+
+/// One block of reflectors H_1 ... H_k = I - V T V^H: V (rows x k, unit lower trapezoidal, explicit zeros and ones)
+/// and T (k x k upper triangular, LAPACK's zlarft) in device memory
+struct Block {
+    v: Tmp,
+    t: Tmp,
+    rows: c_int,
+    k: c_int,
+}
+
+/// the block of the k reflectors stored below the diagonal from A(j0, j0) (rows below j0), with their taus
+unsafe fn block<T: CElem>(bh: cublasHandle_t, rows: c_int, k: c_int, a: u64, lda: c_int, j0: c_int, taus: &[Cx<T>]) -> R<Block> {
+    let es = 2 * std::mem::size_of::<T>() as u64;
+    let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+    let mut vh: Vec<T> = Vec::with_capacity(2 * (rows * k) as usize);
+    for j in 0..k {
+        let mut col: Vec<T> = read_slice(ca::<T>(a, lda, j0, j0 + j), 2 * rows as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        for i in 0..=j as usize {
+            col[2 * i] = if i == j as usize { one } else { zero };
+            col[2 * i + 1] = zero;
+        }
+        vh.extend_from_slice(&col);
+    }
+    let v = tmp(vh.len() as u64 * es / 2)?;
+    write_slice(v.0, &vh).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    // G = V^H V, then T (zlarft, forward, columnwise): T(i, i) = tau_i, T(0:i, i) = -tau_i T(0:i, 0:i) G(0:i, i)
+    let g = tmp((k * k) as u64 * es)?;
+    let (c1, c0) = (cx::<T>(1.0), cx::<T>(0.0));
+    bl(blas::cgemm::<T>(bh, OP_C, OP_N, k, k, rows, &c1, v.0, rows, 0, v.0, rows, 0, &c0, g.0, k, 0, 1))?;
+    let gm: Vec<T> = read_slice(g.0, 2 * (k * k) as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let ku = k as usize;
+    let gv = |r: usize, c: usize| (gm[2 * (r + c * ku)].to_f64(), gm[2 * (r + c * ku) + 1].to_f64());
+    let mut t = vec![(0.0f64, 0.0f64); ku * ku];
+    let mul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    for i in 0..ku {
+        let ti = (taus[i][0].to_f64(), taus[i][1].to_f64());
+        t[i + i * ku] = ti;
+        for r in 0..i {
+            let mut s = (0.0, 0.0);
+            for l in r..i {
+                let p = mul(t[r + l * ku], gv(l, i));
+                s = (s.0 + p.0, s.1 + p.1);
+            }
+            let p = mul(ti, s);
+            t[r + i * ku] = (-p.0, -p.1);
+        }
+    }
+    let th: Vec<T> = t.iter().flat_map(|&(re, im)| [T::from_f64(re), T::from_f64(im)]).collect();
+    let tt = tmp((k * k) as u64 * es)?;
+    write_slice(tt.0, &th).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    Ok(Block { v, t: tt, rows, k })
+}
+
+/// C = op(B) C (left) or C op(B) (right) for B = I - V T V^H, op = ^H if herm: C has b.rows rows (left) or columns
+/// (right) and `other` columns (left) or rows (right)
+unsafe fn apply<T: CElem>(bh: cublasHandle_t, b: &Block, left: bool, herm: bool, c: u64, ldc: c_int, other: c_int) -> R {
+    if other == 0 || b.rows == 0 || b.k == 0 {
+        return Ok(());
+    }
+    let es = 2 * std::mem::size_of::<T>() as u64;
+    let (one, zero, mone) = (cx::<T>(1.0), cx::<T>(0.0), cx::<T>(-1.0));
+    let (k, rows) = (b.k, b.rows);
+    let w1 = tmp((k * other) as u64 * es)?;
+    let w2 = tmp((k * other) as u64 * es)?;
+    let ot = if herm { OP_C } else { OP_N };
+    if left {
+        // C -= V (op(T) (V^H C))
+        bl(blas::cgemm::<T>(bh, OP_C, OP_N, k, other, rows, &one, b.v.0, rows, 0, c, ldc, 0, &zero, w1.0, k, 0, 1))?;
+        bl(blas::cgemm::<T>(bh, ot, OP_N, k, other, k, &one, b.t.0, k, 0, w1.0, k, 0, &zero, w2.0, k, 0, 1))?;
+        bl(blas::cgemm::<T>(bh, OP_N, OP_N, rows, other, k, &mone, b.v.0, rows, 0, w2.0, k, 0, &one, c, ldc, 0, 1))
+    } else {
+        // C -= ((C V) op(T)) V^H
+        bl(blas::cgemm::<T>(bh, OP_N, OP_N, other, k, rows, &one, c, ldc, 0, b.v.0, rows, 0, &zero, w1.0, other, 0, 1))?;
+        bl(blas::cgemm::<T>(bh, OP_N, ot, other, k, k, &one, w1.0, other, 0, b.t.0, k, 0, &zero, w2.0, other, 0, 1))?;
+        bl(blas::cgemm::<T>(bh, OP_N, OP_C, other, rows, k, &mone, w2.0, other, 0, b.v.0, rows, 0, &one, c, ldc, 0, 1))
+    }
+}
+
+unsafe fn taus<T: CElem>(tau: u64, k: c_int) -> R<Vec<Cx<T>>> {
+    read_slice::<Cx<T>>(tau, k.max(0) as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+}
+
+/// geqrf: A = Q R, the reflectors' v below the diagonal (v(j) = 1 implied), tau[j]; panels of 32 columns by
+/// {q}geqr2, the trailing matrix by Q_panel^H in blocked form
+unsafe fn geqrf<T: CElem>(bh: cublasHandle_t, m: c_int, n: c_int, a: u64, lda: c_int, tau: u64) -> R {
+    if m < 0 || n < 0 || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let kmin = m.min(n);
+    let mut jj = 0;
+    while jj < kmin {
+        let jb = NB.min(kmin - jj);
+        let rows = m - jj;
+        klaunch(&format!("{}geqr2", T::Q), 1, (rows as u32).div_ceil(32).clamp(1, 32) * 32, &[
+            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a), ptr(tau),
+        ])?;
+        let nt = n - jj - jb;
+        if nt > 0 {
+            let tv = taus::<T>(tau + jj as u64 * 2 * std::mem::size_of::<T>() as u64, jb)?;
+            let b = block::<T>(bh, rows, jb, a, lda, jj, &tv)?;
+            apply::<T>(bh, &b, true, true, ca::<T>(a, lda, jj, jj + jb), lda, nt)?;
+        }
+        jj += jb;
+    }
+    Ok(())
+}
+
+/// the blocks of Q's k reflectors (stored in A of nq rows), each with its first row
+unsafe fn blocks<T: CElem>(bh: cublasHandle_t, nq: c_int, k: c_int, a: u64, lda: c_int, tau: u64) -> R<Vec<(c_int, Block)>> {
+    let tv = taus::<T>(tau, k)?;
+    let mut out = vec![];
+    let mut jj = 0;
+    while jj < k {
+        let jb = NB.min(k - jj);
+        out.push((jj, block::<T>(bh, nq - jj, jb, a, lda, jj, &tv[jj as usize..(jj + jb) as usize])?));
+        jj += jb;
+    }
+    Ok(out)
+}
+
+/// ungqr: the first n columns of Q = H_1 ... H_k (m x m) in A
+unsafe fn ungqr<T: CElem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int, tau: u64) -> R {
+    if m < 0 || n < 0 || n > m || k < 0 || k > n || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let bh = h.bh();
+    let bs = blocks::<T>(bh, m, k, a, lda, tau)?;
+    let mut col = vec![T::from_f64(0.0); 2 * m as usize];
+    for j in 0..n as usize {
+        col[2 * j] = T::from_f64(1.0);
+        write_slice(ca::<T>(a, lda, 0, j as c_int), &col).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        col[2 * j] = T::from_f64(0.0);
+    }
+    // Q I = B_1 (B_2 (... B_last I)): columns left of a block's first row are untouched by it
+    for (jj, b) in bs.iter().rev() {
+        apply::<T>(bh, b, true, false, ca::<T>(a, lda, *jj, *jj), lda, n - jj)?;
+    }
+    Ok(())
+}
+
+/// unmqr: C = op(Q) C (left) or C op(Q) (right), op N or C (conjugate transpose), Q from geqrf's k reflectors
+unsafe fn unmqr<T: CElem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: u64, lda: c_int,
+                          tau: u64, c: u64, ldc: c_int) -> R {
+    let nq = if side == LEFT { m } else { n };
+    if !matches!(side, LEFT | RIGHT) || !matches!(trans, OP_N | OP_C) || m < 0 || n < 0 || k < 0 || k > nq
+        || lda < nq.max(1) || ldc < m.max(1)
+    {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    let bh = h.bh();
+    let left = side == LEFT;
+    let herm = trans == OP_C;
+    let bs = blocks::<T>(bh, nq, k, a, lda, tau)?;
+    // Q = B_1 B_2 ...: Q C and C Q^H take the blocks backwards, Q^H C and C Q forwards
+    let backwards = left != herm;
+    let order: Vec<&(c_int, Block)> = if backwards { bs.iter().rev().collect() } else { bs.iter().collect() };
+    for (jj, b) in order {
+        if left {
+            apply::<T>(bh, b, true, herm, ca::<T>(c, ldc, *jj, 0), ldc, n)?;
+        } else {
+            apply::<T>(bh, b, false, herm, ca::<T>(c, ldc, 0, *jj), ldc, m)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn geqrf_entry<T: CElem>(h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                                           tau: *mut c_void, inf: *mut c_int) -> R {
+    geqrf::<T>(hd(h)?.bh(), m, n, a as u64, lda, tau as u64)?;
+    info(inf, 0)
+}
+
+unsafe fn ungqr_entry<T: CElem>(h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_int, a: *mut c_void, lda: c_int,
+                                tau: *const c_void, inf: *mut c_int) -> R {
+    ungqr::<T>(hd(h)?, m, n, k, a as u64, lda, tau as u64)?;
+    info(inf, 0)
+}
+
+unsafe fn unmqr_entry<T: CElem>(h: cusolverDnHandle_t, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int,
+                                a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int,
+                                inf: *mut c_int) -> R {
+    unmqr::<T>(hd(h)?, side, trans, m, n, k, a as u64, lda, tau as u64, c as u64, ldc)?;
+    info(inf, 0)
+}
+
+unsafe fn lw2<T: CElem>(h: cusolverDnHandle_t, m: c_int, n: c_int, lwk: *mut c_int) -> R {
+    hd(h)?;
+    lwork(lwk, m.max(n).max(1))
+}
+
+cz! {
+    cusolverDnCgeqrf_bufferSize cusolverDnZgeqrf_bufferSize (h: cusolverDnHandle_t, m: c_int, n: c_int,
+        _a: *mut c_void, _lda: c_int, lwk: *mut c_int) => lw2(h, m, n, lwk);
+    cusolverDnCungqr_bufferSize cusolverDnZungqr_bufferSize (h: cusolverDnHandle_t, m: c_int, n: c_int, _k: c_int,
+        _a: *const c_void, _lda: c_int, _tau: *const c_void, lwk: *mut c_int) => lw2(h, m, n, lwk);
+    cusolverDnCunmqr_bufferSize cusolverDnZunmqr_bufferSize (h: cusolverDnHandle_t, _side: c_int, _trans: c_int,
+        m: c_int, n: c_int, _k: c_int, _a: *const c_void, _lda: c_int, _tau: *const c_void, _c: *const c_void,
+        _ldc: c_int, lwk: *mut c_int) => lw2(h, m, n, lwk);
+    cusolverDnCgeqrf cusolverDnZgeqrf (h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int,
+        tau: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => geqrf_entry(h, m, n, a, lda, tau, inf);
+    cusolverDnCungqr cusolverDnZungqr (h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_int, a: *mut c_void, lda: c_int,
+        tau: *const c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => ungqr_entry(h, m, n, k, a, lda, tau, inf);
+    cusolverDnCunmqr cusolverDnZunmqr (h: cusolverDnHandle_t, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int,
+        a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int, _work: *mut c_void,
+        _lwork: c_int, inf: *mut c_int) => unmqr_entry(h, side, trans, m, n, k, a, lda, tau, c, ldc, inf);
+}

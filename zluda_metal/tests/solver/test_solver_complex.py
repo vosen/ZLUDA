@@ -241,6 +241,59 @@ def cublas_batched(s):
     assert l.cublasCgetrsBatched(bh, 9, 2, 1, None, 2, None, None, 2, ctypes.byref(hinfo), 1) == 7 and hinfo.value == -2
 
 
+@case
+def geqrf_ungqr_unmqr(s):
+    """geqrf against LAPACK's zgeqrf (numpy's qr mode 'raw': the same reflectors and taus), ungqr (Q^H Q = I,
+    Q R = A), unmqr for every side and op against the explicit Q"""
+    for p, dt, tol in TYPES:
+        isz = np.dtype(dt).itemsize
+        for (m, n) in ((1, 1), (5, 3), (40, 40), (70, 50), (50, 70), (100, 40)):
+            a = cmat(s, m, n, dt)
+            k = min(m, n)
+            pa, tau, inf = s.put(a), s.cu.alloc(bytes(k * isz)), s.info()
+            lw = c_int()
+            s.ok(s.f("cusolverDn%sgeqrf_bufferSize" % p)(s.h, m, n, c_void_p(pa), m, ctypes.byref(lw)), "bufferSize")
+            assert lw.value > 0
+            s.ok(s.f("cusolverDn%sgeqrf" % p)(s.h, m, n, c_void_p(pa), m, c_void_p(tau), None, 0, c_void_p(inf)),
+                 "geqrf")
+            assert s.read_info(inf) == 0
+            f = s.get(pa, (m, n), dt).astype(np.complex128)
+            tv = s.get(tau, (k,), dt).astype(np.complex128)
+            h, tref = np.linalg.qr(a.astype(np.complex128), mode="raw")
+            close(f, h.T, tol, "%sgeqrf %dx%d factors" % (p, m, n))
+            close(tv, tref, tol, "%sgeqrf %dx%d tau" % (p, m, n))
+            # the explicit Q from the reflectors: Q = H_1 ... H_k, H_j = I - tau_j v_j v_j^H
+            Q = np.eye(m, dtype=np.complex128)
+            for j in range(k):
+                v = np.zeros(m, np.complex128)
+                v[j] = 1
+                v[j + 1:] = f[j + 1:, j]
+                Q = Q @ (np.eye(m) - tv[j] * np.outer(v, v.conj()))
+            close(Q[:, :k] @ np.triu(f[:k, :]), a.astype(np.complex128), tol * 4, "%sgeqrf %dx%d QR" % (p, m, n))
+            if m >= n:
+                # ungqr: the first n columns of Q
+                pq = s.put(f.astype(dt))
+                s.ok(s.f("cusolverDn%sungqr" % p)(s.h, m, n, k, c_void_p(pq), m, c_void_p(tau), None, 0,
+                                                   c_void_p(inf)), "ungqr")
+                q = s.get(pq, (m, n), dt).astype(np.complex128)
+                close(q, Q[:, :n], tol * 4, "%sungqr %dx%d" % (p, m, n))
+                close(q.conj().T @ q, np.eye(n), tol * 4, "%sungqr %dx%d orthonormal" % (p, m, n))
+            for side in (0, 1):
+                for trans in (OP_N, 2):
+                    cm, cn = (m, 7) if side == 0 else (7, m)
+                    c = cmat(s, cm, cn, dt)
+                    pc = s.put(c)
+                    s.ok(s.f("cusolverDn%sunmqr" % p)(s.h, side, trans, cm, cn, k, c_void_p(pa), m, c_void_p(tau),
+                                                       c_void_p(pc), cm, None, 0, c_void_p(inf)), "unmqr")
+                    oq = Q if trans == OP_N else Q.conj().T
+                    want = oq @ c if side == 0 else c @ oq
+                    close(s.get(pc, (cm, cn), dt).astype(np.complex128), want, tol * 4,
+                          "%sunmqr %dx%d side %d trans %d" % (p, m, n, side, trans))
+            # unmqr's op T is not defined for complex Q
+            assert s.f("cusolverDn%sunmqr" % p)(s.h, 0, OP_T, m, 2, k, c_void_p(pa), m, c_void_p(tau), c_void_p(pa), m,
+                                                None, 0, c_void_p(inf)) == 3
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

@@ -14,6 +14,8 @@ matrix is its real type's buffer with A(i, j) = (a[2 (i + j lda)], a[2 (i + j ld
   (read and written conjugated and transposed). The diagonal's imaginary parts are ignored and set to 0.
   info[0] = j0 + j + 1 for the first non-positive (or NaN) pivot (if info[0] was 0); the block is left as far as it
   was factored.
+* {q}geqr2(m, jb, lda, j0, a, tau): Householder QR of the panel as LAPACK's zgeqr2 (zlarfg's reflectors), one
+  workgroup, the panel in device memory.
 
 Simulated, complex f32: getrf 64 696.4 -> 282.8 us and 192 2312.6 -> 947.6 with the register panels against
 {q}getf2's; potrf 64 273.6 -> 82.3, 192 894.8 -> 320.8 with the register block against a thread per row in device
@@ -356,8 +358,117 @@ def getf2r(q, t, single=False):
     return k.text()
 
 
+def geqr2(q, t):
+    """{q}geqr2(m, jb, lda, j0, a, tau): Householder QR of the panel A(j0:m, j0:j0+jb) as LAPACK's zgeqr2 / zlarfg,
+    one workgroup, row r belonging to thread (r - j0) % T: per column the reflector H = I - tau v v^H with
+    beta = -sign(Re alpha) |(alpha, x)|, tau = ((beta - Re alpha) / beta, -Im alpha / beta), v = (1, x / (alpha -
+    beta)) (tau = 0 when x = 0 and alpha is real), then H^H applied to the panel's later columns: every column's
+    v^H A(:, c) summed in one pass (subgroup sums, then the SIMD groups' through threadgroup memory)."""
+    k = Kernel("%sgeqr2" % q, [("m", "i32"), ("jb", "i32"), ("lda", "i32"), ("j0", "i32"), ("a", buf(t)),
+                               ("tau", buf(t))],
+               workgroup=[("sw", "memref<%dx%s, 3>" % (TMAX // 32 * NB * 2, t)), ("sn", "memref<%dx%s, 3>" % (TMAX // 32, t))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    T = k.from_index(k.bdim)
+    i0, i1, two = k.const(0, "i32"), k.const(1, "i32"), k.const(2, "i32")
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+    lane, grp = k.remu(tid, 32), k.divu(tid, 32)
+    ngrp = k.divu(k.add(T, k.const(31, "i32")), k.const(32, "i32"))
+    first = k.add("j0", tid)
+    with k.for_(0, "jb", 1) as jj:
+        j = k.add("j0", jj)
+        # this thread's first row below j
+        lo = k.add(first, k.mul(k.divu(k.add(k.sub(k.add(j, i1), first), k.sub(T, i1)), T), T))
+        lo = k.select(k.cmpi("sgt", first, j), first, lo)
+        # 1. |x|^2 over the rows below j
+        with k.for_(lo, "m", T, [zero]) as (r, (acc,)):
+            x = _ld(k, "a", _idx(k, r, j))
+            k.yield_(k.fma(x[0], x[0], k.fma(x[1], x[1], acc)))
+        part = k._last_for.results[0]
+        gs = k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (part, t, t), t)
+        with k.if_(k.cmpi("eq", lane, i0)):
+            k.store(gs, "sn", grp)
+            k.yield_()
+        k.barrier()
+        with k.for_(0, ngrp, 1, [zero]) as (g, (acc,)):
+            k.yield_(k.add(acc, k.load("sn", g)))
+        xn2 = k._last_for.results[0]
+        al = _ld(k, "a", _idx(k, j, j))
+        k.barrier()  # every thread has read sn and alpha
+        trivial = k.band(k.cmpf("oeq", xn2, zero), k.cmpf("oeq", al[1], zero))
+        nrm = k.math("sqrt", k.fma(al[0], al[0], k.fma(al[1], al[1], xn2)))
+        beta = k.select(k.cmpf("olt", al[0], zero), nrm, k.neg(nrm))
+        tau = (k.select(trivial, zero, k.divf(k.sub(beta, al[0]), beta)),
+               k.select(trivial, zero, k.neg(k.divf(al[1], beta))))
+        # 1 / (alpha - beta), scaled by max(|re|, |im|)
+        dr, di = k.sub(al[0], beta), al[1]
+        adr, adi = k.math("absf", dr), k.math("absf", di)
+        sc = k.select(k.cmpf("ogt", adr, adi), adr, adi)
+        sc = k.select(trivial, one, sc)
+        pr_, pi_ = k.divf(dr, sc), k.divf(di, sc)
+        dd = k.mul(sc, k.fma(pr_, pr_, k.mul(pi_, pi_)))
+        inv = (k.divf(pr_, dd), k.neg(k.divf(pi_, dd)))
+        with k.if_(k.cmpi("eq", tid, i0)):
+            _st(k, tau, "tau", k.mul(j, two))
+            k.yield_()
+        with k.if_(k.bxor(trivial, k.const(1, "i1"))):
+            # v = x / (alpha - beta); this thread's part of v^H A(:, c) for the later columns (v_j = 1)
+            owner_j = k.cmpi("eq", k.remu(k.sub(j, "j0"), T), tid)
+            with k.for_(lo, "m", T) as r:
+                ix = _idx(k, r, j)
+                _st(k, _mul(k, _ld(k, "a", ix), inv), "a", ix)
+            k.yield_()
+        k.barrier()
+        with k.if_(k.bxor(trivial, k.const(1, "i1"))):
+            owner_j = k.cmpi("eq", k.remu(k.sub(j, "j0"), T), tid)
+            with k.for_(k.add(jj, i1), "jb", 1) as c:
+                col = k.add("j0", c)
+                w0 = k.select(owner_j, _ld(k, "a", _idx(k, j, col))[0], zero)
+                w1 = k.select(owner_j, _ld(k, "a", _idx(k, j, col))[1], zero)
+                with k.for_(lo, "m", T, [w0, w1]) as (r, (wr_, wi_)):
+                    v = _ld(k, "a", _idx(k, r, j))
+                    x = _ld(k, "a", _idx(k, r, col))
+                    # conj(v) x
+                    k.yield_(k.fma(v[0], x[0], k.fma(v[1], x[1], wr_)), k.fma(v[0], x[1], k.sub(wi_, k.mul(v[1], x[0]))))
+                pw = k._last_for.results
+                sr = k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (pw[0], t, t), t)
+                si = k.op("gpu.subgroup_reduce add %%%s : (%s) -> %s" % (pw[1], t, t), t)
+                with k.if_(k.cmpi("eq", lane, i0)):
+                    _st(k, (sr, si), "sw", k.mul(k.add(k.mul(grp, k.const(NB, "i32")), c), two))
+                    k.yield_()
+            k.yield_()
+        k.barrier()
+        with k.if_(k.bxor(trivial, k.const(1, "i1"))):
+            owner_j = k.cmpi("eq", k.remu(k.sub(j, "j0"), T), tid)
+            ctau = (tau[0], k.neg(tau[1]))
+            with k.for_(k.add(jj, i1), "jb", 1) as c:
+                col = k.add("j0", c)
+                with k.for_(0, ngrp, 1, [zero, zero]) as (g, (wr_, wi_)):
+                    w = _ld(k, "sw", k.mul(k.add(k.mul(g, k.const(NB, "i32")), c), two))
+                    k.yield_(k.add(wr_, w[0]), k.add(wi_, w[1]))
+                w = k._last_for.results
+                tw = _mul(k, ctau, (w[0], w[1]))  # conj(tau) w; A(:, c) -= v conj(tau) w
+                with k.if_(owner_j):
+                    ix = _idx(k, j, col)
+                    x = _ld(k, "a", ix)
+                    _st(k, (k.sub(x[0], tw[0]), k.sub(x[1], tw[1])), "a", ix)
+                    k.yield_()
+                with k.for_(lo, "m", T) as r:
+                    v = _ld(k, "a", _idx(k, r, j))
+                    u = _mul(k, v, tw)
+                    ix = _idx(k, r, col)
+                    x = _ld(k, "a", ix)
+                    _st(k, (k.sub(x[0], u[0]), k.sub(x[1], u[1])), "a", ix)
+            with k.if_(owner_j):
+                _st(k, (beta, zero), "a", _idx(k, j, j))
+                k.yield_()
+            k.yield_()
+        k.barrier()
+    return k.text()
+
+
 def kernels():
     out = []
     for q, t in CTYPES.items():
-        out += [getf2(q, t), getf2r(q, t), getf2r(q, t, single=True), laswp(q, t), potf2(q, t)]
+        out += [getf2(q, t), getf2r(q, t), getf2r(q, t, single=True), laswp(q, t), potf2(q, t), geqr2(q, t)]
     return out

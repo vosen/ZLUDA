@@ -310,7 +310,7 @@ def cases():
         solver(fn, 64)
         solver(fn, 192)
     def csolver(fn, n):
-        """complex64 getrf / potrf"""
+        """complex64 getrf / potrf / geqrf"""
         def run(b):
             a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
             if fn == "potrf":
@@ -318,13 +318,15 @@ def cases():
             else:
                 a += n * 0.25 * np.eye(n)
             pa = b.dev(np.asfortranarray(a.astype(np.complex64)).tobytes(order="F"))
-            inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(4 * n))
+            inf, piv = b.cu.alloc(bytes(4)), b.cu.alloc(bytes(8 * n))
+            if fn == "geqrf":
+                return lambda: b.l.cusolverDnCgeqrf(b.dn, n, n, c_void_p(pa), n, c_void_p(piv), None, 0, c_void_p(inf))
             if fn == "getrf":
                 return lambda: b.l.cusolverDnCgetrf(b.dn, n, n, c_void_p(pa), n, None, c_void_p(piv), c_void_p(inf))
             return lambda: b.l.cusolverDnCpotrf(b.dn, 0, n, c_void_p(pa), n, None, 0, c_void_p(inf))
         out.append(("solver c%s %d" % (fn, n), run))
 
-    for fn in ("getrf", "potrf"):
+    for fn in ("getrf", "potrf", "geqrf"):
         csolver(fn, 64)
         csolver(fn, 192)
     solver("syevd", 40)

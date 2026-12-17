@@ -483,12 +483,15 @@ are the same Jacobi code with the info object's tolerance (the rotation threshol
 products' rounding noise) and sweep limit; gesvdj takes any m x n (m < n as the SVD of Aᵀ) and returns V, and its
 residual |A - U S Vᵀ|_F is computed from a copy of A (syevj's |A V - V diag(λ)|_F from the GEMM it already does);
 the batched forms loop over the matrices. Complex (`src/solver/complex.rs`): C / Z `getrf getrs potrf potrs
-potrfBatched potrsBatched` with their `bufferSize` queries and the `cusolverDnX` getrf, getrs, potrf and potrs for
+potrfBatched potrsBatched geqrf ungqr unmqr` with their `bufferSize` queries and the `cusolverDnX` getrf, getrs,
+potrf, potrs and geqrf for
 CUDA_C_32F / CUDA_C_64F (and cuBLAS's C / Z `getrfBatched getrsBatched getriBatched matinvBatched`), blocked the same way on cuBLAS's complex trsm, gemm and herk, with complex panel kernels
 (`solver/gen_extra.py`): LU pivoting on the largest |re| + |im| (LAPACK's icamax) with the rows in registers,
 Hermitian Cholesky blocks by one SIMD group (simulated, complex f32: getrf 64 282.8 us, 192 947.6; potrf 64 82.3,
-192 320.8; `tests/solver/test_solver_complex.py`). Not implemented: complex QR, eigen and singular value
-routines, `sytrf`.
+192 320.8). QR as LAPACK's zgeqrf (the same reflectors and taus): panels by `{q}geqr2` (one workgroup, the
+panel in device memory), the trailing matrix, ungqr and unmqr by blocks I - V T V^H (T from V^H V on the host,
+zlarft) in three complex gemms (cgeqrf 192: 3048.6 us). `tests/solver/test_solver_complex.py`. Not implemented:
+complex eigen and singular value routines, `sytrf`.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

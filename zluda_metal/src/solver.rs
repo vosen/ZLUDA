@@ -6,7 +6,8 @@
 //! S / D precision: LU (getrf with partial pivoting or none, getrs), Cholesky (potrf, potrs, potri-free batched
 //! forms potrfBatched / potrsBatched), QR (geqrf, orgqr, ormqr), the symmetric eigenproblem (syevd) and the SVD
 //! (gesvd), plus the 64-bit generic forms (cusolverDnX*) of getrf, getrs, potrf, potrs, geqrf and syevd.
-//! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs and their batched and 64-bit forms.
+//! C / Z precision (src/solver/complex.rs): getrf, getrs, potrf, potrs, geqrf, ungqr, unmqr and their batched
+//! and 64-bit forms.
 //!
 //! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
 //! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
@@ -1325,7 +1326,7 @@ entry! {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
         let (m, n, lda) = (i32of(m)?, i32of(n)?, i32of(lda)?);
-        by_type!(ta, geqrf_entry, h, m, n, a, lda, tau, inf)
+        by_type_c!(ta, geqrf_entry, h, m, n, a, lda, tau, inf)
     }
     fn cusolverDnXsyevd_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobz: c_int, _uplo: c_int, n: i64,
                                    _ta: c_int, _a: *const c_void, _lda: i64, _tw: c_int, _w: *const c_void, _tc: c_int,
