@@ -3852,6 +3852,12 @@ static bool flushesArithmetic(Instruction &i)
             StringRef n = f->getName();
             if (n.starts_with("air.fma.") || n.starts_with("air.sqrt."))
                 return true;
+            // the approximate operations (rcp, rsqrt, sqrt, ex2, lg2, sin, cos .approx.ftz.f32: "subnormal inputs
+            // and results flushed to sign-preserving zero", PTX ISA 9.7.3), lowered to AIR math later
+            if (n.consume_front("llvm.amdgcn."))
+                for (const char *k : {"rcp", "rsq", "sqrt", "exp2", "log", "sin", "cos"})
+                    if (n.starts_with(k))
+                        return true;
             switch (f->getIntrinsicID())
             {
             case Intrinsic::fma:
@@ -5377,6 +5383,39 @@ static void faultReporting(Module &m)
     }
 }
 
+// __zluda_cta_epoch() (metal_impl/warp.inc cta_count): a pointer to a variable of the kernel counting the thread's
+// CTA-wide barrier reductions, from 0 (an alloca of the kernel's entry: registers after SROA). Resolved once the helpers
+// are inlined; a call left in a function that is not a kernel gets a null pointer (the reduction's two-barrier form).
+static void resolveCtaEpoch(Module &m)
+{
+    Function *ep = m.getFunction("__zluda_cta_epoch");
+    if (!ep)
+        return;
+    std::map<Function *, Value *> vars;
+    for (User *u : make_early_inc_range(ep->users()))
+        if (auto *ci = dyn_cast<CallInst>(u))
+        {
+            Function *f = ci->getFunction();
+            auto *pt = cast<PointerType>(ci->getType());
+            Value *v = ConstantPointerNull::get(pt);
+            if (f->getCallingConv() == CallingConv::AMDGPU_KERNEL)
+            {
+                Value *&var = vars[f];
+                if (!var)
+                {
+                    IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
+                    AllocaInst *a = b.CreateAlloca(b.getInt32Ty(), m.getDataLayout().getAllocaAddrSpace(), nullptr,
+                                                   "cta_epoch");
+                    b.CreateStore(b.getInt32(0), a);
+                    var = b.CreatePointerBitCastOrAddrSpaceCast(a, pt);
+                }
+                v = var;
+            }
+            ci->replaceAllUsesWith(v);
+            ci->eraseFromParent();
+        }
+}
+
 // PTX `exit` in a .func (ptx/src/pass/llvm/emit.rs: a call of the marker __zluda_ptx_exit, then unreachable) ends
 // the thread. Once every function is inlined into its kernel, each call becomes the kernel's return: the block is
 // cut at the call and returns there. A call left in a function that could not be inlined (recursion) has no
@@ -6296,6 +6335,519 @@ static void softF64(Module &m)
         f->eraseFromParent();
 }
 
+// ---------------------------------------------------------------- straight-line copies rolled into a loop
+// A front end's full unrolling of a short loop (the steps 16, 8, 4, 2, 1 of a warp shuffle reduction) leaves F
+// copies of the loop body one after another in a block. When a copy calls large helpers (the correctly rounded
+// ex2.approx of the strict mode) or does binary64 arithmetic (software on the AGX route), the inlined copies make
+// the kernel big enough to be bound by instruction fetch. Before inlining, such copies become one loop of F
+// trips: copy k's operands are copy 0's, copy k - 1's results (the state carried between copies) or constants in
+// a sequence (c0 + k d, c0 << k, c0 >> k). Nothing is reordered, so the loop runs the same operations in the same
+// order. ZLUDA_AIR_REROLL=0 turns it off; ZLUDA_AIR_REROLL_MIN is the weight a copy needs (default 192: an
+// instruction 1, a binary64 operation on the AGX route 24, a call its callee's weight). Two copies are rolled
+// when each weighs ZLUDA_AIR_REROLL_MIN2 (default 3000: the strict mma.sync with its ldmatrix loads, 3619, two
+// k-steps of which put 30 KB of code in a loop, beyond the instruction cache; not attn_decode's online-softmax
+// step, 2463, in a loop bound by its arithmetic, 1% slower rolled); with two copies, an operand defined before
+// them that differs between them (a k-step's shared-memory address) is a phi of its two values.
+namespace reroll
+{
+struct Weights
+{
+    std::map<const Function *, unsigned> memo;
+    bool softDouble;
+    unsigned of(const Instruction &i)
+    {
+        if (auto *cb = dyn_cast<CallBase>(&i))
+            if (const Function *f = cb->getCalledFunction(); f && !f->isDeclaration())
+                return fn(f);
+        if (softDouble && (i.getType()->isDoubleTy() ||
+                           (i.getNumOperands() && i.getOperand(0)->getType()->isDoubleTy())))
+            if (isa<BinaryOperator>(i) || isa<FCmpInst>(i) || isa<CastInst>(i) || isa<CallBase>(i))
+                return 24;
+        return 1;
+    }
+    unsigned fn(const Function *f)
+    {
+        auto it = memo.find(f);
+        if (it != memo.end())
+            return it->second;
+        memo[f] = 1; // (recursion)
+        uint64_t w = 0;
+        for (const Instruction &i : instructions(*f))
+            w += of(i);
+        unsigned r = (unsigned)std::min<uint64_t>(w, 1u << 20);
+        memo[f] = r;
+        return r;
+    }
+};
+
+// how a constant operand varies from copy to copy
+enum Step
+{
+    S_ADD,
+    S_SHL,
+    S_LSHR
+};
+struct Varying
+{
+    unsigned inst, op;
+    Step step;
+    APInt c0, d;
+};
+struct State
+{
+    Value *init;
+    unsigned src; // the instruction of the previous copy
+    std::vector<std::pair<unsigned, unsigned>> uses;
+};
+
+// whether a helper's control flow (a branch, switch or select condition) or an external call's operand would be a
+// constant for a constant argument: such an argument specializes the inlined helper (an operation code, a type), so
+// it may not become a value
+static bool specializes(Function *f, unsigned arg, int depth)
+{
+    if (f->isDeclaration() || depth > 4 || arg >= f->arg_size())
+        return true;
+    std::set<Value *> c{f->getArg(arg)};
+    std::vector<Value *> work{f->getArg(arg)};
+    auto known = [&](Value *v) { return isa<Constant>(v) || c.count(v); };
+    while (!work.empty())
+    {
+        Value *v = work.back();
+        work.pop_back();
+        for (User *u : v->users())
+        {
+            auto *ui = dyn_cast<Instruction>(u);
+            if (!ui || c.count(ui))
+                continue;
+            if (isa<BranchInst>(ui) || isa<SwitchInst>(ui) || isa<IndirectBrInst>(ui))
+                return true;
+            if (auto *sel = dyn_cast<SelectInst>(ui); sel && sel->getCondition() == v)
+                return true;
+            if (auto *cb = dyn_cast<CallBase>(ui))
+            {
+                Function *g = cb->getCalledFunction();
+                if (!g || (!g->isIntrinsic() && g->isDeclaration()))
+                    return true;
+                for (unsigned a = 0; a < cb->arg_size(); a++)
+                    if (cb->getArgOperand(a) == v &&
+                        (g->isIntrinsic() ? cb->paramHasAttr(a, Attribute::ImmArg) : specializes(g, a, depth + 1)))
+                        return true;
+                if (!g->isIntrinsic())
+                    continue;
+            }
+            else if (!isa<BinaryOperator>(ui) && !isa<CmpInst>(ui) && !isa<CastInst>(ui) && !isa<SelectInst>(ui) &&
+                     !isa<GetElementPtrInst>(ui) && !isa<PHINode>(ui) && !isa<UnaryOperator>(ui) &&
+                     !isa<ExtractValueInst>(ui) && !isa<InsertValueInst>(ui) && !isa<FreezeInst>(ui))
+                continue; // a store's or a load's operand: data
+            bool all = true;
+            for (Value *o : ui->operands())
+                all &= known(o);
+            if (all)
+            {
+                c.insert(ui);
+                work.push_back(ui);
+            }
+        }
+    }
+    return false;
+}
+
+// whether a constant operand may become a value
+static bool mayVary(Instruction *i, unsigned op)
+{
+    if (isa<BinaryOperator>(i) || isa<ICmpInst>(i) || isa<SelectInst>(i) || isa<CastInst>(i))
+        return true;
+    if (auto *gep = dyn_cast<GetElementPtrInst>(i))
+        return op == 1;
+    if (auto *cb = dyn_cast<CallBase>(i))
+    {
+        Function *f = cb->getCalledFunction();
+        if (!f || f->isIntrinsic() || f->isDeclaration() || op >= cb->arg_size())
+            return false;
+        return !cb->paramHasAttr(op, Attribute::ImmArg) && !specializes(f, op, 0);
+    }
+    return false;
+}
+
+// (two copies only) an operand defined before the copies that differs between them: a phi of the two
+struct Picked
+{
+    unsigned inst, op;
+    Value *x0, *x1;
+};
+struct Match
+{
+    unsigned s = 0, p = 0, f = 0;
+    std::vector<Varying> varying;
+    std::vector<State> states;
+    std::vector<Picked> picked;
+};
+
+// copies [s + k p, s + (k + 1) p) of v for k < f
+static bool check(const std::vector<Instruction *> &v, const DenseMap<Instruction *, unsigned> &pos, unsigned s, unsigned p,
+                  unsigned f, Match &m)
+{
+    m = Match();
+    m.s = s, m.p = p, m.f = f;
+    unsigned end = s + p * f;
+    auto at = [&](Value *x) -> int {
+        auto *i = dyn_cast<Instruction>(x);
+        if (!i)
+            return -1;
+        auto it = pos.find(i);
+        return it == pos.end() ? -1 : (int)it->second;
+    };
+    std::map<std::pair<unsigned, unsigned>, unsigned> stateOf; // (inst, op) -> state
+    std::map<std::pair<unsigned, unsigned>, unsigned> varyOf;
+    for (unsigned i = 0; i < p; i++)
+    {
+        Instruction *a = v[s + i];
+        if (isa<AllocaInst>(a) || isa<PHINode>(a) || a->isTerminator() || isa<LandingPadInst>(a))
+            return false;
+        if (auto *cb = dyn_cast<CallBase>(a))
+            if (cb->isInlineAsm() || cb->cannotDuplicate())
+                return false;
+        for (unsigned k = 1; k < f; k++)
+        {
+            Instruction *b = v[s + k * p + i];
+            if (!a->isSameOperationAs(b) || a->getNumOperands() != b->getNumOperands())
+                return false;
+            for (unsigned o = 0; o < a->getNumOperands(); o++)
+            {
+                Value *x = a->getOperand(o), *y = b->getOperand(o);
+                int px = at(x), py = at(y);
+                bool xIn = px >= (int)s && px < (int)end, yIn = py >= (int)s && py < (int)end;
+                if (xIn)
+                {
+                    // inside copy 0: the same instruction of copy k
+                    if (py != px + (int)(k * p))
+                        return false;
+                    continue;
+                }
+                if (yIn)
+                {
+                    // the previous copy's result: carried state
+                    if (py < (int)(s + (k - 1) * p) || py >= (int)(s + k * p))
+                        return false;
+                    unsigned src = py - (s + (k - 1) * p);
+                    auto key = std::make_pair(i, o);
+                    auto it = stateOf.find(key);
+                    if (it == stateOf.end())
+                    {
+                        if (k != 1 || varyOf.count(key))
+                            return false;
+                        stateOf[key] = m.states.size();
+                        m.states.push_back({x, src, {key}});
+                    }
+                    else if (m.states[it->second].src != src)
+                        return false;
+                    continue;
+                }
+                auto key = std::make_pair(i, o);
+                if (stateOf.count(key))
+                    return false;
+                if (x == y)
+                {
+                    if (varyOf.count(key))
+                        return false;
+                    continue;
+                }
+                if (f == 2 && !isa<Constant>(x) && !isa<Constant>(y) && x->getType() == y->getType())
+                {
+                    // neither a constant (so no helper was specialised to either): the first trip's value, then
+                    // the second's; both defined before the copies, since copy 1 uses y and y is not in a copy
+                    m.picked.push_back({i, o, x, y});
+                    continue;
+                }
+                auto *cx = dyn_cast<ConstantInt>(x), *cy = dyn_cast<ConstantInt>(y);
+                if (!cx || !cy || cx->getType() != cy->getType() || !mayVary(a, o))
+                    return false;
+                auto it = varyOf.find(key);
+                if (it == varyOf.end())
+                {
+                    if (k != 1)
+                        return false; // equal in copy 1, not in a later one
+                    const APInt &c0 = cx->getValue(), &c1 = cy->getValue();
+                    Varying vr{i, o, S_ADD, c0, c1 - c0};
+                    unsigned bits = c0.getBitWidth();
+                    if (bits > 1 && c1 == c0.lshr(1) && c0 != 0)
+                        vr.step = S_LSHR;
+                    else if (bits > 1 && c1 == c0.shl(1) && c0 != 0)
+                        vr.step = S_SHL;
+                    varyOf[key] = m.varying.size();
+                    m.varying.push_back(vr);
+                    it = varyOf.find(key);
+                }
+                const Varying &vr = m.varying[it->second];
+                APInt want = vr.step == S_LSHR  ? vr.c0.lshr(k)
+                             : vr.step == S_SHL ? vr.c0.shl(k)
+                                                : vr.c0 + vr.d * APInt(vr.c0.getBitWidth(), k);
+                if (cy->getValue() != want)
+                    return false;
+            }
+            // in copy 1, every operand that is carried state must have been seen; later copies are checked
+            // against the same keys above
+        }
+    }
+    if (m.states.empty())
+        return false; // independent copies: not a recurrence
+    // a state's operand in copy 0 must come from before the copies (checked: it is not inside them); its source
+    // must be the same instruction for every key using the same initial value
+    // uses: copy k's results only in copy k, or (state sources) in copy k + 1 at their keys, or (the last copy)
+    // after the copies
+    std::set<unsigned> srcs;
+    for (State &st : m.states)
+        srcs.insert(st.src);
+    for (unsigned k = 0; k < f; k++)
+        for (unsigned i = 0; i < p; i++)
+        {
+            Instruction *a = v[s + k * p + i];
+            for (Use &u : a->uses())
+            {
+                auto *ui = cast<Instruction>(u.getUser());
+                int pu = at(ui);
+                if (pu >= (int)(s + k * p) && pu < (int)(s + (k + 1) * p))
+                    continue;
+                if (pu >= (int)(s + (k + 1) * p) && pu < (int)(s + (k + 2) * p) && k + 1 < f)
+                {
+                    unsigned j = pu - (s + (k + 1) * p);
+                    auto key = std::make_pair(j, u.getOperandNo());
+                    auto it = stateOf.find(key);
+                    if (it == stateOf.end() || m.states[it->second].src != i)
+                        return false;
+                    continue;
+                }
+                if (k + 1 == f && (pu < 0 || pu >= (int)end))
+                {
+                    // after the copies (in the block or in another one)
+                    if (pu >= 0 && pu < (int)s)
+                        return false;
+                    continue;
+                }
+                return false;
+            }
+        }
+    return true;
+}
+
+static void transform(const std::vector<Instruction *> &v, const Match &m)
+{
+    unsigned s = m.s, p = m.p, f = m.f, end = s + p * f;
+    BasicBlock *bb = v[s]->getParent();
+    LLVMContext &ctx = bb->getContext();
+    Instruction *after = end < v.size() ? v[end] : bb->getTerminator();
+    BasicBlock *body = bb->splitBasicBlock(v[s], bb->getName() + ".reroll");
+    BasicBlock *exit = body->splitBasicBlock(after, bb->getName() + ".rerolled");
+    // the last copy's results are the loop's last trip's values
+    for (unsigned i = 0; i < p; i++)
+        v[s + (f - 1) * p + i]->replaceAllUsesWith(v[s + i]);
+    for (unsigned k = f - 1; k >= 1; k--)
+        for (unsigned i = 0; i < p; i++)
+            v[s + k * p + i]->dropAllReferences();
+    for (unsigned k = f - 1; k >= 1; k--)
+        for (unsigned i = p; i-- > 0;)
+            v[s + k * p + i]->eraseFromParent();
+    IRBuilder<> b(body, body->begin());
+    Type *i32 = Type::getInt32Ty(ctx);
+    PHINode *kphi = b.CreatePHI(i32, 2, "reroll.k");
+    kphi->addIncoming(ConstantInt::get(i32, 0), bb);
+    for (const State &st : m.states)
+    {
+        PHINode *ph = b.CreatePHI(st.init->getType(), 2, "reroll.state");
+        ph->addIncoming(st.init, bb);
+        ph->addIncoming(v[s + st.src], body);
+        for (auto [i, o] : st.uses)
+            v[s + i]->setOperand(o, ph);
+    }
+    for (const Picked &pk : m.picked)
+    {
+        PHINode *ph = b.CreatePHI(pk.x0->getType(), 2, "reroll.pick");
+        ph->addIncoming(pk.x0, bb);
+        ph->addIncoming(pk.x1, body);
+        v[s + pk.inst]->setOperand(pk.op, ph);
+    }
+    std::vector<std::pair<PHINode *, const Varying *>> vphis;
+    for (const Varying &vr : m.varying)
+    {
+        Type *t = v[s + vr.inst]->getOperand(vr.op)->getType();
+        PHINode *ph = b.CreatePHI(t, 2, "reroll.c");
+        ph->addIncoming(ConstantInt::get(t, vr.c0), bb);
+        v[s + vr.inst]->setOperand(vr.op, ph);
+        vphis.push_back({ph, &vr});
+    }
+    body->getTerminator()->eraseFromParent();
+    b.SetInsertPoint(body);
+    for (auto [ph, vr] : vphis)
+    {
+        Value *one = ConstantInt::get(ph->getType(), 1);
+        Value *next = vr->step == S_LSHR  ? b.CreateLShr(ph, one)
+                      : vr->step == S_SHL ? b.CreateShl(ph, one)
+                                          : b.CreateAdd(ph, ConstantInt::get(ph->getType(), vr->d));
+        ph->addIncoming(next, body);
+    }
+    Value *kn = b.CreateAdd(kphi, ConstantInt::get(i32, 1), "reroll.k.next");
+    kphi->addIncoming(kn, body);
+    b.CreateCondBr(b.CreateICmpEQ(kn, ConstantInt::get(i32, f)), exit, body);
+}
+
+// one block: the first profitable run of copies from each start
+static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight, unsigned minWeight2)
+{
+    std::vector<Instruction *> v;
+    for (Instruction &i : bb)
+        if (!isa<PHINode>(i) && !i.isTerminator() && !i.isDebugOrPseudoInst())
+            v.push_back(&i);
+    unsigned n = v.size();
+    if (n < 6)
+        return false;
+    // quick test: some heavy instruction appears three times (twice if as heavy as a copy of two must be)
+    std::vector<unsigned> wt(n);
+    std::map<std::pair<unsigned, const Value *>, unsigned> heavy;
+    bool any = false;
+    for (unsigned i = 0; i < n; i++)
+    {
+        wt[i] = w.of(*v[i]);
+        if (wt[i] >= 16)
+        {
+            const Value *callee = nullptr;
+            if (auto *cb = dyn_cast<CallBase>(v[i]))
+                callee = cb->getCalledOperand();
+            unsigned c = ++heavy[{v[i]->getOpcode(), callee}];
+            any |= c >= 3 || (c >= 2 && wt[i] >= minWeight2);
+        }
+    }
+    if (!any)
+        return false;
+    DenseMap<Instruction *, unsigned> pos;
+    for (unsigned i = 0; i < n; i++)
+        pos[v[i]] = i;
+    // a signature of each instruction (opcode, type, callee, operand count), compared before the operands
+    std::vector<uint64_t> sg(n);
+    for (unsigned i = 0; i < n; i++)
+    {
+        const Value *callee = nullptr;
+        if (auto *cb = dyn_cast<CallBase>(v[i]))
+            callee = cb->getCalledOperand();
+        sg[i] = hash_combine(v[i]->getOpcode(), v[i]->getType(), callee, v[i]->getNumOperands());
+    }
+    auto sig = [&](unsigned i) { return sg[i]; };
+    const unsigned maxP = 1024;
+    for (unsigned s = 0; s + 6 <= n; s++)
+    {
+        if (!wt[s])
+            continue;
+        auto s0 = sig(s);
+        Match best;
+        uint64_t bestSave = 0;
+        for (unsigned p = 2; p <= maxP && s + 2 * p <= n; p++)
+        {
+            if (sig(s + p) != s0)
+                continue;
+            // copies with equal signatures
+            unsigned f = 1;
+            while (s + (f + 1) * p <= n)
+            {
+                bool ok = true;
+                for (unsigned i = 0; i < p && ok; i++)
+                    ok = sig(s + f * p + i) == sig(s + i);
+                if (!ok)
+                    break;
+                f++;
+            }
+            if (f < 2)
+                continue;
+            uint64_t cw = 0;
+            for (unsigned i = 0; i < p; i++)
+                cw += wt[s + i];
+            if (cw < minWeight)
+                continue;
+            // two copies only when each is as heavy as minWeight2
+            const unsigned fmin = cw >= minWeight2 ? 2 : 3;
+            if (f < fmin)
+                continue;
+            if (getenv("ZLUDA_AIR_DEBUG_REROLL"))
+                errs() << "reroll: candidate " << f << " copies of " << p << " instructions, weight " << cw << "\n";
+            // the longest run of copies that checks
+            for (; f >= fmin; f--)
+            {
+                Match m;
+                if (check(v, pos, s, p, f, m))
+                {
+                    if (cw * (f - 1) > bestSave)
+                        bestSave = cw * (f - 1), best = m;
+                    break;
+                }
+            }
+        }
+        if (bestSave)
+        {
+            transform(v, best);
+            return true; // the block changed: the caller rescans
+        }
+    }
+    return false;
+}
+} // namespace reroll
+
+static void rerollStraightLine(Module &m)
+{
+    const char *e = getenv("ZLUDA_AIR_REROLL");
+    if (e && *e == '0')
+        return;
+    unsigned minWeight = 192;
+    if (const char *mw = getenv("ZLUDA_AIR_REROLL_MIN"))
+        minWeight = (unsigned)atoi(mw);
+    unsigned minWeight2 = 3000;
+    if (const char *mw = getenv("ZLUDA_AIR_REROLL_MIN2"))
+        minWeight2 = (unsigned)atoi(mw);
+    reroll::Weights w;
+    w.softDouble = !g_portable_air && !g_keep_f64;
+    for (Function &f : m)
+    {
+        if (f.isDeclaration() || f.getCallingConv() != CallingConv::AMDGPU_KERNEL)
+            continue;
+        // a block with three heavy calls or operations of one kind, in the translator's registers (allocas)
+        bool candidate = false;
+        for (BasicBlock &bb : f)
+        {
+            std::map<std::pair<unsigned, const Value *>, unsigned> heavy;
+            for (Instruction &i : bb)
+                if (unsigned wi = w.of(i); wi >= 16)
+                {
+                    const Value *callee = nullptr;
+                    if (auto *cb = dyn_cast<CallBase>(&i))
+                        callee = cb->getCalledOperand();
+                    unsigned c = ++heavy[{i.getOpcode(), callee}];
+                    candidate |= c >= 3 || (c >= 2 && wi >= minWeight2);
+                }
+        }
+        if (!candidate)
+            continue;
+        {
+            FunctionAnalysisManager fam;
+            PassBuilder pb;
+            pb.registerFunctionAnalyses(fam);
+            FunctionPassManager fpm;
+            fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+            fpm.run(f, fam);
+        }
+        unsigned changes = 0;
+        for (bool again = true; again && changes < 64;)
+        {
+            again = false;
+            for (BasicBlock &bb : f)
+                if (reroll::runBlock(bb, w, minWeight, minWeight2))
+                {
+                    again = true;
+                    changes++;
+                    break;
+                }
+        }
+        if (changes && getenv("ZLUDA_AIR_DEBUG_REROLL"))
+            errs() << "reroll: " << f.getName() << ": " << changes << " runs of copies\n";
+    }
+}
+
 void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals &globals)
 {
     // __zluda_no_f64() (zluda_ptx_metal_impl.cpp): Metal has no binary64, the AGX path emulates it. A constant before
@@ -6400,9 +6952,11 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
     hideSourceNaNs(m);
     explicitFtzIdentities(m);
+    rerollStraightLine(m);
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
+    resolveCtaEpoch(m);
     lowerThreadExit(m);
     // binary64 in software on the Metal path (after inlining: the rounding regions of the kernel are whole)
     // (the AIR writer's route and the Linux shim keep doubles: g_keep_f64)

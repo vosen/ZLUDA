@@ -13,6 +13,17 @@ use std::ptr;
 pub static ZLUDA_PTX_METAL_IMPL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/zluda_ptx_metal_impl.bc"));
 
+/// The helper library to link: [`ZLUDA_PTX_METAL_IMPL`], or for development the bitcode file named by
+/// `ZLUDA_METAL_IMPL_BC` (built with build.rs's clang flags), read once, so that a helper change can be measured
+/// without rebuilding this crate
+fn impl_library() -> &'static [u8] {
+    static BC: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BC.get_or_init(|| match std::env::var_os("ZLUDA_METAL_IMPL_BC") {
+        Some(p) => std::fs::read(&p).unwrap_or_else(|e| panic!("ZLUDA_METAL_IMPL_BC {}: {e}", p.to_string_lossy())),
+        None => ZLUDA_PTX_METAL_IMPL.to_vec(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct KernelParam {
     pub offset: u64,
@@ -265,13 +276,14 @@ fn lower_to_air(
     keep_f64: i32,
     spill_shared: Option<u32>,
 ) -> Result<Lowered, String> {
+    let impl_bc = impl_library();
     let input = ffi::ZludaAirInput {
         main_bc: main_bc.as_ptr(),
         main_len: main_bc.len(),
         attributes_bc: attributes_bc.as_ptr(),
         attributes_len: attributes_bc.len(),
-        impl_bc: ZLUDA_PTX_METAL_IMPL.as_ptr(),
-        impl_len: ZLUDA_PTX_METAL_IMPL.len(),
+        impl_bc: impl_bc.as_ptr(),
+        impl_len: impl_bc.len(),
         want_text: want_text as i32,
         portable_air: portable_air as i32,
         fp_fast: fp_fast as i32,

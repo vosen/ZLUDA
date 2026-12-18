@@ -573,7 +573,10 @@ memory) (getrf 64: 96 -> 70 us, 192: 342 -> 285 us). The Cholesky block kernel h
 per column: rows above the diagonal and a failed column broadcast 0, so the update is an fma per entry (a 32 x 32
 block 18.1 -> 14.7 us). QR applies its panel blocked, as LAPACK's dlarft / dlarfb
 (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
-cuBLAS's level-1/2 kernels instead.
+cuBLAS's level-1/2 kernels instead. A panel of one SIMD group runs its own kernels (`getf2r1`, `geqr2r1`: no
+threadgroup memory, no barriers, the norm and alpha by a subgroup sum and a shuffle); a branch on the group count
+inside the shared kernel ran much slower in the simulator (`ZLUDA_SOLVER_LU1=0` / `ZLUDA_SOLVER_QR1=0` use the
+shared kernels).
 orgqr / ormqr apply the reflectors 32 at a time in compact WY form (dorgqr / dormqr; orgqr applies them to the
 identity). Eight blocks are prepared together: their V in one launch, every VᵀV in one batched gemm (T on the
 host from it), Y = V op(T) in another; then two gemms per block (C -= Y (Vᵀ C)). syevd and gesvd (m >= n) run one-sided Jacobi

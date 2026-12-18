@@ -131,6 +131,10 @@ entry! {
 
 // --------------------------------------------------------------------------- iterative refinement: IRS objects
 
+// ABI values (numbers only, no declarations copied; see zluda_metal/PROVENANCE.md). The status values
+// match CuPy's hand-written table (MIT, cupy_backends/cuda/libs/cusolver.pyx); every value matches
+// nvmath-python's open-source bindings (Apache-2.0, nvmath/bindings/cycusolver.pxd) and CUDA.jl's (MIT,
+// lib/cusolver/src/libcusolver.jl). No NVIDIA header was read.
 const IRS_PARAMS_NOT_INITIALIZED: cusolverStatus_t = 12;
 const IRS_PARAMS_INVALID_PREC: cusolverStatus_t = 14;
 const IRS_PARAMS_INVALID_REFINE: cusolverStatus_t = 15;

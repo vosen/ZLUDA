@@ -58,7 +58,8 @@ static inline float ndq(float a, float b)
     static inline float __zluda_nd_fdiv_f32(float a, float b) { return ndr(ndi(a) / ndi(b)); }                 \
     static inline float __zluda_nd_fdivq_f32(float a, float b) { return ndq(a, b); }                          \
     static inline float __zluda_nd_fma_f32(float a, float b, float c) { return ndr(__builtin_fmaf(ndi(a), ndi(b), ndi(c))); } \
-    static inline float __zluda_nd_sqrt_f32(float a) { return ndr(__builtin_sqrtf(ndi(a))); }                     
+    static inline float __zluda_nd_sqrt_f32(float a) { return ndr(__builtin_sqrtf(ndi(a))); } \
+    static inline bool __zluda_no_f64() { return true; } /* the AGX route: no binary64 branches */
 
 #define FUNC(N) __zluda_ptx_impl_##N
 
