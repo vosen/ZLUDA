@@ -236,7 +236,9 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `HgemmBatched`, `GemmEx`, `GemmStridedBatchedEx`,
-  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
+  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64, and
+  complex f32 / f64 (A, B and C of one type with its compute type, `CUBLAS_COMPUTE_32F` / `_64F` or the legacy
+  data type: the C / Z gemm kernels);
   `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32);
   `GemmEx`, `GemmStridedBatchedEx`, `GemmBatchedEx` for int8 A / B into an int32 C (`CUBLAS_COMPUTE_32I` or
   `_32I_PEDANTIC`, int32 alpha / beta; exact integer arithmetic, wrapping on overflow): A and B copied to f16 for

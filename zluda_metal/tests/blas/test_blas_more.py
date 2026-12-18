@@ -403,6 +403,76 @@ def ex_64(b):
 
 
 @case
+def complex_gemm_ex(b):
+    """GemmEx, GemmStridedBatchedEx and GemmBatchedEx with complex f32 / f64 A, B and C (CUDA_C_32F with
+    CUBLAS_COMPUTE_32F, CUDA_C_64F with CUBLAS_COMPUTE_64F, and the legacy compute = data type), transposes,
+    conjugates and padded leading dimensions; a complex call with a real compute type is not supported"""
+    l = b.l
+    err = 0.0
+    for code, dt, tol, computes in ((C32F, np.complex64, 1e-5, (68, C32F)), (C64F, np.complex128, 1e-12, (70, C64F))):
+        al, be = scal(0.75 - 0.5j, dt), scal(-0.25 + 1j, dt)
+        for ta, tb, m, n, k, compute in ((0, 0, 17, 9, 23, computes[0]), (1, 2, 8, 30, 12, computes[1]),
+                                         (2, 0, 33, 5, 40, computes[0])):
+            lda, ldb, ldc = (m if ta == 0 else k) + 2, (k if tb == 0 else n) + 1, m + 3
+            A = stored(m if ta == 0 else k, k if ta == 0 else m, lda, dt)
+            B = stored(k if tb == 0 else n, n if tb == 0 else k, ldb, dt)
+            C = stored(m, n, ldc, dt)
+            Av = A[:(m if ta == 0 else k), :]
+            Bv = B[:(k if tb == 0 else n), :]
+            want = al[0] * (opm(Av, ta) @ opm(Bv, tb)) + be[0] * C[:m, :]
+            pa, _ = b.dev(A.ravel(order="F"))
+            pb, _ = b.dev(B.ravel(order="F"))
+            pc, cb = b.dev(C.ravel(order="F"))
+            b.call("cublasGemmEx", b.h, ta, tb, m, n, k, hp(al), c_void_p(pa), code, lda, c_void_p(pb), code, ldb,
+                   hp(be), c_void_p(pc), code, ldc, compute, -1)
+            got = b.get(pc, cb).reshape(n, ldc).T[:m, :]
+            err = max(err, rel(got, want) / tol)
+        # strided batch of 3 and a pointer-array batch of 2
+        m, n, k, batch = 12, 10, 15, 3
+        # flat column-major storage: A_i k x m (op C^H), B_i k x n, C_i m x n
+        As, Bs, Cs = rnd((batch, m * k), dt), rnd((batch, n * k), dt), rnd((batch, n * m), dt)
+        pa, _ = b.dev(As.copy())
+        pb, _ = b.dev(Bs.copy())
+        pc, cb = b.dev(Cs.copy())
+        b.call("cublasGemmStridedBatchedEx", b.h, 2, 0, m, n, k, hp(al), c_void_p(pa), code, k, c_int64(k * m),
+               c_void_p(pb), code, k, c_int64(k * n), hp(be), c_void_p(pc), code, m, c_int64(m * n), batch,
+               computes[0], -1)
+        got = b.get(pc, cb)
+        for i in range(batch):
+            A_ = As[i].reshape(m, k).T
+            B_ = Bs[i].reshape(n, k).T
+            C_ = Cs[i].reshape(n, m).T
+            w = al[0] * (A_.conj().T @ B_) + be[0] * C_
+            err = max(err, rel(got[i].reshape(n, m).T, w) / tol)
+        ptrs_a, ptrs_b, ptrs_c, keep = [], [], [], []
+        for i in range(2):
+            A_, B_, C_ = rnd((m, k), dt), rnd((k, n), dt), rnd((m, n), dt)
+            pa, _ = b.dev(A_.ravel(order="F"))
+            pb, _ = b.dev(B_.ravel(order="F"))
+            pc, cb = b.dev(C_.ravel(order="F"))
+            ptrs_a.append(pa)
+            ptrs_b.append(pb)
+            ptrs_c.append(pc)
+            keep.append((pc, cb, al[0] * (A_ @ B_) + be[0] * C_))
+        xa, _ = b.dev(np.array(ptrs_a, np.uint64))
+        xb, _ = b.dev(np.array(ptrs_b, np.uint64))
+        xc, _ = b.dev(np.array(ptrs_c, np.uint64))
+        b.call("cublasGemmBatchedEx", b.h, 0, 0, m, n, k, hp(al), c_void_p(xa), code, m, c_void_p(xb), code, k,
+               hp(be), c_void_p(xc), code, m, 2, computes[1], -1)
+        for pc, cb, w in keep:
+            err = max(err, rel(b.get(pc, cb).reshape(n, m).T, w) / tol)
+    # complex data with a real f64 compute type, and mixed complex / real types
+    dummy, _ = b.dev(np.zeros(4, np.complex64))
+    al = scal(1, np.complex64)
+    l.cublasGemmEx.argtypes = None
+    for at, ct, compute in ((C32F, C32F, 70), (C32F, R32F, 68), (R32F, C32F, 68)):
+        r = l.cublasGemmEx(b.h, 0, 0, 1, 1, 1, hp(al), c_void_p(dummy), at, 1, c_void_p(dummy), at, 1, hp(al),
+                           c_void_p(dummy), ct, 1, compute, -1)
+        err = max(err, 0.0 if r == 15 else 1e9)
+    return err, 10.0
+
+
+@case
 def rot_ex(b):
     """RotgEx / RotmEx / RotmgEx against Srotg / Drotg / Crotg, Srotm / Drotm and Srotmg / Drotmg"""
     l = b.l
