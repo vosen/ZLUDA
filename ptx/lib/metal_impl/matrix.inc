@@ -1188,9 +1188,20 @@ extern "C++"
                 bad = !g;
             }
             const bool bad0 = bad;
-            const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad, pre);
-            if ((uint32_t)air_simd_ballot(bad) == 0u)
-                return d;
+            // f16 elements with binary32 results: full-precision elements in the warp (any of the low 4 of 10 fraction
+            // bits set, sampled in the first A and B registers: 128 elements, the first loaded), whose binary32 sums
+            // are often exact ties (f16 products have 22 bits: ~7% of a wmma's outputs with random data), which the
+            // first pass's bounded lo cannot settle nor its granule test pass. There the results start with the second
+            // pass (lo exact; L16-E381). Narrow data (as the benchmarks' default 1 + i / 8) and bf16 (16-bit products,
+            // ties rarer) keep the cheaper first pass. Either way the results are checked; this only picks the order
+            const bool wide = mx_cdew(cf.dt) == 32 && cf.at == MX_F16 && cf.bt == MX_F16 &&
+                              (uint32_t)air_simd_ballot(((a[0] | b[0]) & 0x000F000Fu) != 0u) != 0u;
+            if (!wide)
+            {
+                const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad, pre);
+                if ((uint32_t)air_simd_ballot(bad) == 0u)
+                    return d;
+            }
             // a tie in some lane: lo summed exactly (mx_xaccx), before the exact accumulators
             bad = bad0;
             const mx_u32x8 d2 = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad, pre, true);
@@ -1556,9 +1567,14 @@ extern "C++"
         if ((uint32_t)air_simd_ballot(!mx_h_gran(a, b, c, K, f32acc, bf)) == 0u)
         {
             bool ok;
-            const mx_u32x4 r = mx_mma_h_pair(a, b, c, bf, K, f32acc, false, ok);
-            if (ok)
-                return r;
+            // (full-precision f16 elements with binary32 results: the second pass first, as mx_mma)
+            const bool wide = f32acc && !bf && (uint32_t)air_simd_ballot(((a[0] | b[0]) & 0x000F000Fu) != 0u) != 0u;
+            if (!wide)
+            {
+                const mx_u32x4 r = mx_mma_h_pair(a, b, c, bf, K, f32acc, false, ok);
+                if (ok)
+                    return r;
+            }
             // a tie the granule did not settle: lo summed exactly, before the exact accumulators
             const mx_u32x4 r2 = mx_mma_h_pair(a, b, c, bf, K, f32acc, true, ok);
             if (ok)
