@@ -101,6 +101,14 @@ def plan(src):
 
 def buffer_data(base, pname):
     n = BUF
+    if os.environ.get("CUDA_BENCH_DATA") == "random" and base in ("float", "f4", "half", "half2", "bf16"):
+        # full-precision values in [-1, 1) (a fixed seed): sums that round, unlike the default pattern's exact ones
+        import random
+        rg = random.Random(1 + len(pname))
+        v = [rg.uniform(-1.0, 1.0) for _ in range(n // (4 if base in ("float", "f4") else 2))]
+        if base == "bf16":
+            return struct.pack("<%dH" % len(v), *[struct.unpack("<I", struct.pack("<f", x))[0] >> 16 for x in v])
+        return struct.pack("<%d%s" % (len(v), "f" if base in ("float", "f4") else "e"), *v)
     if "rowptr" in pname:
         rows = n // 4
         per = 16 if "vector" not in pname else 64

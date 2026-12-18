@@ -379,12 +379,15 @@ tail += tf32_case(10, True)
 
 # 11, 12: wmma m16n16k16 .f32 with f16 (narrow) and bf16 (wide: the fallback) elements, through wmma.load / store
 # (A row-major, B column-major, C and D row-major; the fragments' layout is the implementation's)
-def wmma_case(n, bf, lo, hi):
+def wmma_case(n, bf, lo, hi, data=None):
     ty = "bf16" if bf else "f16"
     nr = 4 if bf else 8
-    A = [[rnd_h(lo, hi, bf) for _ in range(16)] for _ in range(16)]
-    B = [[rnd_h(lo, hi, bf) for _ in range(16)] for _ in range(16)]
-    C = [[rnd_f32(lo, hi) for _ in range(16)] for _ in range(16)]
+    if data:
+        A, B, C = data
+    else:
+        A = [[rnd_h(lo, hi, bf) for _ in range(16)] for _ in range(16)]
+        B = [[rnd_h(lo, hi, bf) for _ in range(16)] for _ in range(16)]
+        C = [[rnd_f32(lo, hi) for _ in range(16)] for _ in range(16)]
     av = [A[i][k] for i in range(16) for k in range(16)]
     bv = [B[k][col] for col in range(16) for k in range(16)]
     cv = [C[i][col] for i in range(16) for col in range(16)]
@@ -622,6 +625,60 @@ def cancel_rows(nk, ncol):
 
 tail += f16acc_case(17, 16, *cancel_rows(16, 8))
 tail += wmma_f16_emit(18, *cancel_rows(16, 16))
+
+# 19-21: lo itself rounded (strict mode sums the TwoSum errors in binary32 with a bound on that rounding, and checks
+# the result's rounding against it): in each row, C in binade 2^e, seven pairs +X ... -X that cancel exactly but
+# leave rounding errors of widely different sizes while they are in the partial sums (X from 2^(e - 30) to
+# 2^(e + 5), B 1 in k 0-13), and the live part a product 2^(e - 24) (2^(e - 11) for .f16 accumulators) that puts
+# the exact sum on a rounding midpoint, plus delta = +-2^-d of that (B[15][col] picks d per column, or 0).
+# 19: d 4-8 (most warps pass the check), 20: d 14-22 or delta 0 (ties; most fall back), 21: .f16 accumulators.
+def lo_rows(half, ds):
+    mb, ulp = (10, 11) if half else (23, 24)
+    A = [[0] * 16 for _ in range(16)]
+    B = [[h_of(Fraction(1), False)] * 8 for _ in range(16)]
+    C = [[0] * 8 for _ in range(16)]
+    dcol = [r.choice(ds) for _ in range(8)]
+    # delta = A[i][15] B[15][col] = 2^(e - ulp + 12 - S) +-2^-(12 + d - S): B[15][col] >= 2^-24 for d - S <= 12
+    S = max(0, max(x for x in ds if x is not None) - 12)
+    for col in range(8):
+        B[14][col] = h_of(Fraction(1, 1 << 12), False)
+        d = dcol[col]
+        B[15][col] = 0 if d is None else h_of((-1) ** r.randrange(2) * Fraction(1, 1 << (12 + d - S)), False)
+    for i in range(16):
+        e = r.randrange(-3, 9) if half else r.randrange(0, 11)
+        sg = -1 if i % 2 else 1
+        for col in range(8):
+            v = sg * Fraction(2) ** e * (1 + Fraction(r.randrange(1 << mb), 1 << mb))
+            C[i][col] = h_of(v, False) if half else to_f32(v)
+        A[i][14] = h_of(sg * Fraction(2) ** (e - ulp + 12), False)
+        A[i][15] = h_of(sg * Fraction(2) ** (e - ulp + 12 - S), False)
+        xs = []
+        for _ in range(7):
+            ex = max(-24 + 10, min(15, e + r.randrange(-30, 6)))
+            xs.append(h_of((-1) ** r.randrange(2) * Fraction(2) ** ex * (1 + Fraction(r.randrange(1024), 1024)), False))
+        order = [(x, 0) for x in xs] + [(x ^ 0x8000, 1) for x in xs]
+        first, rest = order[:4], order[4:]
+        r.shuffle(rest)
+        A[i][:14] = [x for x, _ in first + rest]
+    return A, B, C, dcol
+
+
+A, B, C, _ = lo_rows(False, [4, 5, 6, 7, 8])
+tail += case(19, False, 16, A, B, C)
+A, B, C, _ = lo_rows(False, [14, 16, 18, 20, 22, None])
+tail += case(20, False, 16, A, B, C)
+A, B, C, _ = lo_rows(True, [3, 4, 5, 12, 14, None])
+tail += f16acc_case(21, 16, A, B, C)
+
+# 22: wmma m16n16k16 .f32 with lo_rows' rows (B's columns and C twice), d from both sets: strict mode's ties with
+# lo exact up to a power of two (the granule test, from a row of A and the warp's B) pass; where lo rounded, the
+# fallback. 23: wmma narrow random f16 with C zero (as a tile's first product): exact ties, which the granule
+# test passes
+A, B, C, _ = lo_rows(False, [4, 6, 8, 14, 18, 22, None])
+tail += wmma_case(22, False, 0, 0, ([row[:] for row in A], [row + row for row in B], [row + row for row in C]))
+A = [[rnd_h(-3, 3, False) for _ in range(16)] for _ in range(16)]
+B = [[rnd_h(-3, 3, False) for _ in range(16)] for _ in range(16)]
+tail += wmma_case(23, False, 0, 0, (A, B, [[0] * 16 for _ in range(16)]))
 
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
