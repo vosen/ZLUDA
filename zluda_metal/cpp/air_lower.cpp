@@ -6343,7 +6343,11 @@ static void softF64(Module &m)
 // trips: copy k's operands are copy 0's, copy k - 1's results (the state carried between copies) or constants in
 // a sequence (c0 + k d, c0 << k, c0 >> k). Nothing is reordered, so the loop runs the same operations in the same
 // order. ZLUDA_AIR_REROLL=0 turns it off; ZLUDA_AIR_REROLL_MIN is the weight a copy needs (default 192: an
-// instruction 1, a binary64 operation on the AGX route 24, a call its callee's weight).
+// instruction 1, a binary64 operation on the AGX route 24, a call its callee's weight). Two copies are rolled
+// when each weighs ZLUDA_AIR_REROLL_MIN2 (default 3000: the strict mma.sync with its ldmatrix loads, 3619, two
+// k-steps of which put 30 KB of code in a loop, beyond the instruction cache; not attn_decode's online-softmax
+// step, 2463, in a loop bound by its arithmetic, 1% slower rolled); with two copies, an operand defined before
+// them that differs between them (a k-step's shared-memory address) is a phi of its two values.
 namespace reroll
 {
 struct Weights
@@ -6465,11 +6469,18 @@ static bool mayVary(Instruction *i, unsigned op)
     return false;
 }
 
+// (two copies only) an operand defined before the copies that differs between them: a phi of the two
+struct Picked
+{
+    unsigned inst, op;
+    Value *x0, *x1;
+};
 struct Match
 {
     unsigned s = 0, p = 0, f = 0;
     std::vector<Varying> varying;
     std::vector<State> states;
+    std::vector<Picked> picked;
 };
 
 // copies [s + k p, s + (k + 1) p) of v for k < f
@@ -6539,6 +6550,13 @@ static bool check(const std::vector<Instruction *> &v, const DenseMap<Instructio
                 {
                     if (varyOf.count(key))
                         return false;
+                    continue;
+                }
+                if (f == 2 && !isa<Constant>(x) && !isa<Constant>(y) && x->getType() == y->getType())
+                {
+                    // neither a constant (so no helper was specialised to either): the first trip's value, then
+                    // the second's; both defined before the copies, since copy 1 uses y and y is not in a copy
+                    m.picked.push_back({i, o, x, y});
                     continue;
                 }
                 auto *cx = dyn_cast<ConstantInt>(x), *cy = dyn_cast<ConstantInt>(y);
@@ -6641,6 +6659,13 @@ static void transform(const std::vector<Instruction *> &v, const Match &m)
         for (auto [i, o] : st.uses)
             v[s + i]->setOperand(o, ph);
     }
+    for (const Picked &pk : m.picked)
+    {
+        PHINode *ph = b.CreatePHI(pk.x0->getType(), 2, "reroll.pick");
+        ph->addIncoming(pk.x0, bb);
+        ph->addIncoming(pk.x1, body);
+        v[s + pk.inst]->setOperand(pk.op, ph);
+    }
     std::vector<std::pair<PHINode *, const Varying *>> vphis;
     for (const Varying &vr : m.varying)
     {
@@ -6666,7 +6691,7 @@ static void transform(const std::vector<Instruction *> &v, const Match &m)
 }
 
 // one block: the first profitable run of copies from each start
-static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight)
+static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight, unsigned minWeight2)
 {
     std::vector<Instruction *> v;
     for (Instruction &i : bb)
@@ -6675,7 +6700,7 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight)
     unsigned n = v.size();
     if (n < 6)
         return false;
-    // quick test: some heavy instruction appears three times
+    // quick test: some heavy instruction appears three times (twice if as heavy as a copy of two must be)
     std::vector<unsigned> wt(n);
     std::map<std::pair<unsigned, const Value *>, unsigned> heavy;
     bool any = false;
@@ -6687,7 +6712,8 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight)
             const Value *callee = nullptr;
             if (auto *cb = dyn_cast<CallBase>(v[i]))
                 callee = cb->getCalledOperand();
-            any |= ++heavy[{v[i]->getOpcode(), callee}] >= 3;
+            unsigned c = ++heavy[{v[i]->getOpcode(), callee}];
+            any |= c >= 3 || (c >= 2 && wt[i] >= minWeight2);
         }
     }
     if (!any)
@@ -6713,7 +6739,7 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight)
         auto s0 = sig(s);
         Match best;
         uint64_t bestSave = 0;
-        for (unsigned p = 2; p <= maxP && s + 3 * p <= n; p++)
+        for (unsigned p = 2; p <= maxP && s + 2 * p <= n; p++)
         {
             if (sig(s + p) != s0)
                 continue;
@@ -6728,15 +6754,21 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight)
                     break;
                 f++;
             }
-            if (f < 3)
+            if (f < 2)
                 continue;
             uint64_t cw = 0;
             for (unsigned i = 0; i < p; i++)
                 cw += wt[s + i];
             if (cw < minWeight)
                 continue;
+            // two copies only when each is as heavy as minWeight2
+            const unsigned fmin = cw >= minWeight2 ? 2 : 3;
+            if (f < fmin)
+                continue;
+            if (getenv("ZLUDA_AIR_DEBUG_REROLL"))
+                errs() << "reroll: candidate " << f << " copies of " << p << " instructions, weight " << cw << "\n";
             // the longest run of copies that checks
-            for (; f >= 3; f--)
+            for (; f >= fmin; f--)
             {
                 Match m;
                 if (check(v, pos, s, p, f, m))
@@ -6765,6 +6797,9 @@ static void rerollStraightLine(Module &m)
     unsigned minWeight = 192;
     if (const char *mw = getenv("ZLUDA_AIR_REROLL_MIN"))
         minWeight = (unsigned)atoi(mw);
+    unsigned minWeight2 = 3000;
+    if (const char *mw = getenv("ZLUDA_AIR_REROLL_MIN2"))
+        minWeight2 = (unsigned)atoi(mw);
     reroll::Weights w;
     w.softDouble = !g_portable_air && !g_keep_f64;
     for (Function &f : m)
@@ -6777,12 +6812,13 @@ static void rerollStraightLine(Module &m)
         {
             std::map<std::pair<unsigned, const Value *>, unsigned> heavy;
             for (Instruction &i : bb)
-                if (w.of(i) >= 16)
+                if (unsigned wi = w.of(i); wi >= 16)
                 {
                     const Value *callee = nullptr;
                     if (auto *cb = dyn_cast<CallBase>(&i))
                         callee = cb->getCalledOperand();
-                    candidate |= ++heavy[{i.getOpcode(), callee}] >= 3;
+                    unsigned c = ++heavy[{i.getOpcode(), callee}];
+                    candidate |= c >= 3 || (c >= 2 && wi >= minWeight2);
                 }
         }
         if (!candidate)
@@ -6800,7 +6836,7 @@ static void rerollStraightLine(Module &m)
         {
             again = false;
             for (BasicBlock &bb : f)
-                if (reroll::runBlock(bb, w, minWeight))
+                if (reroll::runBlock(bb, w, minWeight, minWeight2))
                 {
                     again = true;
                     changes++;
