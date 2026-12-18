@@ -688,10 +688,10 @@ quotient graph: 0.13 s for a random 8000 x 8000, where explicit minimum degree t
 NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
 `BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
 and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
-diagonal stored). `csrqr` is a dense host factorization; `csrchol` and `csrlu` are too up to 32 rows, and above that
-factor the sparse matrix in its own order (supernodal Cholesky; left-looking LU whose threshold keeps the
-column's diagonal row), so memory follows the factors' fill: reorder first with the reorderings above and
-`Xcsrperm`, as with NVIDIA's.
+diagonal stored). `csrqr`, `csrchol` and `csrlu` are dense host factorizations up to 32 columns, and above that
+factor the sparse matrix in its own column order (multifrontal QR, its reflectors kept for later Solves;
+supernodal Cholesky; left-looking LU whose threshold keeps the column's diagonal row), so memory follows the
+factors' fill: reorder first with the reorderings above and `Xcsrperm`, as with NVIDIA's.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

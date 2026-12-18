@@ -10,9 +10,10 @@
 //!   |a(j, j)| >= pivot_threshold max |a(i, j)|), Q the identity; XcsrluNnz / csrluExtract give P, Q and L (unit
 //!   diagonal stored), U as CSR in descrL's and descrU's bases with the exact zeros left out.
 //!
-//! Above `SPARSE_MIN` rows csrchol and csrlu factor the sparse matrix itself (sp/direct.rs) in the matrix's own
-//! order, as the dense routine (a fill-reducing reordering is the caller's, with csrsymrcm / csrsymamd /
-//! csrmetisnd and csrperm); csrlu's L and U are then the sparse factors.
+//! Above `SPARSE_MIN` columns csrqr, csrchol and csrlu factor the sparse matrix itself (sp/direct.rs) in the
+//! matrix's own column order, as the dense routine (a fill-reducing reordering is the caller's, with csrsymrcm /
+//! csrsymamd / csrmetisnd and csrperm): csrqr by multifrontal Householder QR keeping its reflectors (Solve replays
+//! them on b), csrlu's L and U are then the sparse factors.
 //!
 //! ZeroPivot gives the first j with |R(j, j)|, L(j, j) or |U(j, j)| <= tol, -1 if none. BufferInfo reports the
 //! dense workspace as internal data and a token workspace, which is not used.
@@ -25,6 +26,9 @@ use super::*;
 enum Sp<N> {
     Chol(direct::Chol<N>),
     Lu(direct::Lu<N>),
+    /// QR: A - mu I's rows until factored, then the multifrontal factor (in A's own column order)
+    QrRows(Vec<Vec<(usize, N)>>),
+    Qr(direct::MfQr<N>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,9 +190,27 @@ where
         return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
     }
     let info = info_of(info)?;
-    let mut a = load::<T>(m, n, nnz, d, vals, rp, ci, info, host)?;
     let (mu_, nu) = (m as usize, n as usize);
     let s = mu.get();
+    if nu > SPARSE_MIN {
+        // sparse: A - mu I's rows (the diagonal entries added where A has none)
+        dims(info, m, n, nnz)?;
+        let (rpv, civ) = structure_mn(m, n, nnz, d, rp, ci, host)?;
+        let v = read_vec(vals, nnz as usize, host)?;
+        let mut rows = direct::rows_of(mu_, &rpv, &civ, &v);
+        for (j, r) in rows.iter_mut().enumerate().take(nu) {
+            match r.binary_search_by_key(&j, |e| e.0) {
+                Ok(k) => r[k].1 = r[k].1 - s,
+                Err(k) => r.insert(k, (j, T::N::ZERO - s)),
+            }
+            r.retain(|e| e.1.abs() != 0.0);
+        }
+        let mut st = fresh(Kind::Qr, mu_, nu, Vec::new());
+        st.sp = Some(Sp::QrRows(rows));
+        info.fac = Some(T::N::hold(st));
+        return Ok(());
+    }
+    let mut a = load::<T>(m, n, nnz, d, vals, rp, ci, info, host)?;
     for j in 0..nu {
         a[j + j * mu_] = a[j + j * mu_] - s;
     }
@@ -198,6 +220,11 @@ where
 
 unsafe fn qr_solve_with<T: El>(s: &State<T::N>, b: *const T, x: *mut T, host: bool) -> R {
     let mut c = read_vec(b, s.m, host)?;
+    match &s.sp {
+        Some(Sp::Qr(f)) => return write_vec(x, &f.back(&f.qh(&c)), host),
+        Some(Sp::QrRows(_)) => return Err(CUSOLVER_STATUS_INVALID_VALUE),
+        _ => {}
+    }
     apply_qh(s.m, &s.a, &s.taus, &mut c);
     let perm: Vec<usize> = (0..s.n).collect();
     write_vec(x, &back_solve(s.m, s.n, &s.a, &c, &perm, s.n), host)
@@ -219,8 +246,12 @@ where
         _ => return Err(CUSOLVER_STATUS_INVALID_VALUE),
     };
     if !s.factored {
-        let (_, _, taus) = qr_factor(s.m, s.n, &mut s.a, false, 0.0);
-        s.taus = taus;
+        if let Some(Sp::QrRows(rows)) = s.sp.take() {
+            s.sp = Some(Sp::Qr(direct::mf_qr(rows, s.n, (0..s.n).collect(), false, None, true)));
+        } else {
+            let (_, _, taus) = qr_factor(s.m, s.n, &mut s.a, false, 0.0);
+            s.taus = taus;
+        }
         s.factored = true;
     }
     if !b.is_null() && !x.is_null() {
@@ -508,6 +539,8 @@ unsafe fn zero_pivot<N: Held>(h: cusolverSpHandle_t, info: *mut Info, kind: Kind
     let small = match &s.sp {
         Some(Sp::Chol(f)) => f.diag.iter().position(|&d| d <= tol),
         Some(Sp::Lu(f)) => f.udiag.iter().position(|d| d.abs() <= tol),
+        Some(Sp::Qr(f)) => f.rdiag().iter().position(|d| d.abs() <= tol),
+        Some(Sp::QrRows(_)) => return Err(CUSOLVER_STATUS_INVALID_VALUE),
         None => {
             let d = |j: usize| s.a[j + j * s.m];
             (0..end).find(|&j| if kind == Kind::Chol { d(j).real() <= tol } else { d(j).abs() <= tol })

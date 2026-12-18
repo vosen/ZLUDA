@@ -317,14 +317,14 @@ def fetch(s, host, x, p):
 
 @case
 def qr_low(s):
-    """csrqr Analysis / BufferInfo / Setup (shift mu) / Factor (with b) / ZeroPivot / Solve against lstsq"""
+    """csrqr Analysis / BufferInfo / Setup (shift mu) / Factor (with b) / ZeroPivot / Solve against lstsq; 120 x 80
+    by the sparse (multifrontal) factorization, the reflectors kept for Solve's new b"""
     e = 0.0
     bad = 0
     for p, dt, rt, tol in TYPES:
         for host in (False, True):
-            for base in (0, 1):
+            for base, (m, n) in [(b_, mn) for b_ in (0, 1) for mn in ((29, 18), (120, 80))]:
                 hs = "Host" if host else ""
-                m, n = 29, 18
                 a = cplx(s, s.rng.standard_normal((m, n)) * (s.rng.random((m, n)) < 0.3), dt)
                 a[np.arange(n), np.arange(n)] += 3
                 mu = complex(s.rng.standard_normal(), s.rng.standard_normal() if np.issubdtype(dt, np.complexfloating) else 0)
