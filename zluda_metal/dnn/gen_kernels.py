@@ -17,6 +17,7 @@ sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
   im2col / col2im         a convolution's columns for GEMM (src/dnn.rs runs the GEMM on cuBLAS's kernels)
   bn_apply / bn_bwd / bn_fin / bn_dparam   batch normalization
   norm_apply / norm_dx    the backend API's normalizations: statistics and parameters of their own shapes
+  rnn_fwd / rnn_bwd       one time step of an RNN cell (relu, tanh, LSTM, GRU), forward and backward
   dropout                 a counter-based hash of (seed, call, element) keeps or drops each element
 """
 import os
@@ -1076,6 +1077,159 @@ def norm_dx(t):
     return k.text()
 
 
+RNN_GATES = {0: 1, 1: 1, 2: 4, 3: 3}  # relu, tanh, LSTM (i, f, c', o), GRU (r, z, h')
+
+
+def rnn_fwd(t):
+    """one time step of an RNN layer's direction, a thread a (batch b, unit j): the gates from xw (the input
+    projection, row xr0 + b xrs) + bw + rh (the recurrent product) + br; LSTM c = f cp + i c' (clipped to [lo, hi]
+    with clip), h = o tanh c; GRU h' = tanh(xw_h + bw_h + r (rh_h + br_h)), h = (1 - z) h' + z hp, hn / cn its h and
+    (rh_h + br_h); relu / tanh h = act(sum). Saves the gates' activations, writes h to y (row yr0 + b yrs, of yw
+    elements, from yoff). Sequences ended (ts >= lens[b]) keep their state and get fill in y with fill_on"""
+    k = Kernel("rnn_fwd_" + t, [("n", "i32"), ("H", "i32"), ("mode", "i32"), ("xw", buf(t)), ("xr0", "i32"),
+                                ("xrs", "i32"), ("rh", buf(t)), ("bw", buf(t)), ("br", buf(t)), ("hp", buf(t)),
+                                ("cp", buf(t)), ("hn", buf(t)), ("cn", buf(t)), ("gates", buf(t)), ("y", buf(t)),
+                                ("yr0", "i32"), ("yrs", "i32"), ("yw", "i32"), ("yoff", "i32"), ("fill_on", "i32"),
+                                ("fill", t), ("lens", buf("i32")), ("ts", "i32"), ("clip_on", "i32"), ("lo", t),
+                                ("hi", t)])
+    k.ids()
+
+    def body(mode):
+        if mode is None:
+            return
+        g_n = RNN_GATES[mode]
+        one, zero = k.const(1.0, t), k.const(0.0, t)
+        with k.grid_loop("n") as i:
+            b = k.divu(i, "H")
+            j = k.sub(i, k.mul(b, "H"))
+            gh = k.mul("H", g_n)
+            with k.if_(k.cmpi("slt", "ts", k.load("lens", b))) as f:
+                xb = k.mul(k.add("xr0", k.mul(b, "xrs")), gh)
+                rb = k.mul(b, gh)
+                offs = [k.add(k.mul("H", g), j) if g else j for g in range(g_n)]
+
+                def xpart(g):
+                    return k.add(k.load("xw", k.add(xb, offs[g])), k.load("bw", offs[g]))
+
+                def rpart(g):
+                    return k.add(k.load("rh", k.add(rb, offs[g])), k.load("br", offs[g]))
+                if mode in (0, 1):
+                    a = k.add(xpart(0), rpart(0))
+                    h = k.select(k.cmpf("ogt", a, zero), a, zero) if mode == 0 else k.math("tanh", a)
+                    acts = [h]
+                elif mode == 2:
+                    ig, fg, og = (sigmoid(k, k.add(xpart(g), rpart(g))) for g in (0, 1, 3))
+                    gg = k.math("tanh", k.add(xpart(2), rpart(2)))
+                    c = k.fma(fg, k.load("cp", i), k.mul(ig, gg))
+                    cl = k.select(k.cmpf("olt", c, "lo"), "lo", c)
+                    cl = k.select(k.cmpf("ogt", cl, "hi"), "hi", cl)
+                    c = k.select(k.cmpi("ne", "clip_on", 0), cl, c)
+                    k.store(c, "cn", i)
+                    h = k.mul(og, k.math("tanh", c))
+                    acts = [ig, fg, gg, og]
+                else:
+                    r, z = (sigmoid(k, k.add(xpart(g), rpart(g))) for g in (0, 1))
+                    hr = rpart(2)
+                    hh = k.math("tanh", k.fma(r, hr, xpart(2)))
+                    hpv = k.load("hp", i)
+                    h = k.fma(z, k.sub(hpv, hh), hh)
+                    k.store(hr, "cn", i)
+                    acts = [r, z, hh]
+                for g, v in enumerate(acts):
+                    k.store(v, "gates", k.add(rb, offs[g]))
+                k.store(h, "hn", i)
+                yrow = k.add("yr0", k.mul(b, "yrs"))
+                k.store(h, "y", k.add(k.add(k.mul(yrow, "yw"), "yoff"), j))
+                f.else_()
+                k.store(k.load("hp", i), "hn", i)
+                if mode == 2:
+                    k.store(k.load("cp", i), "cn", i)
+                elif mode == 3:
+                    k.store(zero, "cn", i)
+                with k.if_(k.cmpi("ne", "fill_on", 0)):
+                    yrow = k.add("yr0", k.mul(b, "yrs"))
+                    k.store("fill", "y", k.add(k.add(k.mul(yrow, "yw"), "yoff"), j))
+            del one
+    specialize(k, "mode", [2, 3, 1, 0], body)
+    return k.text()
+
+
+def rnn_bwd(t):
+    """one time step of an RNN layer's direction backward, a thread a (b, j): dh (from the later step) + dy (row dr0
+    + b drs of dyw elements, from dyoff) through the cell to the gates' gradients: dwg (row wr0 + b wrs, of the input
+    side, for dW and dx) and drg (row b, of the recurrent side: GRU's h' gate has r in it), dhp = the direct part of
+    dh(t - 1) (GRU: z dh; the caller adds R^T drg), LSTM dc (in place). hs h(t), hp h(t - 1), cs c(t) (GRU: rh_h +
+    br_h), cp c(t - 1). Ended sequences pass dh and dc through, with zero gradients (dwg's row with wz)"""
+    k = Kernel("rnn_bwd_" + t, [("n", "i32"), ("H", "i32"), ("mode", "i32"), ("dy", buf(t)), ("dr0", "i32"),
+                                ("drs", "i32"), ("dyw", "i32"), ("dyoff", "i32"), ("dh", buf(t)), ("dc", buf(t)),
+                                ("gates", buf(t)), ("hs", buf(t)), ("hp", buf(t)), ("cs", buf(t)), ("cp", buf(t)),
+                                ("dwg", buf(t)), ("wr0", "i32"), ("wrs", "i32"), ("wz", "i32"), ("drg", buf(t)),
+                                ("dhp", buf(t)), ("lens", buf("i32")), ("ts", "i32"), ("clip_on", "i32"), ("lo", t),
+                                ("hi", t)])
+    k.ids()
+
+    def body(mode):
+        if mode is None:
+            return
+        g_n = RNN_GATES[mode]
+        one, zero = k.const(1.0, t), k.const(0.0, t)
+        with k.grid_loop("n") as i:
+            b = k.divu(i, "H")
+            j = k.sub(i, k.mul(b, "H"))
+            gh = k.mul("H", g_n)
+            rb = k.mul(b, gh)
+            wb = k.mul(k.add("wr0", k.mul(b, "wrs")), gh)
+            offs = [k.add(k.mul("H", g), j) if g else j for g in range(g_n)]
+            with k.if_(k.cmpi("slt", "ts", k.load("lens", b))) as f:
+                drow = k.add("dr0", k.mul(b, "drs"))
+                dhv = k.add(k.load("dh", i), k.load("dy", k.add(k.add(k.mul(drow, "dyw"), "dyoff"), j)))
+                dhp = zero
+                if mode in (0, 1):
+                    h = k.load("hs", i)
+                    if mode == 0:
+                        da = k.select(k.cmpf("ogt", h, zero), dhv, zero)
+                    else:
+                        da = k.mul(dhv, k.sub(one, k.mul(h, h)))
+                    wg = rg = [da]
+                elif mode == 2:
+                    ig, fg, gg, og = (k.load("gates", k.add(rb, offs[g])) for g in range(4))
+                    c = k.load("cs", i)
+                    tc = k.math("tanh", c)
+                    dct = k.fma(k.mul(dhv, og), k.sub(one, k.mul(tc, tc)), k.load("dc", i))
+                    # (a clipped cell passes no gradient back)
+                    inside = k.band(k.cmpf("ogt", c, "lo"), k.cmpf("olt", c, "hi"), "i1")
+                    dct = k.select(k.bor(k.cmpi("eq", "clip_on", 0), inside, "i1"), dct, zero)
+                    do = k.mul(k.mul(dhv, tc), k.mul(og, k.sub(one, og)))
+                    di = k.mul(k.mul(dct, gg), k.mul(ig, k.sub(one, ig)))
+                    df = k.mul(k.mul(dct, k.load("cp", i)), k.mul(fg, k.sub(one, fg)))
+                    dg = k.mul(k.mul(dct, ig), k.sub(one, k.mul(gg, gg)))
+                    k.store(k.mul(dct, fg), "dc", i)
+                    wg = rg = [di, df, dg, do]
+                else:
+                    r, z, hh = (k.load("gates", k.add(rb, offs[g])) for g in range(3))
+                    hr = k.load("cs", i)
+                    hpv = k.load("hp", i)
+                    dah = k.mul(k.mul(dhv, k.sub(one, z)), k.sub(one, k.mul(hh, hh)))
+                    dz = k.mul(k.mul(dhv, k.sub(hpv, hh)), k.mul(z, k.sub(one, z)))
+                    dr = k.mul(k.mul(dah, hr), k.mul(r, k.sub(one, r)))
+                    wg = [dr, dz, dah]
+                    rg = [dr, dz, k.mul(dah, r)]
+                    dhp = k.mul(dhv, z)
+                for g in range(g_n):
+                    k.store(wg[g], "dwg", k.add(wb, offs[g]))
+                    k.store(rg[g], "drg", k.add(rb, offs[g]))
+                k.store(dhp, "dhp", i)
+                f.else_()
+                k.store(k.load("dh", i), "dhp", i)
+                for g in range(g_n):
+                    k.store(zero, "drg", k.add(rb, offs[g]))
+                with k.if_(k.cmpi("ne", "wz", 0)):
+                    for g in range(g_n):
+                        k.store(zero, "dwg", k.add(wb, offs[g]))
+    specialize(k, "mode", [2, 3, 1, 0], body)
+    return k.text()
+
+
 def bn_bwd(t):
     """dx = alpha scale invstd (dy - s1 / M - (x - mean) invstd^2 s2 / M) + beta dx, s1 = sum dy, s2 = sum dy (x -
     mean) per parameter. Table: dims, x, dy, dx, parameter strides"""
@@ -1185,6 +1339,8 @@ def main():
         out += [cvt(s, d) for d in TYPES if d != s]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):
         out.append(reduce_k(t, o))
+    for t in ("f32", "f64"):
+        out += [rnn_fwd(t), rnn_bwd(t)]
     for ct in ("f32", "f64"):
         out += [bn_fin(ct), bn_dparam(ct)]
     print(module("zluda_dnn", out))

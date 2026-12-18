@@ -732,6 +732,14 @@ when `beta` is 0):
 * LRN cross-channel forward / backward (the backward pass recomputes each window's sum from x).
 * Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
   for the backward pass.
+* RNNs (`src/dnn/rnn.rs`), the v8 API of cuDNN 8 and 9: `SetRNNDescriptor_v8` and its getter, clip, RNN data
+  descriptors, `GetRNNWeightSpaceSize`, `GetRNNTempSpaceSizes`, `GetRNNWeightParams`, `RNNForward` (inference and
+  training), `RNNBackwardData_v8`, `RNNBackwardWeights_v8` (set or add). Cells: ReLU, tanh, LSTM (with cell
+  clipping), GRU; one or two directions, stacked layers, every bias mode, sequences of their own lengths in the
+  sequence-major (unpacked and packed) and batch-major layouts, padding filled, absent initial states. A layer's
+  input projection over all steps is one GEMM, each step a GEMM and one cell kernel; dW, dR and the biases' gradients
+  one GEMM each over all steps. Not supported: projection (`projSize` below `hiddenSize`), skip input, half data,
+  dropout between layers in training.
 * Handles, streams, versions, error strings, callbacks.
 * The backend (graph) API (`src/dnn/backend.rs`) that cuDNN 9 frontends build on: `cudnnBackendCreateDescriptor`,
   `SetAttribute`, `GetAttribute`, `Finalize`, `Execute`, `cudnnGetExecutionPlanWorkspaceSize`. Descriptors are
@@ -765,9 +773,10 @@ taps and a unit-stride col2im (no change).
 
 Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (group and
 adaptive layer norm, normalization with peer statistics, fused attention operation, resampling, RNG, ...), boolean / integer / bfloat16 tensors in memory, CUDA graph
-population; divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
+population; divisive normalization, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
 `tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries),
-`tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls).
+`tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls), `tests/dnn/test_dnn_rnn.py` (the
+cells' equations in numpy; the gradients against central differences).
 
 ### Stream order of the libraries
 

@@ -15,7 +15,8 @@
 //! ConvolutionBiasActivationForward and the algorithm queries; ActivationForward / Backward; SoftmaxForward /
 //! Backward; PoolingForward / Backward; AddTensor, OpTensor, SetTensor, ScaleTensor, TransformTensor, ReduceTensor;
 //! batch normalization (inference, training, backward and their Ex forms with ops BN); DropoutForward / Backward;
-//! LRNCrossChannelForward / Backward. The backend (graph) API is in `backend` (src/dnn/backend.rs).
+//! LRNCrossChannelForward / Backward. The backend (graph) API is in `backend` (src/dnn/backend.rs), the RNN API in
+//! `rnn` (src/dnn/rnn.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::Arg;
@@ -2258,3 +2259,4 @@ entry! {
 }
 
 mod backend;
+mod rnn;
