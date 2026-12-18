@@ -490,7 +490,9 @@ onto the kernels:
   tiles write. The 16 x 16 kernels take k two steps at a time, both steps' blocks loaded before the first product
   (their memory waits overlap; sgemm 256^3 17.6 -> 12.7 us, hgemm 256^3 17.5 -> 13.0 us). Smaller shapes and
   doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread). `ZLUDA_BLAS_NO_MMA=1` forces it,
-  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
+  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile. A GEMM of under 512 16 x 16 tiles and a k of at least 768 splits k into
+  a batch of slices and sums them (`ksum`; `ZLUDA_BLAS_SPLITK=0` disables): 128x128x4096 117 -> 33 us, while for a
+  k of 576 or less the sum's 4 to 8 us costs more than the split saves.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.
@@ -743,7 +745,7 @@ Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' 
 Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
 activation-backward and reduction kernels choose their op outside the element loop (one branch-free loop per op and
 activation pair the host uses); im2col writes four outputs a thread; workgroup reductions combine within a SIMD group
-by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 36 us,
+by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 32.5 us (cuBLAS splits the k of a GEMM only from 768 on: its sum costs more than a shorter k saves),
 its backward filter for 8 images 365 -> 152 us, ReLU over 8x64x56x56 floats 74 -> 41 us, batch normalization
 training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried and dropped: splitting a reduction
 of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im

@@ -589,9 +589,11 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     let batch = g.batch;
     // split K: a GEMM (f32, f16 or bf16 operands; any C) of few 16 x 16 tiles and a long k runs as a batch of S k-slices (A and B at the slice's
     // offset, the partial products into a scratch buffer), then ksum_<C's type> adds them into C with alpha and beta: S
-    // times the SIMD groups where the tiles alone leave the cores idle (ZLUDA_BLAS_SPLITK=0 disables)
+    // times the SIMD groups where the tiles alone leave the cores idle (ZLUDA_BLAS_SPLITK=0 disables). ksum costs
+    // 4 to 8 us, more than a k under 768 saves (simulated, split / plain: 784x64x576 25.3 / 20.9 us, 512x128x512
+    // 24.6 / 20.1; 256x128x768 19.9 / 26.0, 196x128x1152 26.9 / 38.2, 256x256x1024 34.1 / 38.8)
     let tiles = (round_up(m, 16) as i64 / 16) * (round_up(n, 16) as i64 / 16);
-    if batch == 1 && g.parr.is_none() && tiles < 512 && k >= 512
+    if batch == 1 && g.parr.is_none() && tiles < 512 && k >= 768
         && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
     {
         let s = [32, 16, 8, 4, 2].into_iter().find(|&s| k % (8 * s) == 0 && tiles * s as i64 <= 1024 && k / s >= 128);
