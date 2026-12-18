@@ -556,7 +556,7 @@ extern "C++"
     // each lo is at most m in magnitude (to within n 2^-24) and rounded by at most 2^-24 of that, so after n steps lo
     // is within n 2^-24 m of the errors' exact sum: below 2^-18 m for n <= 64 (every mma shape sums at most 16
     // products an element; lo's values are multiples of the products' granule: normal, or exact). mx_xfin /
-    // mx_pair16_ok check the final rounding against 2^-17 m; m zero (no addition rounded) means hi + lo exact.
+    // mx_pair_f16_chk check the final rounding against 2^-17 m; m zero (no addition rounded) means hi + lo exact.
     // (No compare here: strict mode's float compares cost several instructions.)
     MX_INL void mx_xaccm(float &hi, float &lo, float &m, float p)
     {
@@ -611,34 +611,9 @@ extern "C++"
         const uint32_t m = (a & 0x7FFFFFu) | 0x800000u, q = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
         return sg | (q + ((rem > half || (rem == half && (q & 1u))) ? 1u : 0u));
     }
-    // hi + lo (an exact sum of binary32s, not renormalized) rounded once to binary16: s = RN32(hi + lo) and
-    // t = hi + lo - s (TwoSum); binary16's rounding boundaries are binary32 numbers and s is on the same side of
-    // each as the sum, unless s is one (a midpoint) and t not zero: then s one binary32 ulp toward the sum. A
-    // zero lo keeps hi (its zero's sign)
-    MX_INL uint32_t mx_pair_f16(float hi, float lo)
-    {
-        if (lo == 0.0f)
-            return mx_f32_f16_rn(__builtin_bit_cast(uint32_t, hi));
-        const float s = __zluda_nd_fadd_f32(hi, lo), bp = __zluda_nd_fsub_f32(s, hi);
-        const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
-        uint32_t u = __builtin_bit_cast(uint32_t, s);
-        const uint32_t a = u & 0x7FFFFFFFu;
-        bool mid;
-        if (a >= 0x38800000u)
-            mid = (a & 0x1FFFu) == 0x1000u;
-        else
-        {
-            const int sh = 125 - (int)(a >> 23);
-            const uint32_t m = (a & 0x7FFFFFu) | 0x800000u;
-            mid = a != 0 && sh >= 0 && sh <= 23 && (m & ((2u << sh) - 1u)) == (1u << sh);
-        }
-        if (mid && t != 0.0f)
-            u = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
-        return mx_f32_f16_rn(u);
-    }
-    // mx_f32_f16_rn and mx_pair_f16 without branches (each case computed, one selected), for the wmma path's 8
-    // results a lane, which then interleave (wmma f16 strict 118 -> 112 us); mma.sync's 4 (mx_mma_h_strict) are
-    // faster with the branches, which skip the work of a zero lo and of the rarer cases (hgemm_mma_h 43.3 -> 44.6)
+    // mx_f32_f16_rn without branches (each case computed, one selected), for the wmma path's 8 results a lane,
+    // which then interleave (wmma f16 strict 118 -> 112 us); mma.sync's 4 (mx_mma_h_strict) are faster with the
+    // branches (hgemm_mma_h 43.3 -> 44.6)
     MX_INL uint32_t mx_f32_f16_rn_sel(uint32_t u)
     {
         const uint32_t sg = (u >> 16) & 0x8000u, a = u & 0x7FFFFFFFu;
@@ -654,39 +629,31 @@ extern "C++"
         v = a >= 0x38800000u ? nrm : v;
         return a >= 0x477FF000u ? (sg | 0x7C00u) : v; // 65520 and up: infinity
     }
-    // (the sum's value is unused for a zero lo)
-    MX_INL uint32_t mx_pair_f16_sel(float hi, float lo)
+    // hi + lo (an exact sum of binary32s, not renormalized) rounded once to binary16 (sel: mx_f32_f16_rn_sel):
+    // s = RN32(hi + lo) and t = hi + lo - s (TwoSum); binary16's rounding boundaries are binary32 numbers and s is
+    // on the same side of each as the sum, unless s is one (a midpoint) and t not zero: then s one binary32 ulp
+    // toward the sum; a zero lo keeps hi (its zero's sign). And in ok whether that is the binary16 rounding of
+    // hi + lo' for every lo' within 2^-17 m of lo (mx_xaccm): m zero (exact), or, s = RN32(hi + lo) and t its error,
+    // s a binary16 midpoint and |t| above the bound (the side is t's), or s not one and |t| + bound below the
+    // spacing of binary32 numbers at s (an ulp; half of one below a power of two): binary16's rounding boundaries
+    // are binary32 numbers, so none other than s lies that close to hi + lo. (A binary32 tie, |t| half an ulp,
+    // passes: only the binary32 result needs |t| + bound below half an ulp, mx_xfin.) A NaN or infinity fails
+    MX_INL uint32_t mx_pair_f16_chk(float hi, float lo, float m, bool &ok, bool sel)
     {
         const float s = __zluda_nd_fadd_f32(hi, lo), bp = __zluda_nd_fsub_f32(s, hi);
         const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
         const uint32_t u = __builtin_bit_cast(uint32_t, s), a = u & 0x7FFFFFFFu;
-        // a midpoint: of normal binary16s (13 bits 0x1000), or of subnormal ones (spacing 2^-24: s's bits below
-        // 2^(sh + 1) of its significand m equal to 2^sh)
-        const int sh = 125 - (int)(a >> 23);
-        const int sc = sh < 0 ? 0 : (sh > 23 ? 23 : sh);
-        const uint32_t m = (a & 0x7FFFFFu) | 0x800000u;
-        const bool midS = (a != 0) & (sh >= 0) & (sh <= 23) & ((m & ((2u << sc) - 1u)) == (1u << sc));
-        const bool mid = a >= 0x38800000u ? (a & 0x1FFFu) == 0x1000u : midS;
-        const uint32_t step = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
-        const uint32_t v = (mid & (t != 0.0f)) ? step : u;
-        return mx_f32_f16_rn_sel(lo == 0.0f ? __builtin_bit_cast(uint32_t, hi) : v);
-    }
-    // mx_pair_f16(_sel)'s rounding of hi + lo is that of hi + lo' for every lo' within 2^-17 m of lo (mx_xaccm): m
-    // zero (exact), or the binary32 rounding is (mx_xfin's test) and s is not a binary16 midpoint (they are binary32
-    // numbers: none other lies in s's rounding interval), or it is one and |t| exceeds the bound (the side is t's)
-    MX_INL bool mx_pair16_ok(float hi, float lo, float m)
-    {
-        const float s = __zluda_nd_fadd_f32(hi, lo), bp = __zluda_nd_fsub_f32(s, hi);
-        const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
-        const uint32_t u = __builtin_bit_cast(uint32_t, s), a = u & 0x7FFFFFFFu;
-        const float q = __zluda_nd_fmul_f32(__builtin_bit_cast(float, u & 0x7F800000u), (u & 0x7FFFFFu) ? 0x1p-24f : 0x1p-25f);
-        const float bnd = __zluda_nd_fmul_f32(m, 0x1p-17f), at = __builtin_fabsf(t);
         const int sh = 125 - (int)(a >> 23);
         const int sc = sh < 0 ? 0 : (sh > 23 ? 23 : sh);
         const uint32_t mm = (a & 0x7FFFFFu) | 0x800000u;
         const bool midS = (a != 0) & (sh >= 0) & (sh <= 23) & ((mm & ((2u << sc) - 1u)) == (1u << sc));
         const bool mid = a >= 0x38800000u ? (a & 0x1FFFu) == 0x1000u : midS;
-        return m == 0.0f || ((__zluda_nd_fadd_f32(at, bnd) < q) & (!mid | (at > bnd)));
+        const float sp = __zluda_nd_fmul_f32(__builtin_bit_cast(float, u & 0x7F800000u), (u & 0x7FFFFFu) ? 0x1p-23f : 0x1p-24f);
+        const float bnd = __zluda_nd_fmul_f32(m, 0x1p-17f), at = __builtin_fabsf(t);
+        ok = m == 0.0f || (mid ? at > bnd : __zluda_nd_fadd_f32(at, bnd) < sp);
+        const uint32_t step = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
+        const uint32_t v = lo == 0.0f ? __builtin_bit_cast(uint32_t, hi) : ((mid & (t != 0.0f)) ? step : u);
+        return sel ? mx_f32_f16_rn_sel(v) : mx_f32_f16_rn(v);
     }
     // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
     // error term: the sum itself is the result)
@@ -833,8 +800,10 @@ extern "C++"
         }
         if (d.pair && ewd == 16)
         {
-            d.bad = d.bad || !mx_pair16_ok(d.hi, d.lo, d.m);
-            return mx_pair_f16_sel(d.hi, d.lo);
+            bool ok;
+            const uint32_t r = mx_pair_f16_chk(d.hi, d.lo, d.m, ok, true);
+            d.bad = d.bad || !ok;
+            return r;
         }
         if (d.pair)
         {
@@ -1471,7 +1440,7 @@ extern "C++"
     // Strict mode: C and the products summed as an unevaluated pair hi + lo of binary32s, each addition's rounding
     // error (TwoSum) added into lo in binary32 with a bound on lo's own rounding (mx_xaccm), and the result's
     // rounding (to binary32 or binary16) checked to be the same for every value within that bound of hi + lo
-    // (mx_xfin, mx_pair16_ok; a NaN, from an infinity or an overflow, fails). Where it is in every lane, that is the
+    // (mx_xfin, mx_pair_f16_chk; a NaN, from an infinity or an overflow, fails). Where it is in every lane, that is the
     // exact sum's correctly rounded value; with lo zero, hi itself, whose zero has the exact path's sign (-0 only
     // for a sum of -0s). The vote of mx_mma_h_fast keeps every value a multiple of 2^-126 (no subnormals, no tests).
     // A sum near a rounding boundary (ties: common with full-precision data, as in a tile's first mma with C zero)
@@ -1554,8 +1523,14 @@ extern "C++"
                 mx_hstepx(d, e, mm, mx_shfl(a[2], la), mx_shfl(a[3], la), mx_shfl(b[1], lb0), mx_shfl(b[1], lb1), bf, xl);
         }
         bool oki[4];
+        uint32_t h[4];
         MX_UNROLL for (int i = 0; i < 4; i++)
-            oki[i] = f32acc ? mx_xfin(d[i], e[i], mm[i]) : mx_pair16_ok(d[i], e[i], mm[i]);
+        {
+            if (f32acc)
+                oki[i] = mx_xfin(d[i], e[i], mm[i]);
+            else
+                h[i] = mx_pair_f16_chk(d[i], e[i], mm[i], oki[i], false);
+        }
         bool okl = oki[0] && oki[1] && oki[2] && oki[3];
         if (!xl && (uint32_t)air_simd_ballot(!okl) != 0u)
         {
@@ -1570,8 +1545,7 @@ extern "C++"
         ok = (uint32_t)air_simd_ballot(!okl) == 0u;
         if (f32acc)
             return __builtin_bit_cast(mx_u32x4, ((mx_f32x4){d[0], d[1], d[2], d[3]}));
-        return (mx_u32x4){mx_pair_f16(d[0], e[0]) | (mx_pair_f16(d[1], e[1]) << 16),
-                          mx_pair_f16(d[2], e[2]) | (mx_pair_f16(d[3], e[3]) << 16), 0, 0};
+        return (mx_u32x4){h[0] | (h[1] << 16), h[2] | (h[3] << 16), 0, 0};
     }
     MX_INL mx_u32x4 mx_mma_h_strict(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c, bool bf, int K, bool f32acc)
     {

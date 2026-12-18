@@ -632,8 +632,8 @@ tail += wmma_f16_emit(18, *cancel_rows(16, 16))
 # 2^(e + 5), B 1 in k 0-13), and the live part a product 2^(e - 24) (2^(e - 11) for .f16 accumulators) that puts
 # the exact sum on a rounding midpoint, plus delta = +-2^-d of that (B[15][col] picks d per column, or 0).
 # 19: d 4-8 (most warps pass the check), 20: d 14-22 or delta 0 (ties; most fall back), 21: .f16 accumulators.
-def lo_rows(half, ds):
-    mb, ulp = (10, 11) if half else (23, 24)
+def lo_rows(half, ds, ulp=None):
+    mb, ulp = (10, ulp or 11) if half else (23, ulp or 24)
     A = [[0] * 16 for _ in range(16)]
     B = [[h_of(Fraction(1), False)] * 8 for _ in range(16)]
     C = [[0] * 8 for _ in range(16)]
@@ -679,6 +679,11 @@ tail += wmma_case(22, False, 0, 0, ([row[:] for row in A], [row + row for row in
 A = [[rnd_h(-3, 3, False) for _ in range(16)] for _ in range(16)]
 B = [[rnd_h(-3, 3, False) for _ in range(16)] for _ in range(16)]
 tail += wmma_case(23, False, 0, 0, (A, B, [[0] * 16 for _ in range(16)]))
+
+# 24: .f16 accumulators with lo_rows' binary32 midpoints (the live product 2^(e - 24)) and lo rounded: a binary32
+# tie is far from binary16's rounding boundaries, so strict mode's check passes it whatever lo's error
+A, B, C, _ = lo_rows(True, [3, 4, 5, 12, 14, None], 24)
+tail += f16acc_case(24, 16, A, B, C)
 
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
