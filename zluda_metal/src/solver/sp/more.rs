@@ -72,7 +72,8 @@ pub(super) fn qr_factor<N: Sc>(m: usize, n: usize, a: &mut [N], pivot: bool, tol
             continue;
         }
         let alpha = a[col(j)];
-        let ph = if alpha.abs() == 0.0 { N::ONE } else { alpha.scale(1.0 / alpha.abs()) };
+        // alpha / |alpha| (exact for subnormal alpha, whose reciprocal would overflow)
+        let ph = if alpha.abs() == 0.0 { N::ONE } else { alpha.div(N::re(alpha.abs())) };
         let beta = ph.scale(-norm);
         let v0 = alpha - beta;
         for i in j + 1..m {

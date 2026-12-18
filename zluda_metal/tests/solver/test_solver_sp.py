@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """ZLUDA's cusolverSp (src/solver/sp.rs) against numpy, for S / D / C / Z and index bases 0 / 1: csrlsvqr and
 csrlsvchol (device and Host forms) and csrlsvluHost on random sparse systems (x against numpy's solve, singularity
--1), the sparse factorizations on 2D grid systems (2500 and 22500 rows, the residual), their singularity reports (the
-first failing pivot of a matrix singular at a known column, at 12 and 60 rows), csreigvsi (24 and 2500 rows; device
-and Host) for an eigenvalue of a Hermitian matrix with known spectrum, and XcsrissymHost.
+-1), the sparse factorizations on 2D grid systems (2500, 22500 and 90000 rows) and irregular ones (1500 rows: the
+residual), their singularity reports (the first failing pivot of a matrix singular at a known column, at 12, 60 and
+1500 rows), csreigvsi (24 and 2500 rows; device and Host) for an eigenvalue of a Hermitian matrix with known
+spectrum, and XcsrissymHost.
 
   test_solver_sp.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -317,6 +318,17 @@ def lsv_sparse_grid(s):
         if sing != -1 or not r < 1e-10:
             print("  D%s 22500: singularity %d, residual %.3g" % (name, sing, r))
             e = 1.0
+    # 90000 rows: QR's dense tail meets a subnormal leading entry (rounding residue), whose reciprocal overflows
+    import scipy.sparse as sp
+    t = sp.diags([-1.4, 2.2, -0.6], [-1, 0, 1], shape=(300, 300))
+    big = (sp.kron(sp.eye(300), t) + sp.kron(t, sp.eye(300))).tocsr()
+    big.sort_indices()
+    b = s.rng.standard_normal(big.shape[0])
+    x, sing = lsv_csr(s, "cusolverSpDcsrlsvqrHost", big, b, np.float64, c_double, True, 0)
+    r = np.max(np.abs(big @ x - b)) / np.max(np.abs(b))
+    if sing != -1 or not r < 1e-10:
+        print("  DcsrlsvqrHost 90000: singularity %d, residual %.3g" % (sing, r))
+        e = 1.0
     return e, 0.5
 
 

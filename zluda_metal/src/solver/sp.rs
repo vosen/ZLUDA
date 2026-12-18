@@ -27,7 +27,9 @@ type Descr = *const c_void;
 const MATRIX_TYPE_GENERAL: c_int = 0;
 
 /// A host scalar: f64 or complex f64
-trait Sc: Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self> {
+trait Sc:
+    Copy + Send + Sync + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self>
+{
     const ZERO: Self;
     const ONE: Self;
     fn re(v: f64) -> Self;
@@ -273,7 +275,7 @@ fn qr_solve<N: Sc>(m: usize, a: &mut [N], b: &mut [N], tol: f64) -> Result<(), u
             return Err(j);
         }
         // beta = -sign(alpha) norm (alpha's phase for complex), so no cancellation in alpha - beta
-        let ph = if alpha.abs() == 0.0 { N::ONE } else { alpha.scale(1.0 / alpha.abs()) };
+        let ph = if alpha.abs() == 0.0 { N::ONE } else { alpha.div(N::re(alpha.abs())) };
         let beta = ph.scale(-norm);
         let v0 = alpha - beta;
         for i in j + 1..m {

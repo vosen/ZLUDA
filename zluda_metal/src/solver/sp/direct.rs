@@ -9,12 +9,16 @@
 //!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
 //!   the symbolic estimate says they are dense are reduced by the sparse part and finished by a blocked dense LU.
 //!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
-//!   dense tail (SuperLU 5.2 with its best ordering); a 30^3 grid 8.4 -> 6.0
+//!   dense tail, 1.2 with its trailing updates on four threads (SuperLU 5.2 with its best ordering); a 30^3 grid
+//!   8.4 -> 5.9
 //! * Cholesky: up-looking, one row of L per step from the elimination tree's reach (P A P^T = L L^H, from A's lower
 //!   triangle as the dense routine)
 //! * QR: Givens rotations row by row (George and Heath): R's structure first (that of the Cholesky factor of
 //!   (A Q)^T A Q, from its elimination tree, found from A Q without forming the product), then each row of A Q,
-//!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b)
+//!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b). Where R's
+//!   structure turns dense (as LU's tail), the rows reaching it are stacked and finished by one blocked dense
+//!   Householder QR (ZLUDA_SPQR_DENSE=0 disables): the random 8000 x 8000 89 s -> 11.4, a 30^3 grid 18.6 -> 13.9
+//! * the dense tails' trailing updates are spread over the machine's threads (at most 8) by columns
 //!
 //! A pivot at or below tol (or a matrix that is not positive definite for Cholesky) returns `Err(step)` and the
 //! caller repeats the dense routine, which reports the singularity in the matrix's own column order; the steps
@@ -501,10 +505,10 @@ fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<us
                 }
             }
         }
-        // U's block row: L11^-1 A12, column by column
-        for c in j1..m {
-            let (lc, rc) = a.split_at_mut(c * m);
-            let col = &mut rc[..m];
+        // U's block row: L11^-1 A12, column by column, and the trailing update, the columns spread over threads
+        let (lc, rest) = a.split_at_mut(j1 * m);
+        let lc: &[N] = lc;
+        par_columns(rest, m, 2 * (m - j1) * (m - j1) * (j1 - j0), |col| {
             for j in j0..j1 {
                 let u = col[j];
                 if u.abs() == 0.0 {
@@ -525,10 +529,28 @@ fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<us
                     *t = *t - lv * u;
                 }
             }
-        }
+        });
         j0 = j1;
     }
     (perm, bad)
+}
+
+/// f on each column (`len` entries, consecutive) of `data`, on as many threads as the machine has (at most 8) when
+/// `work` (about the flops) is worth it
+fn par_columns<N: Send>(data: &mut [N], len: usize, work: usize, f: impl Fn(&mut [N]) + Sync) {
+    let ncol = data.len() / len.max(1);
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(8).min(ncol);
+    if threads <= 1 || work < 1 << 22 {
+        data.chunks_mut(len.max(1)).for_each(&f);
+        return;
+    }
+    let per = ncol.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for part in data.chunks_mut(per * len) {
+            let f = &f;
+            sc.spawn(move || part.chunks_mut(len).for_each(f));
+        }
+    });
 }
 
 impl<N: Sc> Lu<N> {
@@ -678,6 +700,19 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
         }
     }
     drop(cols);
+    // the dense tail: R's rows from k0 on (where its structure is dense) come from one dense Householder QR of the
+    // rows of A Q that reach column k0, as rotated by R's rows above it
+    let k0 = if std::env::var("ZLUDA_SPQR_DENSE").as_deref() == Ok("0") {
+        n
+    } else {
+        dense_start(&pat.iter().map(|p| p.len() as f64).collect::<Vec<_>>(), std::mem::size_of::<N>())
+    };
+    let m = n - k0;
+    let mut tail: Vec<N> = Vec::new(); // the rows reaching k0, their columns k0.. (row after row)
+    let mut tb: Vec<N> = Vec::new(); // and their entries of Q^H b
+    for p in pat[k0..].iter_mut() {
+        *p = Vec::new();
+    }
     let mut val: Vec<Vec<N>> = pat.iter().map(|p| vec![N::ZERO; p.len()]).collect();
     let mut filled = vec![false; n];
     let mut c = vec![N::ZERO; n]; // Q^H b
@@ -695,7 +730,8 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
             w[col] = v;
         }
         let mut beta = b[i];
-        while j != none {
+        let mut placed = false;
+        while j != none && j < k0 {
             let (pj, vj) = (&pat[j], &mut val[j]);
             if !filled[j] {
                 for (t, &col) in pj.iter().enumerate() {
@@ -704,6 +740,7 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
                 }
                 c[j] = beta;
                 filled[j] = true;
+                placed = true;
                 break;
             }
             // [u'; w'] = [conj(r) conj(s); -s r] [u; w] / |(r, s)|: w'(j) = 0, u'(j) = |(r, s)|. An entry that
@@ -753,14 +790,46 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
             }
             j = next;
         }
+        if !placed && j != none {
+            // what is left is in the dense tail's columns
+            tail.extend(w[k0..].iter().copied());
+            w[k0..].iter_mut().for_each(|x| *x = N::ZERO);
+            tb.push(beta);
+        }
     }
-    for j in 0..n {
+    for j in 0..k0 {
         if !filled[j] || val[j][0].abs() <= tol {
             return Err(j);
         }
     }
     let mut z = c;
-    for j in (0..n).rev() {
+    if m > 0 {
+        let r = tb.len();
+        if r < m {
+            return Err(k0 + r);
+        }
+        // column-major r x m
+        let mut sm = vec![N::ZERO; r * m];
+        for (i, row) in tail.chunks(m).enumerate() {
+            for (k, &v) in row.iter().enumerate() {
+                sm[i + k * r] = v;
+            }
+        }
+        drop(tail);
+        dense_qr(r, m, &mut sm, &mut tb);
+        for jj in (0..m).rev() {
+            let d = sm[jj + jj * r];
+            if d.abs() <= tol {
+                return Err(k0 + jj);
+            }
+            let mut s = tb[jj];
+            for kk in jj + 1..m {
+                s = s - sm[jj + kk * r] * z[k0 + kk];
+            }
+            z[k0 + jj] = s.div(d);
+        }
+    }
+    for j in (0..k0).rev() {
         let mut s = z[j];
         for t in 1..pat[j].len() {
             s = s - val[j][t] * z[pat[j][t]];
@@ -772,6 +841,66 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
         out[col] = z[k];
     }
     Ok(out)
+}
+
+/// Householder QR of the column-major r x m `a` (r >= m) in place, R in its upper triangle, and b := Q^H b. By
+/// panels of NB columns: a panel's reflectors within it, then applied to each later column in turn (one column of
+/// the trailing matrix in cache for all of them)
+fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
+    const NB: usize = 32;
+    let mut taus = vec![N::ZERO; m];
+    // H^H x for the reflector of column j (v(j) = 1 implicit, v below in a's column j)
+    let apply = |vcol: &[N], tau: N, j: usize, x: &mut [N]| {
+        let mut s = x[j];
+        for (vi, xi) in vcol[j + 1..r].iter().zip(&x[j + 1..r]) {
+            s = s + vi.conj() * *xi;
+        }
+        let f = tau.conj() * s;
+        x[j] = x[j] - f;
+        for (vi, xi) in vcol[j + 1..r].iter().zip(&mut x[j + 1..r]) {
+            *xi = *xi - *vi * f;
+        }
+    };
+    let mut j0 = 0;
+    while j0 < m {
+        let j1 = (j0 + NB).min(m);
+        for j in j0..j1 {
+            let (done, rest) = a.split_at_mut((j + 1) * r);
+            let col = &mut done[j * r..];
+            // scaled by the largest entry: rounding residue far below 1e-154 would underflow when squared
+            let big = col[j..r].iter().map(|v| v.abs()).fold(0.0, f64::max);
+            if big == 0.0 || !big.is_finite() {
+                continue;
+            }
+            let norm = big * col[j..r].iter().map(|v| (v.abs() / big).powi(2)).sum::<f64>().sqrt();
+            let alpha = col[j];
+            // alpha / |alpha| (exact for subnormal alpha, whose reciprocal would overflow)
+            let ph = if alpha.abs() == 0.0 { N::ONE } else { alpha.div(N::re(alpha.abs())) };
+            let beta = ph.scale(-norm);
+            let v0 = alpha - beta;
+            for x in col[j + 1..r].iter_mut() {
+                *x = x.div(v0);
+            }
+            taus[j] = (beta - alpha).div(beta);
+            col[j] = beta;
+            let col: &[N] = col;
+            for k in j + 1..j1 {
+                apply(col, taus[j], j, &mut rest[(k - j - 1) * r..(k - j) * r]);
+            }
+        }
+        let (panel, rest) = a.split_at_mut(j1 * r);
+        let (panel, taus_): (&[N], &[N]) = (panel, &taus);
+        let each = |x: &mut [N]| {
+            for j in j0..j1 {
+                if taus_[j].abs() != 0.0 {
+                    apply(&panel[j * r..(j + 1) * r], taus_[j], j, x);
+                }
+            }
+        };
+        par_columns(rest, r, 4 * (m - j1) * (r - j0) * (j1 - j0), each);
+        each(b);
+        j0 = j1;
+    }
 }
 
 #[cfg(test)]
