@@ -545,36 +545,71 @@ def pool_bwd(t):
 
 CONV_NAMES = ["C", "D", "H", "W", "T", "R", "S", "oD", "oH", "oW", "pd", "ph", "pw", "sd", "shh", "sw", "dd", "dh",
               "dw", "xs0", "xs1", "xs2", "xs3", "xs4", "flip", "n0", "c0"]
+# divisors with a magic pair (m, l) after the table's fields: n / d = mulhi(2 n, m) >> l for 0 <= n < 2^31
+CONV_DIVS = ["C", "D", "H", "W", "T", "R", "S", "oD", "oH", "oW", "sd", "shh", "sw", "oWv"]
+# im2col's outputs a thread writes along a row (the table's oWv = ceil(oW / IM2COL_V)); src/dnn.rs IM2COL_V
+IM2COL_V = 4
+for _d in CONV_DIVS:
+    CONV_NAMES += ["m_" + _d, "l_" + _d]
+
+
+def udiv(k, p, n, d):
+    """n / p[d] (0 <= n < 2^31) by p's magic pair: Apple GPUs have no integer divide"""
+    return k.shru(k.mului_ext(k.shl(n, 1), p["m_" + d])[1], p["l_" + d])
+
+
+def udivrem(k, p, n, d):
+    q = udiv(k, p, n, d)
+    return q, k.sub(n, k.mul(q, p[d]))
+
+
+def split_magic(k, p, i, dims):
+    """coordinates of i over dims (names of p, outermost first) and the quotient left over"""
+    cs = []
+    for d in reversed(dims):
+        i, r = udivrem(k, p, i, d)
+        cs.append(r)
+    return [i] + list(reversed(cs))
 
 
 def conv_params(k):
-    return {nm: k.load("sh", k.const(j, "i32")) for j, nm in enumerate(CONV_NAMES)}
+    p = {nm: k.load("sh", k.const(j, "i32")) for j, nm in enumerate(CONV_NAMES)}
+    p["oWv"] = k.shru(k.add(p["oW"], IM2COL_V - 1), IM2COL_V.bit_length() - 1)
+    return p
 
 
 def im2col(t):
     """col[b][(c T + t) R S + r S + s][(od oH + oh) oW + ow] = x[n0 + b][c0 + c][od sd - pd + t dd][..][..] (0 in
-    the padding); flip: the filter's taps reversed (convolution rather than cross-correlation)"""
+    the padding); flip: the filter's taps reversed (convolution rather than cross-correlation). A thread writes
+    IM2COL_V consecutive ow; n counts b C T R S oD oH oWv"""
     k = Kernel("im2col_" + t, [("n", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("col", buf(t))])
     p = conv_params(k)
     flip = k.cmpi("ne", p["flip"], 0)
+    zero = k.const(0.0, t) if t != "f16" else k.cast("truncf", k.const(0.0, "f32"), "f16")
     with k.grid_loop("n") as i:
-        b, c, tt, r, s, od, oh, ow = split5(k, i, [k.const(1 << 30, "i32"), p["C"], p["T"], p["R"], p["S"], p["oD"],
-                                                     p["oH"], p["oW"]])
+        b, c, tt, r, s, od, oh, ov = split_magic(k, p, i, ["C", "T", "R", "S", "oD", "oH", "oWv"])
         tf = k.select(flip, k.sub(k.sub(p["T"], 1), tt), tt)
         rf = k.select(flip, k.sub(k.sub(p["R"], 1), r), r)
         sf = k.select(flip, k.sub(k.sub(p["S"], 1), s), s)
         d = k.add(k.sub(k.mul(od, p["sd"]), p["pd"]), k.mul(tf, p["dd"]))
         h = k.add(k.sub(k.mul(oh, p["shh"]), p["ph"]), k.mul(rf, p["dh"]))
-        w = k.add(k.sub(k.mul(ow, p["sw"]), p["pw"]), k.mul(sf, p["dw"]))
-        ok = k.band(k.band(k.band(k.cmpi("sge", d, 0), k.cmpi("slt", d, p["D"]), "i1"),
-                           k.band(k.cmpi("sge", h, 0), k.cmpi("slt", h, p["H"]), "i1"), "i1"),
-                    k.band(k.cmpi("sge", w, 0), k.cmpi("slt", w, p["W"]), "i1"), "i1")
-        with k.if_(ok, [t]) as f:
-            off = dot5(k, [k.add(p["n0"], b), k.add(p["c0"], c), d, h, w], [p["xs%d" % j] for j in range(5)])
-            k.yield_(k.load("x", off, t))
-            f.else_()
-            k.yield_(k.const(0.0, t) if t != "f16" else k.cast("truncf", k.const(0.0, "f32"), "f16"))
-        k.store(f.results[0], "col", i)
+        ok_dh = k.band(k.band(k.cmpi("sge", d, 0), k.cmpi("slt", d, p["D"]), "i1"),
+                       k.band(k.cmpi("sge", h, 0), k.cmpi("slt", h, p["H"]), "i1"), "i1")
+        ow0 = k.mul(ov, IM2COL_V)
+        w0 = k.add(k.sub(k.mul(ow0, p["sw"]), p["pw"]), k.mul(sf, p["dw"]))
+        xrow = dot5(k, [k.add(p["n0"], b), k.add(p["c0"], c), d, h, k.const(0, "i32")],
+                    [p["xs%d" % j] for j in range(5)])
+        # the row's place: i / oWv rows of oW before it
+        crow = k.add(k.mul(udiv(k, p, i, "oWv"), p["oW"]), ow0)
+        for j in range(IM2COL_V):
+            w = k.add(w0, k.mul(p["sw"], j)) if j else w0
+            ok = k.band(ok_dh, k.band(k.cmpi("sge", w, 0), k.cmpi("slt", w, p["W"]), "i1"), "i1")
+            with k.if_(k.cmpi("slt", k.add(ow0, j), p["oW"])):
+                with k.if_(ok, [t]) as f:
+                    k.yield_(k.load("x", k.add(xrow, k.mul(w, p["xs4"])), t))
+                    f.else_()
+                    k.yield_(zero)
+                k.store(f.results[0], "col", k.add(crow, j))
     return k.text()
 
 
@@ -590,24 +625,24 @@ def col2im(t):
     CRS = k.mul(p["C"], TRS)
     zero = k.const(0.0, ct)
     with k.grid_loop("n") as i:
-        b, c, d, h, w = split5(k, i, [k.const(1 << 30, "i32"), p["C"], p["D"], p["H"], p["W"]])
+        b, c, d, h, w = split_magic(k, p, i, ["C", "D", "H", "W"])
         cb = k.add(k.mul(b, k.mul(CRS, PQ)), k.mul(k.mul(c, TRS), PQ))
         with k.for_(0, p["T"], 1, [zero]) as (tt, (s1,)):
             od_n = k.sub(k.add(d, p["pd"]), k.mul(tt, p["dd"]))
-            okd = k.band(k.cmpi("sge", od_n, 0), k.cmpi("eq", k.remu(k.maxs(od_n, 0), p["sd"]), 0), "i1")
-            od = k.divu(k.maxs(od_n, 0), p["sd"])
+            od, od_r = udivrem(k, p, k.maxs(od_n, 0), "sd")
+            okd = k.band(k.cmpi("sge", od_n, 0), k.cmpi("eq", od_r, 0), "i1")
             okd = k.band(okd, k.cmpi("slt", od, p["oD"]), "i1")
             tf = k.select(flip, k.sub(k.sub(p["T"], 1), tt), tt)
             with k.for_(0, p["R"], 1, [s1]) as (r, (s2,)):
                 oh_n = k.sub(k.add(h, p["ph"]), k.mul(r, p["dh"]))
-                okh = k.band(k.cmpi("sge", oh_n, 0), k.cmpi("eq", k.remu(k.maxs(oh_n, 0), p["shh"]), 0), "i1")
-                oh = k.divu(k.maxs(oh_n, 0), p["shh"])
+                oh, oh_r = udivrem(k, p, k.maxs(oh_n, 0), "shh")
+                okh = k.band(k.cmpi("sge", oh_n, 0), k.cmpi("eq", oh_r, 0), "i1")
                 okh = k.band(k.band(okh, k.cmpi("slt", oh, p["oH"]), "i1"), okd, "i1")
                 rf = k.select(flip, k.sub(k.sub(p["R"], 1), r), r)
                 with k.for_(0, p["S"], 1, [s2]) as (s, (s3,)):
                     ow_n = k.sub(k.add(w, p["pw"]), k.mul(s, p["dw"]))
-                    okw = k.band(k.cmpi("sge", ow_n, 0), k.cmpi("eq", k.remu(k.maxs(ow_n, 0), p["sw"]), 0), "i1")
-                    ow = k.divu(k.maxs(ow_n, 0), p["sw"])
+                    ow, ow_r = udivrem(k, p, k.maxs(ow_n, 0), "sw")
+                    okw = k.band(k.cmpi("sge", ow_n, 0), k.cmpi("eq", ow_r, 0), "i1")
                     ok = k.band(k.band(okw, k.cmpi("slt", ow, p["oW"]), "i1"), okh, "i1")
                     sf = k.select(flip, k.sub(k.sub(p["S"], 1), s), s)
                     with k.if_(ok, [ct]) as f:

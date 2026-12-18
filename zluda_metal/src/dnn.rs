@@ -965,12 +965,31 @@ struct Geo {
     flip: bool,
 }
 
+/// Outputs an im2col thread writes along a row (gen_kernels.py IM2COL_V)
+const IM2COL_V: i32 = 4;
+
+/// (m, l) with n / d = ((2 n m) >> 32) >> l for every 0 <= n < 2^31: l = ceil(log2 d), m = ceil(2^(31 + l) / d)
+/// (Granlund and Montgomery's round-up method, m < 2^32)
+fn magic(d: i32) -> (u32, i32) {
+    let d = d.max(1) as u64;
+    let l = 64 - (d - 1).leading_zeros() as i32;
+    ((((1u64 << (31 + l)) + d - 1) / d) as u32, l)
+}
+
 impl Geo {
     fn crs(&self) -> u64 {
         self.cg as u64 * self.trs.iter().map(|&x| x as u64).product::<u64>()
     }
     fn pq(&self) -> u64 {
         self.o.iter().map(|&x| x as u64).product()
+    }
+    /// im2col's threads along a row of oW outputs (IM2COL_V each)
+    fn owv(&self) -> i32 {
+        (self.o[2] + IM2COL_V - 1) / IM2COL_V
+    }
+    /// im2col's thread count for nb images
+    fn im2col_n(&self, nb: i32) -> u64 {
+        nb as u64 * self.crs() * (self.o[0] * self.o[1] * self.owv()) as u64
     }
     fn pointwise(&self) -> bool {
         self.trs == [1, 1, 1] && self.pad == [0, 0, 0] && self.stride == [1, 1, 1]
@@ -984,6 +1003,13 @@ impl Geo {
         v.extend_from_slice(&self.dil);
         v.extend_from_slice(xs);
         v.extend_from_slice(&[self.flip as i32, n0, c0]);
+        // the kernels' magic divisors (gen_kernels.py CONV_DIVS): C D H W T R S oD oH oW and the strides
+        let divs = [self.cg, self.dhw[0], self.dhw[1], self.dhw[2], self.trs[0], self.trs[1], self.trs[2], self.o[0],
+                    self.o[1], self.o[2], self.stride[0], self.stride[1], self.stride[2], self.owv()];
+        for d in divs {
+            let (m, l) = magic(d);
+            v.extend_from_slice(&[m as i32, l]);
+        }
         v
     }
     /// Images a chunk holds: the columns of at most 256 MiB
@@ -1064,8 +1090,8 @@ unsafe fn conv_forward(alpha: f64, x: &Tensor, xp: u64, w: &Filter, wp: u64, c: 
                 None => (xp + ((n0 as i64 * geo.c as i64 + (g * geo.cg) as i64) * pq) as u64 * es, geo.c as i64 * pq),
                 Some(cb) => {
                     let tb = table(&geo.table(&xs, n0, g * geo.cg))?;
-                    launch1(&format!("im2col_{}", t.sfx()), nb as u64 * crs as u64 * pq as u64,
-                            &[i32a(i32n(nb as u64 * crs as u64 * pq as u64)?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
+                    launch1(&format!("im2col_{}", t.sfx()), geo.im2col_n(nb),
+                            &[i32a(i32n(geo.im2col_n(nb))?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
                     (cb.0, crs * pq)
                 }
             };
@@ -1164,8 +1190,8 @@ unsafe fn conv_backward_filter(alpha: f64, x: &Tensor, xp: u64, dy: &Tensor, dyp
         for g in 0..geo.g {
             if let Some(cb) = &col {
                 let tb = table(&geo.table(&xs, n0, g * geo.cg))?;
-                launch1(&format!("im2col_{}", t.sfx()), nb as u64 * crs as u64 * pq as u64,
-                        &[i32a(i32n(nb as u64 * crs as u64 * pq as u64)?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
+                launch1(&format!("im2col_{}", t.sfx()), geo.im2col_n(nb),
+                        &[i32a(i32n(geo.im2col_n(nb))?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
             }
             let dwg = dst + (g as i64 * geo.kg as i64 * crs) as u64 * es;
             for b in 0..nb {

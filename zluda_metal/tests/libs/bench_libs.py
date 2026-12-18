@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Predicted times of representative cuFFT / cuRAND / cuSPARSE / cuSOLVER / cuBLASLt calls on the AGX Performance
+"""Predicted times of representative cuFFT / cuRAND / cuSPARSE / cuSOLVER / cuBLASLt / cuDNN calls on the AGX Performance
 Simulator (ZLUDA_AGX_STATS: one JSON line per launch). Prints each call's total, its launch count and the kernels
 that took the most time, and the host wall time of the call (which includes the simulation). Results are not
 checked here (the libraries' test_*.py do that).
@@ -63,6 +63,18 @@ class B:
         assert l.cusparseCreate(ctypes.byref(self.sh)) == 0
         self.dn = c_void_p()
         assert l.cusolverDnCreate(ctypes.byref(self.dn)) == 0
+        self.dnn = c_void_p()
+        if hasattr(l, "cudnnCreate"):
+            assert l.cudnnCreate(ctypes.byref(self.dnn)) == 0
+
+    def tensor(self, dims, dt=0):
+        """a packed NCHW (or NCDHW) cuDNN tensor descriptor"""
+        d = c_void_p()
+        assert self.l.cudnnCreateTensorDescriptor(ctypes.byref(d)) == 0
+        st = [int(np.prod(dims[i + 1:])) for i in range(len(dims))]
+        assert self.l.cudnnSetTensorNdDescriptor(d, dt, len(dims), (c_int * len(dims))(*dims),
+                                                 (c_int * len(dims))(*st)) == 0
+        return d
 
     def dev(self, a):
         return self.cu.alloc(np.ascontiguousarray(a).tobytes())
@@ -388,6 +400,70 @@ def cases():
     solver("gesvd", 48)
     solver("orgqr", 192)
     solver("ormqr", 192)
+    def dnn(kind, n, c, h, k=0, r=3, pad=1, stride=1, dt=0):
+        """cuDNN on float NCHW: conv (fwd / bwd_data / bwd_filter), bn_train, softmax, pool, relu"""
+        name = "dnn %s%s %dx%dx%dx%d" % (kind, " f16" if dt == 2 else "", n, c, h, h) + (" k%d r%d s%d" % (k, r, stride) if k else "")
+
+        def run(b):
+            l, hd = b.l, b.dnn
+            esz = 4 if dt == 0 else 2
+            one, zero = (ctypes.byref(ctypes.c_float(1)), ctypes.byref(ctypes.c_float(0)))
+            xd = b.tensor([n, c, h, h], dt)
+            x = b.cu.alloc(rng.standard_normal(n * c * h * h).astype(np.float32 if dt == 0 else np.float16).tobytes())
+            if kind.startswith("conv"):
+                wd, cd = c_void_p(), c_void_p()
+                assert l.cudnnCreateFilterDescriptor(ctypes.byref(wd)) == 0
+                assert l.cudnnSetFilter4dDescriptor(wd, dt, 0, k, c, r, r) == 0
+                assert l.cudnnCreateConvolutionDescriptor(ctypes.byref(cd)) == 0
+                assert l.cudnnSetConvolution2dDescriptor(cd, pad, pad, stride, stride, 1, 1, 1, 0) == 0
+                o = (h + 2 * pad - r) // stride + 1
+                yd = b.tensor([n, k, o, o], dt)
+                w = b.cu.alloc(bytes(esz * k * c * r * r))
+                y = b.cu.alloc(bytes(esz * n * k * o * o))
+                z = c_size_t(0)
+                if kind == "conv":
+                    return lambda: l.cudnnConvolutionForward(hd, one, xd, u64(x), wd, u64(w), cd, 0, None, z, zero,
+                                                             yd, u64(y))
+                if kind == "conv_bwd_data":
+                    return lambda: l.cudnnConvolutionBackwardData(hd, one, wd, u64(w), yd, u64(y), cd, 0, None, z,
+                                                                  zero, xd, u64(x))
+                return lambda: l.cudnnConvolutionBackwardFilter(hd, one, xd, u64(x), yd, u64(y), cd, 0, None, z,
+                                                                zero, wd, u64(w))
+            y = b.cu.alloc(bytes(esz * n * c * h * h))
+            if kind == "bn_train":
+                pd = b.tensor([1, c, 1, 1])
+                sc = b.dev(np.ones(c, np.float32))
+                bi, rm, rv, sm, si = (b.cu.alloc(bytes(4 * c)) for _ in range(5))
+                return lambda: l.cudnnBatchNormalizationForwardTraining(
+                    hd, 1, one, zero, xd, u64(x), xd, u64(y), pd, u64(sc), u64(bi), ctypes.c_double(0.1), u64(rm),
+                    u64(rv), ctypes.c_double(1e-5), u64(sm), u64(si))
+            if kind == "softmax":
+                return lambda: l.cudnnSoftmaxForward(hd, 1, 1, one, xd, u64(x), zero, xd, u64(y))
+            if kind == "relu":
+                ad = c_void_p()
+                assert l.cudnnCreateActivationDescriptor(ctypes.byref(ad)) == 0
+                assert l.cudnnSetActivationDescriptor(ad, 1, 0, ctypes.c_double(0)) == 0
+                return lambda: l.cudnnActivationForward(hd, ad, one, xd, u64(x), zero, xd, u64(y))
+            pd = c_void_p()
+            assert l.cudnnCreatePoolingDescriptor(ctypes.byref(pd)) == 0
+            assert l.cudnnSetPooling2dDescriptor(pd, 0, 0, 3, 3, 1, 1, 2, 2) == 0
+            o = (h + 2 - 3) // 2 + 1
+            yd = b.tensor([n, c, o, o], dt)
+            return lambda: l.cudnnPoolingForward(hd, pd, one, xd, u64(x), zero, yd, u64(y))
+        out.append((name, run))
+
+    dnn("conv", 1, 64, 28, k=64)
+    dnn("conv", 8, 64, 28, k=64)
+    dnn("conv", 1, 64, 28, k=256, r=1, pad=0)
+    dnn("conv", 1, 3, 112, k=64, r=7, pad=3, stride=2)
+    dnn("conv", 1, 64, 28, k=64, dt=2)
+    dnn("conv_bwd_data", 1, 64, 28, k=64)
+    dnn("conv_bwd_filter", 1, 64, 28, k=64)
+    dnn("conv_bwd_filter", 8, 64, 28, k=64)
+    dnn("bn_train", 8, 64, 28)
+    dnn("softmax", 64, 1000, 1)
+    dnn("pool", 8, 64, 56)
+    dnn("relu", 8, 64, 56)
     return out
 
 
