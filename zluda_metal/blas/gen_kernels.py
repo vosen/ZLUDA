@@ -1784,29 +1784,32 @@ def dksum():
 
 
 def ksum(t):
-    """split-K GEMM's sum: C(i, j) = alpha sum_s P[s mn + i + j m] + (bf ? beta C(i, j) : 0), C(i, j) = c[i + j ldc]
-    in t (f32, or f16 / bf16 converted from the f32 result, as the matrix kernel's _c variants), P the S f32 partial
-    products (m x n, leading dimension m, mn = m n apart); one thread per element, grid-stride (C is not read when
-    bf is 0: beta 0 ignores it, NaNs included)"""
+    """split-K GEMM's sum: C(i, j) = alpha sum_s P[s ldp n + i + j ldp] + (bf ? beta C(i, j) : 0), C(i, j) =
+    c[i + j ldc] in t (f32, or f16 / bf16 converted from the f32 result, as the matrix kernel's _c variants), P the S
+    f32 partial products (m x n, leading dimension ldp, ldp n apart); one thread per element, grid-stride (C is not
+    read when bf is 0: beta 0 ignores it, NaNs included)"""
     cl = "" if t == "f32" else "          %cv = arith.extf %cv0 : {t} to f32\n".format(t=t)
     cs = "" if t == "f32" else "        %vt = arith.truncf %v : f32 to {t}\n".format(t=t)
-    return """    gpu.func @ksum_{t}(%m: i32, %n: i32, %S: i32, %p: memref<?xf32, 1>, %alpha: f32, %beta: f32, %bf: i32, %c: memref<?x{t}, 1>, %ldc: i32) kernel {{
+    return """    gpu.func @ksum_{t}(%m: i32, %n: i32, %S: i32, %p: memref<?xf32, 1>, %ldp: i32, %alpha: f32, %beta: f32, %bf: i32, %c: memref<?x{t}, 1>, %ldc: i32) kernel {{
 {gid}      %mn = arith.muli %m, %n : i32
+      %pn = arith.muli %ldp, %n : i32
       %zero = arith.constant 0.0 : f32
       %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
       %rb = arith.cmpi ne, %bf, %c0 : i32
       scf.for %g = %i to %mn step %stride : i32 {{
+        %r = arith.remui %g, %m : i32
+        %q = arith.divui %g, %m : i32
+        %qp = arith.muli %q, %ldp : i32
+        %pg = arith.addi %qp, %r : i32
         %acc = scf.for %s = %c0 to %S step %c1 iter_args(%a = %zero) -> (f32) : i32 {{
-          %so = arith.muli %s, %mn : i32
-          %pi = arith.addi %so, %g : i32
+          %so = arith.muli %s, %pn : i32
+          %pi = arith.addi %so, %pg : i32
           %px = arith.index_cast %pi : i32 to index
           %pv = memref.load %p[%px] : memref<?xf32, 1>
           %a1 = arith.addf %a, %pv : f32
           scf.yield %a1 : f32
         }}
-        %r = arith.remui %g, %m : i32
-        %q = arith.divui %g, %m : i32
         %qo = arith.muli %q, %ldc : i32
         %ci = arith.addi %qo, %r : i32
         %cx = arith.index_cast %ci : i32 to index

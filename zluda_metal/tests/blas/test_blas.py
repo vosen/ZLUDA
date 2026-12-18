@@ -923,7 +923,11 @@ def bf16_val(bits):
 for at, ct, m, n, k in (("f16", "f16", 72, 40, 96), ("f16", "f32", 72, 40, 96), ("bf16", "bf16", 72, 40, 96),
                         ("bf16", "f32", 72, 40, 96), ("f16", "f32", 64, 48, 32), ("bf16", "f32", 32, 16, 64),
                         # (split K: f32 partial products, ksum_<C's type>)
-                        ("f16", "f16", 40, 48, 1024), ("bf16", "bf16", 64, 32, 512), ("f16", "f32", 48, 16, 768)):
+                        ("f16", "f16", 40, 48, 1024), ("bf16", "bf16", 64, 32, 512), ("f16", "f32", 48, 16, 768),
+                        # (one side under 16 from m n k 2^16: that operand padded to 16 for the matrix kernel; split K
+                        # inside it for the long k)
+                        ("f16", "f16", 256, 8, 64), ("bf16", "f32", 8, 300, 64), ("f16", "f32", 1, 1000, 96),
+                        ("bf16", "bf16", 500, 3, 64), ("f16", "f16", 12, 64, 1024), ("f16", "f32", 300, 1, 300)):
     @case
     def gemm_ex(b, at=at, ct=ct, m=m, n=n, k=k):
         codes = {"f16": 2, "bf16": 14, "f32": 0}
