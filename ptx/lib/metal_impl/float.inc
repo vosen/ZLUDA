@@ -914,10 +914,9 @@
 #define ND_SUB __zluda_nd_fsub_f32
 #define ND_MUL __zluda_nd_fmul_f32
 #define ND_FMA __zluda_nd_fma_f32
-    // RN(T 2^m (h + l)) with T = F_EXP2_32[j], if certain
-    static inline float f_exp_round(int j, int m, float h, float l)
+    // RN(T 2^m (h + l)) with T = th + tl = F_EXP2_32[j], if certain
+    static inline float f_exp_round(float th, float tl, int m, float h, float l)
     {
-        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h);
         float pl = ND_ADD(ND_FMA(th, h, -ph), ND_FMA(th, l, ND_MUL(tl, h)));
         return ND_MUL(ND_ADD(ph, pl), __builtin_bit_cast(float, (uint32_t)(m + 127) << 23));
@@ -928,6 +927,11 @@
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(a, 0x1.715476p+5f, shift), shift);
         int k = (int)kf;
+        // the table's pairs first: they depend on k alone, and their loads' latency then overlaps the evaluation
+        int j = k & 31, m = k >> 5;
+        int jm = (32 - j) & 31, mm = -m - (j != 0);
+        float tlp, thp = f_tab_pair(F_EXP2_32, j, &tlp);
+        float tlm, thm = f_tab_pair(F_EXP2_32, jm, &tlm);
         float r1 = ND_FMA(-kf, 0x1.62ep-6f, a);
         float p = ND_MUL(kf, 0x1.0bf8p-20f);
         // TwoSum(r1, -p)
@@ -949,10 +953,8 @@
         float g1 = ND_SUB(1.0f, s), u1 = ND_SUB(ND_SUB(1.0f, g1), s);
         float g2 = ND_ADD(g1, hz), u2 = ND_ADD(ND_SUB(g1, g2), hz);
         float lm = ND_ADD(ND_ADD(u1, u2), ND_SUB(ceven, odd));
-        int j = k & 31, m = k >> 5;
-        int jm = (32 - j) & 31, mm = -m - (j != 0);
-        *ep = f_exp_round(j, m, h2, lp);
-        *em = f_exp_round(jm, mm, g2, lm);
+        *ep = f_exp_round(thp, tlp, m, h2, lp);
+        *em = f_exp_round(thm, tlm, mm, g2, lm);
     }
     // The operands (bits) where f_exp2_all's float-float value rounds the wrong way (it is within about 2^-44 of
     // 2^x; these 2^x are closer than that to a rounding boundary), found by the exhaustive check against the model
@@ -989,6 +991,9 @@
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(x, 32.0f, shift), shift);
         int k = (int)kf;
+        // the table's pair next (it depends on k alone)
+        int j = k & 31, m = k >> 5;
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float f = ND_FMA(-kf, 0.03125f, x);
         float s = ND_MUL(f, 0x1.62e430p-1f);
         float rl = ND_FMA(f, -0x1.05c610p-29f, ND_FMA(f, 0x1.62e430p-1f, -s));
@@ -1001,8 +1006,6 @@
         float h1 = ND_ADD(1.0f, s), t1 = ND_ADD(ND_SUB(1.0f, h1), s);
         float h2 = ND_ADD(h1, hz), t2 = ND_ADD(ND_SUB(h1, h2), hz);
         float lp = ND_ADD(ND_ADD(t1, t2), ND_ADD(odd, ceven));
-        int j = k & 31, m = k >> 5;
-        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h2);
         float pl = ND_ADD(ND_FMA(th, h2, -ph), ND_FMA(th, lp, ND_MUL(tl, h2)));
         uint32_t r;
