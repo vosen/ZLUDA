@@ -200,6 +200,11 @@ for dt in (np.float32, np.float64):
                                   (N, T, 50, 70, 150, -0.5),
                                   # (gemm_tiny: m or n under 16, m n k at most 16384)
                                   (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0),
+                                  # (past gemm_tiny with one side under 16: a batched GEMV; f32 from m n k 2^22 that side
+                                  # padded to 16 for the matrix kernel)
+                                  (N, N, 256, 8, 40, 0.5), (T, N, 9, 300, 64, 1.0), (N, T, 100, 15, 33, 0.0),
+                                  (T, T, 15, 200, 40, -1.0), (N, N, 3000, 4, 5, 0.5), (T, N, 7, 3000, 3, 0.0),
+                                  (N, T, 2100, 8, 256, 0.5), (T, N, 9, 2000, 256, 1.0),
                                   # (matrix kernel, tiles overlapping in one dimension only with beta: the bands of C
                                   # copied for the last two block rows / columns; 32 x 32 tiles from 256 of them)
                                   (N, N, 40, 48, 24, 1.0), (T, N, 48, 70, 32, 0.5), (N, N, 520, 512, 16, 0.5),
