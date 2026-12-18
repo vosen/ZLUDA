@@ -3,9 +3,10 @@
 
 Random sparse matrices with entries in both triangles (the other triangle must be ignored), diagonally dominant
 (stable solves), CSR / CSC / COO (COO unsorted), 32- and 64-bit indices, base 0 and 1, f32 and f64; op(A) N and T,
-fill lower and upper, unit (diagonal absent or ignored) and non-unit; deep structures (bidiagonal: a level per row)
-and wide ones (few levels of thousands of rows: a launch per level). SpSV in place (x = y), with a device alpha, and
-after cusparseSpSV_updateMatrix (new values, no new analysis); SpSM with op(B) N / T and both dense orders.
+fill lower and upper, unit (diagonal absent or ignored) and non-unit; deep structures (bidiagonal and banded: a
+level per row, the chain kernels; a chain, then wider levels) and wide ones (few levels of thousands of rows: a
+launch per level). SpSV in place (x = y), with a device alpha, and after cusparseSpSV_updateMatrix (new values, no
+new analysis); SpSM with op(B) N / T and both dense orders.
 Relative error max |got - want| / max |want| within f32 1e-4, f64 1e-11.
 
   test_sptrsv.py [--lib LIB] [-k SUBSTR] [-v]
@@ -39,13 +40,22 @@ def rel(got, want):
 
 def matrix(n, kind, dt, unit):
     """(stored A, the triangle-free part's mask): entries in both triangles; diagonal |d| > sum |row| (dominant).
-    kind: rand (about 6 per row), deep (bidiagonal both ways: a level per row), wide (row r depends on r -+ n / 4:
-    four levels)"""
+    kind: rand (about 6 per row), deep (bidiagonal both ways: a level per row), band (offsets 1, 3 and 7 both ways:
+    a level per row, not bidiagonal), mixed (deep in the first half, then rand: a chain, then wider levels), wide
+    (row r depends on r -+ n / 4: four levels)"""
     a = np.zeros((n, n))
     if kind == "rand":
         mask = rng.random((n, n)) < min(1.0, 6.0 / n)
     elif kind == "deep":
         mask = np.eye(n, k=-1, dtype=bool) | np.eye(n, k=1, dtype=bool)
+    elif kind == "band":
+        mask = np.zeros((n, n), dtype=bool)
+        for k in (1, 3, 7):
+            mask |= np.eye(n, k=-k, dtype=bool) | np.eye(n, k=k, dtype=bool)
+    elif kind == "mixed":
+        mask = rng.random((n, n)) < min(1.0, 6.0 / n)
+        h = n // 2
+        mask[:h, :h] = np.eye(h, k=-1, dtype=bool) | np.eye(h, k=1, dtype=bool)
     else:
         q = max(n // 4, 1)
         mask = np.eye(n, k=-q, dtype=bool) | np.eye(n, k=q, dtype=bool)
@@ -215,7 +225,7 @@ for dt in (np.float32, np.float64):
     spsv_case(dt, 64, "rand", "coo", 1, UPPER, UNIT, I64, 1)
     spsv_case(dt, 64, "rand", "csc", 0, UPPER, NON_UNIT, I32, 1)
     # larger: random, deep and wide structures
-    for n, kind in ((300, "rand"), (2000, "rand"), (400, "deep"), (12000, "wide")):
+    for n, kind in ((300, "rand"), (2000, "rand"), (400, "deep"), (300, "band"), (600, "mixed"), (12000, "wide")):
         for fmt, op, fill, unit in (("csr", 0, LOWER, NON_UNIT), ("csr", 1, UPPER, UNIT), ("coo", 1, LOWER, NON_UNIT),
                                     ("csc", 0, UPPER, NON_UNIT)):
             spsv_case(dt, n, kind, fmt, op, fill, unit)
@@ -230,6 +240,8 @@ for dt in (np.float32, np.float64):
                           NON_UNIT if n == 64 else UNIT)
     spsm_case(dt, 1000, "wide", "csr", 0, 0, COL, LOWER, NON_UNIT, cols=8)
     spsm_case(dt, 200, "deep", "csc", 1, 1, ROW, UPPER, NON_UNIT, cols=3)
+    spsm_case(dt, 200, "band", "csr", 0, 0, COL, LOWER, UNIT, cols=3)
+    spsm_case(dt, 300, "mixed", "coo", 1, 0, ROW, LOWER, NON_UNIT, cols=40)
 
 
 def main():

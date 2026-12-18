@@ -14,14 +14,20 @@
 //! (device memory ordered), as wide as the run's widest level (at most MAXBLOCK threads): {p}sptrsv1 when that is an
 //! item per thread, which loads its item of the next level before each barrier (ZLUDA_SPSV_PIPELINE=0 disables),
 //! {p}sptrsv1s the same with SIMD-group barriers when the workgroup is one SIMD group (ZLUDA_SPSV_SG=0 disables),
-//! else {p}sptrsv. Simulated, a bidiagonal 4000 (a level per row) 3172.2 us with {p}sptrsv over the analysis' arrays
-//! in row order, 1605.5 now (sparse/gen_kernels.py's sptrsv1 has the steps); random lower 4000 at 5 / row 73.0 ->
-//! 37.2; a level per launch, 40000 rows in four levels: 21.5 us.
+//! else {p}sptrsv. A chain of at least CHAIN levels of one row each is a launch of its own, a thread per column
+//! walking the rows without barriers ({p}sptrsvc; {p}sptrsvb when each row reads only the one before). Simulated, a
+//! bidiagonal 4000 (a level per row) 3172.2 us with {p}sptrsv over the analysis' arrays in row order, 1605.5 with
+//! {p}sptrsv1s, 483.2 now (sparse/gen_kernels.py's sptrsv1 and sptrsvc have the steps); random lower 4000 at 5 / row
+//! 73.0 -> 37.2; a level per launch, 40000 rows in four levels: 21.5 us.
 
 use super::*;
 
 /// rows x columns from which a level gets a launch of its own (ZLUDA_SPSV_WIDE overrides)
 const WIDE: i64 = 2048;
+/// the fewest consecutive one-row levels that are a chain ({p}sptrsvc; ZLUDA_SPSV_CHAIN overrides, 0 disables)
+const CHAIN: usize = 32;
+/// chains are taken up to this many right-hand-side columns (a thread each)
+const CHAIN_COLS: i64 = 1024;
 /// the most threads of a single-workgroup run (ZLUDA_SPSV_MAXBLOCK overrides; the kernels take 34 registers): random
 /// lower 4000 x 4000 at 5 / row (16 levels of 800 .. 4 rows), 54.4 us with 256, 42.7 with 512, 37.2 with 1024
 /// (pipelined, an item per thread); SpSM of 16 columns 103.9, 94.8, 93.7
@@ -54,6 +60,8 @@ struct Plan {
     rowptr: Tmp,
     colind: Tmp,
     f0col: Tmp,
+    /// slots whose only strict entry is in the previous slot's row (a bidiagonal chain's rows)
+    bidiag: Vec<bool>,
 }
 
 /// The level sets of op(A) (square) and its strict triangle in level order
@@ -145,6 +153,7 @@ unsafe fn analyse(a: &SpMat, op: c_int) -> Result<Plan, cusparseStatus_t> {
     }
     let qdg = rows.iter().map(|&r| diag[r as usize]).collect();
     let f0: Vec<i32> = (0..nu).map(|q| if qrp[q] < qrp[q + 1] { qci[qrp[q] as usize] } else { 0 }).collect();
+    let bidiag = (0..nu).map(|q| q > 0 && qrp[q + 1] - qrp[q] == 1 && f0[q] == rows[q - 1]).collect();
     Ok(Plan {
         n,
         op,
@@ -160,6 +169,7 @@ unsafe fn analyse(a: &SpMat, op: c_int) -> Result<Plan, cusparseStatus_t> {
         rowptr_h: qrp,
         colind: Tmp::from_i32(&qci)?,
         f0col: Tmp::from_i32(&f0)?,
+        bidiag,
     })
 }
 
@@ -248,15 +258,32 @@ unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void
     }
     let (svals, dvals, f0val) = gather(pl, d.values.unwrap_or(a.vals), a.nnz, e)?;
     let (name, name1, name1s) = (format!("{p}sptrsv"), format!("{p}sptrsv1"), format!("{p}sptrsv1s"));
+    let (namec, nameb) = (format!("{p}sptrsvc"), format!("{p}sptrsvb"));
+    let bidiag = std::env::var("ZLUDA_SPSV_BIDIAG").as_deref() != Ok("0");
     let pipelined = std::env::var("ZLUDA_SPSV_PIPELINE").as_deref() != Ok("0");
     let wide = std::env::var("ZLUDA_SPSV_WIDE").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(WIDE);
     let base = |nlev: usize, l0: usize| vec![
         i32v(nlev as i64), Arg::Addr(pl.levptr.0 + 4 * l0 as u64), Arg::Addr(pl.rows.0), Arg::Addr(pl.rowptr.0),
         Arg::Addr(pl.colind.0), Arg::Addr(svals.0), Arg::Addr(dvals.0),
     ];
-    // the runs: (first level, levels, wide, widest level's items)
+    // the runs: (first level, levels, wide, widest level's items); a chain of at least `chain` one-row levels is a
+    // run of its own with no items (0), when pipelined (it uses the same gathered data)
     let nlev = pl.lev.len() - 1;
-    let size = |l: usize| (pl.lev[l + 1] - pl.lev[l]) as i64 * ncol;
+    let rows = |l: usize| pl.lev[l + 1] - pl.lev[l];
+    let size = |l: usize| rows(l) as i64 * ncol;
+    let chain = match std::env::var("ZLUDA_SPSV_CHAIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+        _ if !pipelined => 0,
+        Some(c) => c,
+        None if ncol <= CHAIN_COLS => CHAIN,
+        None => 0,
+    };
+    let chain_at = |l: usize| {
+        let mut e = l;
+        while e < nlev && rows(e) == 1 && size(e) < wide {
+            e += 1;
+        }
+        if chain > 0 && e - l >= chain { e - l } else { 0 }
+    };
     let mut runs = Vec::new();
     let mut l = 0;
     while l < nlev {
@@ -265,8 +292,14 @@ unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void
             l += 1;
             continue;
         }
+        let c = chain_at(l);
+        if c > 0 {
+            runs.push((l, c, false, 0));
+            l += c;
+            continue;
+        }
         let (l0, mut most) = (l, 0);
-        while l < nlev && size(l) < wide {
+        while l < nlev && size(l) < wide && (rows(l) != 1 || chain_at(l) == 0) {
             most = most.max(size(l));
             l += 1;
         }
@@ -277,6 +310,19 @@ unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void
     let xs = if runs.iter().any(piped) { Some(gather_x(pl, ncol, x, xrs, xcs, e)?) } else { None };
     for run in &runs {
         let &(l0, n, w, most) = run;
+        if !w && most == 0 {
+            let args = vec![
+                i32v(n as i64), i32v(pl.lev[l0] as i64), Arg::Addr(pl.rows.0), Arg::Addr(pl.rowptr.0),
+                Arg::Addr(pl.colind.0), Arg::Addr(svals.0), Arg::Addr(dvals.0), Arg::Addr(pl.f0col.0),
+                Arg::Addr(f0val.0), Arg::Addr(xs.as_ref().map_or(0, |t| t.0)), Arg::Value(al.clone()), i32v(ncol),
+                Arg::Addr(y), i32v(yrs), i32v(ycs),
+            ];
+            // a bidiagonal chain: every slot after the first reads only the one before
+            let s0 = pl.lev[l0] as usize;
+            let bi = bidiag && pl.bidiag[s0 + 1..s0 + n].iter().all(|&b| b);
+            launch_g(if bi { &nameb } else { &namec }, (ncol as u64).div_ceil(32) as u32, 32, &args)?;
+            continue;
+        }
         if w {
             let mut args = base(1, l0);
             args.extend([Arg::Value(al.clone()), i32v(ncol), Arg::Addr(x), i32v(xrs), i32v(xcs), Arg::Addr(y), i32v(yrs),

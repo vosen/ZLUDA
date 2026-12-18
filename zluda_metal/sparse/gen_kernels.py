@@ -15,9 +15,9 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
 * {p}csrmm: C = alpha A B + beta C, one thread per element of C (adjacent threads along a row of C when cf, the
   host's default: the row of A shared; else along a column); B and C are dense with explicit row and column
   strides (either order, op(B) as swapped strides).
-* {p}sptrsv, {p}sptrsv1, {p}sptrsv1s: levels of a sparse triangular solve (SpSV, SpSM), the level sets
-  src/sparse/trsv.rs's analysis builds (sptrsv1 pipelined, for levels of at most a workgroup's items; sptrsv1s with
-  SIMD-group barriers).
+* {p}sptrsv, {p}sptrsv1, {p}sptrsv1s, {p}sptrsvc: levels of a sparse triangular solve (SpSV, SpSM), the level
+  sets src/sparse/trsv.rs's analysis builds (sptrsv1 pipelined, for levels of at most a workgroup's items; sptrsv1s
+  with SIMD-group barriers; sptrsvc a chain of one-row levels, a thread per column without barriers).
 * {p}spgemm: SpGEMM's numeric phase (src/sparse/spgemm.rs), a thread per entry of C.
 * {p}sddmm, {p}sddmm_l{4,8,16,32}: SDDMM (src/sparse/sddmm.rs), a thread or a cluster of lanes per entry of C.
 * gen_extra.py: sparse vector operations (Axpby, Gather, Scatter, SpVV) and format conversions (Csr2cscEx2,
@@ -409,6 +409,145 @@ def sptrsv1(p, t, sg=False):
            y0=yload("y0", "%col0", "            "), yv=yload("yv", "%col", "            "), bar=bar)
 
 
+def sptrsvc(p, t, B=8, bi=False):
+    """{p}sptrsvc: a chain of levels of one row each (slots q0 .. q0 + n, a level per slot), a thread per column of
+    the right-hand side walking the slots in order: a row depends only on earlier rows of its own column, which the
+    same thread stored, so no barrier is needed, and the previous row's result stays in a register (a bidiagonal or
+    tridiagonal factor reads nothing else). The slots go B at a time: their data (same per-slot arrays as
+    {p}sptrsv1) is loaded together, one memory latency for B rows, then the B rows are solved in turn; the last
+    n mod B one at a time. Bidiagonal 4000: 1605.5 us with {p}sptrsv1s, 1011.7 a row at a time (the next row's data
+    loaded ahead), 850.4 / 752.1 / 744.3 / 998.2 with B = 4 / 6 / 8 / 16 (each row guarded), 687.3 unguarded, 483.2
+    with bi.
+    bi: {p}sptrsvb, for a chain whose rows after the first have one strict entry each, in the previous row's
+    column: no branches, only that entry's value read."""
+    def yget(name, colv, ind, pr, py):
+        return """{ind}%{n}_p = arith.cmpi eq, {col}, {pr} : i32
+{ind}%{n} = scf.if %{n}_p -> ({t}) {{
+{ind}  scf.yield {py} : {t}
+{ind}}} else {{
+{ind}  %{n}_r = arith.muli {col}, %yrs : i32
+{ind}  %{n}_a = arith.addi %{n}_r, %yc : i32
+{ind}  %{n}_x = arith.index_cast %{n}_a : i32 to index
+{ind}  %{n}_v = memref.load %y[%{n}_x] : memref<?x{t}, 1>
+{ind}  scf.yield %{n}_v : {t}
+{ind}}}
+""".format(ind=ind, n=name, col=colv, t=t, pr=pr, py=py)
+
+    def block(pfx, nb, qv, pr, py, ind):
+        """loads of slots qv .. qv + nb, then their rows in turn; returns (lines, last row, last result)"""
+        out = []
+        for j in range(nb):
+            n = "%s%d" % (pfx, j)
+            q = qv if j == 0 else "%" + n + "_q"
+            if j:
+                out.append("{ind}%{n}_q = arith.addi {qv}, %c{j} : i32\n".format(ind=ind, n=n, qv=qv, j=j))
+            out.append("""{ind}%{n}_q1 = arith.addi {q}, %c1 : i32
+{ind}%{n}_qn = arith.muli {q}, %ncol : i32
+{ind}%{n}_xa = arith.addi %{n}_qn, %i : i32
+{r}{k0}{k1}{dv}{xv}{fc}{fv}""".format(
+                ind=ind, n=n, q=q,
+                r=ld(n + "_r", "rows", q, "i32", ind), k0=ld(n + "_k0", "rowptr", q, "i32", ind),
+                k1=ld(n + "_k1", "rowptr", "%" + n + "_q1", "i32", ind), dv=ld(n + "_dv", "dvals", q, t, ind),
+                xv=ld(n + "_xv", "xs", "%" + n + "_xa", t, ind), fc=ld(n + "_fc", "f0col", q, "i32", ind),
+                fv=ld(n + "_fv", "f0val", q, t, ind)))
+        i2 = ind + "  "
+        for j in range(nb):
+            n = "%s%d" % (pfx, j)
+            out.append("""{ind}%{n}_s0 = arith.mulf %alpha, %{n}_xv : {t}
+{ind}%{n}_has = arith.cmpi slt, %{n}_k0, %{n}_k1 : i32
+{ind}%{n}_s1 = scf.if %{n}_has -> ({t}) {{
+{y0}{i2}%{n}_nfv = arith.negf %{n}_fv : {t}
+{i2}%{n}_f0 = math.fma %{n}_nfv, %{n}_y0, %{n}_s0 : {t}
+{i2}scf.yield %{n}_f0 : {t}
+{ind}}} else {{
+{ind}  scf.yield %{n}_s0 : {t}
+{ind}}}
+{ind}%{n}_k0n = arith.addi %{n}_k0, %c1 : i32
+{ind}%{n}_acc = scf.for %{n}_k = %{n}_k0n to %{n}_k1 step %c1 iter_args(%{n}_a = %{n}_s1) -> ({t}) : i32 {{
+{col}{av}{yv}{i2}%{n}_nav = arith.negf %{n}_av : {t}
+{i2}%{n}_a2 = math.fma %{n}_nav, %{n}_yv, %{n}_a : {t}
+{i2}scf.yield %{n}_a2 : {t}
+{ind}}}
+{ind}%{n}_res = arith.divf %{n}_acc, %{n}_dv : {t}
+{ind}%{n}_yr0 = arith.muli %{n}_r, %yrs : i32
+{ind}%{n}_yo = arith.addi %{n}_yr0, %yc : i32
+{ind}%{n}_yox = arith.index_cast %{n}_yo : i32 to index
+memref.store %{n}_res, %y[%{n}_yox] : memref<?x{t}, 1>
+""".replace("\nmemref.store", "\n{ind}memref.store").format(
+                ind=ind, i2=i2, n=n, t=t,
+                y0=yget(n + "_y0", "%" + n + "_fc", i2, pr, py),
+                col=ld(n + "_col", "colind", "%" + n + "_k", "i32", i2), av=ld(n + "_av", "svals", "%" + n + "_k", t, i2),
+                yv=yget(n + "_yv", "%" + n + "_col", i2, pr, py)))
+            pr, py = "%" + n + "_r", "%" + n + "_res"
+        return "".join(out), pr, py
+
+    def bblock(pfx, nb, qv, py, ind):
+        """block() for the rows of a bidiagonal chain"""
+        out = []
+        for j in range(nb):
+            n = "%s%d" % (pfx, j)
+            q = qv if j == 0 else "%" + n + "_q"
+            if j:
+                out.append("{ind}%{n}_q = arith.addi {qv}, %c{j} : i32\n".format(ind=ind, n=n, qv=qv, j=j))
+            out.append("""{ind}%{n}_qn = arith.muli {q}, %ncol : i32
+{ind}%{n}_xa = arith.addi %{n}_qn, %i : i32
+{r}{dv}{xv}{fv}""".format(ind=ind, n=n, q=q, r=ld(n + "_r", "rows", q, "i32", ind),
+                          dv=ld(n + "_dv", "dvals", q, t, ind), xv=ld(n + "_xv", "xs", "%" + n + "_xa", t, ind),
+                          fv=ld(n + "_fv", "f0val", q, t, ind)))
+        for j in range(nb):
+            n = "%s%d" % (pfx, j)
+            out.append("""{ind}%{n}_s0 = arith.mulf %alpha, %{n}_xv : {t}
+{ind}%{n}_nfv = arith.negf %{n}_fv : {t}
+{ind}%{n}_s1 = math.fma %{n}_nfv, {py}, %{n}_s0 : {t}
+{ind}%{n}_res = arith.divf %{n}_s1, %{n}_dv : {t}
+{ind}%{n}_yr0 = arith.muli %{n}_r, %yrs : i32
+{ind}%{n}_yo = arith.addi %{n}_yr0, %yc : i32
+{ind}%{n}_yox = arith.index_cast %{n}_yo : i32 to index
+{ind}memref.store %{n}_res, %y[%{n}_yox] : memref<?x{t}, 1>
+""".format(ind=ind, n=n, t=t, py=py))
+            py = "%" + n + "_res"
+        return "".join(out), py
+
+    consts = "".join("      %%c%d = arith.constant %d : i32\n" % (j, j) for j in range(2, B + 1))
+    if bi:
+        first, _, fy0 = block("u", 1, "%q0", "%cm1", "%zero", "        ")
+        full, fy = bblock("s", B, "%q", "%py", "          ")
+        one, oy = bblock("t", 1, "%q", "%py2", "          ")
+        fr = orr = "%c0"
+        start = "%q1"
+        pre = first + "        %q1 = arith.addi %q0, %c1 : i32\n        %nb = arith.subi %n, %c1 : i32\n"
+        init = "%c0, %py = " + fy0
+    else:
+        full, fr, fy = block("s", B, "%q", "%pr", "%py", "          ")
+        one, orr, oy = block("t", 1, "%q", "%pr2", "%py2", "          ")
+        start = "%q0"
+        pre = "        %nb = arith.addi %n, %c0 : i32\n"
+        init = "%cm1, %py = %zero"
+    return """    gpu.func @{p}sptrsv{sfx}(%n: i32, %q0: i32, %rows: memref<?xi32, 1>, %rowptr: memref<?xi32, 1>, %colind: memref<?xi32, 1>, %svals: memref<?x{t}, 1>, %dvals: memref<?x{t}, 1>, %f0col: memref<?xi32, 1>, %f0val: memref<?x{t}, 1>, %xs: memref<?x{t}, 1>, %alpha: {t}, %ncol: i32, %y: memref<?x{t}, 1>, %yrs: i32, %ycs: i32) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+{consts}      %cm1 = arith.constant -1 : i32
+      %zero = arith.constant 0.0 : {t}
+      %ok = arith.cmpi slt, %i, %ncol : i32
+      scf.if %ok {{
+        %yc = arith.muli %i, %ycs : i32
+        %end = arith.addi %q0, %n : i32
+{pre}        %nfull = arith.divui %nb, %c{B} : i32
+        %nf = arith.muli %nfull, %c{B} : i32
+        %fend = arith.addi {start}, %nf : i32
+        %f:2 = scf.for %q = {start} to %fend step %c{B} iter_args(%pr = {init}) -> (i32, {t}) : i32 {{
+{full}          scf.yield {fr}, {fy} : i32, {t}
+        }}
+        %g:2 = scf.for %q = %fend to %end step %c1 iter_args(%pr2 = %f#0, %py2 = %f#1) -> (i32, {t}) : i32 {{
+{one}          scf.yield {orr}, {oy} : i32, {t}
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, B=B, gid=gid(), consts=consts, full=full, fr=fr, fy=fy, one=one, orr=orr, oy=oy,
+           sfx="b" if bi else "c", pre=pre, start=start, init=init)
+
+
 def spgemm(p, t):
     """{p}spgemm: the numeric phase of SpGEMM, C = alpha A B + beta C0, a thread per entry of C (the host's symbolic
     phase listed each entry's products in A's row order: pa / pb[pptr[e] .. pptr[e + 1]] index A's and B's values
@@ -517,6 +656,8 @@ def main():
         out.append(sptrsv(p, t))
         out.append(sptrsv1(p, t))
         out.append(sptrsv1(p, t, sg=True))
+        out.append(sptrsvc(p, t))
+        out.append(sptrsvc(p, t, bi=True))
         out.append(spgemm(p, t))
         for L in (1, 4, 8, 16, 32):
             out.append(sddmm(p, t, L))

@@ -334,9 +334,12 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   values into that order on the host, so new values (`_updateMatrix`'s, or the matrix's own) need no new analysis. A
   level of at least 2048 rows x columns gets a launch over the whole grid (`ZLUDA_SPSV_WIDE`); a run of narrower
   levels is one workgroup of up to 1024 threads with a barrier between levels, pipelined (each thread's item of the
-  next level loaded before the barrier) when every level fits one item per thread. Simulated: random lower 4000 at 5
-  per row 37.2 us, a bidiagonal 4000 (a level per row) 1605.5, 40000 rows in four levels 21.5, SpSM 4000 x 16
-  columns 93.7. `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (210 cases)
+  next level loaded before the barrier) when every level fits one item per thread. A chain of 32 or more one-row
+  levels (`ZLUDA_SPSV_CHAIN`) is a launch of a thread per column that walks the rows without barriers, loading eight
+  rows' data at a time and keeping the previous row's result in a register (branch-free when each row reads only
+  the one before, `ZLUDA_SPSV_BIDIAG`). Simulated: random lower 4000 at 5 per row 37.2 us, a bidiagonal 4000 (a
+  level per row) 483.2 (1605.5 with barriers), 40000 rows in four levels 21.5, SpSM 4000 x 16 columns 93.7.
+  `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (230 cases, banded and mixed chains among them)
 * `SpGEMM` (`_createDescr _destroyDescr _workEstimation _getNumProducts _estimateMemory _compute _copy`;
   `src/sparse/spgemm.rs`): C = alpha op(A) op(B) + beta C, f32 and f64, A and B in any format and op, C CSR with
   either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
