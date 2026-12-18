@@ -1,0 +1,159 @@
+# Race-free forms of the store-buffering, 2+2W and message-passing tests: every access is morally strong, so no
+# execution has a data race and every value of every outcome is checked. Written by hand for tests/airsuite; the
+# verdicts are confirmed by PTX-formalization's scripts/ptxmm.py when gen_litmus.py --import reads this file.
+
+test SB-relaxed-fence-sc
+desc SB with relaxed accesses and fence.sc on both sides: both loads cannot miss both stores
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  fence.sc.gpu
+  r0 = ld.relaxed.gpu y
+thread T2 cta=1 cluster=0 gpu=0
+  st.relaxed.gpu y 1
+  fence.sc.gpu
+  r1 = ld.relaxed.gpu x
+exists r0==0 && r1==0
+expect forbidden race-free
+
+test SB-relaxed-fence-acqrel
+desc SB with relaxed accesses and fence.acq_rel only: store buffering stays observable
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  fence.acq_rel.gpu
+  r0 = ld.relaxed.gpu y
+thread T2 cta=1 cluster=0 gpu=0
+  st.relaxed.gpu y 1
+  fence.acq_rel.gpu
+  r1 = ld.relaxed.gpu x
+exists r0==0 && r1==0
+expect allowed race-free
+
+test SB-relaxed-fence-sc-one-side
+desc SB with fence.sc in one thread only: not enough
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  fence.sc.gpu
+  r0 = ld.relaxed.gpu y
+thread T2 cta=1 cluster=0 gpu=0
+  st.relaxed.gpu y 1
+  r1 = ld.relaxed.gpu x
+exists r0==0 && r1==0
+expect allowed race-free
+
+test SB-relaxed-cta-fence-sc
+desc SB at cta scope inside one CTA, fence.sc.cta on both sides
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.cta x 1
+  fence.sc.cta
+  r0 = ld.relaxed.cta y
+thread T2 cta=0 cluster=0 gpu=0
+  st.relaxed.cta y 1
+  fence.sc.cta
+  r1 = ld.relaxed.cta x
+exists r0==0 && r1==0
+expect forbidden race-free
+
+test SB-atom-exch-fence-sc
+desc SB with atomic exchanges as the stores and fence.sc
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  r2 = atom.relaxed.gpu.exch x 1
+  fence.sc.gpu
+  r0 = ld.relaxed.gpu y
+thread T2 cta=1 cluster=0 gpu=0
+  r3 = atom.relaxed.gpu.exch y 1
+  fence.sc.gpu
+  r1 = ld.relaxed.gpu x
+exists r0==0 && r1==0
+expect forbidden race-free
+
+test 2+2W-relaxed-fence-sc
+desc 2+2W with relaxed stores and fence.sc: the two locations cannot both keep the first store of the other thread
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  fence.sc.gpu
+  st.relaxed.gpu y 2
+thread T2 cta=1 cluster=0 gpu=0
+  st.relaxed.gpu y 1
+  fence.sc.gpu
+  st.relaxed.gpu x 2
+exists [x]==1 && [y]==1
+expect forbidden race-free
+
+test 2+2W-relaxed
+desc 2+2W with relaxed stores and no fences: both orders observable
+init x=0 y=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  st.relaxed.gpu y 2
+thread T2 cta=1 cluster=0 gpu=0
+  st.relaxed.gpu y 1
+  st.relaxed.gpu x 2
+exists [x]==1 && [y]==1
+expect allowed race-free
+
+test MP-relacq-relaxed-data
+desc MP with release / acquire on the flag and relaxed data: no race, and the stale read is forbidden
+init x=0 f=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  st.release.gpu f 1
+thread T2 cta=1 cluster=0 gpu=0
+  r0 = ld.acquire.gpu f
+  r1 = ld.relaxed.gpu x
+exists r0==1 && r1==0
+expect forbidden race-free
+
+test MP-relaxed-data-no-sync
+desc MP with relaxed flag and data and no ordering: the stale read is observable
+init x=0 f=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  st.relaxed.gpu f 1
+thread T2 cta=1 cluster=0 gpu=0
+  r0 = ld.relaxed.gpu f
+  r1 = ld.relaxed.gpu x
+exists r0==1 && r1==0
+expect allowed race-free
+
+test MP-fence-acqrel-relaxed-data
+desc MP with fence.acq_rel on both sides around relaxed accesses
+init x=0 f=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  fence.acq_rel.gpu
+  st.relaxed.gpu f 1
+thread T2 cta=1 cluster=0 gpu=0
+  r0 = ld.relaxed.gpu f
+  fence.acq_rel.gpu
+  r1 = ld.relaxed.gpu x
+exists r0==1 && r1==0
+expect forbidden race-free
+
+test CoRR-relaxed-cta
+desc read-read coherence at cta scope inside one CTA
+init x=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.cta x 1
+thread T2 cta=0 cluster=0 gpu=0
+  r0 = ld.relaxed.cta x
+  r1 = ld.relaxed.cta x
+exists r0==1 && r1==0
+expect forbidden race-free
+
+test CoWW-relaxed
+desc write-write coherence: a thread's two stores to one location end with the later one
+init x=0
+thread T1 cta=0 cluster=0 gpu=0
+  st.relaxed.gpu x 1
+  st.relaxed.gpu x 2
+thread T2 cta=1 cluster=0 gpu=0
+  r0 = ld.relaxed.gpu x
+  r1 = ld.relaxed.gpu x
+exists r0==2 && r1==1
+expect forbidden race-free

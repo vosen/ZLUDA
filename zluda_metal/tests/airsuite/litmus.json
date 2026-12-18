@@ -1,0 +1,5549 @@
+{
+ "source": "PTX-formalization 2c9bc2b, tests/memmodel/*.litmus, scripts/ptxmm.py",
+ "tests": [
+  {
+   "name": "Atomicity-sys",
+   "file": "atomicity.litmus",
+   "desc": "ISA litmus 1: two morally strong atomic increments",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.sys.add x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.sys.add x 1"
+     ]
+    }
+   ],
+   "exists": "[x]==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-sys_cta1",
+   "file": "atomicity.litmus",
+   "desc": "ISA litmus 1: two morally strong atomic increments",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.sys.add x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.sys.add x 1"
+     ]
+    }
+   ],
+   "exists": "[x]==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-scope-mismatch",
+   "file": "atomicity.litmus",
+   "desc": "ISA litmus 2: not morally strong (cta scope in different CTAs)",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.cta.add x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.add x 1"
+     ]
+    }
+   ],
+   "exists": "[x]==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-scope-mismatch_cta1",
+   "file": "atomicity.litmus",
+   "desc": "ISA litmus 2: not morally strong (cta scope in different CTAs)",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.cta.add x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.add x 1"
+     ]
+    }
+   ],
+   "exists": "[x]==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-xchg",
+   "file": "atomicity.litmus",
+   "desc": "exchange and add on one location serialize",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.gpu.exch x 5"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.add x 1"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 5,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 6,
+     "r0": 0,
+     "r1": 5
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-xchg_cta1",
+   "file": "atomicity.litmus",
+   "desc": "exchange and add on one location serialize",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.gpu.exch x 5"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.add x 1"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 5,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 6,
+     "r0": 0,
+     "r1": 5
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-cas",
+   "file": "atomicity.litmus",
+   "desc": "only one compare-and-swap wins",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.gpu.cas x 0 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.cas x 0 2"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "Atomicity-cas_cta1",
+   "file": "atomicity.litmus",
+   "desc": "only one compare-and-swap wins",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.gpu.cas x 0 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = atom.gpu.cas x 0 2"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "MP-bar",
+   "file": "bar.litmus",
+   "desc": "bar.sync orders accesses inside a CTA",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "bar.sync 0"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "bar.sync 0",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-bar-cross-cta",
+   "file": "bar.litmus",
+   "desc": "... but not across CTAs (different barrier instances)",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "bar.sync 0"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "bar.sync 0",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "r0": null
+    }
+   ]
+  },
+  {
+   "name": "MP-bar-cross-cta_cta1",
+   "file": "bar.litmus",
+   "desc": "... but not across CTAs (different barrier instances)",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "bar.sync 0"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "bar.sync 0",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-bar-cross-cluster",
+   "file": "bar.litmus",
+   "desc": "CTA 0 of cluster 0 and CTA 0 of cluster 1 are different CTAs: different barrier instances",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "bar.sync 0"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 1,
+     "ins": [
+      "bar.sync 0",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "r0": null
+    }
+   ]
+  },
+  {
+   "name": "MP-bar-cross-cluster_cta1",
+   "file": "bar.litmus",
+   "desc": "CTA 0 of cluster 0 and CTA 0 of cluster 1 are different CTAs: different barrier instances",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "bar.sync 0"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "bar.sync 0",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 1
+    }
+   ]
+  },
+  {
+   "name": "CAS-fail-no-race",
+   "file": "cas-fail.litmus",
+   "desc": "",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.relaxed.gpu.cas x 5 9"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 0,
+     "r0": 0,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "CAS-fail-no-race_cta1",
+   "file": "cas-fail.litmus",
+   "desc": "",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.relaxed.gpu.cas x 5 9"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 0,
+     "r0": 0,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "CAS-success-race",
+   "file": "cas-fail.litmus",
+   "desc": "",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.relaxed.gpu.cas x 0 9"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==9",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 9,
+     "r0": 0,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "CAS-success-race_cta1",
+   "file": "cas-fail.litmus",
+   "desc": "",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = atom.relaxed.gpu.cas x 0 9"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==9",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 9,
+     "r0": 0,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "CoRR",
+   "file": "coherence.litmus",
+   "desc": "ISA: coherent read-read",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "CoRR_cta1",
+   "file": "coherence.litmus",
+   "desc": "ISA: coherent read-read",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "CoRR-weak",
+   "file": "coherence.litmus",
+   "desc": "weak loads may be reordered",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "CoRR-weak_cta1",
+   "file": "coherence.litmus",
+   "desc": "weak loads may be reordered",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "CoWW",
+   "file": "coherence.litmus",
+   "desc": "two stores of one thread are coherence-ordered",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "st.relaxed.sys x 2"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 2
+    }
+   ]
+  },
+  {
+   "name": "CoWW_cta1",
+   "file": "coherence.litmus",
+   "desc": "two stores of one thread are coherence-ordered",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "st.relaxed.sys x 2"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 2
+    }
+   ]
+  },
+  {
+   "name": "CoWR",
+   "file": "coherence.litmus",
+   "desc": "a thread reads its own latest store or a later one",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "r0 = ld.relaxed.sys x"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 2"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 2
+    }
+   ]
+  },
+  {
+   "name": "CoWR_cta1",
+   "file": "coherence.litmus",
+   "desc": "a thread reads its own latest store or a later one",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "r0 = ld.relaxed.sys x"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 2"
+     ]
+    }
+   ],
+   "exists": "r0==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 2
+    }
+   ]
+  },
+  {
+   "name": "2+2W-weak",
+   "file": "coherence.litmus",
+   "desc": "two write-write pairs: coherence cycle is possible with weak stores",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.weak y 2"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "st.weak x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null
+    }
+   ]
+  },
+  {
+   "name": "2+2W-weak_cta1",
+   "file": "coherence.litmus",
+   "desc": "two write-write pairs: coherence cycle is possible with weak stores",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.weak y 2"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "st.weak x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null
+    }
+   ]
+  },
+  {
+   "name": "LB-nodeps",
+   "file": "lb.litmus",
+   "desc": "ISA: load buffering without dependencies is allowed",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "st.weak y 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak y",
+      "st.weak x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "LB-nodeps_cta1",
+   "file": "lb.litmus",
+   "desc": "ISA: load buffering without dependencies is allowed",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "st.weak y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.weak y",
+      "st.weak x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "LB-ctrl",
+   "file": "lb.litmus",
+   "desc": "LB with control dependencies (the stores are conditional on a value of 1)",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu x",
+      "? r0==1 : st.relaxed.gpu y 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.relaxed.gpu y",
+      "? r1==1 : st.relaxed.gpu x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 0,
+     "[y]": 0,
+     "r0": 0,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "LB-ctrl_cta1",
+   "file": "lb.litmus",
+   "desc": "LB with control dependencies (the stores are conditional on a value of 1)",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu x",
+      "? r0==1 : st.relaxed.gpu y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.relaxed.gpu y",
+      "? r1==1 : st.relaxed.gpu x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 0,
+     "[y]": 0,
+     "r0": 0,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "LB-relacq",
+   "file": "lb.litmus",
+   "desc": "release store after the load forbids LB",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu x",
+      "st.release.gpu y 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.gpu y",
+      "st.release.gpu x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "LB-relacq_cta1",
+   "file": "lb.litmus",
+   "desc": "release store after the load forbids LB",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu x",
+      "st.release.gpu y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.gpu y",
+      "st.release.gpu x 1"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    }
+   ]
+  },
+  {
+   "name": "MP-weak",
+   "file": "mp.litmus",
+   "desc": "message passing with weak accesses: stale data is observable",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.weak f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": null,
+     "[x]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-weak_cta1",
+   "file": "mp.litmus",
+   "desc": "message passing with weak accesses: stale data is observable",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.weak f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": null,
+     "[x]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-fences-sys",
+   "file": "mp.litmus",
+   "desc": "ISA litmus MP: fence.sys on both sides forbids the stale read",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.sys",
+      "st.relaxed.sys f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys f",
+      "fence.acq_rel.sys",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-fences-sys_cta1",
+   "file": "mp.litmus",
+   "desc": "ISA litmus MP: fence.sys on both sides forbids the stale read",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.sys",
+      "st.relaxed.sys f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys f",
+      "fence.acq_rel.sys",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-gpu",
+   "file": "mp.litmus",
+   "desc": "release/acquire at gpu scope across CTAs",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-gpu_cta1",
+   "file": "mp.litmus",
+   "desc": "release/acquire at gpu scope across CTAs",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cta-cross",
+   "file": "mp.litmus",
+   "desc": "cta-scoped release/acquire in different CTAs do not synchronize",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cta f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cta f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cta-cross_cta1",
+   "file": "mp.litmus",
+   "desc": "cta-scoped release/acquire in different CTAs do not synchronize",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cta f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cta f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cta-same",
+   "file": "mp.litmus",
+   "desc": "cta-scoped release/acquire inside one CTA synchronize",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cta f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cta f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cluster",
+   "file": "mp.litmus",
+   "desc": "cluster scope covers CTAs of one cluster",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cluster f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cluster f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cluster_cta1",
+   "file": "mp.litmus",
+   "desc": "cluster scope covers CTAs of one cluster",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cluster f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cluster f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cluster-cross",
+   "file": "mp.litmus",
+   "desc": "cluster scope does not cover CTAs of different clusters",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cluster f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 1,
+     "ins": [
+      "r0 = ld.acquire.cluster f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-cluster-cross_cta1",
+   "file": "mp.litmus",
+   "desc": "cluster scope does not cover CTAs of different clusters",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.cluster f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.cluster f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relaxed-flag",
+   "file": "mp.litmus",
+   "desc": "relaxed flag without fences does not order the data",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-relaxed-flag_cta1",
+   "file": "mp.litmus",
+   "desc": "relaxed flag without fences does not order the data",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-acquire-fence",
+   "file": "mp.litmus",
+   "desc": "relaxed store, relaxed load then acquire fence; release fence on the other side",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.gpu",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-acquire-fence_cta1",
+   "file": "mp.litmus",
+   "desc": "relaxed store, relaxed load then acquire fence; release fence on the other side",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.gpu",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-red",
+   "file": "mp.litmus",
+   "desc": "ISA 8.11.1: a red does not form an acquire pattern",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 42",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "red.sys.add f 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r1==0 && [f]==2",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r1": null
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-red_cta1",
+   "file": "mp.litmus",
+   "desc": "ISA 8.11.1: a red does not form an acquire pattern",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 42",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "red.sys.add f 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r1==0 && [f]==2",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r1": null
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "MP-atom",
+   "file": "mp.litmus",
+   "desc": "with atom instead of red the acquire pattern is formed",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 42",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.add f 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r2==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 2,
+     "[x]": 42,
+     "r1": 42,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-atom_cta1",
+   "file": "mp.litmus",
+   "desc": "with atom instead of red the acquire pattern is formed",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 42",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.add f 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r2==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 2,
+     "[x]": 42,
+     "r1": 42,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-cumulative",
+   "file": "mp.litmus",
+   "desc": "release fence is cumulative: WRC-like chain through a third thread",
+   "init": {
+    "x": 0,
+    "f": 0,
+    "g": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "st.release.gpu g 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.gpu g",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": 1,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-cumulative_cta1",
+   "file": "mp.litmus",
+   "desc": "release fence is cumulative: WRC-like chain through a third thread",
+   "init": {
+    "x": 0,
+    "f": 0,
+    "g": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "st.release.gpu g 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.gpu g",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": 1,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[f]": 1,
+     "[g]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-red-release-sequence",
+   "file": "mp.litmus",
+   "desc": "observation order runs through an atomic operation, red included (8.9.2 \"for some atomic operation Z\")",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "red.relaxed.gpu.add f 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 2,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-red-release-sequence_cta1",
+   "file": "mp.litmus",
+   "desc": "observation order runs through an atomic operation, red included (8.9.2 \"for some atomic operation Z\")",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "red.relaxed.gpu.add f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r0": 0,
+     "r1": null
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 2,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-atom-release-sequence",
+   "file": "mp.litmus",
+   "desc": "... as with atom",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.add f 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r0": 0,
+     "r1": null,
+     "r2": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 2,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-atom-release-sequence_cta1",
+   "file": "mp.litmus",
+   "desc": "... as with atom",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.add f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 0,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": null,
+     "r0": 1,
+     "r1": null,
+     "r2": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[f]": 2,
+     "[x]": null,
+     "r0": 0,
+     "r1": null,
+     "r2": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[f]": 2,
+     "[x]": 1,
+     "r0": 2,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "IRIW-fence-sc",
+   "file": "multi.litmus",
+   "desc": "independent reads of independent writes: fence.sc makes writes observed in one order",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "fence.sc.sys",
+      "r1 = ld.relaxed.sys y"
+     ]
+    },
+    {
+     "cta": 3,
+     "cluster": 0,
+     "ins": [
+      "r2 = ld.relaxed.sys y",
+      "fence.sc.sys",
+      "r3 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0 && r2==1 && r3==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    }
+   ]
+  },
+  {
+   "name": "IRIW-fence-sc_cta1",
+   "file": "multi.litmus",
+   "desc": "independent reads of independent writes: fence.sc makes writes observed in one order",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "fence.sc.sys",
+      "r1 = ld.relaxed.sys y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = ld.relaxed.sys y",
+      "fence.sc.sys",
+      "r3 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0 && r2==1 && r3==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    }
+   ]
+  },
+  {
+   "name": "IRIW-acquire",
+   "file": "multi.litmus",
+   "desc": "with only acquire loads the two readers may disagree",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys x",
+      "r1 = ld.acquire.sys y"
+     ]
+    },
+    {
+     "cta": 3,
+     "cluster": 0,
+     "ins": [
+      "r2 = ld.acquire.sys y",
+      "r3 = ld.acquire.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0 && r2==1 && r3==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    }
+   ]
+  },
+  {
+   "name": "IRIW-acquire_cta1",
+   "file": "multi.litmus",
+   "desc": "with only acquire loads the two readers may disagree",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys x",
+      "r1 = ld.acquire.sys y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = ld.acquire.sys y",
+      "r3 = ld.acquire.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0 && r2==1 && r3==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1,
+     "r3": 1
+    }
+   ]
+  },
+  {
+   "name": "WRC-relacq",
+   "file": "multi.litmus",
+   "desc": "write-to-read causality: cumulativity through the observed relaxed load",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "WRC-relacq_cta1",
+   "file": "multi.litmus",
+   "desc": "write-to-read causality: cumulativity through the observed relaxed load",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.sys x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "WRC-weak",
+   "file": "multi.litmus",
+   "desc": "with weak accesses nothing is cumulative",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null,
+     "r1": 1,
+     "r2": null
+    }
+   ]
+  },
+  {
+   "name": "WRC-weak_cta1",
+   "file": "multi.litmus",
+   "desc": "with weak accesses nothing is cumulative",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.weak x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null,
+     "r1": 1,
+     "r2": null
+    }
+   ]
+  },
+  {
+   "name": "WRC-relacq-fenced",
+   "file": "multi.litmus",
+   "desc": "... and with the first hop acquired too the chain is causal",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.release.sys x 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "WRC-relacq-fenced_cta1",
+   "file": "multi.litmus",
+   "desc": "... and with the first hop acquired too the chain is causal",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.release.sys x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys x",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys y",
+      "r2 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "ISA2",
+   "file": "multi.litmus",
+   "desc": "three-thread chain with release/acquire",
+   "init": {
+    "x": 0,
+    "y": 0,
+    "z": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys y",
+      "st.release.sys z 1"
+     ]
+    },
+    {
+     "cta": 2,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys z",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "ISA2_cta1",
+   "file": "multi.litmus",
+   "desc": "three-thread chain with release/acquire",
+   "init": {
+    "x": 0,
+    "y": 0,
+    "z": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.sys y",
+      "st.release.sys z 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r1 = ld.acquire.sys z",
+      "r2 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==1 && r2==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 0,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": null
+    },
+    {
+     "[x]": null,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": null
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "[z]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 1
+    }
+   ]
+  },
+  {
+   "name": "R-relacq",
+   "file": "multi.litmus",
+   "desc": "R shape: write-write then write-read",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 2",
+      "fence.sc.sys",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "[y]==2 && r0==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null
+    },
+    {
+     "[x]": null,
+     "[y]": 2,
+     "r0": null
+    }
+   ]
+  },
+  {
+   "name": "R-relacq_cta1",
+   "file": "multi.litmus",
+   "desc": "R shape: write-write then write-read",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "st.release.sys y 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 2",
+      "fence.sc.sys",
+      "r0 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "[y]==2 && r0==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": 1,
+     "r0": null
+    },
+    {
+     "[x]": null,
+     "[y]": 2,
+     "r0": null
+    }
+   ]
+  },
+  {
+   "name": "SB-weak",
+   "file": "sb.litmus",
+   "desc": "store buffering is observable with weak accesses",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "r0 = ld.weak y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "SB-weak_cta1",
+   "file": "sb.litmus",
+   "desc": "store buffering is observable with weak accesses",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "r0 = ld.weak y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "SB-fence-acqrel",
+   "file": "sb.litmus",
+   "desc": "fence.acq_rel does not",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.sys",
+      "r0 = ld.weak y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "fence.acq_rel.sys",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "SB-fence-acqrel_cta1",
+   "file": "sb.litmus",
+   "desc": "fence.acq_rel does not",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.acq_rel.sys",
+      "r0 = ld.weak y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "fence.acq_rel.sys",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "SB-fence-sc-cta-cross",
+   "file": "sb.litmus",
+   "desc": "cta-scoped fence.sc in different CTAs are not morally strong",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.weak x 1",
+      "fence.sc.cta",
+      "r0 = ld.weak y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.weak y 1",
+      "fence.sc.cta",
+      "r1 = ld.weak x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": null,
+     "[y]": null,
+     "r0": null,
+     "r1": null
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-strong",
+   "file": "sb.litmus",
+   "desc": "strong relaxed accesses are still reorderable store->load",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "r0 = ld.relaxed.sys y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-strong_cta1",
+   "file": "sb.litmus",
+   "desc": "strong relaxed accesses are still reorderable store->load",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys x 1",
+      "r0 = ld.relaxed.sys y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.sys y 1",
+      "r1 = ld.relaxed.sys x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-sc",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with relaxed accesses and fence.sc on both sides: both loads cannot miss both stores",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.sc.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-sc_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with relaxed accesses and fence.sc on both sides: both loads cannot miss both stores",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.sc.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-acqrel",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with relaxed accesses and fence.acq_rel only: store buffering stays observable",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.acq_rel.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-acqrel_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with relaxed accesses and fence.acq_rel only: store buffering stays observable",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.acq_rel.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.acq_rel.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-sc-one-side",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with fence.sc in one thread only: not enough",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-fence-sc-one-side_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with fence.sc in one thread only: not enough",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-relaxed-cta-fence-sc",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB at cta scope inside one CTA, fence.sc.cta on both sides",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.cta x 1",
+      "fence.sc.cta",
+      "r0 = ld.relaxed.cta y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.cta y 1",
+      "fence.sc.cta",
+      "r1 = ld.relaxed.cta x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "SB-atom-exch-fence-sc",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with atomic exchanges as the stores and fence.sc",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.exch x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r3 = atom.relaxed.gpu.exch y 1",
+      "fence.sc.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    }
+   ]
+  },
+  {
+   "name": "SB-atom-exch-fence-sc_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "SB with atomic exchanges as the stores and fence.sc",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r2 = atom.relaxed.gpu.exch x 1",
+      "fence.sc.gpu",
+      "r0 = ld.relaxed.gpu y"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r3 = atom.relaxed.gpu.exch y 1",
+      "fence.sc.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==0 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 0,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 0,
+     "r2": 0,
+     "r3": 0
+    },
+    {
+     "[x]": 1,
+     "[y]": 1,
+     "r0": 1,
+     "r1": 1,
+     "r2": 0,
+     "r3": 0
+    }
+   ]
+  },
+  {
+   "name": "2+2W-relaxed-fence-sc",
+   "file": "litmus/race_free.litmus",
+   "desc": "2+2W with relaxed stores and fence.sc: the two locations cannot both keep the first store of the other thread",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "st.relaxed.gpu y 2"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.sc.gpu",
+      "st.relaxed.gpu x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 2
+    },
+    {
+     "[x]": 2,
+     "[y]": 1
+    },
+    {
+     "[x]": 2,
+     "[y]": 2
+    }
+   ]
+  },
+  {
+   "name": "2+2W-relaxed-fence-sc_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "2+2W with relaxed stores and fence.sc: the two locations cannot both keep the first store of the other thread",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.sc.gpu",
+      "st.relaxed.gpu y 2"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "fence.sc.gpu",
+      "st.relaxed.gpu x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 2
+    },
+    {
+     "[x]": 2,
+     "[y]": 1
+    },
+    {
+     "[x]": 2,
+     "[y]": 2
+    }
+   ]
+  },
+  {
+   "name": "2+2W-relaxed",
+   "file": "litmus/race_free.litmus",
+   "desc": "2+2W with relaxed stores and no fences: both orders observable",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu y 2"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "st.relaxed.gpu x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 2
+    },
+    {
+     "[x]": 2,
+     "[y]": 1
+    },
+    {
+     "[x]": 2,
+     "[y]": 2
+    }
+   ]
+  },
+  {
+   "name": "2+2W-relaxed_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "2+2W with relaxed stores and no fences: both orders observable",
+   "init": {
+    "x": 0,
+    "y": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu y 2"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu y 1",
+      "st.relaxed.gpu x 2"
+     ]
+    }
+   ],
+   "exists": "[x]==1 && [y]==1",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "[y]": 1
+    },
+    {
+     "[x]": 1,
+     "[y]": 2
+    },
+    {
+     "[x]": 2,
+     "[y]": 1
+    },
+    {
+     "[x]": 2,
+     "[y]": 2
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-relaxed-data",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with release / acquire on the flag and relaxed data: no race, and the stale read is forbidden",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relacq-relaxed-data_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with release / acquire on the flag and relaxed data: no race, and the stale read is forbidden",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.release.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.acquire.gpu f",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relaxed-data-no-sync",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with relaxed flag and data and no ordering: the stale read is observable",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-relaxed-data-no-sync_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with relaxed flag and data and no ordering: the stale read is observable",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "allowed",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-fence-acqrel-relaxed-data",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with fence.acq_rel on both sides around relaxed accesses",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.acq_rel.gpu",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "fence.acq_rel.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "MP-fence-acqrel-relaxed-data_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "MP with fence.acq_rel on both sides around relaxed accesses",
+   "init": {
+    "x": 0,
+    "f": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "fence.acq_rel.gpu",
+      "st.relaxed.gpu f 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu f",
+      "fence.acq_rel.gpu",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[f]": 1,
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "CoRR-relaxed-cta",
+   "file": "litmus/race_free.litmus",
+   "desc": "read-read coherence at cta scope inside one CTA",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.cta x 1"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.cta x",
+      "r1 = ld.relaxed.cta x"
+     ]
+    }
+   ],
+   "exists": "r0==1 && r1==0",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 1,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 1,
+     "r0": 1,
+     "r1": 1
+    }
+   ]
+  },
+  {
+   "name": "CoWW-relaxed",
+   "file": "litmus/race_free.litmus",
+   "desc": "write-write coherence: a thread's two stores to one location end with the later one",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu x 2"
+     ]
+    },
+    {
+     "cta": 1,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu x",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 2
+    }
+   ]
+  },
+  {
+   "name": "CoWW-relaxed_cta1",
+   "file": "litmus/race_free.litmus",
+   "desc": "write-write coherence: a thread's two stores to one location end with the later one",
+   "init": {
+    "x": 0
+   },
+   "threads": [
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "st.relaxed.gpu x 1",
+      "st.relaxed.gpu x 2"
+     ]
+    },
+    {
+     "cta": 0,
+     "cluster": 0,
+     "ins": [
+      "r0 = ld.relaxed.gpu x",
+      "r1 = ld.relaxed.gpu x"
+     ]
+    }
+   ],
+   "exists": "r0==2 && r1==1",
+   "verdict": "forbidden",
+   "outcomes": [
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 0
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 0,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 1
+    },
+    {
+     "[x]": 2,
+     "r0": 1,
+     "r1": 2
+    },
+    {
+     "[x]": 2,
+     "r0": 2,
+     "r1": 2
+    }
+   ]
+  }
+ ],
+ "skipped": [
+  [
+   "2+2W-fence-sc",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "2+2W-fence-sc_cta1",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "LB-deps",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "LB-deps_cta1",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "CoWR-alias",
+   "aliases"
+  ],
+  [
+   "CoWR-alias-fenced",
+   "aliases"
+  ],
+  [
+   "Async-proxy-nofence",
+   "proxies"
+  ],
+  [
+   "Async-proxy-fenced",
+   "proxies"
+  ],
+  [
+   "CoWR-surface-alias",
+   "aliases"
+  ],
+  [
+   "CoWR-surface-alias-fenced",
+   "aliases"
+  ],
+  [
+   "CoWR-surface-alias-wrong-order",
+   "aliases"
+  ],
+  [
+   "CoWR-surface-texture",
+   "proxies"
+  ],
+  [
+   "CoWR-surface-texture-wrong-order",
+   "proxies"
+  ],
+  [
+   "MP-surface-fence-other-cta",
+   "proxies"
+  ],
+  [
+   "MP-surface-fence-reader-cta",
+   "proxies"
+  ],
+  [
+   "MP-async-fence-other-cta",
+   "proxies"
+  ],
+  [
+   "MP-async-fence-same-cta",
+   "proxies"
+  ],
+  [
+   "SB-fence-sc",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "SB-fence-sc_cta1",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "SB-fence-sc-cta-cross_cta1",
+   "vacuous: the forbidden outcome's values race"
+  ],
+  [
+   "SB-fence-sc-cta-same",
+   "vacuous: the forbidden outcome's values race"
+  ]
+ ]
+}

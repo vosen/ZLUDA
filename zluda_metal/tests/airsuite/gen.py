@@ -1562,6 +1562,8 @@ def build():
     gen_tcmmabs.build_coll(sys.modules[__name__], random.Random(20261237))
     import gen_fabric
     gen_fabric.build(sys.modules[__name__], random.Random(20261244))
+    import gen_litmus
+    gen_litmus.build(sys.modules[__name__], None)
     return CASES
 
 
