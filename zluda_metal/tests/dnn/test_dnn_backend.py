@@ -3,8 +3,9 @@
 cudnnBackend* calls a frontend makes: tensors, operation graphs, heuristics, engine configurations, execution plans
 and variant packs. Graphs: convolution forward with a bias and activation fused after it (virtual tensors),
 backward data and backward filter (alpha, beta, NHWC, groups, f16 / f64), every supported pointwise mode and its
-gradient, by-value scalars and broadcasts, batched matmul (broadcast batch, transposed operands), reductions, and
-the API's queries and refusals.
+gradient, comparisons, logic, binary select and generated indices, by-value scalars and broadcasts, batched matmul
+(broadcast batch, transposed operands), reductions, an attention graph of primitive operations (causal mask,
+softmax), graphs mixing half, float and double tensors, and the API's queries and refusals.
 
   test_dnn_backend.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -38,12 +39,13 @@ CTYPE = {T_HANDLE: c_void_p, T_DATA_TYPE: c_int, T_BOOLEAN: ctypes.c_bool, T_INT
          T_POINTWISE_MODE: c_int, T_DESC: c_void_p, T_REDUCTION_OP: c_int, T_CHAR: ctypes.c_char}
 # cudnnBackendAttributeName_t
 PW_MODE, PW_MATH_PREC, PW_RELU_LO, PW_RELU_HI, PW_RELU_SLOPE, PW_ELU_ALPHA, PW_SOFTPLUS_BETA, PW_SWISH_BETA = 0, 1, 3, 4, 5, 6, 7, 8
+PW_AXIS = 9
 CONV_COMP_TYPE, CONV_MODE, CONV_DIL, CONV_STRIDES, CONV_POST, CONV_PRE, CONV_SPATIAL = 100, 101, 102, 103, 104, 105, 106
 HEUR_MODE, HEUR_GRAPH, HEUR_RESULTS = 200, 201, 202
 CFG_ENGINE, CFG_KNOBS, CFG_WORKSPACE = 300, 302, 303
 PLAN_HANDLE, PLAN_CFG, PLAN_WORKSPACE, PLAN_JSON = 400, 401, 402, 405
 FWD, BWD_DATA, BWD_FILTER = 700, 706, 712
-OPW_PW, OPW_X, OPW_B, OPW_Y, OPW_ALPHA1, OPW_ALPHA2, OPW_DX, OPW_DY = 750, 751, 752, 753, 754, 755, 756, 757
+OPW_PW, OPW_X, OPW_B, OPW_Y, OPW_ALPHA1, OPW_ALPHA2, OPW_DX, OPW_DY, OPW_T = 750, 751, 752, 753, 754, 755, 756, 757, 758
 GRAPH_HANDLE, GRAPH_OPS, GRAPH_ENGINES = 800, 801, 802
 TS_ALIGN, TS_DT, TS_DIMS, TS_STRIDES, TS_UID, TS_VIRTUAL, TS_BY_VALUE = 900, 901, 902, 903, 906, 907, 908
 VP_UIDS, VP_PTRS, VP_WORKSPACE = 1000, 1001, 1003
@@ -130,10 +132,13 @@ class Backend:
         names = {"lo": PW_RELU_LO, "hi": PW_RELU_HI, "slope": PW_RELU_SLOPE, "elu": PW_ELU_ALPHA,
                  "softplus": PW_SOFTPLUS_BETA, "swish": PW_SWISH_BETA}
         for k, v in params.items():
-            self.set(p, names[k], T_DOUBLE, v)
+            if k == "axis":
+                self.set(p, PW_AXIS, T_INT64, v)
+            else:
+                self.set(p, names[k], T_DOUBLE, v)
         return self.fin(p)
 
-    def pw(self, mode, x, y, b=None, dy=None, alpha1=None, alpha2=None, **params):
+    def pw(self, mode, x, y, b=None, dy=None, alpha1=None, alpha2=None, t=None, **params):
         op = self.create(OP_POINTWISE)
         self.set(op, OPW_PW, T_DESC, self.pw_desc(mode, **params))
         self.set(op, OPW_X, T_DESC, x)
@@ -144,6 +149,8 @@ class Backend:
             self.set(op, OPW_Y, T_DESC, y)
         if b is not None:
             self.set(op, OPW_B, T_DESC, b)
+        if t is not None:
+            self.set(op, OPW_T, T_DESC, t)
         if alpha1 is not None:
             self.set(op, OPW_ALPHA1, T_FLOAT, alpha1)
         if alpha2 is not None:
@@ -162,6 +169,28 @@ class Backend:
         for j, t in enumerate(tensors):
             self.set(op, a0 + 3 + j, T_DESC, t)
         return self.fin(op)
+
+    def matmul(self, a, b, c):
+        mm = self.create(MATMUL)
+        self.set(mm, MM_COMP, T_DATA_TYPE, 0)
+        self.fin(mm)
+        op = self.create(OP_MATMUL)
+        self.set(op, OPMM_A, T_DESC, a)
+        self.set(op, OPMM_B, T_DESC, b)
+        self.set(op, OPMM_C, T_DESC, c)
+        self.set(op, OPMM_DESC, T_DESC, mm)
+        return self.fin(op)
+
+    def reduction(self, op, x, y):
+        r = self.create(REDUCTION)
+        self.set(r, RED_OP, T_REDUCTION_OP, op)
+        self.set(r, RED_COMP, T_DATA_TYPE, 0)
+        self.fin(r)
+        o = self.create(OP_REDUCTION)
+        self.set(o, OPRED_X, T_DESC, x)
+        self.set(o, OPRED_Y, T_DESC, y)
+        self.set(o, OPRED_DESC, T_DESC, r)
+        return self.fin(o)
 
     def graph(self, *ops):
         g = self.create(OPERATIONGRAPH)
@@ -537,6 +566,133 @@ def reduction_graphs(d):
 
 
 @case
+def compare_select_index(d):
+    """comparisons and logic (1 / 0), binary select, generated indices"""
+    bk = Backend(d)
+    shape = (2, 3, 5, 7)
+    err = 0.0
+    x = rng.integers(-2, 3, shape).astype(np.float32)
+    b = rng.integers(-2, 3, shape).astype(np.float32)
+    refs = [(300, np.equal), (301, np.not_equal), (302, np.greater), (303, np.greater_equal), (304, np.less),
+            (305, np.less_equal), (400, lambda u, v: (u != 0) & (v != 0)), (401, lambda u, v: (u != 0) | (v != 0)),
+            (402, lambda u, v: u == 0)]
+    for mode, ref in refs:
+        xd, xu = bk.tensor(np.float32, shape)
+        yd, yu = bk.tensor(np.float32, shape)
+        data = {xu: d.put(x), yu: d.put(np.zeros(shape, np.float32))}
+        bd = None
+        if mode != 402:
+            bd, bu = bk.tensor(np.float32, shape)
+            data[bu] = d.put(b)
+        d.ok(bk.run(bk.plan(bk.pw(mode, xd, yd, b=bd)), data), "execute %d" % mode)
+        e = float(np.max(np.abs(get(d, data[yu], x) - ref(x, b).astype(np.float64))))
+        if e:
+            print("  compare mode %d: %d wrong" % (mode, np.count_nonzero(get(d, data[yu], x) - ref(x, b))))
+        err = max(err, e)
+    for dt in (np.float32, np.float16):
+        xs = rng.standard_normal(shape).astype(dt)
+        bs = rng.standard_normal(shape).astype(dt)
+        cs = rng.integers(0, 2, (1, 3, 5, 1)).astype(dt)
+        xd, xu = bk.tensor(dt, shape)
+        bd, bu = bk.tensor(dt, shape)
+        cd, cu = bk.tensor(dt, cs.shape)
+        yd, yu = bk.tensor(dt, shape)
+        py = d.put(np.zeros(shape, dt))
+        d.ok(bk.run(bk.plan(bk.pw(601, xd, yd, b=bd, t=cd)), {xu: d.put(xs), bu: d.put(bs), cu: d.put(cs), yu: py}),
+             "execute select")
+        err = max(err, float(np.max(np.abs(get(d, py, xs) - np.where(cs != 0, xs, bs)))))
+        for axis in range(4):
+            xd, xu = bk.tensor(dt, shape)
+            yd, yu = bk.tensor(dt, shape)
+            py = d.put(np.zeros(shape, dt))
+            d.ok(bk.run(bk.plan(bk.pw(501, xd, yd, axis=axis)), {xu: d.put(xs), yu: py}), "execute gen_index")
+            want = np.broadcast_to(np.arange(shape[axis]).reshape([-1 if j == axis else 1 for j in range(4)]), shape)
+            err = max(err, float(np.max(np.abs(get(d, py, xs) - want))))
+    return err, 0.0
+
+
+@case
+def attention_graph(d):
+    """O = softmax(causal(Q K^T scale)) V from primitive operations: two matmuls (K read transposed), a by-value
+    scale, generated row and column indices, a comparison and a select with a by-value -inf, max and sum
+    reductions, sub, exp and div; everything between Q, K, V and O virtual"""
+    bk = Backend(d)
+    err = 0.0
+    B, H, S, D = 2, 3, 24, 16
+    for dt, tol in ((np.float32, 2e-5), (np.float16, 1e-2)):
+        q = rng.standard_normal((B, H, S, D)).astype(dt)
+        k = rng.standard_normal((B, H, S, D)).astype(dt)
+        v = rng.standard_normal((B, H, S, D)).astype(dt)
+        qd, qu = bk.tensor(dt, (B, H, S, D))
+        # K^T as [B, H, D, S] over K's [B, H, S, D] storage
+        ktd, ku = bk.tensor(dt, (B, H, D, S), (H * S * D, S * D, 1, D))
+        vd, vu = bk.tensor(dt, (B, H, S, D))
+        od, ou = bk.tensor(dt, (B, H, S, D))
+        ss = (B, H, S, S)
+        st = (B, H, S, 1)
+        vt = lambda shape: bk.tensor(dt, shape, virtual=True)[0]  # noqa: E731
+        s1, s2, row, col, mask, s3, mx, s4, s5, sm, p = (vt(ss), vt(ss), vt(ss), vt(ss), vt(ss), vt(ss), vt(st),
+                                                         vt(ss), vt(ss), vt(st), vt(ss))
+        scd, scu = bk.tensor(np.float32, (1, 1, 1, 1), by_value=True)
+        nid, niu = bk.tensor(np.float32, (1, 1, 1, 1), by_value=True)
+        ops = [bk.matmul(qd, ktd, s1), bk.pw(1, s1, s2, b=scd), bk.pw(501, s2, row, axis=2),
+               bk.pw(501, s2, col, axis=3), bk.pw(303, row, mask, b=col), bk.pw(601, s2, s3, b=nid, t=mask),
+               bk.reduction(3, s3, mx), bk.pw(9, s3, s4, b=mx), bk.pw(13, s4, s5), bk.reduction(0, s5, sm),
+               bk.pw(6, s5, p, b=sm), bk.matmul(p, vd, od)]
+        plan = bk.plan(*ops)
+        po = d.put(np.zeros((B, H, S, D), dt))
+        scale = 1 / math.sqrt(D)
+        d.ok(bk.run(plan, {qu: d.put(q), ku: d.put(k), vu: d.put(v), ou: po, scu: ctypes.c_float(scale),
+                           niu: ctypes.c_float(-np.inf)}), "execute attention")
+        q64, k64, v64 = (a.astype(np.float64) for a in (q, k, v))
+        sc = np.einsum("bhsd,bhtd->bhst", q64, k64) * scale
+        sc = np.where(np.tril(np.ones((S, S), bool)), sc, -np.inf)
+        pr = np.exp(sc - sc.max(-1, keepdims=True))
+        pr /= pr.sum(-1, keepdims=True)
+        want = np.einsum("bhst,bhtd->bhsd", pr, v64)
+        e = rel(get(d, po, q), want) / tol
+        if e > 1:
+            print("  attention %s: rel err %.3g" % (np.dtype(dt).name, e * tol))
+        err = max(err, e)
+    return err, 1.0
+
+
+@case
+def mixed_types(d):
+    """tensors of different types in one graph: converted to and from the compute type"""
+    bk = Backend(d)
+    err = 0.0
+    shape = (2, 3, 6, 5)
+    # half x + float bias -> double y (computed in double)
+    x = rng.standard_normal(shape).astype(np.float16)
+    bias = rng.standard_normal((1, 3, 1, 1)).astype(np.float32)
+    xd, xu = bk.tensor(np.float16, shape)
+    bd, bu = bk.tensor(np.float32, bias.shape)
+    yd, yu = bk.tensor(np.float64, shape)
+    py = d.put(np.zeros(shape, np.float64))
+    d.ok(bk.run(bk.plan(bk.pw(0, xd, yd, b=bd)), {xu: d.put(x), bu: d.put(bias), yu: py}), "execute add")
+    err = max(err, rel(get(d, py, np.zeros(shape)), x.astype(np.float64) + bias) / 1e-12)
+    # a half convolution with a float output, strided (NHWC) half input, relu in float
+    xs, ws, pad = (2, 4, 7, 6), (5, 4, 3, 3), (1, 1)
+    xh = rng.standard_normal(xs).astype(np.float16)
+    wh = (rng.standard_normal(ws) / 6).astype(np.float16)
+    yr = np.maximum(conv_ref(xh, wh, pad, (1, 1), (1, 1), 1, False), 0)
+    (xd, xu), _ = conv_tensors(bk, np.float16, xs, "nhwc")
+    wd, wu = bk.tensor(np.float16, ws)
+    cv, _ = bk.tensor(np.float16, yr.shape, virtual=True)
+    yd, yu = bk.tensor(np.float32, yr.shape)
+    conv = bk.conv(pad, (1, 1), (1, 1), 1, 0)
+    py = d.put(np.zeros(yr.shape, np.float32))
+    plan = bk.plan(bk.conv_op(OP_CONV_FWD, [wd, xd, cv], conv), bk.pw(100, cv, yd))
+    d.ok(bk.run(plan, {xu: d.put_raw(strided(xh, "nhwc")[0]), wu: d.put(wh), yu: py}), "execute conv")
+    e = rel(get(d, py, np.zeros(yr.shape, np.float32)), yr) / 2e-5
+    if e > 1:
+        print("  mixed conv: rel err %.3g" % (e * 2e-5))
+    err = max(err, e)
+    return err, 1.0
+
+
+@case
 def api_queries(d):
     """the queries a frontend makes, and what is refused"""
     bk = Backend(d)
@@ -579,9 +735,9 @@ def api_queries(d):
         # a variant pack without one of the graph's tensors
         if bk.run(p, {xu: d.put(np.zeros(shape, np.float32))}) != BAD_PARAM:
             bad.append("execute without y's pointer")
-    # an unsupported pointwise mode: no configurations, and the plan is refused
+    # an unsupported pointwise mode (atan2): no configurations
     zd, zu = bk.tensor(np.float32, shape)
-    g2 = bk.graph(bk.pw(300, xd, zd, b=yd))
+    g2 = bk.graph(bk.pw(23, xd, zd, b=yd))
     if bk.configs(g2):
         bad.append("heuristics for a comparison graph")
     # descriptor misuse

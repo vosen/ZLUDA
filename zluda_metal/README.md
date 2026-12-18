@@ -737,9 +737,11 @@ when `beta` is 0):
   convolution forward / backward data / backward filter, pointwise (add, sub, mul, min, max, div, add-square, pow,
   sqrt, abs, ceil, floor, exp, log, neg, rsqrt, reciprocal, sin, cos, tan, erf, identity; ReLU with clips and a
   lower slope, tanh, sigmoid, ELU, GELU, GELU tanh approximation, softplus, swish, and the gradients of all of
-  these), matmul (batched, broadcast batches, transposed operands) and reductions. A graph runs its operations in
-  dependency order on the legacy API's code, its virtual tensors as temporaries; by-value tensors are host
-  scalars. One data type for a graph's tensors in memory (virtual ones are stored in it).
+  these), comparisons, logical and / or / not, binary select and generated indices (so attention written as
+  primitive operations, with a causal mask, runs), matmul (batched, broadcast batches, transposed operands) and
+  reductions. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
+  temporaries; by-value tensors are host scalars. The compute type is the in-memory tensors' when they share one,
+  else float (double when one of them is double): the others are converted to it and back.
 
 Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' shape tables carry Granlund and
 Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
@@ -752,7 +754,7 @@ of few outputs across several workgroups (a second launch costs more than the pa
 taps and a unit-stride col2im (no change).
 
 Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (normalization,
-attention, resampling, comparisons and selects, RNG, ...) and graphs that mix data types in memory, CUDA graph
+fused attention operation, resampling, RNG, ...), boolean / integer / bfloat16 tensors in memory, CUDA graph
 population; divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
 `tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries),
 `tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls).

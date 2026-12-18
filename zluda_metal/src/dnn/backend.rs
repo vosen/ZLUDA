@@ -10,7 +10,7 @@
 //! graph's data type, by-value tensors a one-element temporary.
 #![allow(dead_code)]
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 // cudnnBackendDescriptorType_t
@@ -53,6 +53,7 @@ const A_POINTWISE_RELU_LOWER_CLIP_SLOPE: c_int = 5;
 const A_POINTWISE_ELU_ALPHA: c_int = 6;
 const A_POINTWISE_SOFTPLUS_BETA: c_int = 7;
 const A_POINTWISE_SWISH_BETA: c_int = 8;
+const A_POINTWISE_AXIS: c_int = 9;
 const A_CONVOLUTION_COMP_TYPE: c_int = 100;
 const A_CONVOLUTION_CONV_MODE: c_int = 101;
 const A_CONVOLUTION_DILATIONS: c_int = 102;
@@ -268,6 +269,10 @@ enum Op {
     ConvBwdData { w: GTensor, dy: GTensor, dx: GTensor, c: Conv, alpha: f64, beta: f64 },
     ConvBwdFilter { x: GTensor, dy: GTensor, dw: GTensor, c: Conv, alpha: f64, beta: f64 },
     Pointwise(Pw),
+    /// y = the coordinate along `axis`
+    GenIndex { axis: usize, y: GTensor },
+    /// y = c != 0 ? x : b
+    Select { x: GTensor, b: GTensor, c: GTensor, y: GTensor },
     Matmul { a: GTensor, b: GTensor, c: GTensor },
     Reduce { op: c_int, x: GTensor, y: GTensor },
 }
@@ -279,6 +284,8 @@ impl Op {
             Op::ConvBwdData { w, dy, .. } => vec![w, dy],
             Op::ConvBwdFilter { x, dy, .. } => vec![x, dy],
             Op::Pointwise(p) => std::iter::once(&p.a).chain(p.b.as_ref()).collect(),
+            Op::GenIndex { .. } => vec![],
+            Op::Select { x, b, c, .. } => vec![x, b, c],
             Op::Matmul { a, b, .. } => vec![a, b],
             Op::Reduce { x, .. } => vec![x],
         }
@@ -289,6 +296,7 @@ impl Op {
             Op::ConvBwdData { dx, .. } => dx,
             Op::ConvBwdFilter { dw, .. } => dw,
             Op::Pointwise(p) => &p.y,
+            Op::GenIndex { y, .. } | Op::Select { y, .. } => y,
             Op::Matmul { c, .. } => c,
             Op::Reduce { y, .. } => y,
         }
@@ -362,7 +370,7 @@ fn op_of(d: &Desc) -> Result<Op, cudnnStatus_t> {
             c.groups = groups(x.t.dims[1], dw.t.dims[1])?;
             Op::ConvBwdFilter { alpha: d.f(a0, 1.0)?, beta: d.f(a0 + 1, 0.0)?, x, dy, dw, c }
         }
-        D_OP_POINTWISE => Op::Pointwise(pointwise(d, &t)?),
+        D_OP_POINTWISE => pointwise(d, &t)?,
         D_OP_MATMUL => {
             d.desc(A_OP_MATMUL_DESC, D_MATMUL)?;
             Op::Matmul { a: t(A_OP_MATMUL_ADESC)?, b: t(A_OP_MATMUL_BDESC)?, c: t(A_OP_MATMUL_CDESC)? }
@@ -380,10 +388,27 @@ fn op_of(d: &Desc) -> Result<Op, cudnnStatus_t> {
 }
 
 /// cudnnPointwiseMode_t on the elementwise kernel's ops (dnn/gen_kernels.py, ew and EW_MORE)
-fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> Result<Pw, cudnnStatus_t> {
+fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> Result<Op, cudnnStatus_t> {
     let p = d.desc(A_OP_POINTWISE_PW_DESCRIPTOR, D_POINTWISE)?;
     let mode = p.e(A_POINTWISE_MODE)?;
     let (al1, al2) = (d.f(A_OP_POINTWISE_ALPHA1, 1.0)?, d.f(A_OP_POINTWISE_ALPHA2, 1.0)?);
+    match mode {
+        // binary select: y = t ? x : b
+        601 => {
+            return Ok(Op::Select { x: t(A_OP_POINTWISE_XDESC)?, b: t(A_OP_POINTWISE_BDESC)?, c: t(A_OP_POINTWISE_TDESC)?,
+                                   y: t(A_OP_POINTWISE_YDESC)? });
+        }
+        // generated index: y = the coordinate along the axis
+        501 => {
+            let y = t(A_OP_POINTWISE_YDESC)?;
+            let axis = p.i64(A_POINTWISE_AXIS)?;
+            if axis < 0 || axis as usize >= y.t.nd {
+                return Err(fail(format!("GEN_INDEX: axis {axis} of a {}-dimensional tensor", y.t.nd), CUDNN_STATUS_BAD_PARAM));
+            }
+            return Ok(Op::GenIndex { axis: axis as usize, y });
+        }
+        _ => {}
+    }
     if d.has(A_OP_POINTWISE_TDESC) {
         return Err(fail("pointwise operations with a third input are not supported", CUDNN_STATUS_NOT_SUPPORTED));
     }
@@ -404,7 +429,7 @@ fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> R
             m => (m - 200 + 40, 0.0, 0.0, 0.0),
         };
         let e = Ew { op, act: -1, coef, coef2, al1: 1.0, al2: s, post: 1.0, beta: 0.0 };
-        return Ok(Pw { e, a: t(A_OP_POINTWISE_XDESC)?, b: Some(t(A_OP_POINTWISE_DYDESC)?), y: t(A_OP_POINTWISE_DXDESC)? });
+        return Ok(Op::Pointwise(Pw { e, a: t(A_OP_POINTWISE_XDESC)?, b: Some(t(A_OP_POINTWISE_DYDESC)?), y: t(A_OP_POINTWISE_DXDESC)? }));
     }
     // (ew op, activation, coef, coef2, al2, binary)
     let (op, act, coef, coef2, a2, binary) = match mode {
@@ -439,10 +464,14 @@ fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> R
         105 => (19, -1, 0.0, softplus, 0.0, false),
         106 => (6, 6, 0.0, swish, 0.0, false),
         107 => (18, -1, 0.0, 1.0, 0.0, false),
+        // comparisons and logic: 1 or 0
+        300..=305 => (mode - 300 + 28, -1, 0.0, 1.0, al2, true),
+        400 | 401 => (mode - 400 + 34, -1, 0.0, 1.0, al2, true),
+        402 => (36, -1, 0.0, 1.0, 0.0, false),
         m => return Err(fail(format!("pointwise mode {m} is not supported"), CUDNN_STATUS_NOT_SUPPORTED)),
     };
     let b = if binary { Some(t(A_OP_POINTWISE_BDESC)?) } else { None };
-    Ok(Pw { e: ew(op, act, coef, coef2, a2), a: t(A_OP_POINTWISE_XDESC)?, b, y: t(A_OP_POINTWISE_YDESC)? })
+    Ok(Op::Pointwise(Pw { e: ew(op, act, coef, coef2, a2), a: t(A_OP_POINTWISE_XDESC)?, b, y: t(A_OP_POINTWISE_YDESC)? }))
 }
 
 /// A graph checked for execution: its operations in dependency order and the data type of its tensors
@@ -460,29 +489,34 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     if ops.is_empty() {
         return Err(fail("an operation graph without operations", CUDNN_STATUS_BAD_PARAM));
     }
-    // one data type for the tensors in memory (virtual ones are stored in it too), by-value scalars converted
-    let mut dt = None;
+    // the compute type: the in-memory tensors' when they share one, else float (double when one of them is);
+    // virtual tensors are stored in it, the others converted to and from it, by-value scalars converted on the host
+    let mut tys = Vec::new();
     for op in &ops {
         for g in op.inputs().into_iter().chain([op.output()]) {
-            if g.virt || g.by_value {
-                continue;
-            }
-            match dt {
-                None => dt = Some(g.t.dt),
-                Some(d) if d != g.t.dt => {
-                    return Err(fail("graphs of tensors of more than one data type are not supported", CUDNN_STATUS_NOT_SUPPORTED));
+            if !g.virt && !g.by_value {
+                let ty = Ty::of(g.t.dt)?;
+                if !tys.contains(&ty) {
+                    tys.push(ty);
                 }
-                _ => {}
             }
         }
     }
-    let dt = dt.unwrap_or(ops[0].output().t.dt);
-    let t = Ty::of(dt)?;
-    for op in ops.iter_mut() {
-        if let Op::Pointwise(p) = op {
-            if p.b.as_ref().is_some_and(|b| b.t.nd != p.y.t.nd) || p.a.t.nd != p.y.t.nd {
-                return Err(fail("pointwise operands of different ranks", CUDNN_STATUS_NOT_SUPPORTED));
-            }
+    let t = match tys[..] {
+        [] => Ty::F32,
+        [one] => one,
+        _ if tys.contains(&Ty::F64) => Ty::F64,
+        _ => Ty::F32,
+    };
+    let dt = match t {
+        Ty::F32 => DATA_FLOAT,
+        Ty::F64 => DATA_DOUBLE,
+        Ty::F16 => DATA_HALF,
+    };
+    for op in &ops {
+        let y = op.output();
+        if matches!(op, Op::Pointwise(_) | Op::Select { .. }) && op.inputs().iter().any(|g| g.t.nd != y.t.nd) {
+            return Err(fail("pointwise operands of different ranks", CUDNN_STATUS_NOT_SUPPORTED));
         }
     }
     // dependency order: an operation after those writing its inputs (Kahn)
@@ -633,6 +667,51 @@ unsafe fn as_filter(t: Ty, w: &Tensor, wp: u64) -> Result<(Filter, u64, Option<T
     Ok((f, buf.0, Some(buf)))
 }
 
+/// dst (type d) = src (type s), any strides
+unsafe fn convert(s: Ty, d: Ty, dims: &[i32], ss: &[i32], src: u64, ds: &[i32], dst: u64) -> R {
+    if s == d {
+        return copy(s, dims, ss, src, ds, dst);
+    }
+    let (dd, st) = simplify(dims, &[ss.to_vec(), ds.to_vec()]);
+    let n: u64 = dd.iter().map(|&x| x as u64).product();
+    if dims.iter().any(|&x| x == 0) {
+        return Ok(());
+    }
+    let n = i32n(n)?;
+    let tbl = table(&ew_table(&dd, &st))?;
+    launch1(&format!("cvt_{}_{}", s.sfx(), d.sfx()), n as u64, &[i32a(n), i32a(dd.len() as i32), ptr(tbl.0), ptr(src), ptr(dst)])
+}
+
+/// y = c != 0 ? x : b over y's dims (x, b, c broadcast)
+unsafe fn select(t: Ty, y: &Tensor, yp: u64, x: &Tensor, xp: u64, b: &Tensor, bp: u64, c: &Tensor, cp: u64) -> R {
+    let (d, st) = simplify(y.dims(), &[bcast(x, y)?, bcast(b, y)?, bcast(c, y)?, y.strides().to_vec()]);
+    let n: u64 = d.iter().map(|&v| v as u64).product();
+    let n = i32n(n)?;
+    let tbl = table(&ew_table(&d, &st))?;
+    launch1(&format!("sel_{}", t.sfx()), n as u64, &[i32a(n), i32a(d.len() as i32), ptr(tbl.0), ptr(xp), ptr(bp), ptr(cp), ptr(yp)])
+}
+
+/// y = its coordinate along `axis`
+unsafe fn gen_index(t: Ty, y: &Tensor, yp: u64, axis: usize) -> R {
+    let len = y.dims[axis] as usize;
+    let alloc = |e: String| fail(e, CUDNN_STATUS_ALLOC_FAILED);
+    let iota = match t {
+        Ty::F64 => Tmp::with(&(0..len).map(|i| i as f64).collect::<Vec<_>>()).map_err(alloc)?,
+        _ => Tmp::with(&(0..len).map(|i| i as f32).collect::<Vec<_>>()).map_err(alloc)?,
+    };
+    let half;
+    let src = if t == Ty::F16 {
+        half = tmp(len as u64 * 2)?;
+        convert(Ty::F32, Ty::F16, &[len as i32], &[1], iota.0, &[1], half.0)?;
+        half.0
+    } else {
+        iota.0
+    };
+    let mut sa = vec![0; y.nd];
+    sa[axis] = 1;
+    ew(t, &Ew::op(6, 1.0, 0.0, 0.0), y.dims(), &sa, src, &vec![0; y.nd], src, y.strides(), yp)
+}
+
 unsafe fn execute(p: &Plan, vp: &Desc) -> R {
     let uids = vp.i64s(A_VARIANT_PACK_UNIQUE_IDS)?;
     let ptrs = vp.ptrs(A_VARIANT_PACK_DATA_POINTERS)?;
@@ -642,50 +721,69 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
     let given: HashMap<i64, u64> = uids.into_iter().zip(ptrs).collect();
     let t = p.t;
     let mut temps: Vec<Tmp> = Vec::new();
-    let mut addr: HashMap<i64, u64> = HashMap::new();
-    let mut at = |g: &GTensor, temps: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
-        if let Some(&a) = addr.get(&g.uid) {
-            return Ok(a);
-        }
-        let a = if g.virt {
-            let b = tmp(g.t.bytes().max(1) / Ty::of(g.t.dt).map_or(4, |x| x.size()) * t.size())?;
-            let a = b.0;
-            temps.push(b);
-            a
-        } else {
-            let a = *given.get(&g.uid).filter(|&&a| a != 0)
-                .ok_or_else(|| fail(format!("variant pack: no data pointer for tensor {}", g.uid), CUDNN_STATUS_BAD_PARAM))?;
-            if g.by_value {
-                // a host scalar of the tensor's type, as a one-element tensor of the graph's
-                let v = match Ty::of(g.t.dt)? {
-                    Ty::F32 => *(a as *const f32) as f64,
-                    Ty::F64 => *(a as *const f64),
-                    Ty::F16 => half_to_f64(*(a as *const u16)),
-                };
-                let b = tmp(t.size())?;
-                ew(t, &Ew::op(8, v, 0.0, 0.0), &[1], &[0], b.0, &[0], b.0, &[0], b.0)?;
-                let q = b.0;
-                temps.push(b);
-                q
-            } else {
-                a
+    // each tensor's address and strides as the kernels use it (in the compute type)
+    let mut loc: HashMap<i64, (u64, [i32; DIM_MAX])> = HashMap::new();
+    // tensors written in a temporary of the compute type and converted to theirs at the end
+    let mut back: Vec<(&GTensor, u64, u64, [i32; DIM_MAX])> = Vec::new();
+    let read: HashSet<i64> = p.ops.iter().flat_map(|o| {
+        o.inputs().into_iter().map(|g| g.uid).chain(o.reads_output().then(|| o.output().uid))
+    }).collect();
+    for op in &p.ops {
+        for g in op.inputs().into_iter().chain([op.output()]) {
+            if loc.contains_key(&g.uid) {
+                continue;
             }
-        };
-        addr.insert(g.uid, a);
-        Ok(a)
-    };
-    // tensors as the kernels see them: the graph's data type; a by-value tensor broadcast
+            let placed = if g.virt {
+                let b = tmp(g.t.bytes().max(1) / Ty::of(g.t.dt).map_or(4, |x| x.size()) * t.size())?;
+                let a = b.0;
+                temps.push(b);
+                (a, g.t.strides)
+            } else {
+                let a = *given.get(&g.uid).filter(|&&a| a != 0)
+                    .ok_or_else(|| fail(format!("variant pack: no data pointer for tensor {}", g.uid), CUDNN_STATUS_BAD_PARAM))?;
+                let gt = Ty::of(g.t.dt)?;
+                if g.by_value {
+                    // a host scalar of the tensor's type, as a one-element tensor of the compute type, broadcast
+                    let v = match gt {
+                        Ty::F32 => *(a as *const f32) as f64,
+                        Ty::F64 => *(a as *const f64),
+                        Ty::F16 => half_to_f64(*(a as *const u16)),
+                    };
+                    let b = tmp(t.size())?;
+                    ew(t, &Ew::op(8, v, 0.0, 0.0), &[1], &[0], b.0, &[0], b.0, &[0], b.0)?;
+                    let q = b.0;
+                    temps.push(b);
+                    (q, [0; DIM_MAX])
+                } else if gt != t {
+                    // another type: a packed temporary of the compute type
+                    let b = tmp(g.t.count().max(1) * t.size())?;
+                    let ps = packed_strides(g.t.dims(), false);
+                    if read.contains(&g.uid) {
+                        convert(gt, t, g.t.dims(), g.t.strides(), a, &ps[..g.t.nd], b.0)?;
+                    }
+                    if g.uid == op.output().uid {
+                        back.push((g, a, b.0, ps));
+                    }
+                    let q = b.0;
+                    temps.push(b);
+                    (q, ps)
+                } else {
+                    (a, g.t.strides)
+                }
+            };
+            loc.insert(g.uid, placed);
+        }
+    }
+    // tensors as the kernels see them: the compute type, their strides there
     let view = |g: &GTensor| {
         let mut x = g.t.clone();
         x.dt = p.dt;
-        if g.by_value {
-            x.strides = [0; DIM_MAX];
-        }
+        x.strides = loc[&g.uid].1;
         x
     };
     for op in &p.ops {
-        let ins: Vec<u64> = op.inputs().iter().map(|g| at(g, &mut temps)).collect::<Result<_, _>>()?;
-        let yp = at(op.output(), &mut temps)?;
+        let ins: Vec<u64> = op.inputs().iter().map(|g| loc[&g.uid].0).collect();
+        let yp = loc[&op.output().uid].0;
         let y = view(op.output());
         if op.reads_output() && op.output().virt {
             // a blend into a temporary: start it at zero
@@ -720,9 +818,14 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
                 };
                 ew(t, &pw.e, y.dims(), &sa, ins[0], &sb, bp, y.strides(), yp)?;
             }
+            Op::GenIndex { axis, .. } => gen_index(t, &y, yp, *axis)?,
+            Op::Select { x, b, c, .. } => select(t, &y, yp, &view(x), ins[0], &view(b), ins[1], &view(c), ins[2])?,
             Op::Matmul { a, b, .. } => matmul(t, &view(a), ins[0], &view(b), ins[1], &y, yp)?,
             Op::Reduce { op: rop, x, .. } => reduce_tensor(*rop, &view(x), ins[0], &y, yp, None, 1.0, 0.0)?,
         }
+    }
+    for (g, user, tp, ps) in back {
+        convert(t, Ty::of(g.t.dt)?, g.t.dims(), &ps[..g.t.nd], tp, g.t.strides(), user)?;
     }
     drop(temps);
     Ok(())

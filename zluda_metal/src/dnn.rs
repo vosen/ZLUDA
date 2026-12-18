@@ -473,7 +473,8 @@ unsafe fn ew(t: Ty, e: &Ew, dims: &[i32], sa: &[i32], a: u64, sb: &[i32], b: u64
     }
     let n = i32n(n)?;
     let tbl = table(&ew_table(&d, &s))?;
-    launch1(&format!("ew_{}", t.sfx()), n as u64, &[
+    // the backend API's further ops (9 ..) are in a kernel of their own
+    launch1(&format!("{}_{}", if e.op >= 9 { "ew2" } else { "ew" }, t.sfx()), n as u64, &[
         i32a(n), i32a(d.len() as i32), ptr(tbl.0), i32a(e.op), i32a(e.act), t.arg(e.coef), t.arg(e.coef2), ptr(a),
         ptr(b), ptr(y), t.arg(e.al1), t.arg(e.al2), t.arg(e.post), t.arg(e.beta), i32a((e.beta != 0.0) as i32),
     ])

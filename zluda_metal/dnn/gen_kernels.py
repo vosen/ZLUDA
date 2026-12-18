@@ -7,6 +7,8 @@ an element's linear index is split over the table's dims (outermost first) and i
 sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
 
   ew        y = act(op(al1 a, al2 b)) post + beta y  (OpTensor, AddTensor, Transform/Set/ScaleTensor, activation)
+  ew2       the same for the backend API's further pointwise modes (comparisons, logic, exp, log, GELU, gradients ...)
+  sel / cvt              binary select; a strided copy into another type
   act_bwd   dx = alpha f'(x, y) dy + beta dx
   reduce    out[o] = alpha post(R_j pre(a, b, mean[o])) + beta out[o], one workgroup an output (ReduceTensor,
             BackwardBias, batch normalization's sums); the index of the min / max with it
@@ -137,9 +139,10 @@ def blend(k, r, beta, bnz, mem, off, t):
     return f.results[0]
 
 
-def ew(t):
+def ew(t, more=False):
+    """more: ew2, the same for EW_MORE's ops (a kernel of its own keeps ew's code small)"""
     ct = ctype(t)
-    k = Kernel("ew_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("op", "i32"), ("act", "i32"),
+    k = Kernel(("ew2_" if more else "ew_") + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("op", "i32"), ("act", "i32"),
                            ("coef", ct), ("coef2", ct), ("a", buf(t)), ("b", buf(t)), ("y", buf(t)), ("al1", ct),
                            ("al2", ct), ("post", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
@@ -157,13 +160,14 @@ def ew(t):
         else:
             ew_loop(k, t, ct, nd, op, "act")
     # copy (activation forward, transforms) and add first: the most used, the fewest compares before their loop
-    specialize(k, "op", [6, 0, 1, 2, 3, 4, 5, 8] + EW_MORE, per_op)
+    specialize(k, "op", EW_MORE if more else [6, 0, 1, 2, 3, 4, 5, 8], per_op)
     return k.text()
 
 
 # ew's further ops (the backend API's pointwise modes): unary on al1 a, binary on (al1 a, al2 b); the gradients
 # (40 ..) take a = x (the forward input, al1 applied) and b = dy (al2 not applied)
-EW_MORE = list(range(9, 28)) + list(range(40, 48))
+EW_MORE = list(range(9, 37)) + list(range(40, 48))
+CMP = {28: "oeq", 29: "une", 30: "ogt", 31: "oge", 32: "olt", 33: "ole"}
 SQRT1_2 = 0.7071067811865476
 GELU_C = 0.7978845608028654  # sqrt(2 / pi)
 
@@ -227,6 +231,14 @@ def ew_more(k, op, x1, two, b, ct):
         lo = "coef"
         r = k.select(k.cmpf("ogt", x1, lo), x1, k.fma("al2", k.sub(x1, lo), lo))
         return k.select(k.cmpf("olt", r, "coef2"), r, "coef2")
+    if op in CMP:
+        return k.select(k.cmpf(CMP[op], x1, two()), one, zero)
+    if op in (34, 35):
+        # logical and / or of nonzero
+        nz1, nz2 = k.cmpf("une", x1, zero), k.cmpf("une", two(), zero)
+        return k.select((k.band if op == 34 else k.bor)(nz1, nz2, "i1"), one, zero)
+    if op == 36:
+        return k.select(k.cmpf("oeq", x1, zero), one, zero)
     g = b()
     if op == 40:
         lo = "coef"
@@ -282,6 +294,35 @@ def ew_loop(k, t, ct, nd, op, act):
         r = k.mul(r, "post")
         r = blend(k, r, "beta", "bnz", "y", oy, t)
         st(k, r, "y", oy, t)
+
+
+def sel(t):
+    """y = c != 0 ? x : b (the backend API's binary select). Table: dims, x, b, c and y strides, magic pairs"""
+    k = Kernel("sel_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("b", buf(t)),
+                            ("c", buf(t)), ("y", buf(t))])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
+    with k.grid_loop("n") as i:
+        ox, ob, oc, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        c = ld(k, "c", oc, t)
+        r = k.select(k.cmpf("une", c, k.const(0.0, ctype(t))), k.load("x", ox), k.load("b", ob))
+        k.store(r, "y", oy)
+    return k.text()
+
+
+def cvt(s, d):
+    """y (type d) = a (type s), any strides. Table: dims, a and y strides, magic pairs"""
+    k = Kernel("cvt_%s_%s" % (s, d), [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("a", buf(s)), ("y", buf(d))])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2)]
+    outer = outer_strides(k, "sh", sas)
+    with k.grid_loop("n") as i:
+        oa, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        v = k.load("a", oa)
+        bits = {"f16": 16, "f32": 32, "f64": 64}
+        k.store(k.cast("extf" if bits[d] > bits[s] else "truncf", v, d), "y", oy)
+    return k.text()
 
 
 def act_bwd(t):
@@ -1081,8 +1122,10 @@ def dropout(t):
 def main():
     out = []
     for t in TYPES:
-        out += [ew(t), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
-                bn_apply(t), bn_bwd(t), dropout(t), lrn_fwd(t), lrn_bwd(t)]
+        out += [ew(t), ew(t, True), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
+                bn_apply(t), bn_bwd(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
+    for s in TYPES:
+        out += [cvt(s, d) for d in TYPES if d != s]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):
         out.append(reduce_k(t, o))
     for ct in ("f32", "f64"):
