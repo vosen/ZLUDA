@@ -15,7 +15,7 @@
 //! ConvolutionBiasActivationForward and the algorithm queries; ActivationForward / Backward; SoftmaxForward /
 //! Backward; PoolingForward / Backward; AddTensor, OpTensor, SetTensor, ScaleTensor, TransformTensor, ReduceTensor;
 //! batch normalization (inference, training, backward and their Ex forms with ops BN); DropoutForward / Backward;
-//! LRNCrossChannelForward / Backward.
+//! LRNCrossChannelForward / Backward. The backend (graph) API is in `backend` (src/dnn/backend.rs).
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::Arg;
@@ -550,6 +550,43 @@ unsafe fn reduce(t: Ty, ot: Ty, r: &Red, a: u64, b: u64, mean: u64, out: u64, id
         i32a(r.post), ptr(a), ptr(if b == 0 { a } else { b }), ptr(mean), ptr(out), ptr(idx.unwrap_or(out)),
         i32a(idx.is_some() as i32), t.arg(alpha), t.arg(beta), i32a((beta != 0.0) as i32),
     ])
+}
+
+/// c = alpha reduce(a) + beta c over the dims where c has 1 (cudnnReduceTensorOp_t op); idx: the min / max's
+/// index (32-bit)
+unsafe fn reduce_tensor(op: c_int, at: &Tensor, a: u64, ct: &Tensor, c: u64, idx: Option<u64>, alpha: f64, beta: f64) -> R {
+    let t = ct.ty()?;
+    if at.ty()? != t || at.nd != ct.nd {
+        return Err(fail("ReduceTensor: A and C differ in type or rank", CUDNN_STATUS_BAD_PARAM));
+    }
+    let (mut kd, mut ka, mut ko, mut red, mut ra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for j in 0..at.nd {
+        if ct.dims[j] == at.dims[j] {
+            kd.push(at.dims[j]);
+            ka.push(at.strides[j]);
+            ko.push(ct.strides[j]);
+        } else if ct.dims[j] == 1 {
+            red.push(at.dims[j]);
+            ra.push(at.strides[j]);
+        } else {
+            return Err(fail("ReduceTensor: C's dims are neither A's nor 1", CUDNN_STATUS_BAD_PARAM));
+        }
+    }
+    // (pre, op, post) of cudnnReduceTensorOp_t
+    let (pre, rop, post) = match op {
+        0 => (0, 0, 0),
+        1 => (0, 1, 0),
+        2 => (0, 2, 0),
+        3 => (0, 3, 0),
+        4 => (3, 3, 0),
+        5 => (0, 0, 1),
+        6 => (3, 0, 0),
+        7 => (4, 0, 2),
+        _ => (0, 4, 0),
+    };
+    let rb = vec![0; ra.len()];
+    let red_ = Red { kept: &kd, ka: &ka, kb: &vec![0; kd.len()], ko: &ko, red: &red, ra: &ra, rb: &rb, pre, rop, post };
+    reduce(t, t, &red_, a, 0, 0, c, idx, alpha, beta)
 }
 
 // ========================================================================================================= entries
@@ -1834,31 +1871,6 @@ entry! {
         if at.ty()? != t || at.nd != ct.nd {
             return Err(CUDNN_STATUS_BAD_PARAM);
         }
-        let (mut kd, mut ka, mut ko, mut red, mut ra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for j in 0..at.nd {
-            if ct.dims[j] == at.dims[j] {
-                kd.push(at.dims[j]);
-                ka.push(at.strides[j]);
-                ko.push(ct.strides[j]);
-            } else if ct.dims[j] == 1 {
-                red.push(at.dims[j]);
-                ra.push(at.strides[j]);
-            } else {
-                return Err(fail("ReduceTensor: C's dims are neither A's nor 1", CUDNN_STATUS_BAD_PARAM));
-            }
-        }
-        // (pre, op, post) of cudnnReduceTensorOp_t
-        let (pre, rop, post) = match r.op {
-            0 => (0, 0, 0),
-            1 => (0, 1, 0),
-            2 => (0, 2, 0),
-            3 => (0, 3, 0),
-            4 => (3, 3, 0),
-            5 => (0, 0, 1),
-            6 => (3, 0, 0),
-            7 => (4, 0, 2),
-            _ => (0, 4, 0),
-        };
         let want = r.indices != 0 && matches!(r.op, 2..=4);
         if want {
             if r.itype != 0 {
@@ -1868,9 +1880,7 @@ entry! {
                 return Err(CUDNN_STATUS_BAD_PARAM);
             }
         }
-        let rb = vec![0; ra.len()];
-        let red_ = Red { kept: &kd, ka: &ka, kb: &vec![0; kd.len()], ko: &ko, red: &red, ra: &ra, rb: &rb, pre, rop, post };
-        reduce(t, t, &red_, a as u64, 0, 0, c as u64, if want { Some(indices as u64) } else { None }, scal(t, alpha)?, scal(t, beta)?)
+        reduce_tensor(r.op, at, a as u64, ct, c as u64, if want { Some(indices as u64) } else { None }, scal(t, alpha)?, scal(t, beta)?)
     }
 }
 
@@ -2245,3 +2255,5 @@ entry! {
         out(k, l.k)
     }
 }
+
+mod backend;

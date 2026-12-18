@@ -143,19 +143,119 @@ def ew(t):
                            ("coef", ct), ("coef2", ct), ("a", buf(t)), ("b", buf(t)), ("y", buf(t)), ("al1", ct),
                            ("al2", ct), ("post", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
-    # op and act chosen outside the element loop (one loop each, no branches in it); op 6 (copy) and act -1
-    # (none) are the defaults
+    # op and act chosen outside the element loop (one loop each, no branches in it); act -1 (none) is the default
     k.ids()  # (cached) at the top, outside the branches
     # (the host pairs activations only with add (bias + activation) and copy (activation forward): the other ops
     # keep the activation's switch in their loop)
     def per_op(op):
-        op = 6 if op is None else op
+        if op is None:
+            return  # (an op the host never passes)
         if op in (0, 6):
             specialize(k, "act", [0, 1, 2, 3, 4, 6], lambda act: ew_loop(k, t, ct, nd, op, -1 if act is None else act))
+        elif op in EW_MORE:
+            ew_loop(k, t, ct, nd, op, -1)  # (never with an activation)
         else:
             ew_loop(k, t, ct, nd, op, "act")
-    specialize(k, "op", [0, 1, 2, 3, 4, 5, 8], per_op)
+    # copy (activation forward, transforms) and add first: the most used, the fewest compares before their loop
+    specialize(k, "op", [6, 0, 1, 2, 3, 4, 5, 8] + EW_MORE, per_op)
     return k.text()
+
+
+# ew's further ops (the backend API's pointwise modes): unary on al1 a, binary on (al1 a, al2 b); the gradients
+# (40 ..) take a = x (the forward input, al1 applied) and b = dy (al2 not applied)
+EW_MORE = list(range(9, 28)) + list(range(40, 48))
+SQRT1_2 = 0.7071067811865476
+GELU_C = 0.7978845608028654  # sqrt(2 / pi)
+
+
+def erf(k, x):
+    """erf(x) by Abramowitz and Stegun 7.1.26 (absolute error under 1.5e-7)"""
+    t = k.ty(x)
+    one = k.const(1.0, t)
+    ax = k.math("absf", x)
+    u = k.divf(one, k.fma(k.const(0.3275911, t), ax, one))
+    p = k.const(1.061405429, t)
+    for c in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
+        p = k.fma(p, u, k.const(c, t))
+    r = k.sub(one, k.mul(k.mul(p, u), k.math("exp", k.neg(k.mul(x, x)))))
+    return k.select(k.cmpf("olt", x, k.const(0.0, t)), k.neg(r), r)
+
+
+def gelu_cdf(k, x):
+    """Phi(x) = (1 + erf(x / sqrt 2)) / 2"""
+    t = k.ty(x)
+    half = k.const(0.5, t)
+    return k.mul(half, k.add(k.const(1.0, t), erf(k, k.mul(x, k.const(SQRT1_2, t)))))
+
+
+def gelu_tanh_inner(k, x):
+    t = k.ty(x)
+    return k.mul(k.const(GELU_C, t), k.fma(k.mul(k.const(0.044715, t), k.mul(x, x)), x, x))
+
+
+def softplus(k, x, beta):
+    """log(1 + exp(beta x)) / beta, without overflow"""
+    t = k.ty(x)
+    bx = k.mul(beta, x)
+    zero = k.const(0.0, t)
+    m = k.select(k.cmpf("ogt", bx, zero), bx, zero)
+    l1p = k.math("log", k.add(k.const(1.0, t), k.math("exp", k.neg(k.math("absf", bx)))))
+    return k.divf(k.add(m, l1p), beta)
+
+
+def ew_more(k, op, x1, two, b, ct):
+    """the value of EW_MORE's op"""
+    one, zero, half = k.const(1.0, ct), k.const(0.0, ct), k.const(0.5, ct)
+    if op == 9:
+        y2 = two()
+        return k.fma(y2, y2, x1)
+    if op == 10:
+        return k.divf(x1, two())
+    unary = {11: lambda: k.math("exp", x1), 12: lambda: k.math("log", x1), 13: lambda: k.math("absf", x1),
+             14: lambda: k.neg(x1), 15: lambda: k.divf(one, x1), 16: lambda: k.math("rsqrt", x1),
+             17: lambda: k.mul(x1, gelu_cdf(k, x1)),
+             18: lambda: k.mul(k.mul(half, x1), k.add(one, k.math("tanh", gelu_tanh_inner(k, x1)))),
+             19: lambda: softplus(k, x1, "coef2"), 20: lambda: k.math("sin", x1), 21: lambda: k.math("cos", x1),
+             22: lambda: k.divf(k.math("sin", x1), k.math("cos", x1)),
+             23: lambda: k.math("exp", k.mul(two(), k.math("log", x1))), 24: lambda: erf(k, x1),
+             25: lambda: k.math("floor", x1), 26: lambda: k.neg(k.math("floor", k.neg(x1)))}
+    if op in unary:
+        return unary[op]()
+    if op == 27:
+        # ReLU with clips: x above the lower clip (coef) as it is, below it the lower clip slope (al2) times its
+        # distance; then at most the upper clip (coef2)
+        lo = "coef"
+        r = k.select(k.cmpf("ogt", x1, lo), x1, k.fma("al2", k.sub(x1, lo), lo))
+        return k.select(k.cmpf("olt", r, "coef2"), r, "coef2")
+    g = b()
+    if op == 40:
+        lo = "coef"
+        inside = k.band(k.cmpf("ogt", x1, lo), k.cmpf("olt", x1, "coef2"), "i1")
+        below = k.cmpf("ole", x1, lo)
+        return k.select(inside, g, k.select(below, k.mul("al2", g), zero))
+    if op == 41:
+        th = k.math("tanh", x1)
+        return k.mul(g, k.sub(one, k.mul(th, th)))
+    if op == 42:
+        s = sigmoid(k, x1)
+        return k.mul(g, k.mul(s, k.sub(one, s)))
+    if op == 43:
+        return k.select(k.cmpf("ogt", x1, zero), g, k.mul(g, k.mul("coef", k.math("exp", x1))))
+    if op == 44:
+        pdf = k.mul(k.const(0.3989422804014327, ct), k.math("exp", k.mul(k.mul(x1, x1), k.const(-0.5, ct))))
+        return k.mul(g, k.fma(x1, pdf, gelu_cdf(k, x1)))
+    if op == 45:
+        return k.mul(g, sigmoid(k, k.mul("coef2", x1)))
+    if op == 46:
+        bx = k.mul("coef2", x1)
+        s = sigmoid(k, bx)
+        return k.mul(g, k.add(s, k.mul(bx, k.mul(s, k.sub(one, s)))))
+    if op == 47:
+        th = k.math("tanh", gelu_tanh_inner(k, x1))
+        du = k.mul(k.const(GELU_C, ct), k.fma(k.const(3 * 0.044715, ct), k.mul(x1, x1), one))
+        d = k.fma(k.mul(k.mul(half, x1), k.sub(one, k.mul(th, th))), du, k.mul(half, k.add(one, th)))
+        return k.mul(g, d)
+    raise ValueError(op)
 
 
 def ew_loop(k, t, ct, nd, op, act):
@@ -176,7 +276,8 @@ def ew_loop(k, t, ct, nd, op, act):
             (4, lambda: k.math("sqrt", x1)),
             (5, lambda: k.sub(one, x1)),
             (8, lambda: k.add("al1", k.const(0.0, ct), ct)),
-        ], lambda: x1, ct)
+        ] + [(m, (lambda m: lambda: ew_more(k, m, x1, two, lambda: ld(k, "b", ob, t), ct))(m)) for m in EW_MORE],
+            lambda: x1, ct)
         r = activation(k, r, act, "coef", "coef2")
         r = k.mul(r, "post")
         r = blend(k, r, "beta", "bnz", "y", oy, t)

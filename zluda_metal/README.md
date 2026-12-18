@@ -728,6 +728,16 @@ when `beta` is 0):
 * Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
   for the backward pass.
 * Handles, streams, versions, error strings, callbacks.
+* The backend (graph) API (`src/dnn/backend.rs`) that cuDNN 9 frontends build on: `cudnnBackendCreateDescriptor`,
+  `SetAttribute`, `GetAttribute`, `Finalize`, `Execute`, `cudnnGetExecutionPlanWorkspaceSize`. Descriptors are
+  attribute sets; one set into another is copied. One engine (global index 0, no knobs, no workspace): heuristics
+  return it for every graph it can run and none for the others, so a frontend falls back cleanly. Operations:
+  convolution forward / backward data / backward filter, pointwise (add, sub, mul, min, max, div, add-square, pow,
+  sqrt, abs, ceil, floor, exp, log, neg, rsqrt, reciprocal, sin, cos, tan, erf, identity; ReLU with clips and a
+  lower slope, tanh, sigmoid, ELU, GELU, GELU tanh approximation, softplus, swish, and the gradients of all of
+  these), matmul (batched, broadcast batches, transposed operands) and reductions. A graph runs its operations in
+  dependency order on the legacy API's code, its virtual tensors as temporaries; by-value tensors are host
+  scalars. One data type for a graph's tensors in memory (virtual ones are stored in it).
 
 Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' shape tables carry Granlund and
 Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
@@ -739,9 +749,11 @@ training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried
 of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
 taps and a unit-stride col2im (no change).
 
-Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend (graph) API that cuDNN 9 frontends use,
-divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
-`tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries).
+Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (normalization,
+attention, resampling, comparisons and selects, RNG, ...) and graphs that mix data types in memory, CUDA graph
+population; divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
+`tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries),
+`tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls).
 
 ### Stream order of the libraries
 
