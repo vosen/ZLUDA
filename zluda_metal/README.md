@@ -738,8 +738,11 @@ when `beta` is 0):
   sqrt, abs, ceil, floor, exp, log, neg, rsqrt, reciprocal, sin, cos, tan, erf, identity; ReLU with clips and a
   lower slope, tanh, sigmoid, ELU, GELU, GELU tanh approximation, softplus, swish, and the gradients of all of
   these), comparisons, logical and / or / not, binary select and generated indices (so attention written as
-  primitive operations, with a causal mask, runs), matmul (batched, broadcast batches, transposed operands) and
-  reductions. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
+  primitive operations, with a causal mask, runs), matmul (batched, broadcast batches, transposed operands),
+  reductions, and normalization forward and backward: layer, instance, batch and RMS norm (training with the mean and
+  inverse deviation out and batch norm's running averages, batch norm inference from given statistics; the
+  backward from the saved statistics to dx, dscale and dbias), on the reduction kernel and one fused
+  `(x - mean) inv scale + bias` kernel, half data with float statistics. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
   temporaries; by-value tensors are host scalars. The compute type is the in-memory tensors' when they share one,
   else float (double when one of them is double): the others are converted to it and back.
 
@@ -753,8 +756,8 @@ training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried
 of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
 taps and a unit-stride col2im (no change).
 
-Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (normalization,
-fused attention operation, resampling, RNG, ...), boolean / integer / bfloat16 tensors in memory, CUDA graph
+Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (group and
+adaptive layer norm, normalization with peer statistics, fused attention operation, resampling, RNG, ...), boolean / integer / bfloat16 tensors in memory, CUDA graph
 population; divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
 `tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries),
 `tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls).

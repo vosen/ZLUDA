@@ -16,6 +16,7 @@ sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
   pool / pool_bwd         one thread an output / input element, up to 3 spatial dims
   im2col / col2im         a convolution's columns for GEMM (src/dnn.rs runs the GEMM on cuBLAS's kernels)
   bn_apply / bn_bwd / bn_fin / bn_dparam   batch normalization
+  norm_apply              the backend API's normalizations: statistics and parameters of their own shapes
   dropout                 a counter-based hash of (seed, call, element) keeps or drops each element
 """
 import os
@@ -1019,6 +1020,27 @@ def bn_apply(t):
     return k.text()
 
 
+def norm_apply(t):
+    """y = (x - mean) inv scale + bias (the backend API's normalizations); mean, scale and bias left out where hm /
+    hs / hb are 0. Table: dims, x, y, statistics (mean, inv) and parameter (scale, bias) strides, magic pairs"""
+    ct = ctype(t)
+    k = Kernel("norm_apply_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("y", buf(t)),
+                                   ("mean", buf(ct)), ("inv", buf(ct)), ("scale", buf(ct)), ("bias", buf(ct)),
+                                   ("hm", "i32"), ("hs", "i32"), ("hb", "i32")])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
+    zero, one = k.const(0.0, ct), k.const(1.0, ct)
+    hm, hs, hb = (k.cmpi("ne", f, 0) for f in ("hm", "hs", "hb"))
+    with k.grid_loop("n") as i:
+        ox, oy, os_, op = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        m = k.select(hm, k.load("mean", os_), zero)
+        xh = k.mul(k.sub(ld(k, "x", ox, t), m), k.load("inv", os_))
+        r = k.fma(xh, k.select(hs, k.load("scale", op), one), k.select(hb, k.load("bias", op), zero))
+        st(k, r, "y", oy, t)
+    return k.text()
+
+
 def bn_bwd(t):
     """dx = alpha scale invstd (dy - s1 / M - (x - mean) invstd^2 s2 / M) + beta dx, s1 = sum dy, s2 = sum dy (x -
     mean) per parameter. Table: dims, x, dy, dx, parameter strides"""
@@ -1123,7 +1145,7 @@ def main():
     out = []
     for t in TYPES:
         out += [ew(t), ew(t, True), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
-                bn_apply(t), bn_bwd(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
+                bn_apply(t), bn_bwd(t), norm_apply(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
     for s in TYPES:
         out += [cvt(s, d) for d in TYPES if d != s]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):

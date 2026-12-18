@@ -5,7 +5,8 @@ and variant packs. Graphs: convolution forward with a bias and activation fused 
 backward data and backward filter (alpha, beta, NHWC, groups, f16 / f64), every supported pointwise mode and its
 gradient, comparisons, logic, binary select and generated indices, by-value scalars and broadcasts, batched matmul
 (broadcast batch, transposed operands), reductions, an attention graph of primitive operations (causal mask,
-softmax), graphs mixing half, float and double tensors, and the API's queries and refusals.
+softmax), graphs mixing half, float and double tensors, layer / instance / batch / RMS normalization forward
+(training, inference, running averages) and backward, and the API's queries and refusals.
 
   test_dnn_backend.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -35,7 +36,7 @@ OPERATIONGRAPH, VARIANT_PACK, TENSOR, MATMUL, OP_MATMUL, REDUCTION, OP_REDUCTION
 T_HANDLE, T_DATA_TYPE, T_BOOLEAN, T_INT64, T_FLOAT, T_DOUBLE, T_VOID_PTR = 0, 1, 2, 3, 4, 5, 6
 T_CONV_MODE, T_HEUR_MODE, T_POINTWISE_MODE, T_DESC, T_REDUCTION_OP, T_CHAR = 7, 8, 14, 15, 18, 24
 CTYPE = {T_HANDLE: c_void_p, T_DATA_TYPE: c_int, T_BOOLEAN: ctypes.c_bool, T_INT64: c_int64, T_FLOAT: ctypes.c_float,
-         T_DOUBLE: ctypes.c_double, T_VOID_PTR: c_void_p, T_CONV_MODE: c_int, T_HEUR_MODE: c_int,
+         T_DOUBLE: ctypes.c_double, T_VOID_PTR: c_void_p, T_CONV_MODE: c_int, T_HEUR_MODE: c_int, 27: c_int, 28: c_int,
          T_POINTWISE_MODE: c_int, T_DESC: c_void_p, T_REDUCTION_OP: c_int, T_CHAR: ctypes.c_char}
 # cudnnBackendAttributeName_t
 PW_MODE, PW_MATH_PREC, PW_RELU_LO, PW_RELU_HI, PW_RELU_SLOPE, PW_ELU_ALPHA, PW_SOFTPLUS_BETA, PW_SWISH_BETA = 0, 1, 3, 4, 5, 6, 7, 8
@@ -52,6 +53,11 @@ VP_UIDS, VP_PTRS, VP_WORKSPACE = 1000, 1001, 1003
 ENGINE_GRAPH, ENGINE_INDEX, ENGINE_KNOBS, ENGINE_NOTES = 1300, 1301, 1302, 1303
 MM_COMP, OPMM_A, OPMM_B, OPMM_C, OPMM_DESC = 1500, 1520, 1521, 1522, 1523
 RED_OP, RED_COMP, OPRED_X, OPRED_Y, OPRED_DESC = 1600, 1601, 1610, 1611, 1612
+OP_NORM_FWD, OP_NORM_BWD, T_NORM_MODE, T_NORM_PHASE = 29, 30, 27, 28
+NF = dict(mode=2000, phase=2001, x=2002, mean=2003, inv=2004, scale=2005, bias=2006, eps=2007, factor=2008,
+          in_rm=2009, in_rv=2010, out_rm=2011, out_rv=2012, y=2013)
+NB = dict(mode=2100, x=2101, mean=2102, inv=2103, dy=2104, scale=2105, eps=2106, dscale=2107, dbias=2108, dx=2109)
+LAYER, INSTANCE, BATCH, GROUP, RMS = 0, 1, 2, 3, 4
 
 BAD_PARAM, NOT_SUPPORTED = 2000, 3000
 
@@ -190,6 +196,17 @@ class Backend:
         self.set(o, OPRED_X, T_DESC, x)
         self.set(o, OPRED_Y, T_DESC, y)
         self.set(o, OPRED_DESC, T_DESC, r)
+        return self.fin(o)
+
+    def norm(self, kind, mode, phase=None, **tensors):
+        """a normalization operation: tensors by the NF / NB names"""
+        o = self.create(kind)
+        names = NF if kind == OP_NORM_FWD else NB
+        self.set(o, names["mode"], T_NORM_MODE, mode)
+        if phase is not None:
+            self.set(o, NF["phase"], T_NORM_PHASE, phase)
+        for k, v in tensors.items():
+            self.set(o, names[k], T_DESC, v)
         return self.fin(o)
 
     def graph(self, *ops):
@@ -689,6 +706,176 @@ def mixed_types(d):
     if e > 1:
         print("  mixed conv: rel err %.3g" % (e * 2e-5))
     err = max(err, e)
+    return err, 1.0
+
+
+def norm_ref(x, mode, ax, scale, bias, eps):
+    """y, mean, inv (the statistics with x's rank) of a normalization over the axes ax"""
+    x = x.astype(np.float64)
+    mean = x.mean(ax, keepdims=True)
+    var = (x * x).mean(ax, keepdims=True) if mode == RMS else x.var(ax, keepdims=True)
+    inv = 1 / np.sqrt(var + eps)
+    y = ((x if mode == RMS else x - mean) * inv) * scale
+    if bias is not None:
+        y = y + bias
+    return y, mean, inv, var
+
+
+NORM_AXES = {LAYER: (1, 2, 3), INSTANCE: (2, 3), BATCH: (0, 2, 3), RMS: (1, 2, 3)}
+
+
+def stat_shape(shape, ax):
+    return tuple(1 if j in ax else v for j, v in enumerate(shape))
+
+
+@case
+def norm_forward(d):
+    """layer, instance, batch (training with running averages, inference) and RMS norm forward; half data with
+    float parameters and statistics"""
+    bk = Backend(d)
+    err = 0.0
+    shape = (4, 6, 5, 3)
+    eps = 1e-4
+    for dt, mode, train in ((np.float32, LAYER, True), (np.float32, LAYER, False), (np.float32, INSTANCE, True),
+                            (np.float32, BATCH, True), (np.float32, BATCH, False), (np.float32, RMS, True),
+                            (np.float32, RMS, False), (np.float64, LAYER, True), (np.float16, LAYER, True),
+                            (np.float16, BATCH, True)):
+        ax = NORM_AXES[mode]
+        ss = stat_shape(shape, ax)
+        ps = (1,) + shape[1:] if mode in (LAYER, RMS) else (1, shape[1], 1, 1)
+        x = (rng.standard_normal(shape) * 2 + 0.5).astype(dt)
+        pt = np.float32 if dt == np.float16 else dt
+        scale = rng.standard_normal(ps).astype(pt)
+        bias = rng.standard_normal(ps).astype(pt)
+        use_bias = mode != RMS or train
+        y, mean, inv, var = norm_ref(x, mode, ax, scale, bias if use_bias else None, eps)
+        t = {}
+        data = {}
+        for name, arr, dtype in (("x", x, dt), ("scale", scale, pt), ("bias", bias, pt)):
+            if name == "bias" and not use_bias:
+                continue
+            desc, u = bk.tensor(dtype, arr.shape)
+            t[name] = desc
+            data[u] = d.put(arr)
+        yd, yu = bk.tensor(dt, shape)
+        t["y"] = yd
+        py = d.put(np.zeros(shape, dt))
+        data[yu] = py
+        ed, eu = bk.tensor(np.float32, (1, 1, 1, 1), by_value=True)
+        t["eps"] = ed
+        data[eu] = ctypes.c_float(eps)
+        outs = {}
+        if train:
+            for name in (("inv",) if mode == RMS else ("mean", "inv")):
+                desc, u = bk.tensor(pt, ss)
+                t[name] = desc
+                outs[name] = d.put(np.zeros(ss, pt))
+                data[u] = outs[name]
+            if mode == BATCH:
+                f = 0.25
+                fd, fu = bk.tensor(np.float32, (1, 1, 1, 1), by_value=True)
+                t["factor"] = fd
+                data[fu] = ctypes.c_float(f)
+                rm = rng.standard_normal(ss).astype(pt)
+                rv = rng.random(ss).astype(pt) + 0.5
+                for name, arr in (("in_rm", rm), ("in_rv", rv), ("out_rm", None), ("out_rv", None)):
+                    desc, u = bk.tensor(pt, ss)
+                    t[name] = desc
+                    if arr is None:
+                        outs[name] = d.put(np.zeros(ss, pt))
+                        data[u] = outs[name]
+                    else:
+                        data[u] = d.put(arr)
+                n = x.size // int(np.prod(ss))
+                want_rm = (1 - f) * rm + f * mean
+                want_rv = (1 - f) * rv + f * var * n / (n - 1)
+        elif mode == BATCH:
+            # inference from given statistics
+            mean = rng.standard_normal(ss)
+            inv = rng.random(ss) + 0.5
+            y = (x.astype(np.float64) - mean) * inv * scale + bias
+            for name, arr in (("mean", mean), ("inv", inv)):
+                desc, u = bk.tensor(pt, ss)
+                t[name] = desc
+                data[u] = d.put(arr.astype(pt))
+        tag = "%s %s %s" % (np.dtype(dt).name, {0: "layer", 1: "instance", 2: "batch", 4: "rms"}[mode],
+                            "training" if train else "inference")
+        op = bk.norm(OP_NORM_FWD, mode, 1 if train else 0, **t)
+        d.ok(bk.run(bk.plan(op), data), "execute norm " + tag)
+        tol = {np.float64: 1e-12, np.float32: 2e-6, np.float16: 2e-3}[dt]
+        checks = [("y", get(d, py, np.zeros(shape, dt)), y)]
+        if train:
+            checks.append(("inv", get(d, outs["inv"], np.zeros(ss, pt)), inv))
+            if mode != RMS:
+                checks.append(("mean", get(d, outs["mean"], np.zeros(ss, pt)), mean))
+            if mode == BATCH:
+                checks.append(("running mean", get(d, outs["out_rm"], np.zeros(ss, pt)), want_rm))
+                checks.append(("running var", get(d, outs["out_rv"], np.zeros(ss, pt)), want_rv))
+        for what, got, want in checks:
+            e = rel(got, want) / tol
+            if e > 1:
+                print("  norm %s %s: rel err %.3g" % (tag, what, e * tol))
+            err = max(err, e)
+    # group norm is not supported: no engine configuration
+    xd, _ = bk.tensor(np.float32, shape)
+    yd, _ = bk.tensor(np.float32, shape)
+    sd, _ = bk.tensor(np.float32, (1, shape[1], 1, 1))
+    op = bk.norm(OP_NORM_FWD, GROUP, 0, x=xd, y=yd, scale=sd)
+    if bk.configs(bk.graph(op)):
+        print("  group norm: an engine configuration was offered")
+        err = max(err, 2.0)
+    return err, 1.0
+
+
+@case
+def norm_backward(d):
+    """layer, instance, batch and RMS norm backward from the saved statistics: dx, dscale, dbias"""
+    bk = Backend(d)
+    err = 0.0
+    shape = (4, 6, 5, 3)
+    eps = 1e-4
+    for dt, mode in ((np.float32, LAYER), (np.float32, INSTANCE), (np.float32, BATCH), (np.float32, RMS),
+                     (np.float64, BATCH), (np.float16, LAYER)):
+        ax = NORM_AXES[mode]
+        ss = stat_shape(shape, ax)
+        ps = (1,) + shape[1:] if mode in (LAYER, RMS) else (1, shape[1], 1, 1)
+        pax = tuple(j for j in range(4) if ps[j] == 1)
+        pt = np.float32 if dt == np.float16 else dt
+        x = (rng.standard_normal(shape) * 2 + 0.5).astype(dt)
+        dy = rng.standard_normal(shape).astype(dt)
+        scale = rng.standard_normal(ps).astype(pt)
+        _, mean, inv, _ = norm_ref(x, mode, ax, scale, None, eps)
+        x64, dy64 = x.astype(np.float64), dy.astype(np.float64)
+        xh = (x64 if mode == RMS else x64 - mean) * inv
+        g = dy64 * scale
+        dx = g - xh * (g * xh).mean(ax, keepdims=True)
+        if mode != RMS:
+            dx = dx - g.mean(ax, keepdims=True)
+        dx = dx * inv
+        dscale = (dy64 * xh).sum(pax, keepdims=True)
+        dbias = dy64.sum(pax, keepdims=True)
+        t, data, outs = {}, {}, {}
+        ins = [("x", x, dt), ("dy", dy, dt), ("scale", scale, pt), ("inv", inv.astype(pt), pt)]
+        if mode != RMS:
+            ins.append(("mean", mean.astype(pt), pt))
+        for name, arr, dtype in ins:
+            desc, u = bk.tensor(dtype, arr.shape)
+            t[name] = desc
+            data[u] = d.put(arr)
+        for name, sh, dtype in (("dx", shape, dt), ("dscale", ps, pt), ("dbias", ps, pt)):
+            desc, u = bk.tensor(dtype, sh)
+            t[name] = desc
+            outs[name] = d.put(np.zeros(sh, dtype))
+            data[u] = outs[name]
+        tag = "%s %s" % (np.dtype(dt).name, {0: "layer", 1: "instance", 2: "batch", 4: "rms"}[mode])
+        d.ok(bk.run(bk.plan(bk.norm(OP_NORM_BWD, mode, **t)), data), "execute norm backward " + tag)
+        tol = {np.float64: 1e-11, np.float32: 1e-5, np.float16: 5e-3}[dt]
+        for what, want, sh, dtype in (("dx", dx, shape, dt), ("dscale", dscale, ps, pt), ("dbias", dbias, ps, pt)):
+            got = get(d, outs[what], np.zeros(sh, dtype))
+            e = rel(got, want) / tol
+            if e > 1:
+                print("  norm backward %s %s: rel err %.3g" % (tag, what, e * tol))
+            err = max(err, e)
     return err, 1.0
 
 

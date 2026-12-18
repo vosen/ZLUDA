@@ -31,6 +31,8 @@ const D_MATMUL: c_int = 18;
 const D_OP_MATMUL: c_int = 19;
 const D_REDUCTION: c_int = 21;
 const D_OP_REDUCTION: c_int = 22;
+const D_OP_NORM_FWD: c_int = 29;
+const D_OP_NORM_BWD: c_int = 30;
 const D_LAST: c_int = 50;
 
 // cudnnBackendAttributeType_t
@@ -111,6 +113,38 @@ const A_OP_MATMUL_BDESC: c_int = 1521;
 const A_OP_MATMUL_CDESC: c_int = 1522;
 const A_OP_MATMUL_DESC: c_int = 1523;
 const A_REDUCTION_OPERATOR: c_int = 1600;
+// OPERATION_NORM_FWD_* (2000 ..) and OPERATION_NORM_BWD_* (2100 ..)
+const A_NORM_FWD_MODE: c_int = 2000;
+const A_NORM_FWD_PHASE: c_int = 2001;
+const A_NORM_FWD_X: c_int = 2002;
+const A_NORM_FWD_MEAN: c_int = 2003;
+const A_NORM_FWD_INV_VARIANCE: c_int = 2004;
+const A_NORM_FWD_SCALE: c_int = 2005;
+const A_NORM_FWD_BIAS: c_int = 2006;
+const A_NORM_FWD_EPSILON: c_int = 2007;
+const A_NORM_FWD_EXP_AVG_FACTOR: c_int = 2008;
+const A_NORM_FWD_IN_RUNNING_MEAN: c_int = 2009;
+const A_NORM_FWD_IN_RUNNING_VAR: c_int = 2010;
+const A_NORM_FWD_OUT_RUNNING_MEAN: c_int = 2011;
+const A_NORM_FWD_OUT_RUNNING_VAR: c_int = 2012;
+const A_NORM_FWD_Y: c_int = 2013;
+const A_NORM_FWD_PEER_STATS: c_int = 2014;
+const A_NORM_BWD_MODE: c_int = 2100;
+const A_NORM_BWD_X: c_int = 2101;
+const A_NORM_BWD_MEAN: c_int = 2102;
+const A_NORM_BWD_INV_VARIANCE: c_int = 2103;
+const A_NORM_BWD_DY: c_int = 2104;
+const A_NORM_BWD_SCALE: c_int = 2105;
+const A_NORM_BWD_EPSILON: c_int = 2106;
+const A_NORM_BWD_DSCALE: c_int = 2107;
+const A_NORM_BWD_DBIAS: c_int = 2108;
+const A_NORM_BWD_DX: c_int = 2109;
+const A_NORM_BWD_PEER_STATS: c_int = 2110;
+// cudnnBackendNormMode_t
+const NORM_LAYER: c_int = 0;
+const NORM_INSTANCE: c_int = 1;
+const NORM_BATCH: c_int = 2;
+const NORM_RMS: c_int = 4;
 const A_OP_REDUCTION_XDESC: c_int = 1610;
 const A_OP_REDUCTION_YDESC: c_int = 1611;
 const A_OP_REDUCTION_DESC: c_int = 1612;
@@ -275,6 +309,48 @@ enum Op {
     Select { x: GTensor, b: GTensor, c: GTensor, y: GTensor },
     Matmul { a: GTensor, b: GTensor, c: GTensor },
     Reduce { op: c_int, x: GTensor, y: GTensor },
+    NormFwd(NormFwd),
+    NormBwd(NormBwd),
+}
+
+/// A normalization forward: y = (x - mean) inv scale + bias over the dims the statistics have as 1 (layer,
+/// instance, batch or RMS norm: RMS without the mean). Training writes mean and inv when given, and batch
+/// norm's running averages; batch norm's inference reads mean and inv.
+struct NormFwd {
+    mode: c_int,
+    train: bool,
+    x: GTensor,
+    y: GTensor,
+    mean: Option<GTensor>,
+    inv: Option<GTensor>,
+    scale: GTensor,
+    bias: Option<GTensor>,
+    eps: Option<GTensor>,
+    factor: Option<GTensor>,
+    in_rm: Option<GTensor>,
+    in_rv: Option<GTensor>,
+    out_rm: Option<GTensor>,
+    out_rv: Option<GTensor>,
+}
+
+impl NormFwd {
+    /// whether mean and inv are inputs (batch norm inference) rather than outputs
+    fn stats_in(&self) -> bool {
+        !self.train && self.mode == NORM_BATCH
+    }
+}
+
+/// A normalization backward from the saved mean (none for RMS norm) and inverse deviation
+struct NormBwd {
+    mode: c_int,
+    x: GTensor,
+    dy: GTensor,
+    mean: Option<GTensor>,
+    inv: GTensor,
+    scale: GTensor,
+    dx: GTensor,
+    dscale: Option<GTensor>,
+    dbias: Option<GTensor>,
 }
 
 impl Op {
@@ -288,6 +364,30 @@ impl Op {
             Op::Select { x, b, c, .. } => vec![x, b, c],
             Op::Matmul { a, b, .. } => vec![a, b],
             Op::Reduce { x, .. } => vec![x],
+            Op::NormFwd(n) => {
+                let mut v = vec![&n.x, &n.scale];
+                v.extend(n.bias.iter().chain(&n.eps).chain(&n.factor).chain(&n.in_rm).chain(&n.in_rv));
+                if n.stats_in() {
+                    v.extend(n.mean.iter().chain(&n.inv));
+                }
+                v
+            }
+            Op::NormBwd(n) => std::iter::once(&n.x).chain([&n.dy, &n.inv, &n.scale]).chain(&n.mean).collect(),
+        }
+    }
+    /// every tensor the operation writes (output() first)
+    fn outputs(&self) -> Vec<&GTensor> {
+        match self {
+            Op::NormFwd(n) => {
+                let mut v = vec![&n.y];
+                if !n.stats_in() {
+                    v.extend(n.mean.iter().chain(&n.inv));
+                }
+                v.extend(n.out_rm.iter().chain(&n.out_rv));
+                v
+            }
+            Op::NormBwd(n) => std::iter::once(&n.dx).chain(&n.dscale).chain(&n.dbias).collect(),
+            _ => vec![self.output()],
         }
     }
     fn output(&self) -> &GTensor {
@@ -299,6 +399,8 @@ impl Op {
             Op::GenIndex { y, .. } | Op::Select { y, .. } => y,
             Op::Matmul { c, .. } => c,
             Op::Reduce { y, .. } => y,
+            Op::NormFwd(n) => &n.y,
+            Op::NormBwd(n) => &n.dx,
         }
     }
     /// whether the output is blended (beta != 0: read before written)
@@ -343,11 +445,19 @@ fn groups(xc: i32, wc: i32) -> Result<i32, cudnnStatus_t> {
     Ok(xc / wc)
 }
 
+fn norm_mode(mode: c_int) -> R {
+    match mode {
+        NORM_LAYER | NORM_INSTANCE | NORM_BATCH | NORM_RMS => Ok(()),
+        m => Err(fail(format!("normalization mode {m} is not supported (layer, instance, batch and RMS are)"), CUDNN_STATUS_NOT_SUPPORTED)),
+    }
+}
+
 fn op_of(d: &Desc) -> Result<Op, cudnnStatus_t> {
     let t = |a| d.descs(a).and_then(|v| match v {
         [x] => g_tensor(x),
         _ => Err(fail(format!("attribute {a}: one tensor expected"), CUDNN_STATUS_BAD_PARAM)),
     });
+    let opt = |a| if d.has(a) && !d.descs(a)?.is_empty() { t(a).map(Some) } else { Ok(None) };
     Ok(match d.kind {
         D_OP_CONV_FWD => {
             let a0 = A_CONV_FWD_ALPHA;
@@ -382,6 +492,44 @@ fn op_of(d: &Desc) -> Result<Op, cudnnStatus_t> {
                 return Err(CUDNN_STATUS_BAD_PARAM);
             }
             Op::Reduce { op, x: t(A_OP_REDUCTION_XDESC)?, y: t(A_OP_REDUCTION_YDESC)? }
+        }
+        D_OP_NORM_FWD => {
+            let mode = d.e(A_NORM_FWD_MODE)?;
+            norm_mode(mode)?;
+            if d.has(A_NORM_FWD_PEER_STATS) && !d.descs(A_NORM_FWD_PEER_STATS)?.is_empty() {
+                return Err(fail("normalization with peer statistics", CUDNN_STATUS_NOT_SUPPORTED));
+            }
+            let n = NormFwd {
+                mode, train: d.e(A_NORM_FWD_PHASE)? == 1, x: t(A_NORM_FWD_X)?, y: t(A_NORM_FWD_Y)?,
+                mean: opt(A_NORM_FWD_MEAN)?, inv: opt(A_NORM_FWD_INV_VARIANCE)?, scale: t(A_NORM_FWD_SCALE)?,
+                bias: opt(A_NORM_FWD_BIAS)?, eps: opt(A_NORM_FWD_EPSILON)?, factor: opt(A_NORM_FWD_EXP_AVG_FACTOR)?,
+                in_rm: opt(A_NORM_FWD_IN_RUNNING_MEAN)?, in_rv: opt(A_NORM_FWD_IN_RUNNING_VAR)?,
+                out_rm: opt(A_NORM_FWD_OUT_RUNNING_MEAN)?, out_rv: opt(A_NORM_FWD_OUT_RUNNING_VAR)?,
+            };
+            if n.stats_in() && (n.mean.is_none() || n.inv.is_none()) {
+                return Err(fail("batch norm inference without the mean and inverse variance", CUDNN_STATUS_BAD_PARAM));
+            }
+            if mode == NORM_RMS && n.stats_in() {
+                return Err(CUDNN_STATUS_BAD_PARAM);
+            }
+            Op::NormFwd(n)
+        }
+        D_OP_NORM_BWD => {
+            let mode = d.e(A_NORM_BWD_MODE)?;
+            norm_mode(mode)?;
+            if d.has(A_NORM_BWD_PEER_STATS) && !d.descs(A_NORM_BWD_PEER_STATS)?.is_empty() {
+                return Err(fail("normalization with peer statistics", CUDNN_STATUS_NOT_SUPPORTED));
+            }
+            let _ = A_NORM_BWD_EPSILON;
+            let mean = opt(A_NORM_BWD_MEAN)?;
+            if mean.is_none() && mode != NORM_RMS {
+                return Err(fail("normalization backward without the saved mean", CUDNN_STATUS_NOT_SUPPORTED));
+            }
+            Op::NormBwd(NormBwd {
+                mode, x: t(A_NORM_BWD_X)?, dy: t(A_NORM_BWD_DY)?, mean, inv: t(A_NORM_BWD_INV_VARIANCE)?,
+                scale: t(A_NORM_BWD_SCALE)?, dx: t(A_NORM_BWD_DX)?, dscale: opt(A_NORM_BWD_DSCALE)?,
+                dbias: opt(A_NORM_BWD_DBIAS)?,
+            })
         }
         k => return Err(fail(format!("operations of backend descriptor type {k} are not supported"), CUDNN_STATUS_NOT_SUPPORTED)),
     })
@@ -485,7 +633,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     if graph.kind != D_OPERATIONGRAPH {
         return Err(CUDNN_STATUS_BAD_PARAM);
     }
-    let mut ops = graph.descs(A_OPERATIONGRAPH_OPS)?.iter().map(|d| op_of(d)).collect::<Result<Vec<_>, _>>()?;
+    let ops = graph.descs(A_OPERATIONGRAPH_OPS)?.iter().map(|d| op_of(d)).collect::<Result<Vec<_>, _>>()?;
     if ops.is_empty() {
         return Err(fail("an operation graph without operations", CUDNN_STATUS_BAD_PARAM));
     }
@@ -493,7 +641,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     // virtual tensors are stored in it, the others converted to and from it, by-value scalars converted on the host
     let mut tys = Vec::new();
     for op in &ops {
-        for g in op.inputs().into_iter().chain([op.output()]) {
+        for g in op.inputs().into_iter().chain(op.outputs()) {
             if !g.virt && !g.by_value {
                 let ty = Ty::of(g.t.dt)?;
                 if !tys.contains(&ty) {
@@ -522,8 +670,10 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     // dependency order: an operation after those writing its inputs (Kahn)
     let mut producer: HashMap<i64, usize> = HashMap::new();
     for (j, op) in ops.iter().enumerate() {
-        if producer.insert(op.output().uid, j).is_some() {
-            return Err(fail(format!("tensor {} written by two operations", op.output().uid), CUDNN_STATUS_BAD_PARAM));
+        for o in op.outputs() {
+            if producer.insert(o.uid, j).is_some() {
+                return Err(fail(format!("tensor {} written by two operations", o.uid), CUDNN_STATUS_BAD_PARAM));
+            }
         }
     }
     let mut order = Vec::new();
@@ -712,6 +862,270 @@ unsafe fn gen_index(t: Ty, y: &Tensor, yp: u64, axis: usize) -> R {
     ew(t, &Ew::op(6, 1.0, 0.0, 0.0), y.dims(), &sa, src, &vec![0; y.nd], src, y.strides(), yp)
 }
 
+/// A tensor's address and view (compute type) during execution
+type Locate<'a> = &'a dyn Fn(&GTensor) -> (u64, Tensor);
+
+/// The value of a one-element tensor (a by-value scalar, in device memory in the compute type)
+unsafe fn scalar(t: Ty, a: u64) -> Result<f64, cudnnStatus_t> {
+    let bad = || fail("a scalar tensor that cannot be read", CUDNN_STATUS_BAD_PARAM);
+    Ok(match t {
+        Ty::F32 => crate::mlirlib::read::<f32>(a).ok_or_else(bad)? as f64,
+        Ty::F64 => crate::mlirlib::read::<f64>(a).ok_or_else(bad)?,
+        Ty::F16 => half_to_f64(crate::mlirlib::read::<u16>(a).ok_or_else(bad)?),
+    })
+}
+
+/// x's dims with those a normalization reduces set to 1: the statistics' shape (from the mean / inv tensor when
+/// there is one, else by mode)
+fn stat_dims(mode: c_int, x: &Tensor, stats: Option<&Tensor>) -> Result<Vec<i32>, cudnnStatus_t> {
+    if let Some(s) = stats {
+        if s.nd != x.nd || (0..x.nd).any(|j| s.dims[j] != x.dims[j] && s.dims[j] != 1) {
+            return Err(fail(format!("normalization statistics {:?} for x {:?}", s.dims(), x.dims()), CUDNN_STATUS_BAD_PARAM));
+        }
+        return Ok(s.dims().to_vec());
+    }
+    Ok((0..x.nd).map(|j| {
+        let kept = match mode {
+            NORM_BATCH => j == 1,
+            NORM_INSTANCE => j <= 1,
+            _ => j == 0,
+        };
+        if kept { x.dims[j] } else { 1 }
+    }).collect())
+}
+
+/// A packed tensor of dims in type t
+fn packed(t: Ty, dims: &[i32]) -> Tensor {
+    let mut d = [1; DIM_MAX];
+    d[..dims.len()].copy_from_slice(dims);
+    let dt = match t {
+        Ty::F32 => DATA_FLOAT,
+        Ty::F64 => DATA_DOUBLE,
+        Ty::F16 => DATA_HALF,
+    };
+    Tensor { dt, nd: dims.len(), dims: d, strides: packed_strides(dims, false) }
+}
+
+/// A tensor (of the compute type t) in the statistics' type pt: itself, or a packed converted copy
+unsafe fn in_param(t: Ty, (a, v): (u64, Tensor), keep: &mut Vec<Tmp>) -> Result<(u64, Tensor), cudnnStatus_t> {
+    let pt = t.param();
+    if pt == t {
+        return Ok((a, v));
+    }
+    let p = packed(pt, v.dims());
+    let b = tmp(p.count().max(1) * pt.size())?;
+    convert(t, pt, v.dims(), v.strides(), a, p.strides(), b.0)?;
+    let q = b.0;
+    keep.push(b);
+    Ok((q, p))
+}
+
+/// dst (compute type t, its own strides) = src (packed, the statistics' type)
+unsafe fn out_param(t: Ty, src: u64, (a, v): (u64, Tensor)) -> R {
+    let p = packed(t.param(), v.dims());
+    convert(t.param(), t, v.dims(), p.strides(), src, v.strides(), a)
+}
+
+/// mean (unless rms) and the biased variance (rms: the mean square) of x over the dims sd has as 1, into packed
+/// buffers of sd's dims in the statistics' type
+unsafe fn norm_stats(t: Ty, x: &Tensor, xp: u64, sd: &[i32], rms: bool, mean: u64, var: u64) -> R {
+    let (mut kd, mut ka, mut red, mut ra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for j in 0..x.nd {
+        if sd[j] == x.dims[j] {
+            kd.push(x.dims[j]);
+            ka.push(x.strides[j]);
+        } else {
+            red.push(x.dims[j]);
+            ra.push(x.strides[j]);
+        }
+    }
+    let ko = packed_strides(&kd, false)[..kd.len()].to_vec();
+    let (zk, zr) = (vec![0; kd.len()], vec![0; red.len()]);
+    let r = Red { kept: &kd, ka: &ka, kb: &zk, ko: &ko, red: &red, ra: &ra, rb: &zr, pre: 0, rop: 0, post: 1 };
+    if !rms {
+        reduce(t, t.param(), &r, xp, 0, 0, mean, None, 1.0, 0.0)?;
+    }
+    let r = Red { pre: if rms { 4 } else { 1 }, ..r };
+    reduce(t, t.param(), &r, xp, 0, mean, var, None, 1.0, 0.0)
+}
+
+/// y = (x - mean) inv scale + bias, statistics and parameters broadcast on y's dims (scale / bias 0: none)
+unsafe fn apply_norm(t: Ty, x: &Tensor, xp: u64, y: &Tensor, yp: u64, s: &Tensor, mean: u64, inv: u64,
+                     prm: Option<&Tensor>, scale: u64, bias: u64) -> R {
+    let ss = bcast(s, y)?;
+    let ps = match prm { Some(p) => bcast(p, y)?, None => vec![0; y.nd] };
+    let (d, st) = simplify(y.dims(), &[x.strides().to_vec(), y.strides().to_vec(), ss, ps]);
+    let n = i32n(d.iter().map(|&v| v as u64).product())?;
+    let tbl = table(&ew_table(&d, &st))?;
+    launch1(&format!("norm_apply_{}", t.sfx()), n as u64, &[
+        i32a(n), i32a(d.len() as i32), ptr(tbl.0), ptr(xp), ptr(yp), ptr(if mean != 0 { mean } else { inv }), ptr(inv),
+        // (a left-out operand's load still happens: the scale stands in for the bias, read at its offsets)
+        ptr(if scale != 0 { scale } else { inv }), ptr(if bias != 0 { bias } else if scale != 0 { scale } else { inv }),
+        i32a((mean != 0) as i32),
+        i32a((scale != 0) as i32), i32a((bias != 0) as i32),
+    ])
+}
+
+unsafe fn norm_fwd(t: Ty, n: &NormFwd, at: Locate) -> R {
+    let pt = t.param();
+    let (xp, x) = at(&n.x);
+    let (yp, y) = at(&n.y);
+    let rms = n.mode == NORM_RMS;
+    let sd = stat_dims(n.mode, &x, n.mean.as_ref().or(n.inv.as_ref()).map(|g| at(g).1).as_ref())?;
+    let st = packed(pt, &sd);
+    let cnt = st.count();
+    let mut keep = Vec::new();
+    let (mean, inv) = if n.stats_in() {
+        // packed copies in the statistics' type (the kernel reads both with one set of strides)
+        let mut pk = |g: &GTensor| -> Result<u64, cudnnStatus_t> {
+            let (a, v) = at(g);
+            let c = tmp(cnt.max(1) * pt.size())?;
+            convert(t, pt, &sd, v.strides(), a, st.strides(), c.0)?;
+            let q = c.0;
+            keep.push(c);
+            Ok(q)
+        };
+        (pk(n.mean.as_ref().unwrap())?, pk(n.inv.as_ref().unwrap())?)
+    } else {
+        let eps = match &n.eps { Some(g) => scalar(t, at(g).0)?, None => 1e-5 };
+        let mb = tmp(cnt * pt.size())?;
+        let vb = tmp(cnt * pt.size())?;
+        let ib = tmp(cnt * pt.size())?;
+        norm_stats(t, &x, xp, &sd, rms, mb.0, vb.0)?;
+        // inv = 1 / sqrt(var + eps)
+        let z = vec![0; sd.len()];
+        let epsb = tmp(pt.size())?;
+        ew(pt, &Ew::op(8, eps, 0.0, 0.0), &[1], &[0], epsb.0, &[0], epsb.0, &[0], epsb.0)?;
+        ew(pt, &Ew::op(0, 1.0, 1.0, 0.0), &sd, st.strides(), vb.0, &z, epsb.0, st.strides(), ib.0)?;
+        ew(pt, &Ew::op(16, 1.0, 0.0, 0.0), &sd, st.strides(), ib.0, &z, ib.0, st.strides(), ib.0)?;
+        if n.train {
+            if !rms {
+                if let Some(g) = &n.mean {
+                    out_param(t, mb.0, at(g))?;
+                }
+            }
+            if let Some(g) = &n.inv {
+                out_param(t, ib.0, at(g))?;
+            }
+            // batch norm's running averages: (1 - f) old + f new, the variance unbiased
+            if let (Some(f), Some(orm), Some(orv)) = (&n.factor, &n.out_rm, &n.out_rv) {
+                let f = scalar(t, at(f).0)?;
+                let l = (x.count() / cnt.max(1)) as f64;
+                for (old, out, new, k) in [(&n.in_rm, orm, mb.0, 1.0), (&n.in_rv, orv, vb.0, l / (l - 1.0).max(1.0))] {
+                    let (op, ov) = in_param(t, at(out), &mut keep)?;
+                    let (ip, iv) = match old { Some(g) => in_param(t, at(g), &mut keep)?, None => (op, ov.clone()) };
+                    let (a1, a2) = if old.is_some() { (1.0 - f, f * k) } else { (0.0, f * k) };
+                    let res = tmp(cnt * pt.size())?;
+                    ew(pt, &Ew::op(0, a1, a2, 0.0), &sd, &bcast(&iv, &st)?, ip, st.strides(), new, st.strides(), res.0)?;
+                    out_param(t, res.0, at(out))?;
+                }
+            }
+        }
+        let r = (mb.0, ib.0);
+        keep.extend([mb, vb, ib, epsb]);
+        r
+    };
+    let (sp, sv) = in_param(t, at(&n.scale), &mut keep)?;
+    let bp = match &n.bias {
+        Some(g) => {
+            let (b, bv) = in_param(t, at(g), &mut keep)?;
+            if bv.dims() != sv.dims() || bv.strides() != sv.strides() {
+                // (the kernel reads both with the scale's strides)
+                let c = tmp(sv.count().max(1) * pt.size())?;
+                copy(pt, bv.dims(), &bcast(&bv, &sv)?, b, sv.strides(), c.0)?;
+                let q = c.0;
+                keep.push(c);
+                q
+            } else {
+                b
+            }
+        }
+        None => 0,
+    };
+    apply_norm(t, &x, xp, &y, yp, &st, if rms { 0 } else { mean }, inv, Some(&sv), sp, bp)
+}
+
+unsafe fn norm_bwd(t: Ty, n: &NormBwd, at: Locate) -> R {
+    // in the statistics' type throughout (float for half data), packed temporaries of x's dims
+    let w = t.param();
+    let mut keep = Vec::new();
+    let (xp, x) = in_param(t, at(&n.x), &mut keep)?;
+    let (dyp, dy) = in_param(t, at(&n.dy), &mut keep)?;
+    let (ip, iv) = in_param(t, at(&n.inv), &mut keep)?;
+    let mean = match &n.mean { Some(g) => Some(in_param(t, at(g), &mut keep)?), None => None };
+    let (sp, sv) = in_param(t, at(&n.scale), &mut keep)?;
+    let sd = stat_dims(n.mode, &x, Some(&iv))?;
+    let st = packed(w, &sd);
+    let full = packed(w, x.dims());
+    let fs = full.strides().to_vec();
+    let buf = |keep: &mut Vec<Tmp>, cnt: u64| -> Result<u64, cudnnStatus_t> {
+        let b = tmp(cnt.max(1) * w.size())?;
+        let q = b.0;
+        keep.push(b);
+        Ok(q)
+    };
+    let nx = full.count();
+    // xhat, g = dy scale, g xhat
+    let xh = buf(&mut keep, nx)?;
+    match &mean {
+        Some((mp, mv)) => {
+            // (mean with inv's strides: the kernel reads both with one set)
+            let mc = buf(&mut keep, st.count())?;
+            copy(w, &sd, mv.strides(), *mp, st.strides(), mc)?;
+            let ic = buf(&mut keep, st.count())?;
+            copy(w, &sd, iv.strides(), ip, st.strides(), ic)?;
+            apply_norm(w, &x, xp, &full, xh, &st, mc, ic, None, 0, 0)?;
+        }
+        None => {
+            let ic = buf(&mut keep, st.count())?;
+            copy(w, &sd, iv.strides(), ip, st.strides(), ic)?;
+            apply_norm(w, &x, xp, &full, xh, &st, 0, ic, None, 0, 0)?;
+        }
+    }
+    let dims = x.dims().to_vec();
+    let g = buf(&mut keep, nx)?;
+    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, dy.strides(), dyp, &bcast(&sv, &x)?, sp, &fs, g)?;
+    let gx = buf(&mut keep, nx)?;
+    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, g, &fs, xh, &fs, gx)?;
+    // the means over the normalized dims
+    let m2 = buf(&mut keep, st.count())?;
+    reduce_tensor(5, &full, gx, &st, m2, None, 1.0, 0.0)?;
+    let sb = bcast(&st, &full)?;
+    // dx = inv (g - mean(g) - xhat mean(g xhat))
+    let tt = buf(&mut keep, nx)?;
+    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, xh, &sb, m2, &fs, tt)?;
+    ew(w, &Ew::op(0, 1.0, -1.0, 0.0), &dims, &fs, g, &fs, tt, &fs, tt)?;
+    if mean.is_some() {
+        let m1 = buf(&mut keep, st.count())?;
+        reduce_tensor(5, &full, g, &st, m1, None, 1.0, 0.0)?;
+        ew(w, &Ew::op(0, 1.0, -1.0, 0.0), &dims, &fs, tt, &sb, m1, &fs, tt)?;
+    }
+    let ib = bcast(&iv, &full)?;
+    let (dxp, dxv) = at(&n.dx);
+    if w == t {
+        ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, tt, &ib, ip, dxv.strides(), dxp)?;
+    } else {
+        ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, tt, &ib, ip, &fs, tt)?;
+        convert(w, t, &dims, &fs, tt, dxv.strides(), dxp)?;
+    }
+    // dscale = sum dy xhat, dbias = sum dy over the dims the parameters have as 1
+    for (out, prod) in [(&n.dscale, true), (&n.dbias, false)] {
+        let Some(o) = out else { continue };
+        let (op, ov) = at(o);
+        let pp = packed(w, ov.dims());
+        let src = if prod {
+            ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, dy.strides(), dyp, &fs, xh, &fs, tt)?;
+            (tt, full.clone())
+        } else {
+            (dyp, dy.clone())
+        };
+        let r = buf(&mut keep, pp.count())?;
+        reduce_tensor(0, &src.1, src.0, &pp, r, None, 1.0, 0.0)?;
+        convert(w, t, ov.dims(), pp.strides(), r, ov.strides(), op)?;
+    }
+    Ok(())
+}
+
 unsafe fn execute(p: &Plan, vp: &Desc) -> R {
     let uids = vp.i64s(A_VARIANT_PACK_UNIQUE_IDS)?;
     let ptrs = vp.ptrs(A_VARIANT_PACK_DATA_POINTERS)?;
@@ -729,7 +1143,7 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
         o.inputs().into_iter().map(|g| g.uid).chain(o.reads_output().then(|| o.output().uid))
     }).collect();
     for op in &p.ops {
-        for g in op.inputs().into_iter().chain([op.output()]) {
+        for g in op.inputs().into_iter().chain(op.outputs()) {
             if loc.contains_key(&g.uid) {
                 continue;
             }
@@ -761,7 +1175,7 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
                     if read.contains(&g.uid) {
                         convert(gt, t, g.t.dims(), g.t.strides(), a, &ps[..g.t.nd], b.0)?;
                     }
-                    if g.uid == op.output().uid {
+                    if op.outputs().iter().any(|o| o.uid == g.uid) {
                         back.push((g, a, b.0, ps));
                     }
                     let q = b.0;
@@ -822,6 +1236,8 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
             Op::Select { x, b, c, .. } => select(t, &y, yp, &view(x), ins[0], &view(b), ins[1], &view(c), ins[2])?,
             Op::Matmul { a, b, .. } => matmul(t, &view(a), ins[0], &view(b), ins[1], &y, yp)?,
             Op::Reduce { op: rop, x, .. } => reduce_tensor(*rop, &view(x), ins[0], &y, yp, None, 1.0, 0.0)?,
+            Op::NormFwd(n) => norm_fwd(t, n, &|g| (loc[&g.uid].0, view(g)))?,
+            Op::NormBwd(n) => norm_bwd(t, n, &|g| (loc[&g.uid].0, view(g)))?,
         }
     }
     for (g, user, tp, ps) in back {
@@ -955,7 +1371,8 @@ fn finalize(d: &Desc) -> R {
             g_conv(d, n + 2)?;
         }
         D_REDUCTION => need(&[A_REDUCTION_OPERATOR])?,
-        D_OP_CONV_FWD | D_OP_CONV_BWD_DATA | D_OP_CONV_BWD_FILTER | D_OP_POINTWISE | D_OP_MATMUL | D_OP_REDUCTION => {
+        D_OP_CONV_FWD | D_OP_CONV_BWD_DATA | D_OP_CONV_BWD_FILTER | D_OP_POINTWISE | D_OP_MATMUL | D_OP_REDUCTION
+        | D_OP_NORM_FWD | D_OP_NORM_BWD => {
             // an operation the engine cannot run is still a valid one: heuristics then return no engine for its graph
             match op_of(d) {
                 Err(CUDNN_STATUS_NOT_SUPPORTED) | Ok(_) => {}
