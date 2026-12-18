@@ -7,14 +7,15 @@
 //! and dropout, in f32, f64 and f16 (f16 computed in f32). Convolutions are im2col (or the input itself for a 1x1
 //! filter) times the filter on cuBLAS's GEMM kernels (`crate::blas::gemm_launch`), one batched GEMM per group and
 //! chunk of images; backward data is the filter's transpose times dy, then col2im; backward filter one GEMM per
-//! image accumulating into dw. Every algorithm a query lists runs this way, with no workspace (the library allocates
+//! group and chunk (the chunk's columns and dy laid out image-inner), accumulating into dw. Every algorithm a query lists runs this way, with no workspace (the library allocates
 //! its own temporaries). Calls run synchronously after the work already queued on the context's streams.
 //!
 //! Implemented (README, cuDNN): handles, versions, errors; tensor, filter, convolution, activation, pooling, op-tensor,
 //! reduce-tensor, dropout and LRN descriptors; ConvolutionForward / BackwardData / BackwardFilter / BackwardBias,
 //! ConvolutionBiasActivationForward and the algorithm queries; ActivationForward / Backward; SoftmaxForward /
 //! Backward; PoolingForward / Backward; AddTensor, OpTensor, SetTensor, ScaleTensor, TransformTensor, ReduceTensor;
-//! batch normalization (inference, training, backward and their Ex forms with ops BN); DropoutForward / Backward.
+//! batch normalization (inference, training, backward and their Ex forms with ops BN); DropoutForward / Backward;
+//! LRNCrossChannelForward / Backward.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::Arg;
@@ -2156,7 +2157,72 @@ entry! {
 
 // ========================================================================================================= LRN
 
+/// LRN's table (gen_kernels.py LRN_NAMES): N C D H W, x y dy dx strides, magic divisors of C D H W
+fn lrn_table(x: &Tensor, y: &Tensor, dy: &Tensor, dx: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
+    let (d, _) = x.view5()?;
+    let mut v = d.to_vec();
+    for t in [x, y, dy, dx] {
+        v.extend_from_slice(&t.view5()?.1);
+    }
+    for j in 1..5 {
+        let (m, l) = magic(d[j]);
+        v.extend_from_slice(&[m as i32, l]);
+    }
+    Ok(v)
+}
+
+/// (width, look-behind, alpha / width, beta, k): the window of channel c is [c - lb, c - lb + width)
+fn lrn_args(l: &Lrn, t: Ty) -> [Arg<'static>; 5] {
+    let w = l.n as i32;
+    [i32a(w), i32a((w - 1) / 2), t.arg(l.alpha / w as f64), t.arg(l.beta), t.arg(l.k)]
+}
+
 entry! {
+    fn cudnnLRNCrossChannelForward(h: *mut Handle, d: cudnnLRNDescriptor_t, mode: c_int, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
+        handle(h)?;
+        let l = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
+        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+        let t = xt.ty()?;
+        if mode != 0 {
+            return Err(CUDNN_STATUS_BAD_PARAM);
+        }
+        if yt.ty()? != t || xt.nd < 4 {
+            return Err(fail("LRNCrossChannelForward: x and y of one type, 4 or 5 dims", CUDNN_STATUS_BAD_PARAM));
+        }
+        same_dims(xt, yt)?;
+        let tb = table(&lrn_table(xt, yt, yt, xt)?)?;
+        let n = i32n(xt.count())?;
+        let be = scal(t, beta)?;
+        let [a0, a1, a2, a3, a4] = lrn_args(l, t);
+        launch1(&format!("lrn_fwd_{}", t.sfx()), n as u64, &[
+            i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), t.arg(scal(t, alpha)?), t.arg(be),
+            i32a((be != 0.0) as i32),
+        ])
+    }
+    fn cudnnLRNCrossChannelBackward(h: *mut Handle, d: cudnnLRNDescriptor_t, mode: c_int, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
+        handle(h)?;
+        let l = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
+        let (yt, dyt, xt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(xd)?, tensor(dxd)?);
+        let t = xt.ty()?;
+        if mode != 0 {
+            return Err(CUDNN_STATUS_BAD_PARAM);
+        }
+        if [&*yt, &*dyt, &*dxt].iter().any(|v| v.ty().ok() != Some(t)) || xt.nd < 4 {
+            return Err(fail("LRNCrossChannelBackward: tensors of one type, 4 or 5 dims", CUDNN_STATUS_BAD_PARAM));
+        }
+        same_dims(xt, yt)?;
+        same_dims(xt, dyt)?;
+        same_dims(xt, dxt)?;
+        let tb = table(&lrn_table(xt, yt, dyt, dxt)?)?;
+        let n = i32n(xt.count())?;
+        let be = scal(t, beta)?;
+        let [a0, a1, a2, a3, a4] = lrn_args(l, t);
+        launch1(&format!("lrn_bwd_{}", t.sfx()), n as u64, &[
+            i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), ptr(dy as u64), ptr(dx as u64),
+            t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
+        ])
+    }
+
     fn cudnnCreateLRNDescriptor(d: *mut cudnnLRNDescriptor_t) {
         create(d, Lrn { n: 5, alpha: 1e-4, beta: 0.75, k: 2.0 })
     }

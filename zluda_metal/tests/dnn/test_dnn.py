@@ -744,6 +744,81 @@ def reduce_split(d):
     return err, 1.0
 
 
+# ------------------------------------------------------------------------------------------------------- LRN
+
+def lrn_ref(x, n, alpha, beta, k):
+    """(y, the scales s): s_c = k + alpha / n sum of x^2 over channels [c - (n - 1) // 2, ..+n), y = x s^-beta"""
+    C = x.shape[1]
+    lb = (n - 1) // 2
+    sq = x * x
+    s = np.empty_like(x)
+    for c in range(C):
+        lo, hi = max(c - lb, 0), min(c - lb + n, C)
+        s[:, c] = k + alpha / n * sq[:, lo:hi].sum(axis=1)
+    return x * s ** -beta, s
+
+
+def lrn_bwd_ref(x, dy, n, alpha, beta, k):
+    y, s = lrn_ref(x, n, alpha, beta, k)
+    C = x.shape[1]
+    lb = (n - 1) // 2
+    t = dy * y / s
+    dx = dy * s ** -beta
+    for j in range(C):
+        # the channels c whose window holds j
+        lo, hi = max(j + lb - n + 1, 0), min(j + lb + 1, C)
+        dx[:, j] -= 2 * alpha / n * beta * x[:, j] * t[:, lo:hi].sum(axis=1)
+    return dx
+
+
+@case
+def lrn(d):
+    err = 0.0
+    # the backward reference against central differences
+    x = rng.standard_normal((1, 6, 2, 3))
+    dy = rng.standard_normal(x.shape)
+    g = lrn_bwd_ref(x, dy, 3, 0.7, 0.75, 1.5)
+    num = np.zeros_like(x)
+    for idx in np.ndindex(x.shape):
+        xp, xm = x.copy(), x.copy()
+        xp[idx] += 1e-6
+        xm[idx] -= 1e-6
+        num[idx] = ((lrn_ref(xp, 3, 0.7, 0.75, 1.5)[0] - lrn_ref(xm, 3, 0.7, 0.75, 1.5)[0]) * dy).sum() / 2e-6
+    err = max(err, rel(g, num) / 1e-6)
+    for dt, n, alpha, beta, k, lay in ((np.float32, 5, 1e-2, 0.75, 2.0, "nchw"), (np.float64, 4, 0.5, 0.6, 1.0, "nhwc"),
+                                       (np.float16, 3, 0.1, 0.75, 1.0, "nchw"), (np.float32, 1, 0.3, 0.9, 1.5, "pad")):
+        x = rng.standard_normal((2, 7, 4, 5)).astype(dt)
+        xf = x.astype(np.float64)
+        ld = c_void_p()
+        d.call("cudnnCreateLRNDescriptor", ctypes.byref(ld))
+        d.l.cudnnSetLRNDescriptor.argtypes = [c_void_p, ctypes.c_uint, c_double, c_double, c_double]
+        d.call("cudnnSetLRNDescriptor", ld, n, alpha, beta, k)
+        xb, xst = strided(x, lay)
+        y0 = rng.standard_normal(x.shape).astype(dt)
+        yb, yst = strided(y0, lay)
+        xd, yd = d.tensor(dt, x.shape, xst), d.tensor(dt, x.shape, yst)
+        py = d.put(yb)
+        d.call("cudnnLRNCrossChannelForward", d.h, ld, 0, scal(1.5, dt), xd, d.put(xb), scal(0.5, dt), yd, py)
+        yref = lrn_ref(xf, n, alpha, beta, k)[0]
+        tol = {np.float32: 1e-5, np.float64: 1e-12, np.float16: 4e-3}[dt]
+        e1 = rel(unstride(d.get_raw(py, yb), x.shape, yst, np.float64), 1.5 * yref + 0.5 * y0.astype(np.float64)) / tol
+        dy = rng.standard_normal(x.shape).astype(dt)
+        dx0 = rng.standard_normal(x.shape).astype(dt)
+        y = yref.astype(dt)
+        ybb, _ = strided(y, lay)
+        dyb, _ = strided(dy, lay)
+        dxb, _ = strided(dx0, lay)
+        pdx = d.put(dxb)
+        d.call("cudnnLRNCrossChannelBackward", d.h, ld, 0, scal(1.0, dt), yd, d.put(ybb), yd, d.put(dyb), xd,
+               d.put(xb), scal(0.25, dt), xd, pdx)
+        want = lrn_bwd_ref(xf, dy.astype(np.float64), n, alpha, beta, k) + 0.25 * dx0.astype(np.float64)
+        e2 = rel(unstride(d.get_raw(pdx, dxb), x.shape, xst, np.float64), want) / tol / 4
+        if max(e1, e2) > 1:
+            print("  lrn %s n %d %s: fwd %.3g bwd %.3g" % (np.dtype(dt).name, n, lay, e1 * tol, e2 * tol * 4))
+        err = max(err, e1, e2)
+    return err, 1.0
+
+
 # ------------------------------------------------------------------------------------------- batch normalization
 
 @case

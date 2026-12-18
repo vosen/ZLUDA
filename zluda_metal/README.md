@@ -724,6 +724,7 @@ when `beta` is 0):
 * `ReduceTensor`: add, mul, min, max, amax, avg, norm1, norm2, mul without zeros, with 32-bit indices for min / max / amax.
 * Batch normalization (per-activation and spatial): `DeriveBNTensorDescriptor`, forward inference, forward
   training (running averages, saved mean and inverse variance), backward, and the `Ex` forms with op BN.
+* LRN cross-channel forward / backward (the backward pass recomputes each window's sum from x).
 * Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
   for the backward pass.
 * Handles, streams, versions, error strings, callbacks.
@@ -739,7 +740,7 @@ of few outputs across several workgroups (a second launch costs more than the pa
 taps and a unit-stride col2im (no change).
 
 Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend (graph) API that cuDNN 9 frontends use,
-LRN and divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
+divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
 `tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries).
 
 ### Stream order of the libraries

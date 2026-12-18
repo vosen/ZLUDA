@@ -774,6 +774,84 @@ def col2im(t):
     return k.text()
 
 
+# ------------------------------------------------------------------------------------------------------- LRN
+
+LRN_NAMES = ["N", "C", "D", "H", "W"] + ["%s%d" % (o, j) for o in ("xs", "ys", "dys", "dxs") for j in range(5)]
+for _d in ("C", "D", "H", "W"):
+    LRN_NAMES += ["m_" + _d, "l_" + _d]
+
+
+def lrn_params(k):
+    return {nm: k.load("sh", k.const(j, "i32")) for j, nm in enumerate(LRN_NAMES)}
+
+
+def lrn_scale(k, p, n, c, d, h, w, t, ct):
+    """k + a sum of x^2 over the channel window of c: [c - lb, c - lb + width) within [0, C)"""
+    base = dot5(k, [n, k.const(0, "i32"), d, h, w], [p["xs%d" % j] for j in range(5)])
+    lo = k.maxs(k.sub(c, "lb"), 0)
+    hi = k.mins(k.add(k.sub(c, "lb"), "width"), p["C"])
+    with k.for_(lo, hi, 1, [k.const(0.0, ct)]) as (cc, (acc,)):
+        v = ld(k, "x", k.add(base, k.mul(cc, p["xs1"])), t)
+        k.yield_(k.fma(v, v, acc))
+    return k.fma("a", k._last_for.results[0], "kk")
+
+
+def npow(k, s, pw):
+    """s^-pw for s > 0 (the scale is at least k >= 1e-5)"""
+    return k.math("exp", k.mul(k.neg(pw), k.math("log", s)))
+
+
+def lrn_fwd(t):
+    """y = alpha x (k + a sum x^2)^-beta + beta y, a = lrnAlpha / width, the sum over the channel window"""
+    ct = ctype(t)
+    k = Kernel("lrn_fwd_" + t, [("n", "i32"), ("sh", buf("i32")), ("width", "i32"), ("lb", "i32"), ("a", ct),
+                                ("pw", ct), ("kk", ct), ("x", buf(t)), ("y", buf(t)), ("alpha", ct), ("beta", ct),
+                                ("bnz", "i32")])
+    p = lrn_params(k)
+    with k.grid_loop("n") as i:
+        n, c, d, h, w = split_magic(k, p, i, ["C", "D", "H", "W"])
+        sc = lrn_scale(k, p, n, c, d, h, w, t, ct)
+        xv = ld(k, "x", dot5(k, [n, c, d, h, w], [p["xs%d" % j] for j in range(5)]), t)
+        r = k.mul("alpha", k.mul(xv, npow(k, sc, "pw")))
+        yo = dot5(k, [n, c, d, h, w], [p["ys%d" % j] for j in range(5)])
+        r = blend(k, r, "beta", "bnz", "y", yo, t)
+        st(k, r, "y", yo, t)
+    return k.text()
+
+
+def lrn_bwd(t):
+    """dx_j = alpha (dy_j s_j^-pw - 2 a pw x_j sum over the windows c holding j of dy_c y_c / s_c) + beta dx_j,
+    s_c = k + a sum x^2 over c's window (recomputed from x)"""
+    ct = ctype(t)
+    k = Kernel("lrn_bwd_" + t, [("n", "i32"), ("sh", buf("i32")), ("width", "i32"), ("lb", "i32"), ("a", ct),
+                                ("pw", ct), ("kk", ct), ("x", buf(t)), ("y", buf(t)), ("dy", buf(t)), ("dx", buf(t)),
+                                ("alpha", ct), ("beta", ct), ("bnz", "i32")])
+    p = lrn_params(k)
+    with k.grid_loop("n") as i:
+        n, c, d, h, w = split_magic(k, p, i, ["C", "D", "H", "W"])
+        sj = lrn_scale(k, p, n, c, d, h, w, t, ct)
+        xj = ld(k, "x", dot5(k, [n, c, d, h, w], [p["xs%d" % j] for j in range(5)]), t)
+        dyj = ld(k, "dy", dot5(k, [n, c, d, h, w], [p["dys%d" % j] for j in range(5)]), t)
+        # c's window holds j when c - lb <= j < c - lb + width: c in (j + lb - width, j + lb]
+        lo = k.maxs(k.add(k.sub(c, "width"), k.add("lb", 1)), 0)
+        hi = k.mins(k.add(k.add(c, "lb"), 1), p["C"])
+        ybase = dot5(k, [n, k.const(0, "i32"), d, h, w], [p["ys%d" % j] for j in range(5)])
+        dybase = dot5(k, [n, k.const(0, "i32"), d, h, w], [p["dys%d" % j] for j in range(5)])
+        with k.for_(lo, hi, 1, [k.const(0.0, ct)]) as (cc, (acc,)):
+            sc = lrn_scale(k, p, n, cc, d, h, w, t, ct)
+            yc = ld(k, "y", k.add(ybase, k.mul(cc, p["ys1"])), t)
+            dyc = ld(k, "dy", k.add(dybase, k.mul(cc, p["dys1"])), t)
+            k.yield_(k.add(acc, k.divf(k.mul(dyc, yc), sc)))
+        tot = k._last_for.results[0]
+        two = k.const(2.0, ct)
+        g = k.sub(k.mul(dyj, npow(k, sj, "pw")), k.mul(k.mul(k.mul(two, "a"), "pw"), k.mul(xj, tot)))
+        r = k.mul("alpha", g)
+        xo = dot5(k, [n, c, d, h, w], [p["dxs%d" % j] for j in range(5)])
+        r = blend(k, r, "beta", "bnz", "dx", xo, t)
+        st(k, r, "dx", xo, t)
+    return k.text()
+
+
 # ----------------------------------------------------------------------------------------- batch normalization
 
 def bn_apply(t):
@@ -903,7 +981,7 @@ def main():
     out = []
     for t in TYPES:
         out += [ew(t), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
-                bn_apply(t), bn_bwd(t), dropout(t)]
+                bn_apply(t), bn_bwd(t), dropout(t), lrn_fwd(t), lrn_bwd(t)]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):
         out.append(reduce_k(t, o))
     for ct in ("f32", "f64"):
