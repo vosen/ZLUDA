@@ -10,10 +10,11 @@
 //!   and columns are factored with threshold partial pivoting (a pivot at least 0.1 of its column's largest, among
 //!   the fully summed rows), a column without one delayed to the parent front; one step of iterative refinement.
 //!   A 30^3 grid 5.9 s -> 0.6, a 300^2 grid 1.3 -> 0.5, a 12000-row saddle-point matrix (zero diagonal block)
-//!   135 -> 3.2
-//! * LU otherwise (and the low-level csrlu, eigvsi): left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
-//!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
-//!   the symbolic estimate says they are dense are reduced by the sparse part and finished by a blocked dense LU.
+//!   135 -> 3.2. csreigvsi's A - mu I too (any nonzero pivot taken, no refinement)
+//! * LU otherwise (and the low-level csrlu): left-looking (Gilbert and Peierls: a sparse triangular solve per
+//!   column, its pattern by depth-first search on L's graph) with partial pivoting, A Q = P^T L U, while the
+//!   factors are sparse; the trailing columns where the symbolic estimate says they are dense are reduced by the
+//!   sparse part and finished by a blocked dense LU.
 //!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
 //!   dense tail, 1.2 with its trailing updates on four threads (SuperLU 5.2 with its best ordering); a 30^3 grid
 //!   8.4 -> 5.9
@@ -502,15 +503,7 @@ pub(super) struct Lu<N> {
 /// would overstate the fill) left-looking with partial pivoting. ZLUDA_SPLU_MF=0 / 1 forces either.
 pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
     let g = more::sym_graph(a.n, &a.rp, &a.ci);
-    let off = (0..a.n).map(|i| a.ci[a.rp[i]..a.rp[i + 1]].iter().filter(|&&j| j != i).count()).sum::<usize>();
-    // the pairs of entries mirrored: those off the diagonal less the graph's edges
-    let pairs = off.saturating_sub(g.iter().map(Vec::len).sum::<usize>() / 2);
-    let mf = match std::env::var("ZLUDA_SPLU_MF").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => 2 * pairs >= (MF_SYMMETRY * off as f64) as usize,
-    };
-    if !mf {
+    if !use_mf(a, &g) {
         drop(g);
         return lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b));
     }
@@ -525,9 +518,49 @@ pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
     Ok(x)
 }
 
+/// Whether LU is multifrontal: A's pattern mostly symmetric (g its graph), or as ZLUDA_SPLU_MF=0 / 1 says
+fn use_mf<N: Sc>(a: &Csr<N>, g: &[Vec<usize>]) -> bool {
+    let off = (0..a.n).map(|i| a.ci[a.rp[i]..a.rp[i + 1]].iter().filter(|&&j| j != i).count()).sum::<usize>();
+    // the pairs of entries mirrored: those off the diagonal less the graph's edges
+    let pairs = off.saturating_sub(g.iter().map(Vec::len).sum::<usize>() / 2);
+    match std::env::var("ZLUDA_SPLU_MF").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => 2 * pairs >= (MF_SYMMETRY * off as f64) as usize,
+    }
+}
+
+/// An LU for repeated solves
+pub(super) enum AnyLu<N> {
+    Mf(Mf<N>),
+    Left(Lu<N>),
+}
+
+impl<N: Sc> AnyLu<N> {
+    pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
+        match self {
+            AnyLu::Mf(f) => f.solve(b),
+            AnyLu::Left(f) => f.solve(b),
+        }
+    }
+}
+
+/// The LU of a matrix meant to be nearly singular (inverse iteration's A - mu I): multifrontal for a mostly
+/// symmetric pattern (any nonzero pivot taken), else (or where that finds no pivot) left-looking with a pivot at or
+/// below `tiny` replaced by `tiny`
+pub(super) fn lu_shifted<N: Sc>(a: &Csr<N>, tiny: f64) -> Result<AnyLu<N>, usize> {
+    let g = more::sym_graph(a.n, &a.rp, &a.ci);
+    if use_mf(a, &g) {
+        if let Ok(f) = mf_lu(a, g, 0.0) {
+            return Ok(AnyLu::Mf(f));
+        }
+    }
+    lu_factor(a, 0.0, Some(tiny), true, 1.0).map(AnyLu::Left)
+}
+
 /// A multifrontal LU: B = A(q, q), its fronts' pivots in turn (B's rows `rows[t]` and columns `cols[t]` of each
 /// front's first `np` positions) give P B Q = L U
-struct Mf<N> {
+pub(super) struct Mf<N> {
     q: Vec<usize>,
     fronts: Vec<Front<N>>,
 }

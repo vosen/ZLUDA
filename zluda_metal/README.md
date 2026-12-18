@@ -672,7 +672,8 @@ dense updates run on up to 8 threads. 5-point 2D Laplacians of 90000 rows: Chole
 7-point 3D, 27000 rows: 0.4 s (1.7 s up-looking), 0.6 s (5.9 s left-looking) and 2.4 s (13.9 s by Givens rotations)
 (scipy's SuperLU: 3.4 s for the LU); a 12000-row saddle-point matrix (zero diagonal block): LU 3.2 s (135 s
 left-looking); a random 8000 x 8000 at 5 per row: LU 1.3 s, QR 6.2 s (80 s and 89 s with nested dissection alone,
-no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the left-looking LU. Smaller matrices and a solve meeting a
+no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the same LUs (any nonzero pivot taken; the
+left-looking one replaces a vanishing pivot by a tiny one). Smaller matrices and a solve meeting a
 pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
 Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
 own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
