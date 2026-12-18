@@ -236,7 +236,9 @@ AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
 * level 3: S / D `gemm gemmStridedBatched gemmBatched symm syrk syr2k syrkx trmm trsm trsmBatched geam dgmm`; C / Z
   `gemm gemm3m gemmStridedBatched gemmBatched hemm symm herk syrk her2k syr2k herkx syrkx trmm trsm trsmBatched
   geam dgmm`; `Hgemm`, `HgemmStridedBatched`, `HgemmBatched`, `GemmEx`, `GemmStridedBatchedEx`,
-  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64;
+  `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64, and
+  complex f32 / f64 (A, B and C of one type with its compute type, `CUBLAS_COMPUTE_32F` / `_64F` or the legacy
+  data type: the C / Z gemm kernels);
   `SgemmEx` (f32 scalars and accumulation; A / B f32, f16 or bf16, C that type or f32), `CgemmEx` (complex f32);
   `GemmEx`, `GemmStridedBatchedEx`, `GemmBatchedEx` for int8 A / B into an int32 C (`CUBLAS_COMPUTE_32I` or
   `_32I_PEDANTIC`, int32 alpha / beta; exact integer arithmetic, wrapping on overflow): A and B copied to f16 for
@@ -704,18 +706,58 @@ Exported from this library for a `libnvidia-ml.so.1` link, written from the docu
 memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
 (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
 
+### cuDNN (`src/dnn.rs`)
+
+cuDNN's legacy descriptor API (through a `libcudnn.so.9` link; signatures and enum values from CUDA.jl's MIT
+bindings), on cuBLAS's GEMMs and its own kernels (MLIR, `dnn/gen_kernels.py` on `mlir/mlirgen.py`, `dnn/build.sh`,
+checked-in `dnn/zluda_dnn.agx.o`). Float, double and half tensors (half computed in float), any strides (up to 8
+dimensions for the pointwise ops and reductions), broadcasting where cuDNN allows it, and `alpha` / `beta` blending throughout (the output is not read
+when `beta` is 0):
+
+* Convolution forward, backward data, backward filter and backward bias, 1 to 3 spatial dimensions, with padding, strides,
+  dilation, groups, convolution or cross-correlation, NCHW / NHWC or any strides: im2col into column chunks of at
+  most 256 MiB (`ZLUDA_CUDNN_COL_BYTES` sets another cap, for tests) and a batched GEMM per group (a pointwise
+  convolution on packed tensors skips im2col), col2im for backward data; backward filter lays a chunk's columns
+  out `[crs][image][pq]` and `dy` `[k][image][pq]`, one GEMM a group over the whole chunk. `ConvolutionBiasActivationForward`. The `Get` / `Find` / `FindEx` algorithm queries answer every
+  algorithm with the same implementation and zero workspace; `GetConvolution*OutputDim`.
+* `OpTensor` (add, mul, min, max, sqrt, not), `AddTensor`, `TransformTensor`, `SetTensor`, `ScaleTensor`.
+* Activation forward / backward: sigmoid, ReLU, tanh, clipped ReLU, ELU, identity, swish.
+* Softmax forward / backward (fast, accurate, log; instance or channel mode).
+* Pooling forward / backward, 1 to 3 spatial dimensions: max, max deterministic, average including or excluding padding.
+* `ReduceTensor`: add, mul, min, max, amax, avg, norm1, norm2, mul without zeros, with 32-bit indices for min / max / amax.
+* Batch normalization (per-activation and spatial): `DeriveBNTensorDescriptor`, forward inference, forward
+  training (running averages, saved mean and inverse variance), backward, and the `Ex` forms with op BN.
+* LRN cross-channel forward / backward (the backward pass recomputes each window's sum from x).
+* Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
+  for the backward pass.
+* Handles, streams, versions, error strings, callbacks.
+
+Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' shape tables carry Granlund and
+Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
+activation-backward and reduction kernels choose their op outside the element loop (one branch-free loop per op and
+activation pair the host uses); im2col writes four outputs a thread; workgroup reductions combine within a SIMD group
+by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 36 us,
+its backward filter for 8 images 365 -> 152 us, ReLU over 8x64x56x56 floats 74 -> 41 us, batch normalization
+training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried and dropped: splitting a reduction
+of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
+taps and a unit-stride col2im (no change).
+
+Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend (graph) API that cuDNN 9 frontends use,
+divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
+`tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries).
+
 ### Stream order of the libraries
 
 The library calls run their kernels at once on the calling thread. Each call that works on device data first waits for the work already submitted to the current context's streams, so it sees it in stream order. During a stream capture by the calling thread (or a global one) such a call is refused with the library's NOT_SUPPORTED status (cuRAND: LAUNCH_FAILURE) and the capture is invalidated; handle, plan and descriptor calls still work (`tests/libs/test_stream_order.py`).
 
 ### Testing and profiling the libraries
 
-Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
+Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,dnn,nvml}/test_*.py
 --lib target/debug/libzluda_metal.so`. `tests/libs/link/run.sh [LIB]` links a C program (built by clang, prototypes
 declared in it, no NVIDIA headers) the way an application built against the libraries is linked, by their sonames
 (`libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcufft.so.11 libcurand.so.10 libcusparse.so.12
-libcusolver.so.11 libnvidia-ml.so.1`, links to libzluda_metal.so), and checks that one buffer from `cuMemAlloc`
-serves cuBLAS, cuFFT, cuRAND, cuSPARSE and cuSOLVER calls against host references. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
+libcusolver.so.11 libcudnn.so.9 libnvidia-ml.so.1`, links to libzluda_metal.so), and checks that one buffer from
+`cuMemAlloc` serves cuBLAS, cuFFT, cuRAND, cuSPARSE, cuSOLVER and cuDNN calls against host references. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
 NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_AGX_STATS`) and names the
 slowest kernels; each case runs in its own process. What the simulator charges a small launch (`AGX_DEBUG_TIME=1`
 prints it): ~3 us fixed (2.3 us launch, 0.7 us when it stores), about 104 ns per distinct 64-byte line of code

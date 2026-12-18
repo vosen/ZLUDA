@@ -1,6 +1,7 @@
 /* An application's view of the libraries: this program is linked the way one built against CUDA is
  * (-l:libcuda.so.1 -l:libcublas.so.12 -l:libcublasLt.so.12 -l:libcufft.so.11 -l:libcurand.so.10
- * -l:libcusparse.so.12 -l:libcusolver.so.11 -l:libnvidia-ml.so.1, links to libzluda_metal.so: run.sh) and calls
+ * -l:libcusparse.so.12 -l:libcusolver.so.11 -l:libcudnn.so.9 -l:libnvidia-ml.so.1, links to libzluda_metal.so:
+ * run.sh) and calls
  * each library through the dynamic linker. The prototypes are declared here from the libraries' public
  * documentation and the MIT-licensed CUDA.jl bindings (no NVIDIA headers). Checks: the driver context, memory and
  * library handles are one library's state (a buffer from cuMemAlloc is used by every library), and each result
@@ -52,6 +53,17 @@ int cusolverDnDestroy(handle);
 int cusolverDnSgetrf_bufferSize(handle, int, int, dptr, int, int *);
 int cusolverDnSgetrf(handle, int, int, dptr, int, dptr, dptr, dptr);
 int cusolverDnSgetrs(handle, int, int, int, dptr, int, dptr, dptr, int, dptr);
+
+int cudnnCreate(handle *);
+int cudnnDestroy(handle);
+int cudnnCreateTensorDescriptor(handle *);
+int cudnnSetTensor4dDescriptor(handle, int, int, int, int, int, int);
+int cudnnCreateFilterDescriptor(handle *);
+int cudnnSetFilter4dDescriptor(handle, int, int, int, int, int, int);
+int cudnnCreateConvolutionDescriptor(handle *);
+int cudnnSetConvolution2dDescriptor(handle, int, int, int, int, int, int, int, int);
+int cudnnConvolutionForward(handle, const void *, handle, dptr, handle, dptr, handle, int, dptr, size_t, const void *,
+                            handle, dptr);
 
 int nvmlInit_v2(void);
 int nvmlDeviceGetCount_v2(unsigned *);
@@ -210,6 +222,45 @@ static void solver(void) {
     cuMemFree_v2(da), cuMemFree_v2(db), cuMemFree_v2(ipiv), cuMemFree_v2(dinfo), cuMemFree_v2(work);
 }
 
+static void dnn(void) {
+    /* a 3x3 cross-correlation, padding 1, of a 1 x 2 x 6 x 5 image by 3 filters (cuDNN's float NCHW) */
+    enum { C = 2, H = 6, W = 5, K = 3 };
+    static float x[C * H * W], w[K * C * 9], y[K * H * W];
+    for (int i = 0; i < C * H * W; i++) x[i] = frand();
+    for (int i = 0; i < K * C * 9; i++) w[i] = frand();
+    handle h, xd, yd, wd, cd;
+    CHECK(cudnnCreate(&h));
+    CHECK(cudnnCreateTensorDescriptor(&xd));
+    CHECK(cudnnCreateTensorDescriptor(&yd));
+    CHECK(cudnnSetTensor4dDescriptor(xd, 0, 0, 1, C, H, W));
+    CHECK(cudnnSetTensor4dDescriptor(yd, 0, 0, 1, K, H, W));
+    CHECK(cudnnCreateFilterDescriptor(&wd));
+    CHECK(cudnnSetFilter4dDescriptor(wd, 0, 0, K, C, 3, 3));
+    CHECK(cudnnCreateConvolutionDescriptor(&cd));
+    CHECK(cudnnSetConvolution2dDescriptor(cd, 1, 1, 1, 1, 1, 1, 1, 0));
+    dptr dx = up(x, sizeof x), dw = up(w, sizeof w), dy = up(NULL, sizeof y);
+    float one = 1, zero = 0;
+    CHECK(cudnnConvolutionForward(h, &one, xd, dx, wd, dw, cd, 0, 0, 0, &zero, yd, dy));
+    CHECK(cuMemcpyDtoH_v2(y, dy, sizeof y));
+    double e = 0;
+    for (int k = 0; k < K; k++)
+        for (int i = 0; i < H; i++)
+            for (int j = 0; j < W; j++) {
+                double s = 0;
+                for (int c = 0; c < C; c++)
+                    for (int r = 0; r < 3; r++)
+                        for (int t = 0; t < 3; t++) {
+                            int ii = i + r - 1, jj = j + t - 1;
+                            if (ii >= 0 && ii < H && jj >= 0 && jj < W)
+                                s += x[(c * H + ii) * W + jj] * w[((k * C + c) * 3 + r) * 3 + t];
+                        }
+                e = fmax(e, fabs(s - y[(k * H + i) * W + j]));
+            }
+    expect("cudnn", e, 1e-5);
+    CHECK(cudnnDestroy(h));
+    cuMemFree_v2(dx), cuMemFree_v2(dw), cuMemFree_v2(dy);
+}
+
 int main(void) {
     int dev;
     handle ctx;
@@ -227,6 +278,7 @@ int main(void) {
     rng();
     sparse();
     solver();
+    dnn();
     CHECK(cuCtxDestroy_v2(ctx));
     printf("---- %s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

@@ -872,6 +872,25 @@ fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// A complex GemmEx: Some(CUDA_C_32F / CUDA_C_64F) when A, B and C are all that type and the compute type is
+/// complex f32's (CUBLAS_COMPUTE_32F 68 / 69 and its fast forms 74..77, or the legacy CUDA_C_32F) or f64's
+/// (CUBLAS_COMPUTE_64F 70 / 71, or CUDA_C_64F); None for real types
+fn complex_ex(at: c_int, bt: c_int, ct: c_int, compute: c_int) -> Result<Option<c_int>, cublasStatus_t> {
+    if !matches!(at, CUDA_C_32F | CUDA_C_64F) && !matches!(ct, CUDA_C_32F | CUDA_C_64F) {
+        return Ok(None);
+    }
+    let ok = at == bt && at == ct && if at == CUDA_C_32F {
+        matches!(compute, 68 | 69 | 74 | 75 | 76 | 77 | CUDA_C_32F)
+    } else {
+        matches!(compute, 70 | 71 | CUDA_C_64F)
+    };
+    if ok {
+        Ok(Some(at))
+    } else {
+        Err(fail(format!("complex GemmEx: types A {at} B {bt} C {ct}, compute {compute}"), CUBLAS_STATUS_NOT_SUPPORTED))
+    }
+}
+
 /// kernel of a GemmEx: (name, alpha / beta bytes) from the data types (A and B alike) and the compute type, and
 /// alpha / beta (of the compute type: half for CUBLAS_COMPUTE_16F)
 unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, compute: c_int, alpha: *const c_void,
@@ -2957,16 +2976,31 @@ entry! {
     }
     fn cublasGemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: c_int, compute: c_int, _algo: c_int) {
         check(h)?;
+        match complex_ex(at, bt, ct, compute)? {
+            Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
+            Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
+            None => {}
+        }
         let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
         gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
     }
     fn cublasGemmStridedBatchedEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: c_int, lda: c_int, sa: i64, b: *const c_void, bt: c_int, ldb: c_int, sb: i64, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: c_int, sc: i64, batch: c_int, compute: c_int, _algo: c_int) {
         check(h)?;
+        match complex_ex(at, bt, ct, compute)? {
+            Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
+            Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
+            None => {}
+        }
         let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
         gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, sa, b as u64, ldb, sb, be, c as u64, ldc, sc, batch)
     }
     fn cublasGemmBatchedEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const *const c_void, at: c_int, lda: c_int, b: *const *const c_void, bt: c_int, ldb: c_int, beta: *const c_void, c: *const *mut c_void, ct: c_int, ldc: c_int, batch: c_int, compute: c_int, _algo: c_int) {
         check(h)?;
+        match complex_ex(at, bt, ct, compute)? {
+            Some(CUDA_C_32F) => return ok(cublasCgemmBatched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch)),
+            Some(_) => return ok(cublasZgemmBatched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch)),
+            None => {}
+        }
         let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
         gemm_launch_p(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
     }
