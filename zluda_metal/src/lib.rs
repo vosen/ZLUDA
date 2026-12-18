@@ -9,6 +9,7 @@ pub mod blas;
 pub mod fft;
 pub mod sparse;
 pub mod rand;
+pub mod dnn;
 pub mod blaslt;
 pub mod nvml;
 pub mod mlirlib;

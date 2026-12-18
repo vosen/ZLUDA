@@ -8,7 +8,7 @@ lib="$(realpath "${1:-$here/../../../target/release/libzluda_metal.so}")"
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 names="libcuda.so.1 libcublas.so.12 libcublasLt.so.12 libcufft.so.11 libcurand.so.10 libcusparse.so.12
-       libcusolver.so.11 libnvidia-ml.so.1"
+       libcusolver.so.11 libcudnn.so.9 libnvidia-ml.so.1"
 link=()
 for n in $names; do
     ln -s "$lib" "$out/$n"

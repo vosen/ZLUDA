@@ -125,6 +125,8 @@ fn main() {
     build_mlir_kernels(&out, "rand", "zluda_rand.agx.o");
     // 7. cuSOLVER's (src/solver.rs; it also runs the cuBLAS kernels)
     build_mlir_kernels(&out, "solver", "zluda_solver.agx.o");
+    // 8. cuDNN's (src/dnn.rs)
+    build_mlir_kernels(&out, "dnn", "zluda_dnn.agx.o");
 }
 
 fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {
