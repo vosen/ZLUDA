@@ -1667,6 +1667,11 @@ fn pool_table(p: &Pooling, x: &Tensor, y: &Tensor, dy: Option<&Tensor>, dx: Opti
     v.extend_from_slice(&st);
     v.extend_from_slice(&dy.map_or(Ok(ys), |t| t.view5().map(|v| v.1))?);
     v.extend_from_slice(&dx.map_or(Ok(xs), |t| t.view5().map(|v| v.1))?);
+    // magic divisors (gen_kernels.py POOL_DIVS): C D H W, oD oH oW, the strides
+    for d in [xd[1], xd[2], xd[3], xd[4], yd[2], yd[3], yd[4], st[0], st[1], st[2]] {
+        let (m, l) = magic(d);
+        v.extend_from_slice(&[m as i32, l]);
+    }
     Ok(v)
 }
 

@@ -493,17 +493,13 @@ def pool_params(k):
     names = ["N", "C", "D", "H", "W", "oD", "oH", "oW"] + ["xs%d" % i for i in range(5)] + \
         ["ys%d" % i for i in range(5)] + ["wd", "wh", "ww", "pd", "ph", "pw", "sd", "shh", "sw"] + \
         ["dys%d" % i for i in range(5)] + ["dxs%d" % i for i in range(5)]
+    for d in POOL_DIVS:
+        names += ["m_" + d, "l_" + d]
     return {nm: k.load("sh", k.const(j, "i32")) for j, nm in enumerate(names)}
 
 
-def split5(k, i, dims):
-    """coordinates of i over dims (outermost first)"""
-    cs = []
-    rem = i
-    for d in reversed(dims):
-        cs.append(k.remu(rem, d))
-        rem = k.divu(rem, d)
-    return list(reversed(cs))
+# the pooling table's divisors with magic pairs (src/dnn.rs pool_table)
+POOL_DIVS = ["C", "D", "H", "W", "oD", "oH", "oW", "sd", "shh", "sw"]
 
 
 def dot5(k, cs, ss):
@@ -524,26 +520,29 @@ def window_max(k, p, n, c, od, oh, ow, t, ct):
     ninf = k.const(float("-inf"), ct)
     m1 = k.const(-1, "i32")
     with k.for_(0, p["wd"], 1, [ninf, m1]) as (a, (mx, mi)):
-        d = k.add(d0, a)
-        okd = k.band(k.cmpi("sge", d, 0), k.cmpi("slt", d, p["D"]), "i1")
+        d, okd, od_ = window_coord(k, d0, a, p["D"], xs[2], base)
         with k.for_(0, p["wh"], 1, [mx, mi]) as (b, (mx2, mi2)):
-            h = k.add(h0, b)
-            okh = k.band(okd, k.band(k.cmpi("sge", h, 0), k.cmpi("slt", h, p["H"]), "i1"), "i1")
+            h, okh, oh_ = window_coord(k, h0, b, p["H"], xs[3], od_)
+            okh = k.band(okd, okh, "i1")
+            pab = k.mul(k.add(k.mul(a, p["wh"]), b), p["ww"])
             with k.for_(0, p["ww"], 1, [mx2, mi2]) as (cc, (mx3, mi3)):
-                w = k.add(w0, cc)
-                ok = k.band(okh, k.band(k.cmpi("sge", w, 0), k.cmpi("slt", w, p["W"]), "i1"), "i1")
-                with k.if_(ok, [ct, "i32"]) as f:
-                    off = k.add(base, k.add(k.mul(d, xs[2]), k.add(k.mul(h, xs[3]), k.mul(w, xs[4]))))
-                    v = ld(k, "x", off, t)
-                    pos = k.add(k.mul(k.add(k.mul(a, p["wh"]), b), p["ww"]), cc)
-                    better = k.bor(k.cmpf("ogt", v, mx3), k.cmpi("slt", mi3, 0), "i1")
-                    k.yield_(k.select(better, v, mx3), k.select(better, pos, mi3))
-                    f.else_()
-                    k.yield_(mx3, mi3)
-                k.yield_(*f.results)
+                # branch-free: the clamped element loaded, kept only inside the input
+                w, okw, off = window_coord(k, w0, cc, p["W"], xs[4], oh_)
+                ok = k.band(okh, okw, "i1")
+                v = ld(k, "x", off, t)
+                better = k.band(ok, k.bor(k.cmpf("ogt", v, mx3), k.cmpi("slt", mi3, 0), "i1"), "i1")
+                k.yield_(k.select(better, v, mx3), k.select(better, k.add(pab, cc), mi3))
             k.yield_(*k._last_for.results)
         k.yield_(*k._last_for.results)
     return k._last_for.results
+
+
+def window_coord(k, c0, j, dim, stride, off):
+    """(c0 + j, whether it is inside [0, dim), off + (c0 + j clamped into the dim) stride)"""
+    c = k.add(c0, j)
+    ok = k.band(k.cmpi("sge", c, 0), k.cmpi("slt", c, dim), "i1")
+    cc = k.mins(k.maxs(c, 0), k.sub(dim, 1))
+    return c, ok, k.add(off, k.mul(cc, stride))
 
 
 def pool(t):
@@ -553,7 +552,7 @@ def pool(t):
                              ("alpha", ct), ("beta", ct), ("bnz", "i32")])
     p = pool_params(k)
     with k.grid_loop("n") as i:
-        n, c, od, oh, ow = split5(k, i, [p["N"], p["C"], p["oD"], p["oH"], p["oW"]])
+        n, c, od, oh, ow = split_magic(k, p, i, ["C", "oD", "oH", "oW"])
         ismax = k.bor(k.cmpi("eq", "mode", 0), k.cmpi("eq", "mode", 3), "i1")
         with k.if_(ismax, [ct]) as f:
             mx, _ = window_max(k, p, n, c, od, oh, ow, t, ct)
@@ -566,20 +565,16 @@ def pool(t):
             base = k.add(k.mul(n, xs[0]), k.mul(c, xs[1]))
             zero = k.const(0.0, ct)
             with k.for_(0, p["wd"], 1, [zero, k.const(0, "i32")]) as (a, (s1, c1)):
-                d = k.add(d0, a)
-                okd = k.band(k.cmpi("sge", d, 0), k.cmpi("slt", d, p["D"]), "i1")
+                d, okd, od_ = window_coord(k, d0, a, p["D"], xs[2], base)
                 with k.for_(0, p["wh"], 1, [s1, c1]) as (b, (s2, c2)):
-                    h = k.add(h0, b)
-                    okh = k.band(okd, k.band(k.cmpi("sge", h, 0), k.cmpi("slt", h, p["H"]), "i1"), "i1")
+                    h, okh, oh_ = window_coord(k, h0, b, p["H"], xs[3], od_)
+                    okh = k.band(okd, okh, "i1")
                     with k.for_(0, p["ww"], 1, [s2, c2]) as (cc, (s3, c3)):
-                        w = k.add(w0, cc)
-                        ok = k.band(okh, k.band(k.cmpi("sge", w, 0), k.cmpi("slt", w, p["W"]), "i1"), "i1")
-                        with k.if_(ok, [ct, "i32"]) as g:
-                            off = k.add(base, k.add(k.mul(d, xs[2]), k.add(k.mul(h, xs[3]), k.mul(w, xs[4]))))
-                            k.yield_(k.add(s3, ld(k, "x", off, t)), k.add(c3, 1))
-                            g.else_()
-                            k.yield_(s3, c3)
-                        k.yield_(*g.results)
+                        w, okw, off = window_coord(k, w0, cc, p["W"], xs[4], oh_)
+                        ok = k.band(okh, okw, "i1")
+                        v = ld(k, "x", off, t)
+                        k.yield_(k.add(s3, k.select(ok, v, zero)), k.add(c3, k.select(ok, k.const(1, "i32"),
+                                                                                       k.const(0, "i32"))))
                     k.yield_(*k._last_for.results)
                 k.yield_(*k._last_for.results)
             s, cnt = k._last_for.results
@@ -606,14 +601,14 @@ def pool_bwd(t):
     def orange(x, pad, win, s, on):
         # outputs o with o s - pad <= x <= o s - pad + win - 1: o in [ceil((x + pad - win + 1) / s), (x + pad) / s]
         num = k.add(k.sub(k.add(x, pad), win), 1)
-        lo = k.select(k.cmpi("sle", num, 0), k.const(0, "i32"), k.divu(k.add(num, k.sub(s, 1)), s))
-        hi = k.add(k.divu(k.add(x, pad), s), 1)
+        lo = k.select(k.cmpi("sle", num, 0), k.const(0, "i32"), udiv(k, p, k.add(k.maxs(num, 0), k.sub(p[s], 1)), s))
+        hi = k.add(udiv(k, p, k.add(x, pad), s), 1)
         return lo, k.mins(hi, on)
     with k.grid_loop("n") as i:
-        n, c, d, h, w = split5(k, i, [p["N"], p["C"], p["D"], p["H"], p["W"]])
-        dlo, dhi = orange(d, p["pd"], p["wd"], p["sd"], p["oD"])
-        hlo, hhi = orange(h, p["ph"], p["wh"], p["shh"], p["oH"])
-        wlo, whi = orange(w, p["pw"], p["ww"], p["sw"], p["oW"])
+        n, c, d, h, w = split_magic(k, p, i, ["C", "D", "H", "W"])
+        dlo, dhi = orange(d, p["pd"], p["wd"], "sd", p["oD"])
+        hlo, hhi = orange(h, p["ph"], p["wh"], "shh", p["oH"])
+        wlo, whi = orange(w, p["pw"], p["ww"], "sw", p["oW"])
         zero = k.const(0.0, ct)
         dys = [p["dys%d" % j] for j in range(5)]
         with k.for_(dlo, dhi, 1, [zero]) as (od, (s1,)):
