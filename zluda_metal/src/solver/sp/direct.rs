@@ -59,26 +59,48 @@ fn columns<N: Sc>(n: usize, trip: impl Iterator<Item = (usize, usize, N)>) -> Ve
 
 // ---------------------------------------------------------------------------------------------------- Cholesky
 
-/// x = A^-1 b with A Hermitian positive definite, from its lower triangle; Err(step) when not
+/// P A P^T = L L^H: P the order (p[k] the row of A at step k), L by columns below its diagonal (rows in increasing
+/// order), its diagonal apart (as many entries as steps done)
+pub(super) struct Chol<N> {
+    p: Vec<usize>,
+    lc: Vec<Vec<(usize, N)>>,
+    pub(super) diag: Vec<f64>,
+}
+
+/// x = A^-1 b with A Hermitian positive definite, from its lower triangle; Err(step) when not, or at the first
+/// diagonal entry of L at or below tol
 pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    let (f, fail) = chol_factor(a, true);
+    match f.diag.iter().position(|&d| d <= tol).or(fail) {
+        Some(k) => Err(k),
+        None => Ok(f.solve(b)),
+    }
+}
+
+/// The Cholesky factor of A's lower triangle, of P A P^T with P a fill-reducing order when `order`, else of A
+/// itself; where A is not positive definite it stops, and that step is returned with the factor so far
+pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<usize>) {
     let n = a.n;
     let lower = || {
         (0..n).flat_map(move |i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))).filter(|e| e.1 <= e.0)
     };
     // the ordering, of the full symmetric pattern
-    let mut adj = vec![Vec::new(); n];
-    for (i, j, _) in lower() {
-        if i != j {
-            adj[i].push(j);
-            adj[j].push(i);
+    let p = if order {
+        let mut adj = vec![Vec::new(); n];
+        for (i, j, _) in lower() {
+            if i != j {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
         }
-    }
-    for l in adj.iter_mut() {
-        l.sort_unstable();
-        l.dedup();
-    }
-    let p = more::nested_dissection(&adj);
-    drop(adj);
+        for l in adj.iter_mut() {
+            l.sort_unstable();
+            l.dedup();
+        }
+        more::nested_dissection(&adj)
+    } else {
+        (0..n).collect()
+    };
     let pinv = inverse(&p);
     // B = P A P^T's upper triangle by columns: B(r, c) with r <= c: B(P i, P j) = A(i, j) (i >= j), B(P j, P i) its conjugate
     let up = columns(n, lower().map(|(i, j, v)| {
@@ -138,32 +160,41 @@ pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>,
             d -= y.abs().powi(2);
             lc[i].push((k, y.conj()));
         }
-        if d.is_nan() || d <= 0.0 || d.sqrt() <= tol {
-            return Err(k);
+        if d.is_nan() || d <= 0.0 {
+            diag.truncate(k);
+            return (Chol { p, lc, diag }, Some(k));
         }
         diag[k] = d.sqrt();
     }
-    // L y = P b, L^H z = y, x = P^T z
-    let mut z: Vec<N> = p.iter().map(|&i| b[i]).collect();
-    for j in 0..n {
-        z[j] = z[j].scale(1.0 / diag[j]);
-        let zj = z[j];
-        for &(r, l) in &lc[j] {
-            z[r] = z[r] - l * zj;
+    (Chol { p, lc, diag }, None)
+}
+
+impl<N: Sc> Chol<N> {
+    /// x = A^-1 b of a complete factor: L y = P b, L^H z = y, x = P^T z
+    pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
+        let (p, lc, diag) = (&self.p, &self.lc, &self.diag);
+        let n = p.len();
+        let mut z: Vec<N> = p.iter().map(|&i| b[i]).collect();
+        for j in 0..n {
+            z[j] = z[j].scale(1.0 / diag[j]);
+            let zj = z[j];
+            for &(r, l) in &lc[j] {
+                z[r] = z[r] - l * zj;
+            }
         }
-    }
-    for j in (0..n).rev() {
-        let mut s = z[j];
-        for &(r, l) in &lc[j] {
-            s = s - l.conj() * z[r];
+        for j in (0..n).rev() {
+            let mut s = z[j];
+            for &(r, l) in &lc[j] {
+                s = s - l.conj() * z[r];
+            }
+            z[j] = s.scale(1.0 / diag[j]);
         }
-        z[j] = s.scale(1.0 / diag[j]);
+        let mut out = vec![N::ZERO; n];
+        for (k, &i) in p.iter().enumerate() {
+            out[i] = z[k];
+        }
+        out
     }
-    let mut out = vec![N::ZERO; n];
-    for (k, &i) in p.iter().enumerate() {
-        out[i] = z[k];
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------- LU
@@ -171,23 +202,27 @@ pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>,
 /// A Q = P^T L U: L by columns below its unit diagonal (original row numbers), U by columns above its diagonal
 /// (steps), Q the column order, prow[k] the row pivoted at step k
 pub(super) struct Lu<N> {
-    q: Vec<usize>,
-    prow: Vec<usize>,
+    pub(super) q: Vec<usize>,
+    pub(super) prow: Vec<usize>,
     lcols: Vec<Vec<(usize, N)>>,
     ucols: Vec<Vec<(usize, N)>>,
-    udiag: Vec<N>,
+    pub(super) udiag: Vec<N>,
 }
 
 /// x = A^-1 b by sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol
 pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
-    lu_factor(a, tol, None).map(|f| f.solve(b))
+    lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b))
 }
 
-/// Sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol (with `fix`, such a pivot
-/// is replaced by `fix` instead, as the dense routine's)
-pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>) -> Result<Lu<N>, usize> {
+/// Sparse LU with threshold partial pivoting: the column's own diagonal row is kept while its modulus is at least
+/// `thr` times the largest (thr = 1: partial pivoting); the columns in a fill-reducing order when `order`, else as
+/// they are. Err(step) when a pivot's modulus is at or below tol (with `fix`, such a pivot is replaced by `fix`
+/// instead, as the dense routine's)
+pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>, order: bool, thr: f64)
+    -> Result<Lu<N>, usize> {
     let n = a.n;
-    let q = more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci));
+    let q: Vec<usize> =
+        if order { more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci)) } else { (0..n).collect() };
     let acol = columns(n, (0..n).flat_map(|i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))));
     let none = usize::MAX;
     let mut pinv = vec![none; n]; // original row -> pivot step
@@ -268,6 +303,13 @@ pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>) -> Result
                 piv = r;
             }
         }
+        let dr = q[k];
+        if piv != none && thr < 1.0 && dr != piv && pinv[dr] == none && seen[dr] == k {
+            let v = x[dr].abs();
+            if v != 0.0 && v >= thr * best {
+                piv = dr;
+            }
+        }
         let mut d = if piv == none { N::ZERO } else { x[piv] };
         if piv == none || best <= tol {
             match fix {
@@ -303,6 +345,38 @@ pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>) -> Result
 }
 
 impl<N: Sc> Lu<N> {
+    /// L (its unit diagonal stored) and U as CSR (row offsets, columns, values) in steps: A(prow, q) = L U; U's
+    /// exact zeros off its diagonal are left out
+    #[allow(clippy::type_complexity)]
+    pub(super) fn csr(&self) -> [(Vec<usize>, Vec<usize>, Vec<N>); 2] {
+        let n = self.q.len();
+        let pinv = inverse(&self.prow);
+        let mut lr: Vec<Vec<(usize, N)>> = (0..n).map(|k| vec![(k, N::ONE)]).collect();
+        let mut ur: Vec<Vec<(usize, N)>> = (0..n).map(|k| vec![(k, self.udiag[k])]).collect();
+        for j in 0..n {
+            for &(r, l) in &self.lcols[j] {
+                lr[pinv[r]].push((j, l));
+            }
+            for &(i, u) in &self.ucols[j] {
+                if u.abs() != 0.0 {
+                    ur[i].push((j, u));
+                }
+            }
+        }
+        [lr, ur].map(|rows| {
+            let mut out = (vec![0], Vec::new(), Vec::new());
+            for mut row in rows {
+                row.sort_by_key(|e| e.0);
+                for (c, v) in row {
+                    out.1.push(c);
+                    out.2.push(v);
+                }
+                out.0.push(out.1.len());
+            }
+            out
+        })
+    }
+
     /// x = A^-1 b: L y = P b (rows in original numbering), U z = y, x(q) = z
     pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
         let n = self.q.len();

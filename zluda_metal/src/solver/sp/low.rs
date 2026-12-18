@@ -10,11 +10,22 @@
 //!   |a(j, j)| >= pivot_threshold max |a(i, j)|), Q the identity; XcsrluNnz / csrluExtract give P, Q and L (unit
 //!   diagonal stored), U as CSR in descrL's and descrU's bases with the exact zeros left out.
 //!
+//! Above `SPARSE_MIN` rows csrchol and csrlu factor the sparse matrix itself (sp/direct.rs) in the matrix's own
+//! order, as the dense routine (a fill-reducing reordering is the caller's, with csrsymrcm / csrsymamd /
+//! csrmetisnd and csrperm); csrlu's L and U are then the sparse factors.
+//!
 //! ZeroPivot gives the first j with |R(j, j)|, L(j, j) or |U(j, j)| <= tol, -1 if none. BufferInfo reports the
 //! dense workspace as internal data and a token workspace, which is not used.
 
+use super::direct::{self, SPARSE_MIN};
 use super::more::{apply_qh, back_solve, check_size, dense_of, qr_factor};
 use super::*;
+
+/// A sparse factor of a matrix above SPARSE_MIN rows
+enum Sp<N> {
+    Chol(direct::Chol<N>),
+    Lu(direct::Lu<N>),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -35,6 +46,8 @@ struct State<N> {
     order: Vec<usize>,
     /// Cholesky: the column where A was found not positive definite
     fail: Option<usize>,
+    /// the sparse factor, `a` then empty
+    sp: Option<Sp<N>>,
 }
 
 enum Fac {
@@ -148,7 +161,17 @@ unsafe fn load<T: El>(m: c_int, n: c_int, nnz: c_int, d: Descr, vals: *const T, 
 }
 
 fn fresh<N>(kind: Kind, m: usize, n: usize, a: Vec<N>) -> State<N> {
-    State { kind, m, n, a, factored: false, taus: Vec::new(), order: Vec::new(), fail: None }
+    State { kind, m, n, a, factored: false, taus: Vec::new(), order: Vec::new(), fail: None, sp: None }
+}
+
+/// The n x n A of an analysed info as a sparse matrix
+#[allow(clippy::too_many_arguments)]
+unsafe fn load_sparse<T: El>(n: c_int, nnz: c_int, d: Descr, vals: *const T, rp: *const c_int, ci: *const c_int,
+                             info: &Info, host: bool) -> R<direct::Csr<T::N>> {
+    dims(info, n, n, nnz)?;
+    let (rp, ci) = structure_mn(n, n, nnz, d, rp, ci, host)?;
+    let v = read_vec(vals, nnz as usize, host)?;
+    Ok(direct::Csr { n: n as usize, rp, ci, v })
 }
 
 // ------------------------------------------------------------------------------------------------ QR
@@ -233,8 +256,17 @@ where
         return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
     }
     let info = info_of(info)?;
-    let mut a = load::<T>(n, n, nnz, d, vals, rp, ci, info, host)?;
     let nu = n as usize;
+    if nu > SPARSE_MIN {
+        let (f, fail) = direct::chol_factor(&load_sparse::<T>(n, nnz, d, vals, rp, ci, info, host)?, false);
+        let mut s = fresh(Kind::Chol, nu, nu, Vec::new());
+        s.fail = fail;
+        s.sp = Some(Sp::Chol(f));
+        s.factored = true;
+        info.fac = Some(T::N::hold(s));
+        return Ok(());
+    }
+    let mut a = load::<T>(n, n, nnz, d, vals, rp, ci, info, host)?;
     let fail = chol(nu, &mut a, 0.0).err();
     let mut s = fresh(Kind::Chol, nu, nu, a);
     s.fail = fail;
@@ -259,7 +291,10 @@ where
         return Ok(());
     }
     let mut v = read_vec(b, s.n, host)?;
-    chol_solve(s.n, &s.a, &mut v);
+    match &s.sp {
+        Some(Sp::Chol(f)) => v = f.solve(&v),
+        _ => chol_solve(s.n, &s.a, &mut v),
+    }
     write_vec(x, &v, host)
 }
 
@@ -272,7 +307,10 @@ where
         return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
     }
     let s = state::<T::N>(info_of(info)?, Kind::Chol)?;
-    let d: Vec<f64> = (0..s.n).map(|j| s.a[j + j * s.n].real()).collect();
+    let d: Vec<f64> = match &s.sp {
+        Some(Sp::Chol(f)) => (0..s.n).map(|j| f.diag.get(j).copied().unwrap_or(0.0)).collect(),
+        _ => (0..s.n).map(|j| s.a[j + j * s.n].real()).collect(),
+    };
     write_vec(diag, &d, false)
 }
 
@@ -324,9 +362,21 @@ where
         return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
     }
     let info = info_of(info)?;
-    let mut a = load::<T>(n, n, nnz, d, vals, rp, ci, info, true)?;
     let nu = n as usize;
-    let order = lu_threshold(nu, &mut a, thr.clamp(0.0, 1.0));
+    let thr = if thr.is_nan() { 1.0 } else { thr.clamp(0.0, 1.0) };
+    if nu > SPARSE_MIN {
+        let a = load_sparse::<T>(n, nnz, d, vals, rp, ci, info, true)?;
+        // a zero column keeps a zero pivot, as the dense routine
+        let f = direct::lu_factor(&a, 0.0, Some(0.0), false, thr).map_err(|_| CUSOLVER_STATUS_INTERNAL_ERROR)?;
+        let mut s = fresh(Kind::Lu, nu, nu, Vec::new());
+        s.order = f.prow.clone();
+        s.sp = Some(Sp::Lu(f));
+        s.factored = true;
+        info.fac = Some(T::N::hold(s));
+        return Ok(());
+    }
+    let mut a = load::<T>(n, n, nnz, d, vals, rp, ci, info, true)?;
+    let order = lu_threshold(nu, &mut a, thr);
     let mut s = fresh(Kind::Lu, nu, nu, a);
     s.order = order;
     s.factored = true;
@@ -347,6 +397,9 @@ where
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     let b = read_vec(b, n, true)?;
+    if let Some(Sp::Lu(f)) = &s.sp {
+        return write_vec(x, &f.solve(&b), true);
+    }
     let mut y: Vec<T::N> = s.order.iter().map(|&r| b[r]).collect();
     for j in 0..n {
         for i in j + 1..n {
@@ -363,7 +416,11 @@ where
 }
 
 /// L's and U's CSR (L with its unit diagonal; U with its whole diagonal; other exact zeros left out)
+#[allow(clippy::type_complexity)]
 fn lu_parts<N: Sc>(s: &State<N>) -> [(Vec<usize>, Vec<usize>, Vec<N>); 2] {
+    if let Some(Sp::Lu(f)) = &s.sp {
+        return f.csr();
+    }
     let n = s.n;
     let mut out = [(vec![0], Vec::new(), Vec::new()), (vec![0], Vec::new(), Vec::new())];
     for i in 0..n {
@@ -428,7 +485,10 @@ where
     let qo = std::slice::from_raw_parts_mut(at(q as *const c_int, n, true)?, n);
     for k in 0..n {
         po[k] = s.order[k] as c_int;
-        qo[k] = k as c_int;
+        qo[k] = match &s.sp {
+            Some(Sp::Lu(f)) => f.q[k],
+            _ => k,
+        } as c_int;
     }
     let [l, u] = lu_parts(s);
     put_csr::<T>(&l, dl, vl, rpl, cil)?;
@@ -445,8 +505,14 @@ unsafe fn zero_pivot<N: Held>(h: cusolverSpHandle_t, info: *mut Info, kind: Kind
     }
     let s = state::<N>(info_of(info)?, kind)?;
     let end = s.fail.unwrap_or(s.n);
-    let d = |j: usize| s.a[j + j * s.m];
-    let small = (0..end).find(|&j| if kind == Kind::Chol { d(j).real() <= tol } else { d(j).abs() <= tol });
+    let small = match &s.sp {
+        Some(Sp::Chol(f)) => f.diag.iter().position(|&d| d <= tol),
+        Some(Sp::Lu(f)) => f.udiag.iter().position(|d| d.abs() <= tol),
+        None => {
+            let d = |j: usize| s.a[j + j * s.m];
+            (0..end).find(|&j| if kind == Kind::Chol { d(j).real() <= tol } else { d(j).abs() <= tol })
+        }
+    };
     *pos = small.or(s.fail).map_or(-1, |j| j as c_int);
     Ok(())
 }

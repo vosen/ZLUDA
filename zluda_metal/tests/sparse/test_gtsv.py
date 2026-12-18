@@ -54,10 +54,11 @@ def bands(m, kl, dt, dominant):
     return bs, a
 
 
-def check(got, a, rhs, tol, what):
+def check(got, a, rhs, tol, what, cond=None):
     res = a @ got - rhs
     err = float(np.max(np.abs(res))) / max(1.0, float(np.max(np.abs(rhs))))
-    cond = np.linalg.cond(a)
+    # (an SVD: callers checking several right-hand sides of one matrix pass it)
+    cond = np.linalg.cond(a) if cond is None else cond
     assert err <= tol * max(1.0, min(cond, 1e4)) * 20, "%s: residual %g (cond %.1f)" % (what, err, cond)
 
 
@@ -74,8 +75,9 @@ def run_gtsv2(s, p, dt, tol, m, n, ldb, pivot, dominant):
     s.ok(getattr(s.l, name)(s.h, m, n, *[c_void_p(x) for x in pd], c_void_p(px), ldb, c_void_p(w)), name)
     got = s.get(px, rhs)
     what = "%s m %d n %d ldb %d" % (name, m, n, ldb)
+    cond = np.linalg.cond(a)
     for j in range(n):
-        check(got[j, :m].astype(np.complex128), a, rhs[j, :m].astype(np.complex128), tol, what)
+        check(got[j, :m].astype(np.complex128), a, rhs[j, :m].astype(np.complex128), tol, what, cond)
         assert np.array_equal(got[j, m:], rhs[j, m:]), what + ": rows past m changed"
     for b, q in zip(bs, pd):
         assert np.array_equal(s.get(q, b), b), what + ": bands changed"
@@ -140,7 +142,7 @@ def gtsv2_partitioned(s):
 @case
 def strided_batch(s):
     for p, dt, tol in TYPES:
-        for m, batch, stride in ((4, 1, 4), (33, 5, 40), (300, 17, 301)):
+        for m, batch, stride in ((4, 1, 4), (33, 5, 40), (300, 17, 301), (512, 3, 515)):
             sysd = [bands(m, 1, dt, True) for _ in range(batch)]
             arrs = []
             for j in range(3):

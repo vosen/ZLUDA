@@ -334,9 +334,12 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   values into that order on the host, so new values (`_updateMatrix`'s, or the matrix's own) need no new analysis. A
   level of at least 2048 rows x columns gets a launch over the whole grid (`ZLUDA_SPSV_WIDE`); a run of narrower
   levels is one workgroup of up to 1024 threads with a barrier between levels, pipelined (each thread's item of the
-  next level loaded before the barrier) when every level fits one item per thread. Simulated: random lower 4000 at 5
-  per row 37.2 us, a bidiagonal 4000 (a level per row) 1605.5, 40000 rows in four levels 21.5, SpSM 4000 x 16
-  columns 93.7. `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (210 cases)
+  next level loaded before the barrier) when every level fits one item per thread. A chain of 32 or more one-row
+  levels (`ZLUDA_SPSV_CHAIN`) is a launch of a thread per column that walks the rows without barriers, loading eight
+  rows' data at a time and keeping the previous row's result in a register (branch-free when each row reads only
+  the one before, `ZLUDA_SPSV_BIDIAG`). Simulated: random lower 4000 at 5 per row 37.2 us, a bidiagonal 4000 (a
+  level per row) 483.2 (1605.5 with barriers), 40000 rows in four levels 21.5, SpSM 4000 x 16 columns 93.7.
+  `tests/sparse/test_sptrsv.py` checks it against numpy's dense solves (230 cases, banded and mixed chains among them)
 * `SpGEMM` (`_createDescr _destroyDescr _workEstimation _getNumProducts _estimateMemory _compute _copy`;
   `src/sparse/spgemm.rs`): C = alpha op(A) op(B) + beta C, f32 and f64, A and B in any format and op, C CSR with
   either index width and base. The symbolic phase is on the host (each row's columns sorted; with beta nonzero C's
@@ -359,9 +362,13 @@ cases, from the dreamy-clarke line) the complex types, sparse vectors and conver
   sqrt(m / 2) partitions solve their block for the right-hand sides and the two coupling spikes in parallel, the
   partitions' end unknowns form a pentadiagonal system of 2 P rows, and a last kernel combines; a partition block
   with a pivot under sqrt(eps) of the largest entry sends the system to the sequential kernel instead
-  (`ZLUDA_GTSV_P`: the partition count, 0 never). Simulated, f32: one system of 4096 111.4 us (1447.4
-  sequential), 256 strided systems of 256 105.3, interleaved 143.1. `tests/sparse/test_gtsv.py` checks it against
-  numpy (5 cases)
+  (`ZLUDA_GTSV_P`: the partition count, 0 never). Unpivoted tridiagonal batches (`gtsv2_nopivot`,
+  `gtsv2StridedBatch`, `gtsvInterleavedBatch` algo 0) of 32 to 1024 rows (512 for Z) with systems x ceil(log2 m) <=
+  3072 use parallel cyclic reduction instead (`{v}pcr1`: a workgroup per system, the bands in threadgroup memory,
+  log2 m steps; `ZLUDA_GTSV_PCR` 0 never, 1 always); larger batches keep a thread per system, which then fills the
+  GPU. Simulated, f32: one system of 4096 111.4 us (1447.4 sequential); 256 strided systems of 256 23.3 (105.3 a
+  thread per system), interleaved 24.2 (143.1), 16 of 1024 17.4 (375.3); 8192 of 32 52.5 (PCR 270.9).
+  `tests/sparse/test_gtsv.py` checks it against numpy (5 cases)
 * legacy helpers on the host (`src/sparse/extra/legacy.rs`, S/D/C/Z, 32-bit indices, either base):
   `Xcsrsort Xcscsort XcoosortByRow XcoosortByColumn` (+ `_bufferSizeExt`; the permutation P carried along),
   `CreateIdentityPermutation`, `nnz` (per row or column of a dense matrix), `nnz_compress csr2csr_compress`
@@ -675,7 +682,10 @@ effect (the sparse path always orders).
 NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
 `BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
 and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
-diagonal stored), all on a dense host factorization.
+diagonal stored). `csrqr` is a dense host factorization; `csrchol` and `csrlu` are too up to 32 rows, and above that
+factor the sparse matrix in its own order (up-looking Cholesky; left-looking LU whose threshold keeps the
+column's diagonal row), so memory follows the factors' fill: reorder first with the reorderings above and
+`Xcsrperm`, as with NVIDIA's.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

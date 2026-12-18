@@ -280,6 +280,9 @@ def cases():
     gtsv("gtsv2", 4096, 1)
     gtsv("strided", 256, 256)
     gtsv("interleaved", 256, 256)
+    gtsv("strided", 32, 8192)
+    gtsv("interleaved", 64, 4096)
+    gtsv("strided", 1024, 16)
 
     spgemm(4000, 1e-3)
     spgemm(2000, 4e-3)
