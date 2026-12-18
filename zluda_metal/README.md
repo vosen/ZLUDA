@@ -493,6 +493,11 @@ onto the kernels:
   `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile. A GEMM of under 512 16 x 16 tiles and a k of at least 768 splits k into
   a batch of slices and sums them (`ksum`; `ZLUDA_BLAS_SPLITK=0` disables): 128x128x4096 117 -> 33 us, while for a
   k of 576 or less the sum's 4 to 8 us costs more than the split saves.
+* GEMMs with m or n under 16: up to m n k = 16384 one thread per element of C (`gemm_tiny`); past that a batched
+  GEMV (a column of C per batch, or a row when m is the narrow side), and sgemm from m n k = 2^22 a zero-padded
+  16-wide copy of the narrow operand on the matrix kernel into a scratch C, then C = P + beta C (simulated, against
+  the register-tiled kernel: sgemm 256x8x1024 469 -> 16.4 us, 1024x8x1024 469 -> 27.0, TN 4096x4x1024 450 -> 43.6,
+  dgemm 256x8x1024 461 -> 92.0; `ZLUDA_BLAS_NARROW_GEMV=0`, `ZLUDA_BLAS_NARROW_PAD=0` disable, `=N` sets the least m n k).
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.

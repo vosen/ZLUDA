@@ -125,6 +125,13 @@ impl Tmp {
     fn new(bytes: u64) -> Result<Tmp, cublasStatus_t> {
         agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUBLAS_STATUS_ALLOC_FAILED)
     }
+    /// A buffer of `bytes` zeros, written from the host (a fresh buffer: no launch reads or writes it yet)
+    unsafe fn zeroed(bytes: u64) -> Result<Tmp, cublasStatus_t> {
+        let t = Tmp::new(bytes)?;
+        let (p, _) = agx::host_pointer(t.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        std::ptr::write_bytes(p, 0, bytes as usize);
+        Ok(t)
+    }
 }
 impl Drop for Tmp {
     fn drop(&mut self) {
@@ -454,6 +461,57 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
                 i32v(sc as i32), i32v(batch),
             ]);
         }
+    }
+    // sgemm with one side under 16 and m n k from 2^22: that operand copied into a zero-padded 16-wide scratch, the
+    // matrix kernel into a 16-wide scratch C, then C = P + beta C (simulated, against the batched GEMV below: NN
+    // 1024x8x1024 48.4 -> 27.0 us, 4096x15x4096 1584 -> 129, TN 4096x4x1024 91.1 -> 43.6; 256x8x1024 16.4 -> 23.4,
+    // so not below 2^22; ZLUDA_BLAS_NARROW_PAD sets the least m n k, 0 disables)
+    let pad_min = std::env::var("ZLUDA_BLAS_NARROW_PAD").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1 << 22);
+    if name == "sgemm" && parr.is_none() && batch == 1 && ((m < 16) != (n < 16)) && k >= 8 && pad_min > 0
+        && m as i64 * n as i64 * k as i64 >= pad_min && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none()
+    {
+        let be = f32::from_le_bytes(beta[..4].try_into().unwrap());
+        let zero = 0f32.to_le_bytes().to_vec();
+        if n < 16 {
+            // P (m x 16) = alpha op(A) B16, B16 (k x 16) = op(B) and zero columns
+            let (brs, bcs) = strides(tb, ldb);
+            let b16 = Tmp::zeroed(elems(k, 16)? as u64 * 4)?;
+            geam_launch::<f32>(k, n, 0, 1.0, b, 0, brs, bcs, 0, 0, 0.0, b, 0, 0, 0, b16.0, 0, 1, k)?;
+            let p = Tmp::new(elems(m, 16)? as u64 * 4)?;
+            let gp = Gemm { tb: OP_N, b: b16.0, ldb: k, sb: 0, c: p.0, ldc: m, sc: 0, ..g };
+            gemm_mma("gemm_mma_f32", "f32", None, &gp, m, 16, k, &alpha, &zero)?;
+            return geam_launch::<f32>(m, n, 0, 1.0, p.0, 0, 1, m, 0, 0, be, c, 0, 1, ldc, c, 0, 1, ldc);
+        }
+        // P (16 x n) = alpha A16 op(B), A16 (16 x k) = op(A) and zero rows
+        let (ars, acs) = strides(ta, lda);
+        let a16 = Tmp::zeroed(elems(16, k)? as u64 * 4)?;
+        geam_launch::<f32>(m, k, 0, 1.0, a, 0, ars, acs, 0, 0, 0.0, a, 0, 0, 0, a16.0, 0, 1, 16)?;
+        let p = Tmp::new(elems(16, n)? as u64 * 4)?;
+        let gp = Gemm { ta: OP_N, a: a16.0, lda: 16, sa: 0, c: p.0, ldc: 16, sc: 0, ..g };
+        gemm_mma("gemm_mma_f32", "f32", None, &gp, 16, n, k, &alpha, &zero)?;
+        return geam_launch::<f32>(m, n, 0, 1.0, p.0, 0, 1, 16, 0, 0, be, c, 0, 1, ldc, c, 0, 1, ldc);
+    }
+    // other narrow products past gemm_tiny (m or n under 16): one batched GEMV, a column of C per batch (n narrow) or
+    // a row (m narrow), not the register-tiled kernel (simulated: sgemm NN 256x8x1024 469.3 -> 16.4 us, dgemm NN
+    // 256x8x1024 460.9 -> 92.0, TN 1024x8x256 447.9 -> 113.5, NN 2048x12x64 225.3 -> 67.6; ZLUDA_BLAS_NARROW_GEMV=0
+    // disables)
+    if matches!(name, "sgemm" | "dgemm") && parr.is_none() && batch == 1 && (m < 16 || n < 16) && k > 0
+        && std::env::var("ZLUDA_BLAS_NARROW_GEMV").as_deref() != Ok("0")
+    {
+        let (ars, acs) = strides(ta, lda);
+        let (brs, bcs) = strides(tb, ldb);
+        // C(:, j) = alpha op(A) op(B)(:, j) + beta C(:, j); or C(i, :)^T = alpha op(B)^T op(A)(i, :)^T + beta ..
+        let cols = n <= m;
+        macro_rules! go { ($t:ty) => {{
+            let al = <$t>::from_le_bytes(alpha[..std::mem::size_of::<$t>()].try_into().unwrap());
+            let be = <$t>::from_le_bytes(beta[..std::mem::size_of::<$t>()].try_into().unwrap());
+            if cols {
+                gemv_launch(m, k, al, a, ars, acs, 0, b, brs, bcs as i64, be, c, 1, ldc as i64, n)
+            } else {
+                gemv_launch(n, k, al, b, bcs, brs, 0, a, acs, ars as i64, be, c, ldc, 1, m)
+            }
+        }}}
+        return if name == "sgemm" { go!(f32) } else { go!(f64) };
     }
     // int8: exact on the f16 SIMD-group matrix kernel (gemm_i8_mma; ZLUDA_BLAS_I8_MMA=0 keeps the int32
     // register-tiled kernel); pointer arrays as one GEMM per batch
