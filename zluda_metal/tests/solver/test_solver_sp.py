@@ -399,6 +399,33 @@ def lsv_sparse_random(s):
     return e, 10.0
 
 
+
+@case
+def lsv_sparse_kkt(s):
+    """a saddle-point matrix [[L, B], [0.7 B^T, 0]] (L a skewed 60 x 60 grid, B 3 entries per column, 4500 rows):
+    the symmetric pattern is factored multifrontally, its zero diagonal block by pivots delayed to the fronts that
+    hold their rows; the relative residual of csrlsvluHost for every type"""
+    import scipy.sparse as sp
+    e = 0.0
+    k, nb = 60, 900
+    t = sp.diags([-1.3, 2.2, -0.7], [-1, 0, 1], shape=(k, k))
+    lap = sp.kron(sp.eye(k), t) + sp.kron(t, sp.eye(k))
+    ri = np.concatenate([s.rng.choice(k * k, 3, replace=False) for _ in range(nb)])
+    for p, dt, rt, tol in TYPES:
+        cx = np.issubdtype(dt, np.complexfloating)
+        vals = s.rng.standard_normal(3 * nb) + (1j * s.rng.standard_normal(3 * nb) if cx else 0)
+        bm = sp.csr_matrix((vals, (ri, np.repeat(np.arange(nb), 3))), shape=(k * k, nb))
+        a = sp.bmat([[lap, bm], [bm.T * 0.7, None]]).tocsr()
+        a.sort_indices()
+        b = s.rng.standard_normal(a.shape[0]) + (1j * s.rng.standard_normal(a.shape[0]) if cx else 0)
+        x, sing = lsv_csr(s, "cusolverSp%scsrlsvluHost" % p, a, b, dt, rt, True, 0)
+        r = np.linalg.norm(a @ x - b) / np.linalg.norm(b)
+        if sing != -1 or not r < tol * 10:
+            print("  %scsrlsvluHost: singularity %d, residual %.3g" % (p, sing, r))
+            e = 1.0
+    return e, 0.5
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

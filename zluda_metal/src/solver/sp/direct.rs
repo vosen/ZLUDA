@@ -5,7 +5,13 @@
 //!   small parts) or approximate minimum degree, whichever gives the cheaper Cholesky factor of the graph, of
 //!   A + A^T (Cholesky, LU) or of A^T A (QR; A + A^T when A^T A would be large): nested dissection for grids,
 //!   minimum degree for irregular matrices
-//! * LU: left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
+//! * LU of a mostly symmetric pattern: multifrontal (fronts the supernodes of the Cholesky factor of A + A^T's
+//!   pattern), each front a dense matrix of its entries and its children's contributions whose fully summed rows
+//!   and columns are factored with threshold partial pivoting (a pivot at least 0.1 of its column's largest, among
+//!   the fully summed rows), a column without one delayed to the parent front; one step of iterative refinement.
+//!   A 30^3 grid 5.9 s -> 0.8, a 300^2 grid 1.3 -> 0.5, a 12000-row saddle-point matrix (zero diagonal block)
+//!   135 -> 3.2
+//! * LU otherwise (and the low-level csrlu, eigvsi): left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
 //!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
 //!   the symbolic estimate says they are dense are reduced by the sparse part and finished by a blocked dense LU.
 //!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
@@ -132,99 +138,16 @@ pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<us
             if r <= c { (r, c, v) } else { (c, r, v.conj()) }
         }))
     };
-    let mut up = upper(&p);
-    let mut parent = etree(&up);
-    if order {
-        // a postorder of the elimination tree (the same factor, its supernodes contiguous)
-        let post = postorder(&parent);
-        if post.iter().enumerate().any(|(k, &j)| k != j) {
-            p = post.iter().map(|&k| p[k]).collect();
-            up = upper(&p);
-            parent = etree(&up);
-        }
-    }
-    // the column counts, from each row's subtree
-    let mut count = vec![1usize; n];
-    let mut mark = vec![none; n];
-    for k in 0..n {
-        mark[k] = k;
-        for &(i, _) in &up[k] {
-            let mut i = i;
-            while mark[i] != k {
-                mark[i] = k;
-                count[i] += 1;
-                i = parent[i];
-            }
-        }
-    }
+    let Symb { sf, sn, rows, .. } =
+        symbolic(n, &mut p, order, |p| upper(p).into_iter().map(|c| c.into_iter().map(|e| e.0).collect()).collect());
+    let ns = sf.len() - 1;
     // B's lower triangle by columns
     let mut lo: Vec<Vec<(usize, N)>> = vec![Vec::new(); n];
-    for (k, col) in up.iter().enumerate() {
-        for &(i, v) in col {
+    for (k, col) in upper(&p).into_iter().enumerate() {
+        for (i, v) in col {
             lo[i].push((k, v.conj()));
         }
     }
-    drop(up);
-    // supernodes: j joins j - 1's when it is its parent and its column is j - 1's but for j - 1, or (relaxed) when
-    // the explicit zeros that adds are few for the supernode's size
-    let mut sf = vec![0];
-    let mut nz = count[0];
-    for j in 1..n {
-        let f = sf[sf.len() - 1];
-        let nc = j + 1 - f;
-        let all = nc * (nc + 1) / 2 + nc * (count[j] - 1);
-        let z = all.saturating_sub(nz + count[j]) as f64 / all as f64;
-        let relaxed = nc <= 4 || (nc <= 16 && z < 0.8) || (nc <= 48 && z < 0.1) || z < 0.05;
-        if parent[j - 1] == j && (count[j - 1] == count[j] + 1 || relaxed) {
-            nz += count[j];
-        } else {
-            sf.push(j);
-            nz = count[j];
-        }
-    }
-    sf.push(n);
-    let ns = sf.len() - 1;
-    let mut sn = vec![0; n];
-    for s in 0..ns {
-        sn[sf[s]..sf[s + 1]].fill(s);
-    }
-    // each supernode's rows: its columns, then B's rows below them and its children's
-    let mut kid = vec![none; ns];
-    let mut sib = vec![none; ns];
-    let mut rows: Vec<Vec<usize>> = Vec::with_capacity(ns);
-    mark.fill(none);
-    for s in 0..ns {
-        let (f, e) = (sf[s], sf[s + 1]);
-        let mut r: Vec<usize> = (f..e).collect();
-        mark[f..e].fill(s);
-        let mut add = |i: usize, r: &mut Vec<usize>| {
-            if i >= e && mark[i] != s {
-                mark[i] = s;
-                r.push(i);
-            }
-        };
-        for c in f..e {
-            for &(i, _) in &lo[c] {
-                add(i, &mut r);
-            }
-        }
-        let mut c = kid[s];
-        while c != none {
-            for &i in &rows[c] {
-                add(i, &mut r);
-            }
-            c = sib[c];
-        }
-        r[e - f..].sort_unstable();
-        if r.len() > e - f {
-            let t = sn[r[e - f]];
-            sib[s] = kid[t];
-            kid[t] = s;
-        }
-        rows.push(r);
-    }
-    drop(kid);
-    drop(sib);
     // left-looking numeric factorization, a dense block per supernode (its rows by its columns): its columns of B,
     // less the updates of the supernodes below with rows in its columns (linked to the supernode of their next such
     // row), then a dense Cholesky
@@ -286,15 +209,127 @@ pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<us
     (Chol { p, sf, rows, blk, diag }, fail)
 }
 
+/// The supernodes of a Cholesky factor
+struct Symb {
+    /// supernode s: columns sf[s]..sf[s + 1]
+    sf: Vec<usize>,
+    /// each column's supernode
+    sn: Vec<usize>,
+    /// each supernode's rows: its columns, then those below (increasing)
+    rows: Vec<Vec<usize>>,
+    /// each supernode's parent (that of its first row below), none for a root
+    parent: Vec<usize>,
+}
+
+/// The supernodes of the Cholesky factor of a symmetric pattern in the order p (`upper(p)`: each column's rows at or
+/// above its diagonal), p postordered (the elimination tree's) in place first when `post`: chains of columns with
+/// the same rows below, relaxed (a few explicit zeros where that makes larger blocks)
+fn symbolic(n: usize, p: &mut Vec<usize>, post: bool, upper: impl Fn(&[usize]) -> Vec<Vec<usize>>) -> Symb {
+    let none = usize::MAX;
+    let mut up = upper(p);
+    let mut parent = etree(&up);
+    if post {
+        let order = postorder(&parent);
+        if order.iter().enumerate().any(|(k, &j)| k != j) {
+            *p = order.iter().map(|&k| p[k]).collect();
+            up = upper(p);
+            parent = etree(&up);
+        }
+    }
+    // the column counts, from each row's subtree
+    let mut count = vec![1usize; n];
+    let mut mark = vec![none; n];
+    for k in 0..n {
+        mark[k] = k;
+        for &i in &up[k] {
+            let mut i = i;
+            while mark[i] != k {
+                mark[i] = k;
+                count[i] += 1;
+                i = parent[i];
+            }
+        }
+    }
+    // the lower triangle's pattern by columns
+    let mut lo: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (k, col) in up.iter().enumerate() {
+        for &i in col {
+            lo[i].push(k);
+        }
+    }
+    drop(up);
+    // j joins j - 1's supernode when it is its parent and its column is j - 1's but for j - 1, or (relaxed) when
+    // the explicit zeros that adds are few for the supernode's size
+    let mut sf = vec![0];
+    let mut nz = count.first().copied().unwrap_or(0);
+    for j in 1..n {
+        let f = sf[sf.len() - 1];
+        let nc = j + 1 - f;
+        let all = nc * (nc + 1) / 2 + nc * (count[j] - 1);
+        let z = all.saturating_sub(nz + count[j]) as f64 / all as f64;
+        let relaxed = nc <= 4 || (nc <= 16 && z < 0.8) || (nc <= 48 && z < 0.1) || z < 0.05;
+        if parent[j - 1] == j && (count[j - 1] == count[j] + 1 || relaxed) {
+            nz += count[j];
+        } else {
+            sf.push(j);
+            nz = count[j];
+        }
+    }
+    sf.push(n);
+    let ns = sf.len() - 1;
+    let mut sn = vec![0; n];
+    for s in 0..ns {
+        sn[sf[s]..sf[s + 1]].fill(s);
+    }
+    // each supernode's rows: its columns, then the pattern's rows below them and its children's
+    let mut kid = vec![none; ns];
+    let mut sib = vec![none; ns];
+    let mut sparent = vec![none; ns];
+    let mut rows: Vec<Vec<usize>> = Vec::with_capacity(ns);
+    mark.fill(none);
+    for s in 0..ns {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let mut r: Vec<usize> = (f..e).collect();
+        mark[f..e].fill(s);
+        let mut add = |i: usize, r: &mut Vec<usize>| {
+            if i >= e && mark[i] != s {
+                mark[i] = s;
+                r.push(i);
+            }
+        };
+        for c in f..e {
+            for &i in &lo[c] {
+                add(i, &mut r);
+            }
+        }
+        let mut c = kid[s];
+        while c != none {
+            for &i in &rows[c] {
+                add(i, &mut r);
+            }
+            c = sib[c];
+        }
+        r[e - f..].sort_unstable();
+        if r.len() > e - f {
+            let t = sn[r[e - f]];
+            sparent[s] = t;
+            sib[s] = kid[t];
+            kid[t] = s;
+        }
+        rows.push(r);
+    }
+    Symb { sf, sn, rows, parent: sparent }
+}
+
 /// The elimination tree of a matrix from its upper triangle by columns (none for a root), with path compression
-fn etree<N>(up: &[Vec<(usize, N)>]) -> Vec<usize> {
+fn etree<E: Copy + Into<usize>>(up: &[Vec<E>]) -> Vec<usize> {
     let n = up.len();
     let none = usize::MAX;
     let mut parent = vec![none; n];
     let mut anc = vec![none; n];
     for k in 0..n {
-        for &(i, _) in &up[k] {
-            let mut i = i;
+        for &i in &up[k] {
+            let mut i: usize = i.into();
             while i != none && i < k {
                 let next = anc[i];
                 anc[i] = k;
@@ -459,9 +494,287 @@ pub(super) struct Lu<N> {
     pub(super) udiag: Vec<N>,
 }
 
-/// x = A^-1 b by sparse LU with partial pivoting; Err(step) when a pivot's modulus is at or below tol
+/// x = A^-1 b by sparse LU; Err(step) when a pivot's modulus is at or below tol (or no pivot is acceptable).
+/// A mostly symmetric pattern (at least MF_SYMMETRY of the entries off the diagonal mirrored) is factored
+/// multifrontally with threshold partial pivoting, then one step of iterative refinement; others (whose A + A^T
+/// would overstate the fill) left-looking with partial pivoting. ZLUDA_SPLU_MF=0 / 1 forces either.
 pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
-    lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b))
+    let g = more::sym_graph(a.n, &a.rp, &a.ci);
+    let off = (0..a.n).map(|i| a.ci[a.rp[i]..a.rp[i + 1]].iter().filter(|&&j| j != i).count()).sum::<usize>();
+    // the pairs of entries mirrored: those off the diagonal less the graph's edges
+    let pairs = off.saturating_sub(g.iter().map(Vec::len).sum::<usize>() / 2);
+    let mf = match std::env::var("ZLUDA_SPLU_MF").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => 2 * pairs >= (MF_SYMMETRY * off as f64) as usize,
+    };
+    if !mf {
+        drop(g);
+        return lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b));
+    }
+    let f = mf_lu(a, g, tol)?;
+    let mut x = f.solve(b);
+    let r: Vec<N> = (0..a.n)
+        .map(|i| (a.rp[i]..a.rp[i + 1]).fold(b[i], |s, k| s - a.v[k] * x[a.ci[k]]))
+        .collect();
+    for (x, d) in x.iter_mut().zip(f.solve(&r)) {
+        *x = *x + d;
+    }
+    Ok(x)
+}
+
+/// A multifrontal LU: B = A(q, q), its fronts' pivots in turn (B's rows `rows[t]` and columns `cols[t]` of each
+/// front's first `np` positions) give P B Q = L U
+struct Mf<N> {
+    q: Vec<usize>,
+    fronts: Vec<Front<N>>,
+}
+
+struct Front<N> {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    np: usize,
+    /// the pivot columns, all the front's rows (column-major): U11 on and above the diagonal, L below it
+    l: Vec<N>,
+    /// U's rows right of the pivot columns (row-major, np x (m - np))
+    u: Vec<N>,
+}
+
+/// A front's contribution to its parent: rows and columns (the first `nd` of each delayed pivots), the values
+struct Cb<N> {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    nd: usize,
+    v: Vec<N>,
+}
+
+/// The pivot threshold: a fully summed entry is a pivot when at least this fraction of its column's largest
+const MF_THRESHOLD: f64 = 0.1;
+
+/// The structural symmetry (the fraction of entries off the diagonal whose mirror is an entry) from which LU is
+/// multifrontal
+const MF_SYMMETRY: f64 = 0.5;
+
+/// The multifrontal LU of A: the supernodes of the Cholesky factor of A + A^T's pattern (fill-reducing order, the
+/// elimination tree postordered) are the fronts; each front gathers its entries of B and its children's
+/// contributions into a dense matrix and factors its fully summed rows and columns with threshold partial pivoting
+/// among the fully summed rows, a column without an acceptable pivot passed (delayed) to the parent
+fn mf_lu<N: Sc>(a: &Csr<N>, g: Vec<Vec<usize>>, tol: f64) -> Result<Mf<N>, usize> {
+    let n = a.n;
+    let mut q = more::fill_order(&g);
+    let Symb { sf, rows: srows, parent, .. } = symbolic(n, &mut q, true, |p| {
+        let pinv = inverse(p);
+        let mut up = vec![Vec::new(); n];
+        for (v, adj) in g.iter().enumerate() {
+            for &w in adj {
+                if pinv[w] < pinv[v] {
+                    up[pinv[v]].push(pinv[w]);
+                }
+            }
+        }
+        up
+    });
+    drop(g);
+    let ns = sf.len() - 1;
+    // B's entries by the smaller of their row and column
+    let qinv = inverse(&q);
+    let mut ent: Vec<Vec<(usize, usize, N)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for k in a.rp[i]..a.rp[i + 1] {
+            let (r, c) = (qinv[i], qinv[a.ci[k]]);
+            ent[r.min(c)].push((r, c, a.v[k]));
+        }
+    }
+    let none = usize::MAX;
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); ns];
+    for s in 0..ns {
+        if parent[s] != none {
+            kids[parent[s]].push(s);
+        }
+    }
+    let mut cbs: Vec<Option<Cb<N>>> = (0..ns).map(|_| None).collect();
+    let mut fronts = Vec::with_capacity(ns);
+    let mut rpos = vec![0usize; n];
+    let mut cpos = vec![0usize; n];
+    let mut done = 0;
+    for s in 0..ns {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let below = &srows[s][e - f..];
+        let kcb: Vec<Cb<N>> = kids[s].iter().map(|&c| cbs[c].take().unwrap()).collect();
+        // fully summed: the children's delayed pivots and this supernode's columns; then the rows below
+        let mut fr: Vec<usize> = kcb.iter().flat_map(|c| c.rows[..c.nd].iter().copied()).collect();
+        let mut fc: Vec<usize> = kcb.iter().flat_map(|c| c.cols[..c.nd].iter().copied()).collect();
+        fr.extend(f..e);
+        fc.extend(f..e);
+        let k = fr.len();
+        fr.extend_from_slice(below);
+        fc.extend_from_slice(below);
+        let m = fr.len();
+        for t in 0..m {
+            rpos[fr[t]] = t;
+            cpos[fc[t]] = t;
+        }
+        let mut fm = vec![N::ZERO; m * m];
+        for c in f..e {
+            for &(i, j, v) in &ent[c] {
+                let t = &mut fm[cpos[j] * m + rpos[i]];
+                *t = *t + v;
+            }
+        }
+        for cb in &kcb {
+            let mc = cb.rows.len();
+            let rp: Vec<usize> = cb.rows.iter().map(|&i| rpos[i]).collect();
+            for (b, &j) in cb.cols.iter().enumerate() {
+                let col = &mut fm[cpos[j] * m..(cpos[j] + 1) * m];
+                for (&r, &v) in rp.iter().zip(&cb.v[b * mc..(b + 1) * mc]) {
+                    col[r] = col[r] + v;
+                }
+            }
+        }
+        drop(kcb);
+        let np = front_lu(m, k, &mut fm, &mut fr, &mut fc, tol, below.is_empty());
+        if below.is_empty() && np < k {
+            return Err(done + np);
+        }
+        done += np;
+        let mc = m - np;
+        if mc > 0 {
+            let mut v = vec![N::ZERO; mc * mc];
+            for c in 0..mc {
+                v[c * mc..(c + 1) * mc].copy_from_slice(&fm[(np + c) * m + np..(np + c + 1) * m]);
+            }
+            cbs[s] = Some(Cb { rows: fr[np..].to_vec(), cols: fc[np..].to_vec(), nd: k - np, v });
+        }
+        let mut u = vec![N::ZERO; np * mc];
+        for c in 0..mc {
+            for t in 0..np {
+                u[t * mc + c] = fm[(np + c) * m + t];
+            }
+        }
+        fm.truncate(np * m);
+        fronts.push(Front { rows: fr, cols: fc, np, l: fm, u });
+    }
+    Ok(Mf { q, fronts })
+}
+
+/// Factors a front (m x m column-major; rows and columns 0..k fully summed; `rows` / `cols` its row and column
+/// numbers, permuted with it): blocked, each panel left-looking column by column, a column's pivot the largest
+/// fully summed entry if at least MF_THRESHOLD of the column's largest and above tol, else the column moved past the
+/// fully summed ones not yet tried (delayed: with the root, where nothing can be delayed, that ends it); then the
+/// rest by the panel's rank update, columns on threads. The number of pivots
+fn front_lu<N: Sc>(m: usize, k: usize, a: &mut [N], rows: &mut [usize], cols: &mut [usize], tol: f64, root: bool)
+    -> usize {
+    const NB: usize = 32;
+    let mut tmp = vec![N::ZERO; m];
+    let mut j0 = 0;
+    let mut kend = k;
+    while j0 < kend {
+        let ps = j0;
+        while j0 < kend && j0 - ps < NB {
+            // the candidate at j0, brought up to date with the panel's pivots
+            tmp.copy_from_slice(&a[j0 * m..(j0 + 1) * m]);
+            for t in ps..j0 {
+                let ut = tmp[t];
+                if ut.abs() == 0.0 {
+                    continue;
+                }
+                for (x, &l) in tmp[t + 1..].iter_mut().zip(&a[t * m + t + 1..(t + 1) * m]) {
+                    *x = *x - l * ut;
+                }
+            }
+            let mut best = -1.0;
+            let mut p = j0;
+            for (i, v) in tmp.iter().enumerate().take(k).skip(j0) {
+                let v = v.abs();
+                if v > best {
+                    best = v;
+                    p = i;
+                }
+            }
+            let colmax = tmp[k..].iter().fold(best, |x, v| x.max(v.abs()));
+            if best > tol && best >= MF_THRESHOLD * colmax {
+                a[j0 * m..(j0 + 1) * m].copy_from_slice(&tmp);
+                if p != j0 {
+                    for c in 0..m {
+                        a.swap(c * m + j0, c * m + p);
+                    }
+                    rows.swap(j0, p);
+                }
+                let d = a[j0 * m + j0];
+                for x in a[j0 * m + j0 + 1..(j0 + 1) * m].iter_mut() {
+                    *x = x.div(d);
+                }
+                j0 += 1;
+            } else {
+                if root {
+                    return j0;
+                }
+                kend -= 1;
+                if kend != j0 {
+                    let (x, y) = a.split_at_mut(kend * m);
+                    x[j0 * m..(j0 + 1) * m].swap_with_slice(&mut y[..m]);
+                    cols.swap(j0, kend);
+                }
+            }
+        }
+        // the rest: U's rows of the panel and the rank update below them
+        if j0 > ps {
+            let (lc, rest) = a.split_at_mut(j0 * m);
+            let lc: &[N] = lc;
+            par_columns(rest, m, 2 * (m - j0) * (m - ps) * (j0 - ps), |_, col| {
+                for t in ps..j0 {
+                    let ut = col[t];
+                    if ut.abs() == 0.0 {
+                        continue;
+                    }
+                    for (x, &l) in col[t + 1..].iter_mut().zip(&lc[t * m + t + 1..(t + 1) * m]) {
+                        *x = *x - l * ut;
+                    }
+                }
+            });
+        }
+    }
+    j0
+}
+
+impl<N: Sc> Mf<N> {
+    /// x = A^-1 b: L y = P B's right side, U z = y, by the fronts in turn and back
+    fn solve(&self, b: &[N]) -> Vec<N> {
+        let n = self.q.len();
+        let mut y: Vec<N> = self.q.iter().map(|&i| b[i]).collect();
+        for fr in &self.fronts {
+            let m = fr.rows.len();
+            for t in 0..fr.np {
+                let yt = y[fr.rows[t]];
+                if yt.abs() == 0.0 {
+                    continue;
+                }
+                for (&i, &l) in fr.rows[t + 1..].iter().zip(&fr.l[t * m + t + 1..(t + 1) * m]) {
+                    y[i] = y[i] - l * yt;
+                }
+            }
+        }
+        let mut z = vec![N::ZERO; n];
+        for fr in self.fronts.iter().rev() {
+            let m = fr.rows.len();
+            let (np, mc) = (fr.np, m - fr.np);
+            for t in (0..np).rev() {
+                let mut s = y[fr.rows[t]];
+                for c in t + 1..np {
+                    s = s - fr.l[c * m + t] * z[fr.cols[c]];
+                }
+                for (&j, &u) in fr.cols[np..].iter().zip(&fr.u[t * mc..(t + 1) * mc]) {
+                    s = s - u * z[j];
+                }
+                z[fr.cols[t]] = s.div(fr.l[t * m + t]);
+            }
+        }
+        let mut x = vec![N::ZERO; n];
+        for (j, &i) in self.q.iter().enumerate() {
+            x[i] = z[j];
+        }
+        x
+    }
 }
 
 /// The dense tail of a sparse LU takes the trailing columns from the first step after which every column of the
