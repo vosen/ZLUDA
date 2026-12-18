@@ -7,6 +7,8 @@ an element's linear index is split over the table's dims (outermost first) and i
 sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
 
   ew        y = act(op(al1 a, al2 b)) post + beta y  (OpTensor, AddTensor, Transform/Set/ScaleTensor, activation)
+  ew2       the same for the backend API's further pointwise modes (comparisons, logic, exp, log, GELU, gradients ...)
+  sel / cvt              binary select; a strided copy into another type
   act_bwd   dx = alpha f'(x, y) dy + beta dx
   reduce    out[o] = alpha post(R_j pre(a, b, mean[o])) + beta out[o], one workgroup an output (ReduceTensor,
             BackwardBias, batch normalization's sums); the index of the min / max with it
@@ -14,6 +16,7 @@ sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
   pool / pool_bwd         one thread an output / input element, up to 3 spatial dims
   im2col / col2im         a convolution's columns for GEMM (src/dnn.rs runs the GEMM on cuBLAS's kernels)
   bn_apply / bn_bwd / bn_fin / bn_dparam   batch normalization
+  norm_apply / norm_dx    the backend API's normalizations: statistics and parameters of their own shapes
   dropout                 a counter-based hash of (seed, call, element) keeps or drops each element
 """
 import os
@@ -137,25 +140,136 @@ def blend(k, r, beta, bnz, mem, off, t):
     return f.results[0]
 
 
-def ew(t):
+def ew(t, more=False):
+    """more: ew2, the same for EW_MORE's ops (a kernel of its own keeps ew's code small)"""
     ct = ctype(t)
-    k = Kernel("ew_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("op", "i32"), ("act", "i32"),
+    k = Kernel(("ew2_" if more else "ew_") + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("op", "i32"), ("act", "i32"),
                            ("coef", ct), ("coef2", ct), ("a", buf(t)), ("b", buf(t)), ("y", buf(t)), ("al1", ct),
                            ("al2", ct), ("post", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
-    # op and act chosen outside the element loop (one loop each, no branches in it); op 6 (copy) and act -1
-    # (none) are the defaults
+    # op and act chosen outside the element loop (one loop each, no branches in it); act -1 (none) is the default
     k.ids()  # (cached) at the top, outside the branches
     # (the host pairs activations only with add (bias + activation) and copy (activation forward): the other ops
     # keep the activation's switch in their loop)
     def per_op(op):
-        op = 6 if op is None else op
+        if op is None:
+            return  # (an op the host never passes)
         if op in (0, 6):
             specialize(k, "act", [0, 1, 2, 3, 4, 6], lambda act: ew_loop(k, t, ct, nd, op, -1 if act is None else act))
+        elif op in EW_MORE:
+            ew_loop(k, t, ct, nd, op, -1)  # (never with an activation)
         else:
             ew_loop(k, t, ct, nd, op, "act")
-    specialize(k, "op", [0, 1, 2, 3, 4, 5, 8], per_op)
+    # copy (activation forward, transforms) and add first: the most used, the fewest compares before their loop
+    specialize(k, "op", EW_MORE if more else [6, 0, 1, 2, 3, 4, 5, 8], per_op)
     return k.text()
+
+
+# ew's further ops (the backend API's pointwise modes): unary on al1 a, binary on (al1 a, al2 b); the gradients
+# (40 ..) take a = x (the forward input, al1 applied) and b = dy (al2 not applied)
+EW_MORE = list(range(9, 38)) + list(range(40, 48))
+CMP = {28: "oeq", 29: "une", 30: "ogt", 31: "oge", 32: "olt", 33: "ole"}
+SQRT1_2 = 0.7071067811865476
+GELU_C = 0.7978845608028654  # sqrt(2 / pi)
+
+
+def erf(k, x):
+    """erf(x) by Abramowitz and Stegun 7.1.26 (absolute error under 1.5e-7)"""
+    t = k.ty(x)
+    one = k.const(1.0, t)
+    ax = k.math("absf", x)
+    u = k.divf(one, k.fma(k.const(0.3275911, t), ax, one))
+    p = k.const(1.061405429, t)
+    for c in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
+        p = k.fma(p, u, k.const(c, t))
+    r = k.sub(one, k.mul(k.mul(p, u), k.math("exp", k.neg(k.mul(x, x)))))
+    return k.select(k.cmpf("olt", x, k.const(0.0, t)), k.neg(r), r)
+
+
+def gelu_cdf(k, x):
+    """Phi(x) = (1 + erf(x / sqrt 2)) / 2"""
+    t = k.ty(x)
+    half = k.const(0.5, t)
+    return k.mul(half, k.add(k.const(1.0, t), erf(k, k.mul(x, k.const(SQRT1_2, t)))))
+
+
+def gelu_tanh_inner(k, x):
+    t = k.ty(x)
+    return k.mul(k.const(GELU_C, t), k.fma(k.mul(k.const(0.044715, t), k.mul(x, x)), x, x))
+
+
+def softplus(k, x, beta):
+    """log(1 + exp(beta x)) / beta, without overflow"""
+    t = k.ty(x)
+    bx = k.mul(beta, x)
+    zero = k.const(0.0, t)
+    m = k.select(k.cmpf("ogt", bx, zero), bx, zero)
+    l1p = k.math("log", k.add(k.const(1.0, t), k.math("exp", k.neg(k.math("absf", bx)))))
+    return k.divf(k.add(m, l1p), beta)
+
+
+def ew_more(k, op, x1, two, b, ct):
+    """the value of EW_MORE's op"""
+    one, zero, half = k.const(1.0, ct), k.const(0.0, ct), k.const(0.5, ct)
+    if op == 9:
+        y2 = two()
+        return k.fma(y2, y2, x1)
+    if op == 10:
+        return k.divf(x1, two())
+    unary = {11: lambda: k.math("exp", x1), 12: lambda: k.math("log", x1), 13: lambda: k.math("absf", x1),
+             14: lambda: k.neg(x1), 15: lambda: k.divf(one, x1), 16: lambda: k.math("rsqrt", x1),
+             17: lambda: k.mul(x1, gelu_cdf(k, x1)),
+             18: lambda: k.mul(k.mul(half, x1), k.add(one, k.math("tanh", gelu_tanh_inner(k, x1)))),
+             19: lambda: softplus(k, x1, "coef2"), 20: lambda: k.math("sin", x1), 21: lambda: k.math("cos", x1),
+             22: lambda: k.divf(k.math("sin", x1), k.math("cos", x1)),
+             23: lambda: k.math("exp", k.mul(two(), k.math("log", x1))), 24: lambda: erf(k, x1),
+             25: lambda: k.math("floor", x1), 26: lambda: k.neg(k.math("floor", k.neg(x1))),
+             37: lambda: k.math("rsqrt", k.add(x1, "coef"))}
+    if op in unary:
+        return unary[op]()
+    if op == 27:
+        # ReLU with clips: x above the lower clip (coef) as it is, below it the lower clip slope (al2) times its
+        # distance; then at most the upper clip (coef2)
+        lo = "coef"
+        r = k.select(k.cmpf("ogt", x1, lo), x1, k.fma("al2", k.sub(x1, lo), lo))
+        return k.select(k.cmpf("olt", r, "coef2"), r, "coef2")
+    if op in CMP:
+        return k.select(k.cmpf(CMP[op], x1, two()), one, zero)
+    if op in (34, 35):
+        # logical and / or of nonzero
+        nz1, nz2 = k.cmpf("une", x1, zero), k.cmpf("une", two(), zero)
+        return k.select((k.band if op == 34 else k.bor)(nz1, nz2, "i1"), one, zero)
+    if op == 36:
+        return k.select(k.cmpf("oeq", x1, zero), one, zero)
+    g = b()
+    if op == 40:
+        lo = "coef"
+        inside = k.band(k.cmpf("ogt", x1, lo), k.cmpf("olt", x1, "coef2"), "i1")
+        below = k.cmpf("ole", x1, lo)
+        return k.select(inside, g, k.select(below, k.mul("al2", g), zero))
+    if op == 41:
+        th = k.math("tanh", x1)
+        return k.mul(g, k.sub(one, k.mul(th, th)))
+    if op == 42:
+        s = sigmoid(k, x1)
+        return k.mul(g, k.mul(s, k.sub(one, s)))
+    if op == 43:
+        return k.select(k.cmpf("ogt", x1, zero), g, k.mul(g, k.mul("coef", k.math("exp", x1))))
+    if op == 44:
+        pdf = k.mul(k.const(0.3989422804014327, ct), k.math("exp", k.mul(k.mul(x1, x1), k.const(-0.5, ct))))
+        return k.mul(g, k.fma(x1, pdf, gelu_cdf(k, x1)))
+    if op == 45:
+        return k.mul(g, sigmoid(k, k.mul("coef2", x1)))
+    if op == 46:
+        bx = k.mul("coef2", x1)
+        s = sigmoid(k, bx)
+        return k.mul(g, k.add(s, k.mul(bx, k.mul(s, k.sub(one, s)))))
+    if op == 47:
+        th = k.math("tanh", gelu_tanh_inner(k, x1))
+        du = k.mul(k.const(GELU_C, ct), k.fma(k.const(3 * 0.044715, ct), k.mul(x1, x1), one))
+        d = k.fma(k.mul(k.mul(half, x1), k.sub(one, k.mul(th, th))), du, k.mul(half, k.add(one, th)))
+        return k.mul(g, d)
+    raise ValueError(op)
 
 
 def ew_loop(k, t, ct, nd, op, act):
@@ -176,11 +290,41 @@ def ew_loop(k, t, ct, nd, op, act):
             (4, lambda: k.math("sqrt", x1)),
             (5, lambda: k.sub(one, x1)),
             (8, lambda: k.add("al1", k.const(0.0, ct), ct)),
-        ], lambda: x1, ct)
+        ] + [(m, (lambda m: lambda: ew_more(k, m, x1, two, lambda: ld(k, "b", ob, t), ct))(m)) for m in EW_MORE],
+            lambda: x1, ct)
         r = activation(k, r, act, "coef", "coef2")
         r = k.mul(r, "post")
         r = blend(k, r, "beta", "bnz", "y", oy, t)
         st(k, r, "y", oy, t)
+
+
+def sel(t):
+    """y = c != 0 ? x : b (the backend API's binary select). Table: dims, x, b, c and y strides, magic pairs"""
+    k = Kernel("sel_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("b", buf(t)),
+                            ("c", buf(t)), ("y", buf(t))])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
+    with k.grid_loop("n") as i:
+        ox, ob, oc, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        c = ld(k, "c", oc, t)
+        r = k.select(k.cmpf("une", c, k.const(0.0, ctype(t))), k.load("x", ox), k.load("b", ob))
+        k.store(r, "y", oy)
+    return k.text()
+
+
+def cvt(s, d):
+    """y (type d) = a (type s), any strides. Table: dims, a and y strides, magic pairs"""
+    k = Kernel("cvt_%s_%s" % (s, d), [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("a", buf(s)), ("y", buf(d))])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2)]
+    outer = outer_strides(k, "sh", sas)
+    with k.grid_loop("n") as i:
+        oa, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        v = k.load("a", oa)
+        bits = {"f16": 16, "f32": 32, "f64": 64}
+        k.store(k.cast("extf" if bits[d] > bits[s] else "truncf", v, d), "y", oy)
+    return k.text()
 
 
 def act_bwd(t):
@@ -397,8 +541,10 @@ def reduce_k(t, o):
                          lambda: elements("pre", "rop"), [ct, "i32"])
         with k.if_(k.cmpi("eq", tid, 0)):
             lf = k.cast("uitofp", "L", ct)
-            v = switch(k, "post", [(1, lambda: k.divf(tot, lf)), (2, lambda: k.math("sqrt", tot))], lambda: tot, ct)
-            v = k.mul(v, "alpha")
+            # post 3: an inverse deviation, 1 / sqrt(mean + alpha) (alpha the epsilon, not a factor)
+            v = switch(k, "post", [(1, lambda: k.divf(tot, lf)), (2, lambda: k.math("sqrt", tot)),
+                                   (3, lambda: k.math("rsqrt", k.add(k.divf(tot, lf), "alpha")))], lambda: tot, ct)
+            v = k.select(k.cmpi("eq", "post", 3), v, k.mul(v, "alpha"))
             v = blend(k, v, "beta", "bnz", "out", oo, o)
             st(k, v, "out", oo, o)
             with k.if_(k.cmpi("ne", "want_idx", 0)):
@@ -877,6 +1023,59 @@ def bn_apply(t):
     return k.text()
 
 
+def norm_apply(t):
+    """y = (x - mean) inv scale + bias (the backend API's normalizations); mean, scale and bias left out where hm /
+    hs / hb are 0. Table: dims, x, y, statistics (mean, inv) and parameter (scale, bias) strides, magic pairs"""
+    ct = ctype(t)
+    k = Kernel("norm_apply_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("y", buf(t)),
+                                   ("mean", buf(ct)), ("inv", buf(ct)), ("scale", buf(ct)), ("bias", buf(ct)),
+                                   ("hm", "i32"), ("hs", "i32"), ("hb", "i32")])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
+    zero, one = k.const(0.0, ct), k.const(1.0, ct)
+    hm, hs, hb = (k.cmpi("ne", f, 0) for f in ("hm", "hs", "hb"))
+    with k.grid_loop("n") as i:
+        ox, oy, os_, op = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        m = k.select(hm, k.load("mean", os_), zero)
+        xh = k.mul(k.sub(ld(k, "x", ox, t), m), k.load("inv", os_))
+        r = k.fma(xh, k.select(hs, k.load("scale", op), one), k.select(hb, k.load("bias", op), zero))
+        st(k, r, "y", oy, t)
+    return k.text()
+
+
+def norm_dx(t):
+    """the backend API's normalization backward: dx = inv (g - f s1 / L - xh inv f s2 / L), g = dy scale, xh = (x -
+    hm mean) inv, s1 / s2 the sums over the normalized dims of G and G (x - hm mean), f = scale where G was dy (scale
+    constant over those dims; gs 1) and 1 where G was g; optionally p = dy xh (for dscale). Table: dims, x, dy, dx,
+    statistics, parameter, p strides, magic pairs"""
+    ct = ctype(t)
+    k = Kernel("norm_dx_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("dy", buf(t)),
+                                ("dx", buf(t)), ("mean", buf(ct)), ("inv", buf(ct)), ("s1", buf(ct)), ("s2", buf(ct)),
+                                ("scale", buf(ct)), ("p", buf(ct)), ("rl", ct), ("hm", "i32"), ("gs", "i32"),
+                                ("hp", "i32")])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4), k.mul(nd, 5), k.mul(nd, 6)]
+    outer = outer_strides(k, "sh", sas)
+    zero, one = k.const(0.0, ct), k.const(1.0, ct)
+    hm, gs, hp = (k.cmpi("ne", f, 0) for f in ("hm", "gs", "hp"))
+    with k.grid_loop("n") as i:
+        ox, ody, odx, os_, op, opp = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        inv = k.load("inv", os_)
+        xh = k.mul(k.sub(ld(k, "x", ox, t), k.select(hm, k.load("mean", os_), zero)), inv)
+        dy = ld(k, "dy", ody, t)
+        sc = k.load("scale", op)
+        f = k.mul(k.select(gs, sc, one), "rl")
+        a = k.mul(f, k.select(hm, k.load("s1", os_), zero))
+        b = k.mul(k.mul(f, inv), k.load("s2", os_))
+        r = k.mul(inv, k.sub(k.sub(k.mul(dy, sc), a), k.mul(xh, b)))
+        st(k, r, "dx", odx, t)
+        with k.if_(hp):
+            k.store(k.mul(dy, xh), "p", opp)
+            k.yield_()
+    return k.text()
+
+
 def bn_bwd(t):
     """dx = alpha scale invstd (dy - s1 / M - (x - mean) invstd^2 s2 / M) + beta dx, s1 = sum dy, s2 = sum dy (x -
     mean) per parameter. Table: dims, x, dy, dx, parameter strides"""
@@ -980,8 +1179,10 @@ def dropout(t):
 def main():
     out = []
     for t in TYPES:
-        out += [ew(t), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
-                bn_apply(t), bn_bwd(t), dropout(t), lrn_fwd(t), lrn_bwd(t)]
+        out += [ew(t), ew(t, True), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
+                bn_apply(t), bn_bwd(t), norm_apply(t), norm_dx(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
+    for s in TYPES:
+        out += [cvt(s, d) for d in TYPES if d != s]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):
         out.append(reduce_k(t, o))
     for ct in ("f32", "f64"):

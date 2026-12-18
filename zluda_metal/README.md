@@ -490,7 +490,9 @@ onto the kernels:
   tiles write. The 16 x 16 kernels take k two steps at a time, both steps' blocks loaded before the first product
   (their memory waits overlap; sgemm 256^3 17.6 -> 12.7 us, hgemm 256^3 17.5 -> 13.0 us). Smaller shapes and
   doubles use a register-tiled kernel (4 x 4, f64 2 x 2 per thread). `ZLUDA_BLAS_NO_MMA=1` forces it,
-  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile.
+  `ZLUDA_BLAS_MMA_TILE=16 / 32` the tile. A GEMM of under 512 16 x 16 tiles and a k of at least 768 splits k into
+  a batch of slices and sums them (`ksum`; `ZLUDA_BLAS_SPLITK=0` disables): 128x128x4096 117 -> 33 us, while for a
+  k of 576 or less the sum's 4 to 8 us costs more than the split saves.
 * `gemmBatched` / `GemmBatchedEx` read the device arrays of matrix addresses in the kernels (one launch).
 * gemv: 32 rows (a SIMD group's lanes) x 32 (f64: 16) column groups per block with the partial sums added in
   threadgroup memory, or, for row-contiguous op(A) / few rows, a SIMD group per row; batched over grid y.
@@ -731,20 +733,41 @@ when `beta` is 0):
 * Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
   for the backward pass.
 * Handles, streams, versions, error strings, callbacks.
+* The backend (graph) API (`src/dnn/backend.rs`) that cuDNN 9 frontends build on: `cudnnBackendCreateDescriptor`,
+  `SetAttribute`, `GetAttribute`, `Finalize`, `Execute`, `cudnnGetExecutionPlanWorkspaceSize`. Descriptors are
+  attribute sets; one set into another is copied. One engine (global index 0, no knobs, no workspace): heuristics
+  return it for every graph it can run and none for the others, so a frontend falls back cleanly. Operations:
+  convolution forward / backward data / backward filter, pointwise (add, sub, mul, min, max, div, add-square, pow,
+  sqrt, abs, ceil, floor, exp, log, neg, rsqrt, reciprocal, sin, cos, tan, erf, identity; ReLU with clips and a
+  lower slope, tanh, sigmoid, ELU, GELU, GELU tanh approximation, softplus, swish, and the gradients of all of
+  these), comparisons, logical and / or / not, binary select and generated indices (so attention written as
+  primitive operations, with a causal mask, runs), matmul (batched, broadcast batches, transposed operands),
+  reductions, and normalization forward and backward: layer, instance, batch and RMS norm (training with the mean and
+  inverse deviation out and batch norm's running averages, batch norm inference from given statistics; the
+  backward from the saved statistics to dx, dscale and dbias). Forward is two reductions (the mean; the variance
+  reduced straight to `1 / sqrt(var + eps)`) and one fused `(x - mean) inv scale + bias` kernel; backward two
+  reductions and one fused dx kernel (which also writes `dy xhat` for dscale where the parameters' shape is not the
+  statistics'). Parameters and statistics stay in their own type (float for half data), not the graph's. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
+  temporaries; by-value tensors are host scalars. The compute type is the in-memory tensors' when they share one,
+  else float (double when one of them is double): the others are converted to it and back.
 
 Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' shape tables carry Granlund and
 Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
 activation-backward and reduction kernels choose their op outside the element loop (one branch-free loop per op and
 activation pair the host uses); im2col writes four outputs a thread; workgroup reductions combine within a SIMD group
-by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 36 us,
+by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 32.5 us (cuBLAS splits the k of a GEMM only from 768 on: its sum costs more than a shorter k saves),
 its backward filter for 8 images 365 -> 152 us, ReLU over 8x64x56x56 floats 74 -> 41 us, batch normalization
-training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried and dropped: splitting a reduction
+training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Backend normalization: layer norm over
+512x768 floats forward 84 -> 46 us (9 launches -> 3), backward 226 -> 110 us; batch norm over 8x64x28x28 backward
+240 -> 64 us. Tried and dropped: splitting a reduction
 of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
 taps and a unit-stride col2im (no change).
 
-Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend (graph) API that cuDNN 9 frontends use,
-divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
-`tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries).
+Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend API's other operations (group and
+adaptive layer norm, normalization with peer statistics, fused attention operation, resampling, RNG, ...), boolean / integer / bfloat16 tensors in memory, CUDA graph
+population; divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.
+`tests/dnn/test_dnn.py` (numpy references, including the convolution's three passes over ten geometries),
+`tests/dnn/test_dnn_backend.py` (graphs built through the raw backend calls).
 
 ### Stream order of the libraries
 
