@@ -685,6 +685,55 @@ tail += wmma_case(23, False, 0, 0, (A, B, [[0] * 16 for _ in range(16)]))
 A, B, C, _ = lo_rows(True, [3, 4, 5, 12, 14, None], 24)
 tail += f16acc_case(24, 16, A, B, C)
 
+# 25, 26: wmma m16n16k16 .f16.f16 near binary16 rounding boundaries (also for any cheaper first pass, such as a
+# plain binary32 sum with a bound, that strict mode may try there: L16-E379 in llvm/utils/agx-bench/EXPERIMENTS.md).
+# 25: lo_rows' binary16 rows (columns twice). 26, by row: an exact zero sum
+# (+0) and a sum of -0s; a binary16 midpoint just below a power of two (2^3, 2^-10) with a residue of +-2^-d (B[14]
+# per column) or none; 65504 + 16 (a tie to infinity) and its negative, +- residue; subnormal results around 2^-20
+# and 2^-24; the default benchmark pattern 1 + i / 8 (exact sums on binary16 midpoints: the lowest-bit test);
+# narrow random
+A, B, C, _ = lo_rows(True, [3, 4, 5, 12, 14, None])
+tail += wmma_f16_emit(25, [row[:] for row in A], [row + row for row in B], [row + row for row in C])
+
+
+def plain_rows():
+    one = h_of(Fraction(1), False)
+    B = [[one] * 16 for _ in range(16)]
+    for col in range(16):
+        d = [None, 2, 6, 10, 12, 14, 16, 20][col % 8]
+        B[14][col] = 0 if d is None else h_of((-1) ** (col // 8) * Fraction(1, 1 << d), False)
+        B[15][col] = h_of(1 + Fraction(col % 7, 8), False)
+    A = [[0] * 16 for _ in range(16)]
+    C = [[0] * 16 for _ in range(16)]
+    H = lambda v: h_of(Fraction(v), False)
+    for k in range(0, 14, 2):
+        x = rnd_h(-3, 3, False)
+        A[0][k], A[0][k + 1] = x, x ^ 0x8000
+    A[1] = [0x8000] * 14 + [0, 0]
+    C[1] = [0x8000] * 16
+    for i, e in ((2, 3), (3, -10)):
+        C[i] = [H(Fraction(2) ** e)] * 16
+        A[i][0] = H(-Fraction(2) ** (e - 12))
+        A[i][14] = H(Fraction(2) ** (e - 12))
+    C[4] = [H(65504)] * 16
+    A[4][0], A[4][14] = H(16), H(Fraction(1, 2))
+    C[5] = [H(-65504)] * 16
+    A[5][0], A[5][1], A[5][14] = H(-8), H(-8), H(Fraction(1, 2))
+    C[6] = [H(Fraction(1, 1 << 14))] * 16
+    A[6][0], A[6][1], A[6][14] = H(-Fraction(1, 1 << 14)), H(Fraction(3, 1 << 21)), H(Fraction(1, 1 << 10))
+    A[7][0], A[7][1], A[7][14] = H(Fraction(1, 1 << 24)), H(Fraction(1, 1 << 23)), H(Fraction(1, 1 << 4))
+    for i in range(8, 12):
+        A[i] = [H((-1) ** (k % 3 == 0) * (1 + Fraction((i * 16 + k) % 7, 8))) for k in range(16)]
+        A[i][14] = 0
+        C[i] = [H(16 + Fraction((i + col) % 7, 8)) for col in range(16)]
+    for i in range(12, 16):
+        A[i] = [rnd_h(-3, 3, False) for _ in range(16)]
+        C[i] = [rnd_h(-2, 4, False) for _ in range(16)]
+    return A, B, C
+
+
+tail += wmma_f16_emit(26, *plain_rows())
+
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
     out += k
