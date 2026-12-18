@@ -363,7 +363,8 @@ def lsv_sparse_singular(s):
 @case
 def lsv_sparse_random(s):
     """irregular matrices (random 1500 x 1500 at 5 per row): minimum degree ordering, and LU's dense tail; the
-    relative residual for every type, LU and QR, and a singular one (a zero column) still reported"""
+    relative residual for every type, LU and QR, and a singular one (a zero column) still reported; Cholesky
+    (relaxed supernodes) of A A^H + I"""
     import scipy.sparse as sp
     e = 0.0
     m = 1500
@@ -375,10 +376,18 @@ def lsv_sparse_random(s):
         a = (a + sp.diags(s.rng.standard_normal(m) * 2)).tocsr()
         a.sort_indices()
         b = s.rng.standard_normal(m) + (1j * s.rng.standard_normal(m) if cx else 0)
+        ca = np.linalg.cond(a.toarray())
         for name in ("csrlsvluHost", "csrlsvqr"):
             x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), a, b, dt, rt, name.endswith("Host"), 0)
             r = np.linalg.norm(a @ x - b) / np.linalg.norm(b)
-            e = max(e, r / tol / np.linalg.cond(a.toarray()) if sing == -1 else 1e9)
+            e = max(e, r / tol / ca if sing == -1 else 1e9)
+        spd = (a @ a.conj().T + sp.eye(m)).tocsr()
+        spd.sort_indices()
+        ev = np.linalg.eigvalsh(spd.toarray())
+        for name in ("csrlsvcholHost", "csrlsvchol"):
+            x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), spd, b, dt, rt, name.endswith("Host"), 0)
+            r = np.linalg.norm(spd @ x - b) / np.linalg.norm(b)
+            e = max(e, r / tol / (ev[-1] / ev[0]) if sing == -1 else 1e9)
         z = a.tolil()
         z[:, 700] = 0
         z = z.tocsr()

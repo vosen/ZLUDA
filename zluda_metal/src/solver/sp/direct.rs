@@ -11,14 +11,18 @@
 //!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
 //!   dense tail, 1.2 with its trailing updates on four threads (SuperLU 5.2 with its best ordering); a 30^3 grid
 //!   8.4 -> 5.9
-//! * Cholesky: up-looking, one row of L per step from the elimination tree's reach (P A P^T = L L^H, from A's lower
-//!   triangle as the dense routine)
+//! * Cholesky: supernodal left-looking (P A P^T = L L^H, from A's lower triangle as the dense routine): the
+//!   elimination tree postordered, its chains of columns with the same rows below (relaxed: a few explicit zeros
+//!   where that makes larger blocks) kept as dense blocks, each updated by the supernodes below with rows in it
+//!   (four of its columns at a time, on threads when large) and factored by a blocked dense Cholesky. A 30^3 grid:
+//!   1.66 s up-looking (one row of L per step), 0.72 supernodal
 //! * QR: Givens rotations row by row (George and Heath): R's structure first (that of the Cholesky factor of
 //!   (A Q)^T A Q, from its elimination tree, found from A Q without forming the product), then each row of A Q,
 //!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b). Where R's
 //!   structure turns dense (as LU's tail), the rows reaching it are stacked and finished by one blocked dense
 //!   Householder QR (ZLUDA_SPQR_DENSE=0 disables): the random 8000 x 8000 89 s -> 11.4, a 30^3 grid 18.6 -> 13.9
-//! * the dense tails' trailing updates are spread over the machine's threads (at most 8) by columns
+//! * the dense tails' trailing updates (and Cholesky's large blocks) are spread over the machine's threads (at most
+//!   8) by columns
 //!
 //! A pivot at or below tol (or a matrix that is not positive definite for Cholesky) returns `Err(step)` and the
 //! caller repeats the dense routine, which reports the singularity in the matrix's own column order; the steps
@@ -68,11 +72,15 @@ fn columns<N: Sc>(n: usize, trip: impl Iterator<Item = (usize, usize, N)>) -> Ve
 
 // ---------------------------------------------------------------------------------------------------- Cholesky
 
-/// P A P^T = L L^H: P the order (p[k] the row of A at step k), L by columns below its diagonal (rows in increasing
-/// order), its diagonal apart (as many entries as steps done)
+/// P A P^T = L L^H: P the order (p[k] the row of A at step k), L by supernodes, its diagonal apart (as many entries
+/// as steps done)
 pub(super) struct Chol<N> {
     p: Vec<usize>,
-    lc: Vec<Vec<(usize, N)>>,
+    /// supernode s: columns sf[s]..sf[s + 1], rows rows[s] (increasing, its columns first), L's entries there in
+    /// blk[s] (column-major)
+    sf: Vec<usize>,
+    rows: Vec<Vec<usize>>,
+    blk: Vec<Vec<N>>,
     pub(super) diag: Vec<f64>,
 }
 
@@ -87,14 +95,19 @@ pub(super) fn chol_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>,
 }
 
 /// The Cholesky factor of A's lower triangle, of P A P^T with P a fill-reducing order when `order`, else of A
-/// itself; where A is not positive definite it stops, and that step is returned with the factor so far
+/// itself; where A is not positive definite it stops, and that step is returned with the factor so far.
+///
+/// Supernodal: the columns of the factor with the same rows below (in a postorder of the elimination tree when
+/// ordering; with a few explicit zeros where that makes larger blocks) are dense blocks, each updated by those below
+/// it and factored by a blocked dense Cholesky.
 pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<usize>) {
     let n = a.n;
+    let none = usize::MAX;
     let lower = || {
         (0..n).flat_map(move |i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))).filter(|e| e.1 <= e.0)
     };
     // the ordering, of the full symmetric pattern
-    let p = if order {
+    let mut p = if order {
         let mut adj = vec![Vec::new(); n];
         for (i, j, _) in lower() {
             if i != j {
@@ -110,13 +123,172 @@ pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<us
     } else {
         (0..n).collect()
     };
-    let pinv = inverse(&p);
-    // B = P A P^T's upper triangle by columns: B(r, c) with r <= c: B(P i, P j) = A(i, j) (i >= j), B(P j, P i) its conjugate
-    let up = columns(n, lower().map(|(i, j, v)| {
-        let (r, c) = (pinv[i], pinv[j]);
-        if r <= c { (r, c, v) } else { (c, r, v.conj()) }
-    }));
-    // the elimination tree, with path compression through `anc`
+    // B = P A P^T's upper triangle by columns: B(r, c) with r <= c: B(P i, P j) = A(i, j) (i >= j), B(P j, P i) its
+    // conjugate
+    let upper = |p: &[usize]| {
+        let pinv = inverse(p);
+        columns(n, lower().map(|(i, j, v)| {
+            let (r, c) = (pinv[i], pinv[j]);
+            if r <= c { (r, c, v) } else { (c, r, v.conj()) }
+        }))
+    };
+    let mut up = upper(&p);
+    let mut parent = etree(&up);
+    if order {
+        // a postorder of the elimination tree (the same factor, its supernodes contiguous)
+        let post = postorder(&parent);
+        if post.iter().enumerate().any(|(k, &j)| k != j) {
+            p = post.iter().map(|&k| p[k]).collect();
+            up = upper(&p);
+            parent = etree(&up);
+        }
+    }
+    // the column counts, from each row's subtree
+    let mut count = vec![1usize; n];
+    let mut mark = vec![none; n];
+    for k in 0..n {
+        mark[k] = k;
+        for &(i, _) in &up[k] {
+            let mut i = i;
+            while mark[i] != k {
+                mark[i] = k;
+                count[i] += 1;
+                i = parent[i];
+            }
+        }
+    }
+    // B's lower triangle by columns
+    let mut lo: Vec<Vec<(usize, N)>> = vec![Vec::new(); n];
+    for (k, col) in up.iter().enumerate() {
+        for &(i, v) in col {
+            lo[i].push((k, v.conj()));
+        }
+    }
+    drop(up);
+    // supernodes: j joins j - 1's when it is its parent and its column is j - 1's but for j - 1, or (relaxed) when
+    // the explicit zeros that adds are few for the supernode's size
+    let mut sf = vec![0];
+    let mut nz = count[0];
+    for j in 1..n {
+        let f = sf[sf.len() - 1];
+        let nc = j + 1 - f;
+        let all = nc * (nc + 1) / 2 + nc * (count[j] - 1);
+        let z = all.saturating_sub(nz + count[j]) as f64 / all as f64;
+        let relaxed = nc <= 4 || (nc <= 16 && z < 0.8) || (nc <= 48 && z < 0.1) || z < 0.05;
+        if parent[j - 1] == j && (count[j - 1] == count[j] + 1 || relaxed) {
+            nz += count[j];
+        } else {
+            sf.push(j);
+            nz = count[j];
+        }
+    }
+    sf.push(n);
+    let ns = sf.len() - 1;
+    let mut sn = vec![0; n];
+    for s in 0..ns {
+        sn[sf[s]..sf[s + 1]].fill(s);
+    }
+    // each supernode's rows: its columns, then B's rows below them and its children's
+    let mut kid = vec![none; ns];
+    let mut sib = vec![none; ns];
+    let mut rows: Vec<Vec<usize>> = Vec::with_capacity(ns);
+    mark.fill(none);
+    for s in 0..ns {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let mut r: Vec<usize> = (f..e).collect();
+        mark[f..e].fill(s);
+        let mut add = |i: usize, r: &mut Vec<usize>| {
+            if i >= e && mark[i] != s {
+                mark[i] = s;
+                r.push(i);
+            }
+        };
+        for c in f..e {
+            for &(i, _) in &lo[c] {
+                add(i, &mut r);
+            }
+        }
+        let mut c = kid[s];
+        while c != none {
+            for &i in &rows[c] {
+                add(i, &mut r);
+            }
+            c = sib[c];
+        }
+        r[e - f..].sort_unstable();
+        if r.len() > e - f {
+            let t = sn[r[e - f]];
+            sib[s] = kid[t];
+            kid[t] = s;
+        }
+        rows.push(r);
+    }
+    drop(kid);
+    drop(sib);
+    // left-looking numeric factorization, a dense block per supernode (its rows by its columns): its columns of B,
+    // less the updates of the supernodes below with rows in its columns (linked to the supernode of their next such
+    // row), then a dense Cholesky
+    let mut blk: Vec<Vec<N>> = Vec::with_capacity(ns);
+    let mut rel = vec![0usize; n];
+    let mut head = vec![none; ns];
+    let mut link = vec![none; ns];
+    let mut pos = vec![0usize; ns];
+    let mut fail = None;
+    for s in 0..ns {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let r = &rows[s];
+        let (nr, nc) = (r.len(), e - f);
+        for (t, &i) in r.iter().enumerate() {
+            rel[i] = t;
+        }
+        let mut b = vec![N::ZERO; nr * nc];
+        for c in f..e {
+            for &(i, v) in &lo[c] {
+                b[(c - f) * nr + rel[i]] = v;
+            }
+        }
+        let mut d = head[s];
+        while d != none {
+            let next = link[d];
+            let rd = &rows[d];
+            let p1 = pos[d];
+            let p2 = p1 + rd[p1..].partition_point(|&i| i < e);
+            snode_update(&blk[d], rd, p1, p2, &mut b, nr, f, &rel);
+            pos[d] = p2;
+            if p2 < rd.len() {
+                let t = sn[rd[p2]];
+                link[d] = head[t];
+                head[t] = d;
+            }
+            d = next;
+        }
+        if let Err(j) = dense_chol(nr, nc, &mut b) {
+            fail = Some(f + j);
+            blk.push(b);
+            break;
+        }
+        if nc < nr {
+            pos[s] = nc;
+            let t = sn[r[nc]];
+            link[s] = head[t];
+            head[t] = s;
+        }
+        blk.push(b);
+    }
+    let done = fail.unwrap_or(n);
+    let mut diag = vec![0.0f64; done];
+    for (s, b) in blk.iter().enumerate() {
+        let nr = rows[s].len();
+        for j in 0..(sf[s + 1].min(done) - sf[s]) {
+            diag[sf[s] + j] = b[j * nr + j].real();
+        }
+    }
+    (Chol { p, sf, rows, blk, diag }, fail)
+}
+
+/// The elimination tree of a matrix from its upper triangle by columns (none for a root), with path compression
+fn etree<N>(up: &[Vec<(usize, N)>]) -> Vec<usize> {
+    let n = up.len();
     let none = usize::MAX;
     let mut parent = vec![none; n];
     let mut anc = vec![none; n];
@@ -133,73 +305,142 @@ pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<us
             }
         }
     }
-    // up-looking numeric factorization: L by columns (rows in increasing order), its diagonal apart
-    let mut lc: Vec<Vec<(usize, N)>> = vec![Vec::new(); n];
-    let mut diag = vec![0.0f64; n];
-    let mut x = vec![N::ZERO; n];
-    let mut mark = vec![none; n];
-    let mut pat = Vec::new();
-    for k in 0..n {
-        // the pattern of row k of L: the etree paths from B(0..k, k)'s rows up to k
-        pat.clear();
-        mark[k] = k;
-        let mut bkk = 0.0;
-        for &(i, v) in &up[k] {
-            if i == k {
-                bkk = v.real();
-                continue;
-            }
-            x[i] = v;
-            let mut i = i;
-            while mark[i] != k {
-                mark[i] = k;
-                pat.push(i);
-                i = parent[i];
-            }
+    parent
+}
+
+/// A postorder of a forest (post[k] the node at position k), children in increasing order
+fn postorder(parent: &[usize]) -> Vec<usize> {
+    let n = parent.len();
+    let none = usize::MAX;
+    let mut head = vec![none; n];
+    let mut next = vec![none; n];
+    for j in (0..n).rev() {
+        if parent[j] != none {
+            next[j] = head[parent[j]];
+            head[parent[j]] = j;
         }
-        // increasing order is topological (a parent comes after its children)
-        pat.sort_unstable();
-        let mut d = bkk;
-        for &i in &pat {
-            let y = x[i].scale(1.0 / diag[i]);
-            x[i] = N::ZERO;
-            for &(r, l) in &lc[i] {
-                x[r] = x[r] - l * y;
-            }
-            d -= y.abs().powi(2);
-            lc[i].push((k, y.conj()));
-        }
-        if d.is_nan() || d <= 0.0 {
-            diag.truncate(k);
-            return (Chol { p, lc, diag }, Some(k));
-        }
-        diag[k] = d.sqrt();
     }
-    (Chol { p, lc, diag }, None)
+    let mut post = Vec::with_capacity(n);
+    let mut stack = Vec::new();
+    for root in (0..n).filter(|&j| parent[j] == none) {
+        stack.push(root);
+        while let Some(&t) = stack.last() {
+            let c = head[t];
+            if c == none {
+                stack.pop();
+                post.push(t);
+            } else {
+                head[t] = next[c];
+                stack.push(c);
+            }
+        }
+    }
+    post
+}
+
+/// The update of a supernode's block `b` (nr rows, its first column f, rel its rows' positions) by supernode d (rows
+/// rd, block ld) whose rows rd[p1..p2] are in b's columns: b(rd[i], rd[j]) -= sum_k ld(i, k) conj(ld(j, k)) for
+/// p1 <= j < p2, i >= j; four target columns at a time, their column ranges of b on threads when it is worth it
+#[allow(clippy::too_many_arguments)]
+fn snode_update<N: Sc>(ld: &[N], rd: &[usize], p1: usize, p2: usize, b: &mut [N], nr: usize, f: usize, rel: &[usize]) {
+    let nrd = rd.len();
+    let ncd = ld.len() / nrd;
+    // targets j0..j1 into b's columns from c0 on
+    let run = |j0: usize, j1: usize, b: &mut [N], c0: usize| {
+        let mut w = vec![N::ZERO; 4 * (nrd - j0)];
+        for g in (j0..j1).step_by(4) {
+            let len = nrd - g;
+            let jn = (j1 - g).min(4);
+            let w = &mut w[..4 * len];
+            w.fill(N::ZERO);
+            let (w0, w) = w.split_at_mut(len);
+            let (w1, w) = w.split_at_mut(len);
+            let (w2, w3) = w.split_at_mut(len);
+            for k in 0..ncd {
+                let col = &ld[k * nrd + g..(k + 1) * nrd];
+                let u = |q: usize| if q < jn { col[q].conj() } else { N::ZERO };
+                let (u0, u1, u2, u3) = (u(0), u(1), u(2), u(3));
+                for i in 0..len {
+                    let l = col[i];
+                    w0[i] = w0[i] + l * u0;
+                    w1[i] = w1[i] + l * u1;
+                    w2[i] = w2[i] + l * u2;
+                    w3[i] = w3[i] + l * u3;
+                }
+            }
+            for (q, wq) in [&*w0, &*w1, &*w2, &*w3].into_iter().enumerate().take(jn) {
+                let j = g + q;
+                let tc = (rd[j] - f - c0) * nr;
+                for i in j..nrd {
+                    let t = &mut b[tc + rel[rd[i]]];
+                    *t = *t - wq[i - g];
+                }
+            }
+        }
+    };
+    let threads = threads();
+    let nj = p2 - p1;
+    if threads <= 1 || ncd * nj * (nrd - p1) < 1 << 22 || nj < 8 * threads {
+        run(p1, p2, b, 0);
+        return;
+    }
+    // equal shares of the work (the targets further down have fewer rows), split at multiples of four
+    let total: usize = (p1..p2).map(|j| nrd - j).sum();
+    let mut cuts = vec![p1];
+    let mut acc = 0;
+    for j in p1..p2 {
+        acc += nrd - j;
+        if acc * threads >= total * cuts.len() && (j + 1 - cuts[cuts.len() - 1]) % 4 == 0 && j + 1 < p2 {
+            cuts.push(j + 1);
+        }
+    }
+    cuts.push(p2);
+    std::thread::scope(|sc| {
+        let mut rest = b;
+        let mut c0 = 0;
+        for w in cuts.windows(2) {
+            let c1 = if w[1] == p2 { (rest.len() / nr) + c0 } else { rd[w[1]] - f };
+            let (part, tail) = rest.split_at_mut((c1 - c0) * nr);
+            rest = tail;
+            let (j0, j1, cs) = (w[0], w[1], c0);
+            let run = &run;
+            sc.spawn(move || run(j0, j1, part, cs));
+            c0 = c1;
+        }
+    });
 }
 
 impl<N: Sc> Chol<N> {
     /// x = A^-1 b of a complete factor: L y = P b, L^H z = y, x = P^T z
     pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
-        let (p, lc, diag) = (&self.p, &self.lc, &self.diag);
-        let n = p.len();
-        let mut z: Vec<N> = p.iter().map(|&i| b[i]).collect();
-        for j in 0..n {
-            z[j] = z[j].scale(1.0 / diag[j]);
-            let zj = z[j];
-            for &(r, l) in &lc[j] {
-                z[r] = z[r] - l * zj;
+        let n = self.p.len();
+        let mut z: Vec<N> = self.p.iter().map(|&i| b[i]).collect();
+        for (s, l) in self.blk.iter().enumerate() {
+            let (f, r) = (self.sf[s], &self.rows[s]);
+            let nr = r.len();
+            for j in 0..self.sf[s + 1] - f {
+                let col = &l[j * nr..(j + 1) * nr];
+                let zj = z[f + j].div(col[j]);
+                z[f + j] = zj;
+                for (&i, &v) in r[j + 1..].iter().zip(&col[j + 1..]) {
+                    z[i] = z[i] - v * zj;
+                }
             }
         }
-        for j in (0..n).rev() {
-            let mut s = z[j];
-            for &(r, l) in &lc[j] {
-                s = s - l.conj() * z[r];
+        for (s, l) in self.blk.iter().enumerate().rev() {
+            let (f, r) = (self.sf[s], &self.rows[s]);
+            let nr = r.len();
+            for j in (0..self.sf[s + 1] - f).rev() {
+                let col = &l[j * nr..(j + 1) * nr];
+                let mut t = z[f + j];
+                for (&i, &v) in r[j + 1..].iter().zip(&col[j + 1..]) {
+                    t = t - v.conj() * z[i];
+                }
+                z[f + j] = t.div(col[j]);
             }
-            z[j] = s.scale(1.0 / diag[j]);
         }
         let mut out = vec![N::ZERO; n];
-        for (k, &i) in p.iter().enumerate() {
+        for (k, &i) in self.p.iter().enumerate() {
             out[i] = z[k];
         }
         out
@@ -508,7 +749,7 @@ fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<us
         // U's block row: L11^-1 A12, column by column, and the trailing update, the columns spread over threads
         let (lc, rest) = a.split_at_mut(j1 * m);
         let lc: &[N] = lc;
-        par_columns(rest, m, 2 * (m - j1) * (m - j1) * (j1 - j0), |col| {
+        par_columns(rest, m, 2 * (m - j1) * (m - j1) * (j1 - j0), |_, col| {
             for j in j0..j1 {
                 let u = col[j];
                 if u.abs() == 0.0 {
@@ -535,22 +776,82 @@ fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<us
     (perm, bad)
 }
 
-/// f on each column (`len` entries, consecutive) of `data`, on as many threads as the machine has (at most 8) when
-/// `work` (about the flops) is worth it
-fn par_columns<N: Send>(data: &mut [N], len: usize, work: usize, f: impl Fn(&mut [N]) + Sync) {
-    let ncol = data.len() / len.max(1);
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(8).min(ncol);
+/// The threads to use: as many as the machine has, at most 8 (asked once: it reads files)
+fn threads() -> usize {
+    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::thread::available_parallelism().map_or(1, |t| t.get()).min(8))
+}
+
+/// f(index, column) on each column (`len` entries, consecutive) of `data`, on as many threads as the machine has
+/// (at most 8) when `work` (about the flops) is worth it
+fn par_columns<N: Send>(data: &mut [N], len: usize, work: usize, f: impl Fn(usize, &mut [N]) + Sync) {
+    let len = len.max(1);
+    let ncol = data.len() / len;
+    let threads = threads().min(ncol);
     if threads <= 1 || work < 1 << 22 {
-        data.chunks_mut(len.max(1)).for_each(&f);
+        data.chunks_mut(len).enumerate().for_each(|(c, x)| f(c, x));
         return;
     }
     let per = ncol.div_ceil(threads);
     std::thread::scope(|sc| {
-        for part in data.chunks_mut(per * len) {
+        for (t, part) in data.chunks_mut(per * len).enumerate() {
             let f = &f;
-            sc.spawn(move || part.chunks_mut(len).for_each(f));
+            sc.spawn(move || part.chunks_mut(len).enumerate().for_each(|(c, x)| f(t * per + c, x)));
         }
     });
+}
+
+/// The first `nc` columns of the lower Cholesky factor of a Hermitian matrix (m x nc column-major, the lower
+/// triangle of its leading nc x nc block and the rows below it) in place, blocked right-looking; Err(j) at the first
+/// pivot that is not positive (columns before j done)
+fn dense_chol<N: Sc>(m: usize, nc: usize, a: &mut [N]) -> Result<(), usize> {
+    const NB: usize = 48;
+    let mut j0 = 0;
+    while j0 < nc {
+        let j1 = (j0 + NB).min(nc);
+        for j in j0..j1 {
+            let d = a[j + j * m].real();
+            if d.is_nan() || d <= 0.0 {
+                return Err(j);
+            }
+            let d = d.sqrt();
+            a[j + j * m] = N::re(d);
+            for x in a[j * m + j + 1..j * m + m].iter_mut() {
+                *x = x.scale(1.0 / d);
+            }
+            // the rest of the panel: A(c.., c) -= L(c.., j) conj(L(c, j))
+            let (lc, rc) = a.split_at_mut((j + 1) * m);
+            let l = &lc[j * m..];
+            for c in j + 1..j1 {
+                let u = l[c].conj();
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                let col = &mut rc[(c - j - 1) * m..(c - j) * m];
+                for (t, &lv) in col[c..].iter_mut().zip(&l[c..m]) {
+                    *t = *t - lv * u;
+                }
+            }
+        }
+        // the trailing columns, spread over threads: A(c.., c) -= L(c.., j0..j1) L(c, j0..j1)^H
+        let (lc, rest) = a[..nc * m].split_at_mut(j1 * m);
+        let lc: &[N] = lc;
+        par_columns(rest, m, (m - j1) * (nc - j1) * (j1 - j0), |i, col| {
+            let c = j1 + i;
+            for j in j0..j1 {
+                let l = &lc[j * m..(j + 1) * m];
+                let u = l[c].conj();
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                for (t, &lv) in col[c..].iter_mut().zip(&l[c..]) {
+                    *t = *t - lv * u;
+                }
+            }
+        });
+        j0 = j1;
+    }
+    Ok(())
 }
 
 impl<N: Sc> Lu<N> {
@@ -897,7 +1198,7 @@ fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
                 }
             }
         };
-        par_columns(rest, r, 4 * (m - j1) * (r - j0) * (j1 - j0), each);
+        par_columns(rest, r, 4 * (m - j1) * (r - j0) * (j1 - j0), |_, x| each(x));
         each(b);
         j0 = j1;
     }
