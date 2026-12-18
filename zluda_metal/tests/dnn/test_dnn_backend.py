@@ -731,20 +731,21 @@ def stat_shape(shape, ax):
 @case
 def norm_forward(d):
     """layer, instance, batch (training with running averages, inference) and RMS norm forward; half data with
-    float parameters and statistics"""
+    float (or half) parameters and statistics"""
     bk = Backend(d)
     err = 0.0
     shape = (4, 6, 5, 3)
     eps = 1e-4
-    for dt, mode, train in ((np.float32, LAYER, True), (np.float32, LAYER, False), (np.float32, INSTANCE, True),
+    for case in ((np.float32, LAYER, True), (np.float32, LAYER, False), (np.float32, INSTANCE, True),
                             (np.float32, BATCH, True), (np.float32, BATCH, False), (np.float32, RMS, True),
                             (np.float32, RMS, False), (np.float64, LAYER, True), (np.float16, LAYER, True),
-                            (np.float16, BATCH, True)):
+                            (np.float16, BATCH, True), (np.float16, LAYER, True, np.float16),
+                            (np.float16, BATCH, False, np.float16)):
+        dt, mode, train, pt = case + ((np.float32 if case[0] == np.float16 else case[0]),) * (4 - len(case))
         ax = NORM_AXES[mode]
         ss = stat_shape(shape, ax)
         ps = (1,) + shape[1:] if mode in (LAYER, RMS) else (1, shape[1], 1, 1)
         x = (rng.standard_normal(shape) * 2 + 0.5).astype(dt)
-        pt = np.float32 if dt == np.float16 else dt
         scale = rng.standard_normal(ps).astype(pt)
         bias = rng.standard_normal(ps).astype(pt)
         use_bias = mode != RMS or train
@@ -791,8 +792,8 @@ def norm_forward(d):
                 want_rv = (1 - f) * rv + f * var * n / (n - 1)
         elif mode == BATCH:
             # inference from given statistics
-            mean = rng.standard_normal(ss)
-            inv = rng.random(ss) + 0.5
+            mean = rng.standard_normal(ss).astype(pt).astype(np.float64)
+            inv = (rng.random(ss) + 0.5).astype(pt).astype(np.float64)
             y = (x.astype(np.float64) - mean) * inv * scale + bias
             for name, arr in (("mean", mean), ("inv", inv)):
                 desc, u = bk.tensor(pt, ss)
@@ -803,6 +804,8 @@ def norm_forward(d):
         op = bk.norm(OP_NORM_FWD, mode, 1 if train else 0, **t)
         d.ok(bk.run(bk.plan(op), data), "execute norm " + tag)
         tol = {np.float64: 1e-12, np.float32: 2e-6, np.float16: 2e-3}[dt]
+        if pt == np.float16:
+            tol = 4e-3  # (the statistics rounded to half too)
         checks = [("y", get(d, py, np.zeros(shape, dt)), y)]
         if train:
             checks.append(("inv", get(d, outs["inv"], np.zeros(ss, pt)), inv))

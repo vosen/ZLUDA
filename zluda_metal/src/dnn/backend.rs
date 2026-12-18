@@ -403,6 +403,19 @@ impl Op {
             Op::NormBwd(n) => &n.dx,
         }
     }
+    /// the tensors the operation reads and writes in their own type (not converted to the compute type): a
+    /// normalization's parameters and statistics, which it keeps in float for half data
+    fn native(&self) -> Vec<&GTensor> {
+        match self {
+            Op::NormFwd(n) => std::iter::once(&n.scale)
+                .chain(n.bias.iter().chain(&n.mean).chain(&n.inv).chain(&n.in_rm).chain(&n.in_rv))
+                .chain(n.eps.iter().chain(&n.factor))
+                .chain(n.out_rm.iter().chain(&n.out_rv)).collect(),
+            Op::NormBwd(n) => std::iter::once(&n.scale)
+                .chain(n.mean.iter().chain([&n.inv]).chain(&n.dscale).chain(&n.dbias)).collect(),
+            _ => vec![],
+        }
+    }
     /// whether the output is blended (beta != 0: read before written)
     fn reads_output(&self) -> bool {
         matches!(self, Op::ConvFwd { beta, .. } | Op::ConvBwdData { beta, .. } | Op::ConvBwdFilter { beta, .. } if *beta != 0.0)
@@ -627,6 +640,8 @@ struct Plan {
     ops: Vec<Op>,
     t: Ty,
     dt: c_int,
+    /// in-memory tensors only operations that take them in their own type use (Op::native)
+    native: HashSet<i64>,
 }
 
 fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
@@ -637,12 +652,23 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     if ops.is_empty() {
         return Err(fail("an operation graph without operations", CUDNN_STATUS_BAD_PARAM));
     }
+    // tensors left in their own type: native to every operation using them
+    let mut native: HashSet<i64> = ops.iter().flat_map(|o| o.native()).filter(|g| !g.virt)
+        .map(|g| g.uid).collect();
+    for op in &ops {
+        let nat: Vec<i64> = op.native().iter().map(|g| g.uid).collect();
+        for g in op.inputs().into_iter().chain(op.outputs()) {
+            if !nat.contains(&g.uid) {
+                native.remove(&g.uid);
+            }
+        }
+    }
     // the compute type: the in-memory tensors' when they share one, else float (double when one of them is);
     // virtual tensors are stored in it, the others converted to and from it, by-value scalars converted on the host
     let mut tys = Vec::new();
     for op in &ops {
         for g in op.inputs().into_iter().chain(op.outputs()) {
-            if !g.virt && !g.by_value {
+            if !g.virt && !g.by_value && !native.contains(&g.uid) {
                 let ty = Ty::of(g.t.dt)?;
                 if !tys.contains(&ty) {
                     tys.push(ty);
@@ -697,7 +723,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     }
     let mut slots: Vec<Option<Op>> = ops.into_iter().map(Some).collect();
     let ops = order.into_iter().map(|j| slots[j].take().unwrap()).collect();
-    Ok(Plan { ops, t, dt })
+    Ok(Plan { ops, t, dt, native })
 }
 
 fn engine_graph(cfg: &Desc) -> Result<&Desc, cudnnStatus_t> {
@@ -862,6 +888,32 @@ unsafe fn gen_index(t: Ty, y: &Tensor, yp: u64, axis: usize) -> R {
     ew(t, &Ew::op(6, 1.0, 0.0, 0.0), y.dims(), &sa, src, &vec![0; y.nd], src, y.strides(), yp)
 }
 
+/// f64 to IEEE half, rounding to nearest even (through float)
+fn f64_to_half(v: f64) -> u16 {
+    let f = v as f32;
+    let b = f.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let a = f.abs();
+    if a.is_nan() {
+        return sign | 0x7E00;
+    }
+    if a >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    if a < 6.103515625e-05 {
+        // subnormal (2^-24 units; 1024 rounds up to the smallest normal's encoding)
+        return sign | (a as f64 * 16777216.0).round_ties_even() as u16;
+    }
+    let e = ((b >> 23) & 0xFF) as i32 - 127;
+    let m = b & 0x7F_FFFF;
+    let mut h = (((e + 15) as u32) << 10) | (m >> 13);
+    let (round, sticky) = ((m >> 12) & 1, m & 0xFFF);
+    if round == 1 && (sticky != 0 || h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
 /// A tensor's address and view (compute type) during execution
 type Locate<'a> = &'a dyn Fn(&GTensor) -> (u64, Tensor);
 
@@ -909,12 +961,13 @@ fn packed(t: Ty, dims: &[i32]) -> Tensor {
 /// A tensor (of the compute type t) in the statistics' type pt: itself, or a packed converted copy
 unsafe fn in_param(t: Ty, (a, v): (u64, Tensor), keep: &mut Vec<Tmp>) -> Result<(u64, Tensor), cudnnStatus_t> {
     let pt = t.param();
-    if pt == t {
+    let vt = v.ty()?;
+    if pt == vt {
         return Ok((a, v));
     }
     let p = packed(pt, v.dims());
     let b = tmp(p.count().max(1) * pt.size())?;
-    convert(t, pt, v.dims(), v.strides(), a, p.strides(), b.0)?;
+    convert(vt, pt, v.dims(), v.strides(), a, p.strides(), b.0)?;
     let q = b.0;
     keep.push(b);
     Ok((q, p))
@@ -922,31 +975,55 @@ unsafe fn in_param(t: Ty, (a, v): (u64, Tensor), keep: &mut Vec<Tmp>) -> Result<
 
 /// dst (compute type t, its own strides) = src (packed, the statistics' type)
 unsafe fn out_param(t: Ty, src: u64, (a, v): (u64, Tensor)) -> R {
+    if src == a {
+        return Ok(()); // (computed in place)
+    }
     let p = packed(t.param(), v.dims());
-    convert(t.param(), t, v.dims(), p.strides(), src, v.strides(), a)
+    convert(t.param(), v.ty()?, v.dims(), p.strides(), src, v.strides(), a)
 }
 
-/// mean (unless rms) and the biased variance (rms: the mean square) of x over the dims sd has as 1, into packed
-/// buffers of sd's dims in the statistics' type
-unsafe fn norm_stats(t: Ty, x: &Tensor, xp: u64, sd: &[i32], rms: bool, mean: u64, var: u64) -> R {
-    let (mut kd, mut ka, mut red, mut ra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for j in 0..x.nd {
-        if sd[j] == x.dims[j] {
-            kd.push(x.dims[j]);
-            ka.push(x.strides[j]);
+/// where to compute a packed statistics-type result for the tensor (a, v): itself when it is one, else a temporary
+fn out_at(t: Ty, (a, v): (u64, &Tensor), keep: &mut Vec<Tmp>) -> Result<u64, cudnnStatus_t> {
+    let pt = t.param();
+    if v.ty()? == pt && is_packed(v, v.dims()) {
+        return Ok(a);
+    }
+    let b = tmp(v.count().max(1) * pt.size())?;
+    let q = b.0;
+    keep.push(b);
+    Ok(q)
+}
+
+/// out (packed, od's dims, type ot) = post(the sum over the dims od has as 1 of pre(a, b, mean[o])), a and b of
+/// dims with strides sa / sb (Red's pre and post codes; post 3 takes alpha as the epsilon)
+unsafe fn red_to(t: Ty, ot: Ty, dims: &[i32], sa: &[i32], sb: &[i32], od: &[i32], pre: i32, post: i32, a: u64, b: u64,
+                 mean: u64, out: u64, alpha: f64) -> R {
+    let (mut kd, mut ka, mut kb, mut red, mut ra, mut rb) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+    for j in 0..dims.len() {
+        if od[j] == dims[j] {
+            kd.push(dims[j]);
+            ka.push(sa[j]);
+            kb.push(sb[j]);
         } else {
-            red.push(x.dims[j]);
-            ra.push(x.strides[j]);
+            red.push(dims[j]);
+            ra.push(sa[j]);
+            rb.push(sb[j]);
         }
     }
     let ko = packed_strides(&kd, false)[..kd.len()].to_vec();
-    let (zk, zr) = (vec![0; kd.len()], vec![0; red.len()]);
-    let r = Red { kept: &kd, ka: &ka, kb: &zk, ko: &ko, red: &red, ra: &ra, rb: &zr, pre: 0, rop: 0, post: 1 };
-    if !rms {
-        reduce(t, t.param(), &r, xp, 0, 0, mean, None, 1.0, 0.0)?;
-    }
-    let r = Red { pre: if rms { 4 } else { 1 }, ..r };
-    reduce(t, t.param(), &r, xp, 0, mean, var, None, 1.0, 0.0)
+    let r = Red { kept: &kd, ka: &ka, kb: &kb, ko: &ko, red: &red, ra: &ra, rb: &rb, pre, rop: 0, post };
+    reduce(t, ot, &r, a, b, mean, out, None, alpha, 0.0)
+}
+
+/// a zero-filled device buffer (no launch)
+fn zeros(bytes: u64) -> Result<Tmp, cudnnStatus_t> {
+    Tmp::with(&vec![0u8; bytes.max(8) as usize]).map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+}
+
+/// whether a tensor of the statistics' dims sd is laid out as packed ones (strides of dims over 1 match)
+fn is_packed(v: &Tensor, sd: &[i32]) -> bool {
+    let p = packed_strides(sd, false);
+    (0..sd.len()).all(|j| sd[j] == 1 || v.strides[j] == p[j])
 }
 
 /// y = (x - mean) inv scale + bias, statistics and parameters broadcast on y's dims (scale / bias 0: none)
@@ -975,55 +1052,64 @@ unsafe fn norm_fwd(t: Ty, n: &NormFwd, at: Locate) -> R {
     let st = packed(pt, &sd);
     let cnt = st.count();
     let mut keep = Vec::new();
+    let buf = |keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
+        let b = tmp(cnt.max(1) * pt.size())?;
+        let q = b.0;
+        keep.push(b);
+        Ok(q)
+    };
     let (mean, inv) = if n.stats_in() {
         // packed copies in the statistics' type (the kernel reads both with one set of strides)
-        let mut pk = |g: &GTensor| -> Result<u64, cudnnStatus_t> {
+        let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
             let (a, v) = at(g);
-            let c = tmp(cnt.max(1) * pt.size())?;
-            convert(t, pt, &sd, v.strides(), a, st.strides(), c.0)?;
-            let q = c.0;
-            keep.push(c);
-            Ok(q)
-        };
-        (pk(n.mean.as_ref().unwrap())?, pk(n.inv.as_ref().unwrap())?)
-    } else {
-        let eps = match &n.eps { Some(g) => scalar(t, at(g).0)?, None => 1e-5 };
-        let mb = tmp(cnt * pt.size())?;
-        let vb = tmp(cnt * pt.size())?;
-        let ib = tmp(cnt * pt.size())?;
-        norm_stats(t, &x, xp, &sd, rms, mb.0, vb.0)?;
-        // inv = 1 / sqrt(var + eps)
-        let z = vec![0; sd.len()];
-        let epsb = tmp(pt.size())?;
-        ew(pt, &Ew::op(8, eps, 0.0, 0.0), &[1], &[0], epsb.0, &[0], epsb.0, &[0], epsb.0)?;
-        ew(pt, &Ew::op(0, 1.0, 1.0, 0.0), &sd, st.strides(), vb.0, &z, epsb.0, st.strides(), ib.0)?;
-        ew(pt, &Ew::op(16, 1.0, 0.0, 0.0), &sd, st.strides(), ib.0, &z, ib.0, st.strides(), ib.0)?;
-        if n.train {
-            if !rms {
-                if let Some(g) = &n.mean {
-                    out_param(t, mb.0, at(g))?;
-                }
+            if v.ty()? == pt && is_packed(&v, &sd) {
+                return Ok(a);
             }
-            if let Some(g) = &n.inv {
-                out_param(t, ib.0, at(g))?;
+            let c = buf(keep)?;
+            convert(v.ty()?, pt, &sd, v.strides(), a, st.strides(), c)?;
+            Ok(c)
+        };
+        (pk(n.mean.as_ref().unwrap(), &mut keep)?, pk(n.inv.as_ref().unwrap(), &mut keep)?)
+    } else {
+        let eps = match &n.eps { Some(g) => { let (a, v) = at(g); scalar(v.ty()?, a)? } None => 1e-5 };
+        // the statistics straight into the outputs where they are packed in the statistics' type
+        let direct = |g: &Option<GTensor>| match g {
+            Some(g) if n.train && at(g).1.ty().ok() == Some(pt) && is_packed(&at(g).1, &sd) => Some(at(g).0),
+            _ => None,
+        };
+        let (dm, di) = (if rms { None } else { direct(&n.mean) }, direct(&n.inv));
+        let mb = if rms { 0 } else { match dm { Some(a) => a, None => buf(&mut keep)? } };
+        let ib = match di { Some(a) => a, None => buf(&mut keep)? };
+        let xs = x.strides().to_vec();
+        if !rms {
+            red_to(t, pt, x.dims(), &xs, &xs, &sd, 0, 1, xp, 0, 0, mb, 1.0)?;
+        }
+        // inv = 1 / sqrt(var + eps) in the variance's reduction (RMS: of the mean square)
+        red_to(t, pt, x.dims(), &xs, &xs, &sd, if rms { 4 } else { 1 }, 3, xp, 0, mb, ib, eps)?;
+        if n.train {
+            if let (Some(g), None) = (n.mean.as_ref().filter(|_| !rms), dm) {
+                out_param(t, mb, at(g))?;
+            }
+            if let (Some(g), None) = (&n.inv, di) {
+                out_param(t, ib, at(g))?;
             }
             // batch norm's running averages: (1 - f) old + f new, the variance unbiased
             if let (Some(f), Some(orm), Some(orv)) = (&n.factor, &n.out_rm, &n.out_rv) {
-                let f = scalar(t, at(f).0)?;
+                let f = { let (a, v) = at(f); scalar(v.ty()?, a)? };
+                let vb = buf(&mut keep)?;
+                red_to(t, pt, x.dims(), &xs, &xs, &sd, 1, 1, xp, 0, mb, vb, 1.0)?;
                 let l = (x.count() / cnt.max(1)) as f64;
-                for (old, out, new, k) in [(&n.in_rm, orm, mb.0, 1.0), (&n.in_rv, orv, vb.0, l / (l - 1.0).max(1.0))] {
-                    let (op, ov) = in_param(t, at(out), &mut keep)?;
-                    let (ip, iv) = match old { Some(g) => in_param(t, at(g), &mut keep)?, None => (op, ov.clone()) };
-                    let (a1, a2) = if old.is_some() { (1.0 - f, f * k) } else { (0.0, f * k) };
-                    let res = tmp(cnt * pt.size())?;
-                    ew(pt, &Ew::op(0, a1, a2, 0.0), &sd, &bcast(&iv, &st)?, ip, st.strides(), new, st.strides(), res.0)?;
-                    out_param(t, res.0, at(out))?;
+                for (old, out, new, k) in [(&n.in_rm, orm, mb, 1.0), (&n.in_rv, orv, vb, l / (l - 1.0).max(1.0))] {
+                    let (op, ov) = at(out);
+                    let res = out_at(t, (op, &ov), &mut keep)?;
+                    let (ip, iv) = match old { Some(g) => in_param(t, at(g), &mut keep)?, None => (new, st.clone()) };
+                    let a1 = if old.is_some() { 1.0 - f } else { 0.0 };
+                    ew(pt, &Ew::op(0, a1, f * k, 0.0), &sd, &bcast(&iv, &st)?, ip, st.strides(), new, st.strides(), res)?;
+                    out_param(t, res, (op, ov))?;
                 }
             }
         }
-        let r = (mb.0, ib.0);
-        keep.extend([mb, vb, ib, epsb]);
-        r
+        (mb, ib)
     };
     let (sp, sv) = in_param(t, at(&n.scale), &mut keep)?;
     let bp = match &n.bias {
@@ -1045,83 +1131,111 @@ unsafe fn norm_fwd(t: Ty, n: &NormFwd, at: Locate) -> R {
     apply_norm(t, &x, xp, &y, yp, &st, if rms { 0 } else { mean }, inv, Some(&sv), sp, bp)
 }
 
+/// The backward: s1 = sum G, s2 = sum G (x - mean) over the normalized dims, G = dy where the scale is constant over
+/// them (else g = dy scale), then dx in one pass (norm_dx); dbias and dscale from s1 and s2 when the parameters have
+/// the statistics' shape (batch norm), else by reducing dy and the dy xhat norm_dx writes
 unsafe fn norm_bwd(t: Ty, n: &NormBwd, at: Locate) -> R {
-    // in the statistics' type throughout (float for half data), packed temporaries of x's dims
-    let w = t.param();
+    let pt = t.param();
     let mut keep = Vec::new();
-    let (xp, x) = in_param(t, at(&n.x), &mut keep)?;
-    let (dyp, dy) = in_param(t, at(&n.dy), &mut keep)?;
-    let (ip, iv) = in_param(t, at(&n.inv), &mut keep)?;
-    let mean = match &n.mean { Some(g) => Some(in_param(t, at(g), &mut keep)?), None => None };
-    let (sp, sv) = in_param(t, at(&n.scale), &mut keep)?;
-    let sd = stat_dims(n.mode, &x, Some(&iv))?;
-    let st = packed(w, &sd);
-    let full = packed(w, x.dims());
-    let fs = full.strides().to_vec();
-    let buf = |keep: &mut Vec<Tmp>, cnt: u64| -> Result<u64, cudnnStatus_t> {
-        let b = tmp(cnt.max(1) * w.size())?;
+    let (xp, x) = at(&n.x);
+    let (dyp, dy) = at(&n.dy);
+    let (_, iv0) = at(&n.inv);
+    let sd = stat_dims(n.mode, &x, Some(&iv0))?;
+    let st = packed(pt, &sd);
+    let cnt = st.count();
+    let buf = |keep: &mut Vec<Tmp>, c: u64| -> Result<u64, cudnnStatus_t> {
+        let b = tmp(c.max(1) * pt.size())?;
         let q = b.0;
         keep.push(b);
         Ok(q)
     };
-    let nx = full.count();
-    // xhat, g = dy scale, g xhat
-    let xh = buf(&mut keep, nx)?;
-    match &mean {
-        Some((mp, mv)) => {
-            // (mean with inv's strides: the kernel reads both with one set)
-            let mc = buf(&mut keep, st.count())?;
-            copy(w, &sd, mv.strides(), *mp, st.strides(), mc)?;
-            let ic = buf(&mut keep, st.count())?;
-            copy(w, &sd, iv.strides(), ip, st.strides(), ic)?;
-            apply_norm(w, &x, xp, &full, xh, &st, mc, ic, None, 0, 0)?;
+    let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
+        let (a, v) = at(g);
+        if v.ty()? == pt && is_packed(&v, &sd) {
+            return Ok(a);
         }
+        let c = buf(keep, cnt)?;
+        convert(v.ty()?, pt, &sd, v.strides(), a, st.strides(), c)?;
+        Ok(c)
+    };
+    let inv = pk(&n.inv, &mut keep)?;
+    let mean = match &n.mean {
+        Some(g) => pk(g, &mut keep)?,
         None => {
-            let ic = buf(&mut keep, st.count())?;
-            copy(w, &sd, iv.strides(), ip, st.strides(), ic)?;
-            apply_norm(w, &x, xp, &full, xh, &st, 0, ic, None, 0, 0)?;
+            let z = zeros(cnt * pt.size())?;
+            let q = z.0;
+            keep.push(z);
+            q
+        }
+    };
+    let (sp, sv) = in_param(t, at(&n.scale), &mut keep)?;
+    let dims = x.dims().to_vec();
+    let nd = dims.len();
+    let xs = x.strides().to_vec();
+    // the scale constant over the normalized dims: G = dy
+    let gs = (0..nd).all(|j| sd[j] != 1 || dims[j] == 1 || sv.dims[j] == 1);
+    let (gp, gst) = if gs {
+        (dyp, dy.strides().to_vec())
+    } else {
+        // g = dy scale, packed, in the data type (the scale converted to it)
+        let sc = if t == pt { sp } else {
+            let c = tmp(sv.count().max(1) * t.size())?;
+            convert(pt, t, sv.dims(), sv.strides(), sp, sv.strides(), c.0)?;
+            let q = c.0;
+            keep.push(c);
+            q
+        };
+        let gb = tmp(x.count().max(1) * t.size())?;
+        let fs = packed_strides(&dims, false)[..nd].to_vec();
+        ew(t, &Ew::op(1, 1.0, 1.0, 0.0), &dims, dy.strides(), dyp, &bcast(&sv, &x)?, sc, &fs, gb.0)?;
+        let q = gb.0;
+        keep.push(gb);
+        (q, fs)
+    };
+    // batch norm's shape: dbias = s1, dscale = inv s2 (G = dy)
+    let same = gs && sv.dims() == &sd[..];
+    let s1 = match (&n.dbias, same) {
+        (Some(g), true) => { let (a, v) = at(g); out_at(t, (a, &v), &mut keep)? }
+        _ => buf(&mut keep, cnt)?,
+    };
+    let s2 = buf(&mut keep, cnt)?;
+    red_to(t, pt, &dims, &gst, &gst, &sd, 0, 0, gp, 0, 0, s1, 1.0)?;
+    red_to(t, pt, &dims, &gst, &xs, &sd, 2, 0, gp, xp, mean, s2, 1.0)?;
+    let want_p = n.dscale.is_some() && !same;
+    let fs = packed_strides(&dims, false)[..nd].to_vec();
+    let pb = if want_p { buf(&mut keep, x.count())? } else { inv };
+    let (dxp, dxv) = at(&n.dx);
+    let l = (x.count() / cnt.max(1)) as f64;
+    let ss = bcast(&st, &x)?;
+    let ps = bcast(&sv, &x)?;
+    let (d, strides) = simplify(&dims, &[xs.clone(), dy.strides().to_vec(), dxv.strides().to_vec(), ss, ps,
+                                         if want_p { fs.clone() } else { vec![0; nd] }]);
+    let cntx = i32n(d.iter().map(|&v| v as u64).product())?;
+    let tbl = table(&ew_table(&d, &strides))?;
+    launch1(&format!("norm_dx_{}", t.sfx()), cntx as u64, &[
+        i32a(cntx), i32a(d.len() as i32), ptr(tbl.0), ptr(xp), ptr(dyp), ptr(dxp), ptr(mean), ptr(inv), ptr(s1),
+        ptr(s2), ptr(sp), ptr(pb), pt.arg(1.0 / l.max(1.0)), i32a(n.mean.is_some() as i32), i32a(gs as i32),
+        i32a(want_p as i32),
+    ])?;
+    if let Some(g) = &n.dbias {
+        let (op, ov) = at(g);
+        if same {
+            out_param(t, s1, (op, ov))?;
+        } else {
+            let r = out_at(t, (op, &ov), &mut keep)?;
+            red_to(t, pt, &dims, dy.strides(), dy.strides(), ov.dims(), 0, 0, dyp, 0, 0, r, 1.0)?;
+            out_param(t, r, (op, ov))?;
         }
     }
-    let dims = x.dims().to_vec();
-    let g = buf(&mut keep, nx)?;
-    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, dy.strides(), dyp, &bcast(&sv, &x)?, sp, &fs, g)?;
-    let gx = buf(&mut keep, nx)?;
-    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, g, &fs, xh, &fs, gx)?;
-    // the means over the normalized dims
-    let m2 = buf(&mut keep, st.count())?;
-    reduce_tensor(5, &full, gx, &st, m2, None, 1.0, 0.0)?;
-    let sb = bcast(&st, &full)?;
-    // dx = inv (g - mean(g) - xhat mean(g xhat))
-    let tt = buf(&mut keep, nx)?;
-    ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, xh, &sb, m2, &fs, tt)?;
-    ew(w, &Ew::op(0, 1.0, -1.0, 0.0), &dims, &fs, g, &fs, tt, &fs, tt)?;
-    if mean.is_some() {
-        let m1 = buf(&mut keep, st.count())?;
-        reduce_tensor(5, &full, g, &st, m1, None, 1.0, 0.0)?;
-        ew(w, &Ew::op(0, 1.0, -1.0, 0.0), &dims, &fs, tt, &sb, m1, &fs, tt)?;
-    }
-    let ib = bcast(&iv, &full)?;
-    let (dxp, dxv) = at(&n.dx);
-    if w == t {
-        ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, tt, &ib, ip, dxv.strides(), dxp)?;
-    } else {
-        ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, &fs, tt, &ib, ip, &fs, tt)?;
-        convert(w, t, &dims, &fs, tt, dxv.strides(), dxp)?;
-    }
-    // dscale = sum dy xhat, dbias = sum dy over the dims the parameters have as 1
-    for (out, prod) in [(&n.dscale, true), (&n.dbias, false)] {
-        let Some(o) = out else { continue };
-        let (op, ov) = at(o);
-        let pp = packed(w, ov.dims());
-        let src = if prod {
-            ew(w, &Ew::op(1, 1.0, 1.0, 0.0), &dims, dy.strides(), dyp, &fs, xh, &fs, tt)?;
-            (tt, full.clone())
+    if let Some(g) = &n.dscale {
+        let (op, ov) = at(g);
+        let r = out_at(t, (op, &ov), &mut keep)?;
+        if same {
+            ew(pt, &Ew::op(1, 1.0, 1.0, 0.0), &sd, st.strides(), s2, st.strides(), inv, st.strides(), r)?;
         } else {
-            (dyp, dy.clone())
-        };
-        let r = buf(&mut keep, pp.count())?;
-        reduce_tensor(0, &src.1, src.0, &pp, r, None, 1.0, 0.0)?;
-        convert(w, t, ov.dims(), pp.strides(), r, ov.strides(), op)?;
+            red_to(pt, pt, &dims, &fs, &fs, ov.dims(), 0, 0, pb, 0, 0, r, 1.0)?;
+        }
+        out_param(t, r, (op, ov))?;
     }
     Ok(())
 }
@@ -1158,17 +1272,22 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
                 let gt = Ty::of(g.t.dt)?;
                 if g.by_value {
                     // a host scalar of the tensor's type, as a one-element tensor of the compute type, broadcast
+                    // (written from the host: no launch)
                     let v = match gt {
                         Ty::F32 => *(a as *const f32) as f64,
                         Ty::F64 => *(a as *const f64),
                         Ty::F16 => half_to_f64(*(a as *const u16)),
                     };
-                    let b = tmp(t.size())?;
-                    ew(t, &Ew::op(8, v, 0.0, 0.0), &[1], &[0], b.0, &[0], b.0, &[0], b.0)?;
+                    let bytes: Vec<u8> = match if p.native.contains(&g.uid) { gt } else { t } {
+                        Ty::F32 => (v as f32).to_le_bytes().to_vec(),
+                        Ty::F64 => v.to_le_bytes().to_vec(),
+                        Ty::F16 => f64_to_half(v).to_le_bytes().to_vec(),
+                    };
+                    let b = Tmp::with(&bytes).map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))?;
                     let q = b.0;
                     temps.push(b);
                     (q, [0; DIM_MAX])
-                } else if gt != t {
+                } else if gt != t && !p.native.contains(&g.uid) {
                     // another type: a packed temporary of the compute type
                     let b = tmp(g.t.count().max(1) * t.size())?;
                     let ps = packed_strides(g.t.dims(), false);
@@ -1191,7 +1310,9 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
     // tensors as the kernels see them: the compute type, their strides there
     let view = |g: &GTensor| {
         let mut x = g.t.clone();
-        x.dt = p.dt;
+        if !p.native.contains(&g.uid) {
+            x.dt = p.dt;
+        }
         x.strides = loc[&g.uid].1;
         x
     };

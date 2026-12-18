@@ -16,7 +16,7 @@ sum of coordinate x stride; a broadcast operand has stride 0 in that dim.
   pool / pool_bwd         one thread an output / input element, up to 3 spatial dims
   im2col / col2im         a convolution's columns for GEMM (src/dnn.rs runs the GEMM on cuBLAS's kernels)
   bn_apply / bn_bwd / bn_fin / bn_dparam   batch normalization
-  norm_apply              the backend API's normalizations: statistics and parameters of their own shapes
+  norm_apply / norm_dx    the backend API's normalizations: statistics and parameters of their own shapes
   dropout                 a counter-based hash of (seed, call, element) keeps or drops each element
 """
 import os
@@ -167,7 +167,7 @@ def ew(t, more=False):
 
 # ew's further ops (the backend API's pointwise modes): unary on al1 a, binary on (al1 a, al2 b); the gradients
 # (40 ..) take a = x (the forward input, al1 applied) and b = dy (al2 not applied)
-EW_MORE = list(range(9, 37)) + list(range(40, 48))
+EW_MORE = list(range(9, 38)) + list(range(40, 48))
 CMP = {28: "oeq", 29: "une", 30: "ogt", 31: "oge", 32: "olt", 33: "ole"}
 SQRT1_2 = 0.7071067811865476
 GELU_C = 0.7978845608028654  # sqrt(2 / pi)
@@ -223,7 +223,8 @@ def ew_more(k, op, x1, two, b, ct):
              19: lambda: softplus(k, x1, "coef2"), 20: lambda: k.math("sin", x1), 21: lambda: k.math("cos", x1),
              22: lambda: k.divf(k.math("sin", x1), k.math("cos", x1)),
              23: lambda: k.math("exp", k.mul(two(), k.math("log", x1))), 24: lambda: erf(k, x1),
-             25: lambda: k.math("floor", x1), 26: lambda: k.neg(k.math("floor", k.neg(x1)))}
+             25: lambda: k.math("floor", x1), 26: lambda: k.neg(k.math("floor", k.neg(x1))),
+             37: lambda: k.math("rsqrt", k.add(x1, "coef"))}
     if op in unary:
         return unary[op]()
     if op == 27:
@@ -540,8 +541,10 @@ def reduce_k(t, o):
                          lambda: elements("pre", "rop"), [ct, "i32"])
         with k.if_(k.cmpi("eq", tid, 0)):
             lf = k.cast("uitofp", "L", ct)
-            v = switch(k, "post", [(1, lambda: k.divf(tot, lf)), (2, lambda: k.math("sqrt", tot))], lambda: tot, ct)
-            v = k.mul(v, "alpha")
+            # post 3: an inverse deviation, 1 / sqrt(mean + alpha) (alpha the epsilon, not a factor)
+            v = switch(k, "post", [(1, lambda: k.divf(tot, lf)), (2, lambda: k.math("sqrt", tot)),
+                                   (3, lambda: k.math("rsqrt", k.add(k.divf(tot, lf), "alpha")))], lambda: tot, ct)
+            v = k.select(k.cmpi("eq", "post", 3), v, k.mul(v, "alpha"))
             v = blend(k, v, "beta", "bnz", "out", oo, o)
             st(k, v, "out", oo, o)
             with k.if_(k.cmpi("ne", "want_idx", 0)):
@@ -1041,6 +1044,38 @@ def norm_apply(t):
     return k.text()
 
 
+def norm_dx(t):
+    """the backend API's normalization backward: dx = inv (g - f s1 / L - xh inv f s2 / L), g = dy scale, xh = (x -
+    hm mean) inv, s1 / s2 the sums over the normalized dims of G and G (x - hm mean), f = scale where G was dy (scale
+    constant over those dims; gs 1) and 1 where G was g; optionally p = dy xh (for dscale). Table: dims, x, dy, dx,
+    statistics, parameter, p strides, magic pairs"""
+    ct = ctype(t)
+    k = Kernel("norm_dx_" + t, [("n", "i32"), ("nd", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("dy", buf(t)),
+                                ("dx", buf(t)), ("mean", buf(ct)), ("inv", buf(ct)), ("s1", buf(ct)), ("s2", buf(ct)),
+                                ("scale", buf(ct)), ("p", buf(ct)), ("rl", ct), ("hm", "i32"), ("gs", "i32"),
+                                ("hp", "i32")])
+    nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4), k.mul(nd, 5), k.mul(nd, 6)]
+    outer = outer_strides(k, "sh", sas)
+    zero, one = k.const(0.0, ct), k.const(1.0, ct)
+    hm, gs, hp = (k.cmpi("ne", f, 0) for f in ("hm", "gs", "hp"))
+    with k.grid_loop("n") as i:
+        ox, ody, odx, os_, op, opp = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
+        inv = k.load("inv", os_)
+        xh = k.mul(k.sub(ld(k, "x", ox, t), k.select(hm, k.load("mean", os_), zero)), inv)
+        dy = ld(k, "dy", ody, t)
+        sc = k.load("scale", op)
+        f = k.mul(k.select(gs, sc, one), "rl")
+        a = k.mul(f, k.select(hm, k.load("s1", os_), zero))
+        b = k.mul(k.mul(f, inv), k.load("s2", os_))
+        r = k.mul(inv, k.sub(k.sub(k.mul(dy, sc), a), k.mul(xh, b)))
+        st(k, r, "dx", odx, t)
+        with k.if_(hp):
+            k.store(k.mul(dy, xh), "p", opp)
+            k.yield_()
+    return k.text()
+
+
 def bn_bwd(t):
     """dx = alpha scale invstd (dy - s1 / M - (x - mean) invstd^2 s2 / M) + beta dx, s1 = sum dy, s2 = sum dy (x -
     mean) per parameter. Table: dims, x, dy, dx, parameter strides"""
@@ -1145,7 +1180,7 @@ def main():
     out = []
     for t in TYPES:
         out += [ew(t), ew(t, True), act_bwd(t), softmax(t), softmax_bwd(t), pool(t), pool_bwd(t), im2col(t), col2im(t),
-                bn_apply(t), bn_bwd(t), norm_apply(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
+                bn_apply(t), bn_bwd(t), norm_apply(t), norm_dx(t), dropout(t), lrn_fwd(t), lrn_bwd(t), sel(t)]
     for s in TYPES:
         out += [cvt(s, d) for d in TYPES if d != s]
     for t, o in (("f32", "f32"), ("f64", "f64"), ("f16", "f16"), ("f16", "f32")):

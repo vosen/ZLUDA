@@ -741,8 +741,10 @@ when `beta` is 0):
   primitive operations, with a causal mask, runs), matmul (batched, broadcast batches, transposed operands),
   reductions, and normalization forward and backward: layer, instance, batch and RMS norm (training with the mean and
   inverse deviation out and batch norm's running averages, batch norm inference from given statistics; the
-  backward from the saved statistics to dx, dscale and dbias), on the reduction kernel and one fused
-  `(x - mean) inv scale + bias` kernel, half data with float statistics. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
+  backward from the saved statistics to dx, dscale and dbias). Forward is two reductions (the mean; the variance
+  reduced straight to `1 / sqrt(var + eps)`) and one fused `(x - mean) inv scale + bias` kernel; backward two
+  reductions and one fused dx kernel (which also writes `dy xhat` for dscale where the parameters' shape is not the
+  statistics'). Parameters and statistics stay in their own type (float for half data), not the graph's. A graph runs its operations in dependency order on the legacy API's code, its virtual tensors as
   temporaries; by-value tensors are host scalars. The compute type is the in-memory tensors' when they share one,
   else float (double when one of them is double): the others are converted to it and back.
 
@@ -752,7 +754,9 @@ activation-backward and reduction kernels choose their op outside the element lo
 activation pair the host uses); im2col writes four outputs a thread; workgroup reductions combine within a SIMD group
 by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 32.5 us (cuBLAS splits the k of a GEMM only from 768 on: its sum costs more than a shorter k saves),
 its backward filter for 8 images 365 -> 152 us, ReLU over 8x64x56x56 floats 74 -> 41 us, batch normalization
-training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried and dropped: splitting a reduction
+training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Backend normalization: layer norm over
+512x768 floats forward 84 -> 46 us (9 launches -> 3), backward 226 -> 110 us; batch norm over 8x64x28x28 backward
+240 -> 64 us. Tried and dropped: splitting a reduction
 of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
 taps and a unit-stride col2im (no change).
 
