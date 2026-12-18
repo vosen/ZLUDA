@@ -713,8 +713,9 @@ when `beta` is 0):
 
 * Convolution forward, backward data, backward filter and backward bias, 1 to 3 spatial dimensions, with padding, strides,
   dilation, groups, convolution or cross-correlation, NCHW / NHWC or any strides: im2col into column chunks of at
-  most 256 MiB and a batched GEMM per group (a pointwise convolution on packed tensors skips im2col), col2im for
-  backward data. `ConvolutionBiasActivationForward`. The `Get` / `Find` / `FindEx` algorithm queries answer every
+  most 256 MiB (`ZLUDA_CUDNN_COL_BYTES` sets another cap, for tests) and a batched GEMM per group (a pointwise
+  convolution on packed tensors skips im2col), col2im for backward data; backward filter lays a chunk's columns
+  out `[crs][image][pq]` and `dy` `[k][image][pq]`, one GEMM a group over the whole chunk. `ConvolutionBiasActivationForward`. The `Get` / `Find` / `FindEx` algorithm queries answer every
   algorithm with the same implementation and zero workspace; `GetConvolution*OutputDim`.
 * `OpTensor` (add, mul, min, max, sqrt, not), `AddTensor`, `TransformTensor`, `SetTensor`, `ScaleTensor`.
 * Activation forward / backward: sigmoid, ReLU, tanh, clipped ReLU, ELU, identity, swish.
@@ -726,6 +727,16 @@ when `beta` is 0):
 * Dropout: the states hold a seed and a call counter; the mask is a counter-based hash, kept in the reserve space
   for the backward pass.
 * Handles, streams, versions, error strings, callbacks.
+
+Performance (AGX simulator): Apple GPUs have no integer divide, so the kernels' shape tables carry Granlund and
+Montgomery round-up magic pairs for their dims (an index split is a multiply-high and a shift); the elementwise,
+activation-backward and reduction kernels choose their op outside the element loop (one branch-free loop per op and
+activation pair the host uses); im2col writes four outputs a thread; workgroup reductions combine within a SIMD group
+by shuffles; pooling windows load a clamped element and select. 3x3 64->64 convolution of a 28x28 image 55 -> 36 us,
+its backward filter for 8 images 365 -> 152 us, ReLU over 8x64x56x56 floats 74 -> 41 us, batch normalization
+training over 8x64x28x28 107 -> 57 us (`tests/libs/bench_libs.py -k dnn`). Tried and dropped: splitting a reduction
+of few outputs across several workgroups (a second launch costs more than the parallelism gains), branch-free col2im
+taps and a unit-stride col2im (no change).
 
 Not implemented (`CUDNN_STATUS_NOT_SUPPORTED`, or not exported): the backend (graph) API that cuDNN 9 frontends use,
 LRN and divisive normalization, RNN, CTC loss, attention, the fused BN ops other than BN, int8 / int32 tensors.

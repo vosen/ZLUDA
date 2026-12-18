@@ -651,7 +651,7 @@ def pool_bwd(t):
 # ----------------------------------------------------------------------------------------------- convolution
 
 CONV_NAMES = ["C", "D", "H", "W", "T", "R", "S", "oD", "oH", "oW", "pd", "ph", "pw", "sd", "shh", "sw", "dd", "dh",
-              "dw", "xs0", "xs1", "xs2", "xs3", "xs4", "flip", "n0", "c0"]
+              "dw", "xs0", "xs1", "xs2", "xs3", "xs4", "flip", "n0", "c0", "cm", "nb"]
 # divisors with a magic pair (m, l) after the table's fields: n / d = mulhi(2 n, m) >> l for 0 <= n < 2^31
 CONV_DIVS = ["C", "D", "H", "W", "T", "R", "S", "oD", "oH", "oW", "sd", "shh", "sw", "oWv"]
 # im2col's outputs a thread writes along a row (the table's oWv = ceil(oW / IM2COL_V)); src/dnn.rs IM2COL_V
@@ -687,8 +687,8 @@ def conv_params(k):
 
 def im2col(t):
     """col[b][(c T + t) R S + r S + s][(od oH + oh) oW + ow] = x[n0 + b][c0 + c][od sd - pd + t dd][..][..] (0 in
-    the padding); flip: the filter's taps reversed (convolution rather than cross-correlation). A thread writes
-    IM2COL_V consecutive ow; n counts b C T R S oD oH oWv"""
+    the padding), or with cm col[(c T + t) R S + r S + s][b][..]; flip: the filter's taps reversed (convolution
+    rather than cross-correlation). A thread writes IM2COL_V consecutive ow; n counts b C T R S oD oH oWv"""
     k = Kernel("im2col_" + t, [("n", "i32"), ("sh", buf("i32")), ("x", buf(t)), ("col", buf(t))])
     p = conv_params(k)
     flip = k.cmpi("ne", p["flip"], 0)
@@ -707,7 +707,12 @@ def im2col(t):
         xrow = dot5(k, [k.add(p["n0"], b), k.add(p["c0"], c), d, h, k.const(0, "i32")],
                     [p["xs%d" % j] for j in range(5)])
         # the row's place: i / oWv rows of oW before it
-        crow = k.add(k.mul(udiv(k, p, i, "oWv"), p["oW"]), ow0)
+        # the row: [b][crs][od][oh], or with cm [crs][b][od][oh] (nb images: backward filter's one GEMM a group)
+        row = udiv(k, p, i, "oWv")
+        crs = k.add(k.mul(k.add(k.mul(k.add(k.mul(c, p["T"]), tt), p["R"]), r), p["S"]), s)
+        row_cm = k.add(k.mul(k.add(k.mul(crs, p["nb"]), b), k.mul(p["oD"], p["oH"])), k.add(k.mul(od, p["oH"]), oh))
+        row = k.select(k.cmpi("ne", p["cm"], 0), row_cm, row)
+        crow = k.add(k.mul(row, p["oW"]), ow0)
         for j in range(IM2COL_V):
             w = k.add(w0, k.mul(p["sw"], j)) if j else w0
             ok = k.band(ok_dh, k.band(k.cmpi("sge", w, 0), k.cmpi("slt", w, p["W"]), "i1"), "i1")

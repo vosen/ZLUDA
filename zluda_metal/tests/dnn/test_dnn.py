@@ -35,9 +35,25 @@ def case(f):
     return f
 
 
-def rel(got, want):
+def rel(got, want, scale=None):
+    """the largest error over the largest |want| (or over scale's largest, when that is larger: a sum's error is
+    relative to the sum of the magnitudes, not to the sum, which can cancel to almost nothing)"""
     got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
-    return float(np.max(np.abs(got - want)) / max(np.max(np.abs(want)), 1e-30)) if want.size else 0.0
+    if not want.size:
+        return 0.0
+    den = np.max(np.abs(want))
+    if scale is not None:
+        den = max(den, float(np.max(np.abs(scale))))
+    return float(np.max(np.abs(got - want)) / max(den, 1e-30))
+
+
+def sum_scale(op, af, ax, c0):
+    """the magnitude a reduction's rounding is relative to: for sums and means, of the magnitudes"""
+    if op == 0:
+        return np.abs(af).sum(axis=ax, keepdims=True) + 0.5 * np.abs(c0)
+    if op == 5:
+        return np.abs(af).mean(axis=ax, keepdims=True) + 0.5 * np.abs(c0)
+    return None
 
 
 class Dnn:
@@ -303,6 +319,53 @@ def conv_backward_filter(d):
         if e > 1:
             print("  conv_backward_filter %s: rel err %.3g" % (name, e * tol))
         err = max(err, e)
+    return err, 1.0
+
+
+@case
+def conv_chunked(d):
+    """the three passes with the columns cut into chunks of one or two images (ZLUDA_CUDNN_COL_BYTES)"""
+    err = 0.0
+    cases = [("chunked", np.float32, (5, 3, 7, 6), (4, 3, 3, 3), (1, 1), (1, 1), (1, 1), 1, 1, "nchw", NCHW, 1.0, 0.5),
+             ("chunked_groups", np.float32, (3, 4, 5, 5), (6, 2, 3, 3), (1, 1), (1, 2), (1, 1), 2, 1, "nchw", NCHW,
+              0.5, 1.0),
+             ("chunked_pointwise", np.float64, (5, 5, 4, 4), (7, 5, 1, 1), (0, 0), (1, 1), (1, 1), 1, 1, "nchw",
+              NCHW, 1.0, -1.0)]
+    for c in cases:
+        name, dt, xs, ws, pad, stride, dil, G, mode, lay, fmt, al, be = c
+        # two images' columns a chunk: chunks of 2, 2, 1 (or 2, 1)
+        crs = ws[1] * ws[2] * ws[3]
+        x, w, yr = conv_setup(d, c)
+        pq = yr.shape[2] * yr.shape[3]
+        os.environ["ZLUDA_CUDNN_COL_BYTES"] = str(2 * crs * pq * np.dtype(dt).itemsize)
+        try:
+            xd, yd = d.tensor(dt, xs), d.tensor(dt, yr.shape)
+            wd = d.filt(dt, ws, fmt)
+            cd = d.conv(pad, stride, dil, mode, G, DT[dt])
+            y0 = rng.standard_normal(yr.shape).astype(dt)
+            py = d.put(y0)
+            d.call("cudnnConvolutionForward", d.h, scal(al, dt), xd, d.put(x), wd, d.put(w), cd, 0, None,
+                   c_size_t(0), scal(be, dt), yd, py)
+            tol = 1e-5 if dt == np.float32 else 1e-12
+            e1 = rel(d.get_raw(py, y0), al * yr + be * y0.astype(np.float64)) / tol
+            dy = rng.standard_normal(yr.shape).astype(dt)
+            dx0 = rng.standard_normal(xs).astype(dt)
+            pdx = d.put(dx0)
+            d.call("cudnnConvolutionBackwardData", d.h, scal(al, dt), wd, d.put(w), yd, d.put(dy), cd, 0, None,
+                   c_size_t(0), scal(be, dt), xd, pdx)
+            e2 = rel(d.get_raw(pdx, dx0), al * conv_bwd_data_ref(dy, w, xs, pad, stride, dil, G, False)
+                     + be * dx0.astype(np.float64)) / tol
+            dw0 = rng.standard_normal(ws).astype(dt)
+            pdw = d.put(dw0)
+            d.call("cudnnConvolutionBackwardFilter", d.h, scal(al, dt), xd, d.put(x), yd, d.put(dy), cd, 0, None,
+                   c_size_t(0), scal(be, dt), wd, pdw)
+            e3 = rel(d.get_raw(pdw, dw0), al * conv_bwd_filter_ref(x, dy, ws, pad, stride, dil, G, False)
+                     + be * dw0.astype(np.float64)) / tol
+        finally:
+            del os.environ["ZLUDA_CUDNN_COL_BYTES"]
+        if max(e1, e2, e3) > 1:
+            print("  %s: fwd %.3g data %.3g filter %.3g" % (name, e1 * tol, e2 * tol, e3 * tol))
+        err = max(err, e1, e2, e3)
     return err, 1.0
 
 
@@ -632,7 +695,7 @@ def reduce_tensor(d):
                       8: lambda v: np.where(v == 0, 1, v).prod(axis=ax, keepdims=True)}[op]
                 want = fn(af) + 0.5 * c0
                 tol = 1e-5 if dt == np.float32 else 1e-12
-                e = rel(d.get_raw(pc, c0), want) / tol
+                e = rel(d.get_raw(pc, c0), want, sum_scale(op, af, ax, c0.astype(np.float64))) / tol
                 if want_idx and ax:
                     # the flattened index over the reduced dims of the first extreme
                     src = np.abs(af) if op == 4 else af
@@ -674,7 +737,7 @@ def reduce_split(d):
                       8: lambda v: np.where(v == 0, 1, v).prod(axis=ax, keepdims=True)}[op]
                 want = fn(af) + 0.5 * c0.astype(np.float64)
                 tol = {np.float32: 2e-5, np.float64: 1e-12, np.float16: 2e-3}[dt]
-                e = rel(d.get_raw(pc, c0), want) / tol
+                e = rel(d.get_raw(pc, c0), want, sum_scale(op, af, ax, c0.astype(np.float64))) / tol
                 if e > 1:
                     print("  reduce_split %s %s op %d: %.3g" % (np.dtype(dt).name, cshape, op, e * tol))
                 err = max(err, e)

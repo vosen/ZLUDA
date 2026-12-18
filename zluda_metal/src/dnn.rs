@@ -1012,14 +1012,15 @@ impl Geo {
         self.trs == [1, 1, 1] && self.pad == [0, 0, 0] && self.stride == [1, 1, 1]
     }
     /// The im2col / col2im table for images from n0, group channels from c0, x (or dx) strides xs
-    fn table(&self, xs: &[i32; 5], n0: i32, c0: i32) -> Vec<i32> {
+    /// cm: im2col writes [crs][b][pq] for nb images (backward filter), not [b][crs][pq]
+    fn table(&self, xs: &[i32; 5], n0: i32, c0: i32, cm: bool, nb: i32) -> Vec<i32> {
         let mut v = vec![self.cg, self.dhw[0], self.dhw[1], self.dhw[2], self.trs[0], self.trs[1], self.trs[2],
                          self.o[0], self.o[1], self.o[2]];
         v.extend_from_slice(&self.pad);
         v.extend_from_slice(&self.stride);
         v.extend_from_slice(&self.dil);
         v.extend_from_slice(xs);
-        v.extend_from_slice(&[self.flip as i32, n0, c0]);
+        v.extend_from_slice(&[self.flip as i32, n0, c0, cm as i32, nb]);
         // the kernels' magic divisors (gen_kernels.py CONV_DIVS): C D H W T R S oD oH oW and the strides
         let divs = [self.cg, self.dhw[0], self.dhw[1], self.dhw[2], self.trs[0], self.trs[1], self.trs[2], self.o[0],
                     self.o[1], self.o[2], self.stride[0], self.stride[1], self.stride[2], self.owv()];
@@ -1029,10 +1030,11 @@ impl Geo {
         }
         v
     }
-    /// Images a chunk holds: the columns of at most 256 MiB
+    /// Images a chunk holds: the columns of at most 256 MiB (ZLUDA_CUDNN_COL_BYTES: another cap, for tests)
     fn chunk(&self) -> i32 {
         let per = (self.crs() * self.pq() * self.t.size()).max(1);
-        ((256u64 << 20) / per).clamp(1, self.n.max(1) as u64) as i32
+        let cap = std::env::var("ZLUDA_CUDNN_COL_BYTES").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(256 << 20);
+        (cap / per).clamp(1, self.n.max(1) as u64) as i32
     }
 }
 
@@ -1106,7 +1108,7 @@ unsafe fn conv_forward(alpha: f64, x: &Tensor, xp: u64, w: &Filter, wp: u64, c: 
             let (a, sa) = match &col {
                 None => (xp + ((n0 as i64 * geo.c as i64 + (g * geo.cg) as i64) * pq) as u64 * es, geo.c as i64 * pq),
                 Some(cb) => {
-                    let tb = table(&geo.table(&xs, n0, g * geo.cg))?;
+                    let tb = table(&geo.table(&xs, n0, g * geo.cg, false, 0))?;
                     launch1(&format!("im2col_{}", t.sfx()), geo.im2col_n(nb),
                             &[i32a(i32n(geo.im2col_n(nb))?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
                     (cb.0, crs * pq)
@@ -1161,7 +1163,7 @@ unsafe fn conv_backward_data(alpha: f64, w: &Filter, wp: u64, dy: &Tensor, dyp: 
             blas(crate::blas::gemm_launch(t.gemm(), 0, 1, pq as c_int, crs as c_int, geo.kg, one.clone(), dyg,
                                           pq as c_int, kpq, wg, crs as c_int, 0, zero.clone(), col.0, pq as c_int,
                                           crs * pq, nb))?;
-            let tb = table(&geo.table(&xs, n0, g * geo.cg))?;
+            let tb = table(&geo.table(&xs, n0, g * geo.cg, false, 0))?;
             let n = nb as u64 * geo.cg as u64 * geo.dhw.iter().map(|&v| v as u64).product::<u64>();
             launch1(&format!("col2im_{}", t.sfx()), n, &[
                 i32a(i32n(n)?), ptr(tb.0), ptr(col.0), ptr(dxp), t.arg(alpha), t.arg(beta), i32a((beta != 0.0) as i32),
@@ -1197,33 +1199,41 @@ unsafe fn conv_backward_filter(alpha: f64, x: &Tensor, xp: u64, dy: &Tensor, dyp
     let (_, xs) = x.view5()?;
     let (crs, pq) = (geo.crs() as i64, geo.pq() as i64);
     let kpq = geo.k as i64 * pq;
-    let pointwise = geo.pointwise() && x.packed();
     let chunk = geo.chunk();
+    // one image: a pointwise convolution's columns are the image itself; several: im2col writes the chunk's
+    // columns [crs][b][pq] and dy is copied [k][b][pq], one GEMM a group over all of them
+    let pointwise = geo.pointwise() && x.packed() && chunk == 1;
     let col = if pointwise { None } else { Some(tmp(crs as u64 * pq as u64 * chunk as u64 * es)?) };
+    let dyt = if chunk > 1 { Some(tmp(kpq as u64 * chunk as u64 * es)?) } else { None };
     let mut first = true;
     let mut n0 = 0;
     while n0 < geo.n {
         let nb = chunk.min(geo.n - n0);
+        let bpq = nb as i64 * pq;
+        if let (Some(d), true) = (&dyt, nb > 1) {
+            copy(t, &[nb, geo.k, pq as i32], &[kpq as i32, pq as i32, 1], dyk + (n0 as i64 * kpq) as u64 * es,
+                 &[pq as i32, bpq as i32, 1], d.0)?;
+        }
         for g in 0..geo.g {
-            if let Some(cb) = &col {
-                let tb = table(&geo.table(&xs, n0, g * geo.cg))?;
-                launch1(&format!("im2col_{}", t.sfx()), geo.im2col_n(nb),
-                        &[i32a(i32n(geo.im2col_n(nb))?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
-            }
+            let a = match &col {
+                Some(cb) => {
+                    let tb = table(&geo.table(&xs, n0, g * geo.cg, nb > 1, nb))?;
+                    launch1(&format!("im2col_{}", t.sfx()), geo.im2col_n(nb),
+                            &[i32a(i32n(geo.im2col_n(nb))?), ptr(tb.0), ptr(xp), ptr(cb.0)])?;
+                    cb.0
+                }
+                None => xp + ((n0 as i64 * geo.c as i64 + (g * geo.cg) as i64) * pq) as u64 * es,
+            };
+            let dyg = match &dyt {
+                Some(d) if nb > 1 => d.0 + ((g * geo.kg) as i64 * bpq) as u64 * es,
+                _ => dyk + ((n0 as i64 * kpq) + (g * geo.kg) as i64 * pq) as u64 * es,
+            };
             let dwg = dst + (g as i64 * geo.kg as i64 * crs) as u64 * es;
-            for b in 0..nb {
-                let a = match &col {
-                    None => xp + (((n0 + b) as i64 * geo.c as i64 + (g * geo.cg) as i64) * pq) as u64 * es,
-                    Some(cb) => cb.0 + (b as i64 * crs * pq) as u64 * es,
-                };
-                let dyb = dyk + (((n0 + b) as i64 * kpq) + (g * geo.kg) as i64 * pq) as u64 * es;
-                // dw_g^T (CRS x Kg) = col (CRS x PQ) dy_b^T (PQ x Kg)
-                // the caller's beta for each group's first image, then accumulate
-                let beta_b = if first && b == 0 { be } else { 1.0 };
-                blas(crate::blas::gemm_launch(t.gemm(), 1, 0, crs as c_int, geo.kg, pq as c_int, t.scal_bytes(al), a,
-                                              pq as c_int, 0, dyb, pq as c_int, 0, t.scal_bytes(beta_b), dwg,
-                                              crs as c_int, 0, 1))?;
-            }
+            // dw_g^T (CRS x Kg) = col (CRS x nb PQ) dy_g^T (nb PQ x Kg); the caller's beta for the first chunk
+            let beta_c = if first { be } else { 1.0 };
+            blas(crate::blas::gemm_launch(t.gemm(), 1, 0, crs as c_int, geo.kg, bpq as c_int, t.scal_bytes(al), a,
+                                          bpq as c_int, 0, dyg, bpq as c_int, 0, t.scal_bytes(beta_c), dwg,
+                                          crs as c_int, 0, 1))?;
         }
         first = false;
         n0 += nb;
