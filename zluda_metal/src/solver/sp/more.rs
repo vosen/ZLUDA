@@ -4,10 +4,9 @@
 //!
 //! All of it runs on the host, in f64 / complex f64 like the rest of this module. Permutation vectors are 0-based
 //! whatever the matrix's index base. The orderings are valid fill-reducing / bandwidth-reducing permutations built
-//! from the published algorithms (reverse Cuthill-McKee from a pseudo-peripheral node; minimum degree on the
-//! elimination graph, used for both symmdq and symamd; nested dissection by level-structure separators down to
-//! small parts ordered by minimum degree, metisnd's options ignored), so they are not bit-identical to
-//! NVIDIA's. The graph of the reorderings is that of A + A^T without the diagonal.
+//! from the published algorithms (reverse Cuthill-McKee from a pseudo-peripheral node; approximate minimum degree
+//! on the quotient graph, used for both symmdq and symamd; nested dissection by level-structure separators down to
+//! small parts ordered by minimum degree, metisnd's options ignored), so they are not bit-identical to NVIDIA's. The graph of the reorderings is that of A + A^T without the diagonal.
 
 use super::*;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
@@ -381,6 +380,195 @@ fn min_degree(adj: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
+/// Approximate minimum degree (Amestoy, Davis and Duff) on the quotient graph: an eliminated vertex becomes an
+/// element (the set of its uneliminated neighbours, absorbing the elements it was adjacent to), so the elimination
+/// graph's cliques are never formed; a vertex's degree is bounded by its own neighbours, the new element and the
+/// parts of its other elements outside the new one (|Le \ Lp|), elements inside the new one being absorbed. Time
+/// about that of the factor's fill (explicit minimum degree, by cliques: 205 s on a random 8000 x 8000 at 5 per
+/// row, 96 s on a 30^3 grid; this, the variables in lists by degree: 0.13 s and 0.17 s).
+pub(super) fn amd(adj: &[Vec<usize>]) -> Vec<usize> {
+    amd_within(adj, f64::INFINITY).unwrap()
+}
+
+/// amd, given up (None) once the factor's fill passes `limit` (as counted by the new elements' sizes)
+fn amd_within(adj: &[Vec<usize>], limit: f64) -> Option<Vec<usize>> {
+    let n = adj.len();
+    let none = usize::MAX;
+    let mut a: Vec<Vec<usize>> =
+        adj.iter().enumerate().map(|(i, l)| l.iter().copied().filter(|&j| j != i).collect()).collect();
+    let mut el: Vec<Vec<usize>> = vec![Vec::new(); n]; // a variable's elements
+    let mut le: Vec<Vec<usize>> = vec![Vec::new(); n]; // an element's variables (all uneliminated)
+    let mut elim = vec![false; n];
+    let mut absorbed = vec![false; n];
+    let mut deg: Vec<usize> = a.iter().map(|l| l.len()).collect();
+    // the variables by degree: doubly linked lists
+    let (mut head, mut next, mut prev) = (vec![none; n.max(1)], vec![none; n], vec![none; n]);
+    let insert = |head: &mut [usize], next: &mut [usize], prev: &mut [usize], v: usize, d: usize| {
+        next[v] = head[d];
+        prev[v] = none;
+        if head[d] != none {
+            prev[head[d]] = v;
+        }
+        head[d] = v;
+    };
+    let remove = |head: &mut [usize], next: &mut [usize], prev: &mut [usize], v: usize, d: usize| {
+        if prev[v] != none {
+            next[prev[v]] = next[v];
+        } else {
+            head[d] = next[v];
+        }
+        if next[v] != none {
+            prev[next[v]] = prev[v];
+        }
+    };
+    for v in (0..n).rev() {
+        deg[v] = deg[v].min(n - 1);
+        insert(&mut head, &mut next, &mut prev, v, deg[v]);
+    }
+    let mut mindeg = 0;
+    let mut fill = 0.0;
+    let mut mark = vec![0u32; n];
+    let mut wmark = vec![0u32; n];
+    let mut w = vec![0usize; n];
+    let mut order = Vec::with_capacity(n);
+    let mut lp: Vec<usize> = Vec::new();
+    while order.len() < n {
+        while head[mindeg] == none {
+            mindeg += 1;
+        }
+        let p = head[mindeg];
+        remove(&mut head, &mut next, &mut prev, p, mindeg);
+        elim[p] = true;
+        order.push(p);
+        let k = order.len() as u32;
+        mark[p] = k;
+        // the new element: p's neighbours and its elements' variables
+        lp.clear();
+        for &v in &a[p] {
+            if !elim[v] && mark[v] != k {
+                mark[v] = k;
+                lp.push(v);
+            }
+        }
+        for &e in &el[p] {
+            if absorbed[e] {
+                continue;
+            }
+            for &v in &le[e] {
+                if !elim[v] && mark[v] != k {
+                    mark[v] = k;
+                    lp.push(v);
+                }
+            }
+            absorbed[e] = true;
+            le[e] = Vec::new();
+        }
+        a[p] = Vec::new();
+        el[p] = Vec::new();
+        fill += lp.len() as f64 + 1.0;
+        if fill > limit {
+            return None;
+        }
+        // w(e) = |Le \ Lp| for the elements next to the new one; those inside it are absorbed
+        for &i in &lp {
+            for &e in &el[i] {
+                if absorbed[e] {
+                    continue;
+                }
+                if wmark[e] != k {
+                    wmark[e] = k;
+                    w[e] = le[e].len();
+                }
+                w[e] -= 1;
+            }
+        }
+        for &i in &lp {
+            for &e in &el[i] {
+                if !absorbed[e] && w[e] == 0 {
+                    absorbed[e] = true;
+                    le[e] = Vec::new();
+                }
+            }
+        }
+        let rest = n - order.len();
+        for &i in &lp {
+            a[i].retain(|&v| !elim[v] && mark[v] != k);
+            el[i].retain(|&e| !absorbed[e]);
+            let mut ext = a[i].len() + lp.len() - 1;
+            for &e in &el[i] {
+                ext += w[e];
+            }
+            el[i].push(p);
+            let d = ext.min(deg[i] + lp.len() - 1).min(rest - 1);
+            remove(&mut head, &mut next, &mut prev, i, deg[i]);
+            deg[i] = d;
+            insert(&mut head, &mut next, &mut prev, i, d);
+            mindeg = mindeg.min(d);
+        }
+        le[p] = lp.clone();
+    }
+    Some(order)
+}
+
+/// The flops of a Cholesky factor from its column counts
+fn cost(counts: &[f64]) -> f64 {
+    counts.iter().map(|c| c * c).sum()
+}
+
+/// The column counts (diagonal included, by step) of the Cholesky factor of the graph's matrix in the order `order`
+/// (order[k] the vertex eliminated at step k), from the elimination tree's row subtrees
+pub(super) fn chol_counts(adj: &[Vec<usize>], order: &[usize]) -> Vec<f64> {
+    let n = adj.len();
+    let none = usize::MAX;
+    let mut pinv = vec![0; n];
+    for (k, &v) in order.iter().enumerate() {
+        pinv[v] = k;
+    }
+    let mut parent = vec![none; n];
+    let mut anc = vec![none; n];
+    for k in 0..n {
+        for &v in &adj[order[k]] {
+            let mut i = pinv[v];
+            while i != none && i < k {
+                let next = anc[i];
+                anc[i] = k;
+                if next == none {
+                    parent[i] = k;
+                }
+                i = next;
+            }
+        }
+    }
+    let mut count = vec![1.0f64; n];
+    let mut mark = vec![none; n];
+    for k in 0..n {
+        mark[k] = k;
+        for &v in &adj[order[k]] {
+            let mut i = pinv[v];
+            if i >= k {
+                continue;
+            }
+            while mark[i] != k {
+                mark[i] = k;
+                count[i] += 1.0;
+                i = parent[i];
+            }
+        }
+    }
+    count
+}
+
+/// The cheaper (Cholesky flops) of nested dissection and approximate minimum degree
+pub(super) fn fill_order(adj: &[Vec<usize>]) -> Vec<usize> {
+    let nd = nested_dissection(adj);
+    let cn = chol_counts(adj, &nd);
+    // minimum degree is given up once its fill passes nested dissection's (a grid's: there it costs a fraction)
+    match amd_within(adj, cn.iter().sum()) {
+        Some(md) if cost(&chol_counts(adj, &md)) < cost(&cn) => md,
+        _ => nd,
+    }
+}
+
 /// Minimum degree of the subgraph induced by `vs`: the order (as vertices of the whole graph)
 fn min_degree_of(adj: &[Vec<usize>], vs: &[usize], local: &mut [usize]) -> Vec<usize> {
     for (k, &v) in vs.iter().enumerate() {
@@ -577,7 +765,7 @@ unsafe fn reorder(h: cusolverSpHandle_t, n: c_int, nnz: c_int, descr: Descr, row
     let adj = sym_graph(n as usize, &rp, &ci);
     let order = match how {
         Ordering::Rcm => rcm(&adj),
-        Ordering::MinDegree => min_degree(&adj),
+        Ordering::MinDegree => amd(&adj),
         Ordering::Nd => nested_dissection(&adj),
     };
     write_perm(p, &order)

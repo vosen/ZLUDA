@@ -348,6 +348,36 @@ def lsv_sparse_singular(s):
     return e, 0.5
 
 
+@case
+def lsv_sparse_random(s):
+    """irregular matrices (random 1500 x 1500 at 5 per row): minimum degree ordering, and LU's dense tail; the
+    relative residual for every type, LU and QR, and a singular one (a zero column) still reported"""
+    import scipy.sparse as sp
+    e = 0.0
+    m = 1500
+    for p, dt, rt, tol in TYPES:
+        cx = np.issubdtype(dt, np.complexfloating)
+        a = sp.random(m, m, density=4.0 / m, random_state=s.rng, data_rvs=s.rng.standard_normal)
+        if cx:
+            a = a + 1j * sp.random(m, m, density=2.0 / m, random_state=s.rng, data_rvs=s.rng.standard_normal)
+        a = (a + sp.diags(s.rng.standard_normal(m) * 2)).tocsr()
+        a.sort_indices()
+        b = s.rng.standard_normal(m) + (1j * s.rng.standard_normal(m) if cx else 0)
+        for name in ("csrlsvluHost", "csrlsvqr"):
+            x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), a, b, dt, rt, name.endswith("Host"), 0)
+            r = np.linalg.norm(a @ x - b) / np.linalg.norm(b)
+            e = max(e, r / tol / np.linalg.cond(a.toarray()) if sing == -1 else 1e9)
+        z = a.tolil()
+        z[:, 700] = 0
+        z = z.tocsr()
+        z.eliminate_zeros()
+        _, sing = lsv_csr(s, "cusolverSp%scsrlsvluHost" % p, z, b, dt, rt, True, 0)
+        if sing != 700:
+            print("  %scsrlsvluHost: singularity %d, want 700" % (p, sing))
+            e = 1e9
+    return e, 10.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

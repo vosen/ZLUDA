@@ -2,11 +2,16 @@
 //! `SPARSE_MIN` rows, so that memory and time follow the factors' fill instead of m^2 and m^3:
 //!
 //! * the fill-reducing ordering is sp/more.rs's nested dissection (level-structure separators, minimum degree on
-//!   small parts), of the graph of A + A^T (Cholesky, LU) or of A^T A (QR; A + A^T when A^T A would be large)
+//!   small parts) or approximate minimum degree, whichever gives the cheaper Cholesky factor of the graph, of
+//!   A + A^T (Cholesky, LU) or of A^T A (QR; A + A^T when A^T A would be large): nested dissection for grids,
+//!   minimum degree for irregular matrices
+//! * LU: left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
+//!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
+//!   the symbolic estimate says they are dense are reduced by the sparse part and finished by a blocked dense LU.
+//!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
+//!   dense tail (SuperLU 5.2 with its best ordering); a 30^3 grid 8.4 -> 6.0
 //! * Cholesky: up-looking, one row of L per step from the elimination tree's reach (P A P^T = L L^H, from A's lower
 //!   triangle as the dense routine)
-//! * LU: left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
-//!   on L's graph) with partial pivoting, A Q = P^T L U
 //! * QR: Givens rotations row by row (George and Heath): R's structure first (that of the Cholesky factor of
 //!   (A Q)^T A Q, from its elimination tree, found from A Q without forming the product), then each row of A Q,
 //!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b)
@@ -97,7 +102,7 @@ pub(super) fn chol_factor<N: Sc>(a: &Csr<N>, order: bool) -> (Chol<N>, Option<us
             l.sort_unstable();
             l.dedup();
         }
-        more::nested_dissection(&adj)
+        more::fill_order(&adj)
     } else {
         (0..n).collect()
     };
@@ -214,15 +219,34 @@ pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
     lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b))
 }
 
+/// The dense tail of a sparse LU takes the trailing columns from the first step after which every column of the
+/// Cholesky factor of A + A^T's pattern (an estimate of L's) is at least this full
+const DENSE_FRAC: f64 = 0.4;
+/// ... when there are at least this many of them
+const DENSE_MIN: usize = 128;
+/// ... and their dense copy takes at most this many bytes
+const DENSE_BYTES: usize = 1 << 29;
+
 /// Sparse LU with threshold partial pivoting: the column's own diagonal row is kept while its modulus is at least
 /// `thr` times the largest (thr = 1: partial pivoting); the columns in a fill-reducing order when `order`, else as
 /// they are. Err(step) when a pivot's modulus is at or below tol (with `fix`, such a pivot is replaced by `fix`
-/// instead, as the dense routine's)
+/// instead, as the dense routine's).
+///
+/// Left-looking column by column while the factors are sparse; the trailing columns where they are dense (by the
+/// symbolic estimate) are reduced by the sparse columns, gathered into a dense matrix and finished by a blocked dense
+/// LU with partial pivoting (ZLUDA_SPLU_DENSE=0 disables).
 pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>, order: bool, thr: f64)
     -> Result<Lu<N>, usize> {
     let n = a.n;
-    let q: Vec<usize> =
-        if order { more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci)) } else { (0..n).collect() };
+    let g = more::sym_graph(n, &a.rp, &a.ci);
+    let q: Vec<usize> = if order { more::fill_order(&g) } else { (0..n).collect() };
+    // (the dense tail pivots by partial pivoting only)
+    let k0 = if thr < 1.0 || std::env::var("ZLUDA_SPLU_DENSE").as_deref() == Ok("0") {
+        n
+    } else {
+        dense_start(&more::chol_counts(&g, &q), std::mem::size_of::<N>())
+    };
+    drop(g);
     let acol = columns(n, (0..n).flat_map(|i| (a.rp[i]..a.rp[i + 1]).map(move |k| (i, a.ci[k], a.v[k]))));
     let none = usize::MAX;
     let mut pinv = vec![none; n]; // original row -> pivot step
@@ -230,16 +254,139 @@ pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>, order: bo
     let mut lcols: Vec<Vec<(usize, N)>> = Vec::with_capacity(n); // below the unit diagonal, original rows
     let mut ucols: Vec<Vec<(usize, N)>> = Vec::with_capacity(n); // steps above the diagonal
     let mut udiag = Vec::with_capacity(n);
-    let mut x = vec![N::ZERO; n];
-    let mut seen = vec![none; n]; // rows in this column's pattern
-    let mut visited = vec![none; n]; // steps reached by the depth-first search
-    let mut rows = Vec::new();
-    let mut topo = Vec::new();
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for k in 0..n {
+    let mut ws = Work::new(n);
+    for k in 0..k0 {
+        let ucol = ws.reduce(&acol[q[k]], &lcols, &pinv, &prow, k);
+        let (x, rows) = (&mut ws.x, &ws.rows);
+        // the pivot: the largest of the rows not yet pivoted, or the diagonal row within thr of it
+        let mut piv = none;
+        let mut best = -1.0;
+        for &r in rows {
+            if pinv[r] == none && x[r].abs() > best {
+                best = x[r].abs();
+                piv = r;
+            }
+        }
+        let dr = q[k];
+        if piv != none && thr < 1.0 && dr != piv && pinv[dr] == none && ws.seen[dr] == k {
+            let v = x[dr].abs();
+            if v != 0.0 && v >= thr * best {
+                piv = dr;
+            }
+        }
+        let mut d = if piv == none { N::ZERO } else { x[piv] };
+        if piv == none || best <= tol {
+            match fix {
+                Some(f) => {
+                    if piv == none {
+                        // an empty column: any row not yet pivoted
+                        piv = (0..n).find(|&r| pinv[r] == none).unwrap();
+                    }
+                    d = N::re(f);
+                }
+                None => {
+                    for &r in rows {
+                        x[r] = N::ZERO;
+                    }
+                    return Err(k);
+                }
+            }
+        }
+        let mut lcol = Vec::new();
+        for &r in rows {
+            if pinv[r] == none && r != piv && x[r].abs() != 0.0 {
+                lcol.push((r, x[r].div(d)));
+            }
+            x[r] = N::ZERO;
+        }
+        pinv[piv] = k;
+        prow[k] = piv;
+        lcols.push(lcol);
+        ucols.push(ucol);
+        udiag.push(d);
+    }
+    if k0 < n {
+        // the trailing columns reduced by the sparse ones: their U parts, and the rest into S (rows not yet pivoted)
+        let m = n - k0;
+        let left: Vec<usize> = (0..n).filter(|&r| pinv[r] == none).collect();
+        let mut local = vec![none; n];
+        for (i, &r) in left.iter().enumerate() {
+            local[r] = i;
+        }
+        let mut sm = vec![N::ZERO; m * m];
+        for j in 0..m {
+            let ucol = ws.reduce(&acol[q[k0 + j]], &lcols, &pinv, &prow, k0 + j);
+            for &r in &ws.rows {
+                if pinv[r] == none {
+                    sm[local[r] + j * m] = ws.x[r];
+                }
+                ws.x[r] = N::ZERO;
+            }
+            ucols.push(ucol);
+        }
+        drop(acol);
+        let (perm, bad) = dense_lu(m, &mut sm, tol, fix);
+        if let (Some(j), None) = (bad, fix) {
+            return Err(k0 + j);
+        }
+        for j in 0..m {
+            let k = k0 + j;
+            prow[k] = left[perm[j]];
+            pinv[left[perm[j]]] = k;
+            let col = &sm[j * m..(j + 1) * m];
+            ucols[k].extend((0..j).filter(|&i| col[i].abs() != 0.0).map(|i| (k0 + i, col[i])));
+            udiag.push(col[j]);
+            lcols.push((j + 1..m).filter(|&i| col[i].abs() != 0.0).map(|i| (left[perm[i]], col[i])).collect());
+        }
+    }
+    Ok(Lu { q, prow, lcols, ucols, udiag })
+}
+
+/// The first step of the dense tail (n for none): from the symbolic column counts of L
+fn dense_start(counts: &[f64], elem: usize) -> usize {
+    let n = counts.len();
+    let mut k0 = n;
+    for j in (0..n).rev() {
+        if counts[j] < DENSE_FRAC * (n - j) as f64 {
+            break;
+        }
+        k0 = j;
+    }
+    // at most DENSE_BYTES of dense matrix
+    let most = ((DENSE_BYTES / elem) as f64).sqrt() as usize;
+    if n - k0 > most {
+        k0 = n - most;
+    }
+    if n - k0 < DENSE_MIN { n } else { k0 }
+}
+
+/// The scratch of the column-by-column reduction
+struct Work<N> {
+    x: Vec<N>,
+    /// the rows in the current column's pattern (seen[r] == the column's step)
+    seen: Vec<usize>,
+    rows: Vec<usize>,
+    visited: Vec<usize>,
+    topo: Vec<usize>,
+    stack: Vec<(usize, usize)>,
+}
+
+impl<N: Sc> Work<N> {
+    fn new(n: usize) -> Work<N> {
+        let none = usize::MAX;
+        Work { x: vec![N::ZERO; n], seen: vec![none; n], rows: Vec::new(), visited: vec![none; n], topo: Vec::new(),
+               stack: Vec::new() }
+    }
+
+    /// x = L^-1 of a column of A (step k) over the steps done: its U part (steps, values) returned, the rest left in
+    /// x at `rows` (those not yet pivoted)
+    fn reduce(&mut self, col: &[(usize, N)], lcols: &[Vec<(usize, N)>], pinv: &[usize], prow: &[usize], k: usize)
+        -> Vec<(usize, N)> {
+        let none = usize::MAX;
+        let Work { x, seen, rows, visited, topo, stack } = self;
         rows.clear();
         topo.clear();
-        for &(r, v) in &acol[q[k]] {
+        for &(r, v) in col {
             x[r] = v;
             if seen[r] != k {
                 seen[r] = k;
@@ -255,11 +402,11 @@ pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>, order: bo
             visited[s] = k;
             stack.push((s, 0));
             while let Some(&(j, start)) = stack.last() {
-                let col = &lcols[j];
+                let lc = &lcols[j];
                 let mut pos = start;
                 let mut next = none;
-                while pos < col.len() {
-                    let r = col[pos].0;
+                while pos < lc.len() {
+                    let r = lc[pos].0;
                     pos += 1;
                     if seen[r] != k {
                         seen[r] = k;
@@ -294,54 +441,94 @@ pub(super) fn lu_factor<N: Sc>(a: &Csr<N>, tol: f64, fix: Option<f64>, order: bo
                 x[r] = x[r] - l * u;
             }
         }
-        // the pivot: the largest of the rows not yet pivoted
-        let mut piv = none;
-        let mut best = -1.0;
-        for &r in &rows {
-            if pinv[r] == none && x[r].abs() > best {
-                best = x[r].abs();
-                piv = r;
-            }
-        }
-        let dr = q[k];
-        if piv != none && thr < 1.0 && dr != piv && pinv[dr] == none && seen[dr] == k {
-            let v = x[dr].abs();
-            if v != 0.0 && v >= thr * best {
-                piv = dr;
-            }
-        }
-        let mut d = if piv == none { N::ZERO } else { x[piv] };
-        if piv == none || best <= tol {
-            match fix {
-                Some(f) => {
-                    if piv == none {
-                        // an empty column: any row not yet pivoted
-                        piv = (0..n).find(|&r| pinv[r] == none).unwrap();
-                    }
-                    d = N::re(f);
-                }
-                None => {
-                    for &r in &rows {
-                        x[r] = N::ZERO;
-                    }
-                    return Err(k);
-                }
-            }
-        }
-        let mut lcol = Vec::new();
-        for &r in &rows {
-            if pinv[r] == none && r != piv && x[r].abs() != 0.0 {
-                lcol.push((r, x[r].div(d)));
-            }
-            x[r] = N::ZERO;
-        }
-        pinv[piv] = k;
-        prow[k] = piv;
-        lcols.push(lcol);
-        ucols.push(ucol);
-        udiag.push(d);
+        ucol
     }
-    Ok(Lu { q, prow, lcols, ucols, udiag })
+}
+
+/// Dense LU with partial pivoting of the column-major m x m `a` in place (L below its unit diagonal, U on and above):
+/// row i of the result is row perm[i] of `a`; the first pivot whose modulus is at or below tol is returned (with
+/// `fix` such pivots are replaced by `fix`, otherwise the factorization stops there). Right-looking by panels of NB
+/// columns: a panel's columns by rank-1 updates within it, then U's block row by a triangular solve and the
+/// trailing matrix by one rank-NB update, column by column (contiguous)
+fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<usize>, Option<usize>) {
+    const NB: usize = 48;
+    let mut perm: Vec<usize> = (0..m).collect();
+    let mut bad = None;
+    let mut j0 = 0;
+    while j0 < m {
+        let nb = NB.min(m - j0);
+        let j1 = j0 + nb;
+        for j in j0..j1 {
+            let mut p = j;
+            let mut best = -1.0;
+            for i in j..m {
+                let v = a[i + j * m].abs();
+                if v > best {
+                    best = v;
+                    p = i;
+                }
+            }
+            if p != j {
+                // the whole rows: the done part of L, this panel and the rest
+                for c in 0..m {
+                    a.swap(j + c * m, p + c * m);
+                }
+                perm.swap(j, p);
+            }
+            if best <= tol {
+                bad.get_or_insert(j);
+                match fix {
+                    Some(f) => a[j + j * m] = N::re(f),
+                    None => return (perm, bad),
+                }
+            }
+            let d = a[j + j * m];
+            if d.abs() != 0.0 {
+                for i in j + 1..m {
+                    a[i + j * m] = a[i + j * m].div(d);
+                }
+            }
+            // the rest of the panel
+            for c in j + 1..j1 {
+                let u = a[j + c * m];
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                let (lc, rc) = a.split_at_mut(c * m);
+                let l = &lc[j * m + j + 1..j * m + m];
+                for (t, &lv) in rc[j + 1..m].iter_mut().zip(l) {
+                    *t = *t - lv * u;
+                }
+            }
+        }
+        // U's block row: L11^-1 A12, column by column
+        for c in j1..m {
+            let (lc, rc) = a.split_at_mut(c * m);
+            let col = &mut rc[..m];
+            for j in j0..j1 {
+                let u = col[j];
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                for i in j + 1..j1 {
+                    col[i] = col[i] - lc[i + j * m] * u;
+                }
+            }
+            // the trailing update: col(j1..) -= L21 U12(:, c)
+            for j in j0..j1 {
+                let u = col[j];
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                let l = &lc[j * m + j1..j * m + m];
+                for (t, &lv) in col[j1..m].iter_mut().zip(l) {
+                    *t = *t - lv * u;
+                }
+            }
+        }
+        j0 = j1;
+    }
+    (perm, bad)
 }
 
 impl<N: Sc> Lu<N> {
@@ -426,9 +613,9 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
             l.sort_unstable();
             l.dedup();
         }
-        more::nested_dissection(&adj)
+        more::fill_order(&adj)
     } else {
-        more::nested_dissection(&more::sym_graph(n, &a.rp, &a.ci))
+        more::fill_order(&more::sym_graph(n, &a.rp, &a.ci))
     };
     let qinv = inverse(&q);
     let none = usize::MAX;
