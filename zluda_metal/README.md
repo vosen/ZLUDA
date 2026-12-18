@@ -675,7 +675,8 @@ dense updates run on up to 8 threads. 5-point 2D Laplacians of 90000 rows: Chole
 7-point 3D, 27000 rows: 0.4 s (1.7 s up-looking), 0.6 s (5.9 s left-looking) and 2.4 s (13.9 s by Givens rotations)
 (scipy's SuperLU: 3.4 s for the LU); a 12000-row saddle-point matrix (zero diagonal block): LU 3.2 s (135 s
 left-looking); a random 8000 x 8000 at 5 per row: LU 1.3 s, QR 6.2 s (80 s and 89 s with nested dissection alone,
-no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the left-looking LU. Smaller matrices and a solve meeting a
+no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the same LUs (any nonzero pivot taken; the
+left-looking one replaces a vanishing pivot by a tiny one). Smaller matrices and a solve meeting a
 pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
 Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
 own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
@@ -691,10 +692,10 @@ quotient graph: 0.13 s for a random 8000 x 8000, where explicit minimum degree t
 NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
 `BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
 and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
-diagonal stored). `csrqr` is a dense host factorization; `csrchol` and `csrlu` are too up to 32 rows, and above that
-factor the sparse matrix in its own order (supernodal Cholesky; left-looking LU whose threshold keeps the
-column's diagonal row), so memory follows the factors' fill: reorder first with the reorderings above and
-`Xcsrperm`, as with NVIDIA's.
+diagonal stored). `csrqr`, `csrchol` and `csrlu` are dense host factorizations up to 32 columns, and above that
+factor the sparse matrix in its own column order (multifrontal QR, its reflectors kept for later Solves;
+supernodal Cholesky; left-looking LU whose threshold keeps the column's diagonal row), so memory follows the
+factors' fill: reorder first with the reorderings above and `Xcsrperm`, as with NVIDIA's.
 `tests/solver/test_solver.py` (numpy / scipy references).
 
 ### NVML (`src/nvml.rs`)

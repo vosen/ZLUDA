@@ -10,10 +10,11 @@
 //!   and columns are factored with threshold partial pivoting (a pivot at least 0.1 of its column's largest, among
 //!   the fully summed rows), a column without one delayed to the parent front; one step of iterative refinement.
 //!   A 30^3 grid 5.9 s -> 0.6, a 300^2 grid 1.3 -> 0.5, a 12000-row saddle-point matrix (zero diagonal block)
-//!   135 -> 3.2
-//! * LU otherwise (and the low-level csrlu, eigvsi): left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
-//!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
-//!   the symbolic estimate says they are dense are reduced by the sparse part and finished by a blocked dense LU.
+//!   135 -> 3.2. csreigvsi's A - mu I too (any nonzero pivot taken, no refinement)
+//! * LU otherwise (and the low-level csrlu): left-looking (Gilbert and Peierls: a sparse triangular solve per
+//!   column, its pattern by depth-first search on L's graph) with partial pivoting, A Q = P^T L U, while the
+//!   factors are sparse; the trailing columns where the symbolic estimate says they are dense are reduced by the
+//!   sparse part and finished by a blocked dense LU.
 //!   A random 8000 x 8000 at 5 per row: 80 s with nested dissection alone, 41 with minimum degree, 3.2 with the
 //!   dense tail, 1.2 with its trailing updates on four threads (SuperLU 5.2 with its best ordering); a 30^3 grid
 //!   8.4 -> 5.9
@@ -502,15 +503,7 @@ pub(super) struct Lu<N> {
 /// would overstate the fill) left-looking with partial pivoting. ZLUDA_SPLU_MF=0 / 1 forces either.
 pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
     let g = more::sym_graph(a.n, &a.rp, &a.ci);
-    let off = (0..a.n).map(|i| a.ci[a.rp[i]..a.rp[i + 1]].iter().filter(|&&j| j != i).count()).sum::<usize>();
-    // the pairs of entries mirrored: those off the diagonal less the graph's edges
-    let pairs = off.saturating_sub(g.iter().map(Vec::len).sum::<usize>() / 2);
-    let mf = match std::env::var("ZLUDA_SPLU_MF").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => 2 * pairs >= (MF_SYMMETRY * off as f64) as usize,
-    };
-    if !mf {
+    if !use_mf(a, &g) {
         drop(g);
         return lu_factor(a, tol, None, true, 1.0).map(|f| f.solve(b));
     }
@@ -525,9 +518,49 @@ pub(super) fn lu_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
     Ok(x)
 }
 
+/// Whether LU is multifrontal: A's pattern mostly symmetric (g its graph), or as ZLUDA_SPLU_MF=0 / 1 says
+fn use_mf<N: Sc>(a: &Csr<N>, g: &[Vec<usize>]) -> bool {
+    let off = (0..a.n).map(|i| a.ci[a.rp[i]..a.rp[i + 1]].iter().filter(|&&j| j != i).count()).sum::<usize>();
+    // the pairs of entries mirrored: those off the diagonal less the graph's edges
+    let pairs = off.saturating_sub(g.iter().map(Vec::len).sum::<usize>() / 2);
+    match std::env::var("ZLUDA_SPLU_MF").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => 2 * pairs >= (MF_SYMMETRY * off as f64) as usize,
+    }
+}
+
+/// An LU for repeated solves
+pub(super) enum AnyLu<N> {
+    Mf(Mf<N>),
+    Left(Lu<N>),
+}
+
+impl<N: Sc> AnyLu<N> {
+    pub(super) fn solve(&self, b: &[N]) -> Vec<N> {
+        match self {
+            AnyLu::Mf(f) => f.solve(b),
+            AnyLu::Left(f) => f.solve(b),
+        }
+    }
+}
+
+/// The LU of a matrix meant to be nearly singular (inverse iteration's A - mu I): multifrontal for a mostly
+/// symmetric pattern (any nonzero pivot taken), else (or where that finds no pivot) left-looking with a pivot at or
+/// below `tiny` replaced by `tiny`
+pub(super) fn lu_shifted<N: Sc>(a: &Csr<N>, tiny: f64) -> Result<AnyLu<N>, usize> {
+    let g = more::sym_graph(a.n, &a.rp, &a.ci);
+    if use_mf(a, &g) {
+        if let Ok(f) = mf_lu(a, g, 0.0) {
+            return Ok(AnyLu::Mf(f));
+        }
+    }
+    lu_factor(a, 0.0, Some(tiny), true, 1.0).map(AnyLu::Left)
+}
+
 /// A multifrontal LU: B = A(q, q), its fronts' pivots in turn (B's rows `rows[t]` and columns `cols[t]` of each
 /// front's first `np` positions) give P B Q = L U
-struct Mf<N> {
+pub(super) struct Mf<N> {
     q: Vec<usize>,
     fronts: Vec<Front<N>>,
 }
@@ -1322,19 +1355,16 @@ fn qr_order<N: Sc>(a: &Csr<N>) -> Vec<usize> {
     }
 }
 
-/// Multifrontal Householder QR of A Q (Q the order q, postordered): the fronts are the supernodes of R's structure
-/// (that of the Cholesky factor of (A Q)^T A Q, from the pattern with an entry (leftmost(i), k) for each column k
-/// of each row i); a row of A goes to the front of its leftmost column, with its entry of b. Each front stacks its
-/// rows and its children's contributions (and their entries of b) into a dense matrix, whose Householder QR of its
-/// pivotal columns gives R's rows there and the rows passed on to the parent; Q is never formed, b goes along.
-/// Then back substitution.
-fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Result<Vec<N>, usize> {
-    let n = a.n;
-    let none = usize::MAX;
-    // A's rows: sorted, duplicates summed, exact zeros dropped (A's own column numbers)
-    let arows: Vec<Vec<(usize, N)>> = (0..n)
+/// A's rows: sorted, duplicates summed, exact zeros dropped (A's own column numbers)
+fn clean_rows<N: Sc>(a: &Csr<N>) -> Vec<Vec<(usize, N)>> {
+    rows_of(a.n, &a.rp, &a.ci, &a.v)
+}
+
+/// The rows of the m-row CSR matrix (rp, ci, v): sorted, duplicates summed, exact zeros dropped
+pub(super) fn rows_of<N: Sc>(m: usize, rp: &[usize], ci: &[usize], v: &[N]) -> Vec<Vec<(usize, N)>> {
+    (0..m)
         .map(|i| {
-            let mut r: Vec<(usize, N)> = (a.rp[i]..a.rp[i + 1]).map(|k| (a.ci[k], a.v[k])).collect();
+            let mut r: Vec<(usize, N)> = (rp[i]..rp[i + 1]).map(|k| (ci[k], v[k])).collect();
             r.sort_by_key(|e| e.0);
             let mut out: Vec<(usize, N)> = Vec::with_capacity(r.len());
             for (c, v) in r {
@@ -1346,8 +1376,55 @@ fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Resul
             out.retain(|e| e.1.abs() != 0.0);
             out
         })
-        .collect();
-    let Symb { sf, sn, rows: scols, parent } = symbolic(n, &mut q, true, |p| {
+        .collect()
+}
+
+/// x = A^-1 b by multifrontal QR (b carried through the fronts, Q not kept)
+fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, q: Vec<usize>) -> Result<Vec<N>, usize> {
+    let f = mf_qr(clean_rows(a), a.n, q, true, Some(b), false);
+    if let Some(j) = f.rdiag().iter().position(|d| d.abs() <= tol) {
+        return Err(j);
+    }
+    let c: Vec<Vec<N>> = f.fronts.iter().map(|fr| fr.c.clone()).collect();
+    Ok(f.back(&c))
+}
+
+/// Multifrontal Householder QR of A Q (A m x n by its rows; Q the column order q, its elimination tree postordered
+/// first when `post`), R n x n
+pub(super) struct MfQr<N> {
+    q: Vec<usize>,
+    sf: Vec<usize>,
+    /// each front's columns (steps), its pivotal ones first
+    scols: Vec<Vec<usize>>,
+    /// each front's rows of A, and the children whose leftover rows it stacks after them, in order
+    own: Vec<Vec<usize>>,
+    kids: Vec<Vec<usize>>,
+    fronts: Vec<QrFront<N>>,
+}
+
+struct QrFront<N> {
+    /// the rows stacked (zero rows added up to the pivotal columns), the leftover rows passed to the parent
+    mf: usize,
+    rcb: usize,
+    /// R's rows (pivotal columns x the front's columns, row-major)
+    rv: Vec<N>,
+    /// Q^H b there (when b was given)
+    c: Vec<N>,
+    /// the reflectors (kept: mf x pivotal columns, column-major, below the diagonal) and their factors
+    v: Vec<N>,
+    taus: Vec<N>,
+}
+
+/// The multifrontal Householder QR (see `MfQr`): the fronts are the supernodes of R's structure (that of the
+/// Cholesky factor of (A Q)^T A Q, from a pattern with an entry (leftmost(i), k) for each column k of each row i,
+/// so the product is never formed); a row of A goes to the front of its leftmost column (with its entry of b), and
+/// each front stacks its rows and its children's leftover rows into a dense matrix whose blocked Householder QR of
+/// its pivotal columns gives R's rows there and the rows passed to the parent. A front with fewer rows than pivotal
+/// columns gets zero rows (R's diagonal 0 there). With `keep` the reflectors are kept, for Q^H b of later b.
+pub(super) fn mf_qr<N: Sc>(arows: Vec<Vec<(usize, N)>>, n: usize, mut q: Vec<usize>, post: bool, b: Option<&[N]>,
+                           keep: bool) -> MfQr<N> {
+    let none = usize::MAX;
+    let Symb { sf, sn, rows: scols, parent } = symbolic(n, &mut q, post, |p| {
         let pinv = inverse(p);
         let mut up: Vec<Vec<usize>> = (0..n).map(|k| vec![k]).collect();
         for r in &arows {
@@ -1363,7 +1440,6 @@ fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Resul
     });
     let ns = sf.len() - 1;
     let qinv = inverse(&q);
-    // each front's rows of A
     let mut own: Vec<Vec<usize>> = vec![Vec::new(); ns];
     for (i, r) in arows.iter().enumerate() {
         if let Some(lm) = r.iter().map(|e| qinv[e.0]).min() {
@@ -1376,10 +1452,9 @@ fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Resul
             kids[parent[s]].push(s);
         }
     }
-    // a front's contribution: rows x its columns past the pivotal ones (column-major), and their entries of b
-    let mut cbs: Vec<Option<(usize, Vec<N>, Vec<N>)>> = (0..ns).map(|_| None).collect();
-    // R by fronts: np rows x the front's columns (row-major), and Q^H b's entries
-    let mut rs: Vec<(Vec<N>, Vec<N>)> = Vec::with_capacity(ns);
+    // a front's leftover rows: rows x its columns past the pivotal ones (column-major), and their entries of b
+    let mut cbs: Vec<Option<(Vec<N>, Vec<N>)>> = (0..ns).map(|_| None).collect();
+    let mut fronts: Vec<QrFront<N>> = Vec::with_capacity(ns);
     let mut cpos = vec![0usize; n];
     for s in 0..ns {
         let (f, e) = (sf[s], sf[s + 1]);
@@ -1388,76 +1463,128 @@ fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Resul
         for (t, &c) in cols.iter().enumerate() {
             cpos[c] = t;
         }
-        let kcb: Vec<(usize, usize, Vec<N>, Vec<N>)> = kids[s]
-            .iter()
-            .filter_map(|&c| cbs[c].take().map(|(r, v, bv)| (c, r, v, bv)))
-            .collect();
-        let mf = own[s].len() + kcb.iter().map(|k| k.1).sum::<usize>();
-        if mf < np {
-            return Err(f + mf);
-        }
+        let rows = own[s].len() + kids[s].iter().map(|&c| fronts[c].rcb).sum::<usize>();
+        let mf = rows.max(np);
         let mut fm = vec![N::ZERO; mf * nf];
-        let mut bf = Vec::with_capacity(mf);
+        let mut bf = vec![N::ZERO; mf];
         for (t, &i) in own[s].iter().enumerate() {
             for &(c, v) in &arows[i] {
                 fm[cpos[qinv[c]] * mf + t] = v;
             }
-            bf.push(b[i]);
+            if let Some(b) = b {
+                bf[t] = b[i];
+            }
         }
         let mut t0 = own[s].len();
-        for (c, r, v, bv) in &kcb {
-            let ccols = &scols[*c][sf[*c + 1] - sf[*c]..];
+        for &c in &kids[s] {
+            let r = fronts[c].rcb;
+            if r == 0 {
+                continue;
+            }
+            let (v, bv) = cbs[c].take().unwrap();
+            let ccols = &scols[c][sf[c + 1] - sf[c]..];
             for (k, &col) in ccols.iter().enumerate() {
                 fm[cpos[col] * mf + t0..cpos[col] * mf + t0 + r].copy_from_slice(&v[k * r..(k + 1) * r]);
             }
-            bf.extend_from_slice(bv);
+            bf[t0..t0 + r].copy_from_slice(&bv);
             t0 += r;
         }
-        drop(kcb);
-        dense_qr(mf, nf, np, &mut fm, &mut bf);
+        let taus = dense_qr(mf, nf, np, &mut fm, &mut bf);
         let mut rv = vec![N::ZERO; np * nf];
         for t in 0..np {
-            let d = fm[t * mf + t];
-            if d.abs() <= tol {
-                return Err(f + t);
-            }
             for c in t..nf {
                 rv[t * nf + c] = fm[c * mf + t];
             }
         }
         // the rows below the pivotal ones, as far as they can be nonzero (upper trapezoidal), to the parent
-        let r = mf.min(nf) - np;
-        if r > 0 && parent[s] != none {
-            let mut v = vec![N::ZERO; r * (nf - np)];
+        let rcb = if parent[s] != none { mf.min(nf) - np } else { 0 };
+        if rcb > 0 {
+            let mut v = vec![N::ZERO; rcb * (nf - np)];
             for k in 0..nf - np {
-                v[k * r..(k + 1) * r].copy_from_slice(&fm[(np + k) * mf + np..(np + k) * mf + np + r]);
+                v[k * rcb..(k + 1) * rcb].copy_from_slice(&fm[(np + k) * mf + np..(np + k) * mf + np + rcb]);
             }
-            cbs[s] = Some((r, v, bf[np..np + r].to_vec()));
+            cbs[s] = Some((v, bf[np..np + rcb].to_vec()));
         }
-        bf.truncate(np);
-        rs.push((rv, bf));
+        bf.truncate(if b.is_some() { np } else { 0 });
+        fm.truncate(if keep { np * mf } else { 0 });
+        fronts.push(QrFront { mf, rcb, rv, c: bf, v: fm, taus: if keep { taus } else { Vec::new() } });
     }
-    // R z = Q^H b, the fronts in reverse
-    let mut z = vec![N::ZERO; n];
-    for s in (0..ns).rev() {
-        let (f, e) = (sf[s], sf[s + 1]);
-        let cols = &scols[s];
-        let nf = cols.len();
-        let (rv, c) = &rs[s];
-        for t in (0..e - f).rev() {
-            let row = &rv[t * nf..(t + 1) * nf];
-            let mut acc = c[t];
-            for (&col, &v) in cols[t + 1..].iter().zip(&row[t + 1..]) {
-                acc = acc - v * z[col];
+    MfQr { q, sf, scols, own, kids, fronts }
+}
+
+impl<N: Sc> MfQr<N> {
+    /// R's diagonal, by step
+    pub(super) fn rdiag(&self) -> Vec<N> {
+        let mut d = Vec::with_capacity(self.q.len());
+        for (s, fr) in self.fronts.iter().enumerate() {
+            let (np, nf) = (self.sf[s + 1] - self.sf[s], self.scols[s].len());
+            d.extend((0..np).map(|t| fr.rv[t * nf + t]));
+        }
+        d
+    }
+
+    /// Q^H b by fronts (the reflectors kept), as the factorization stacked the rows
+    pub(super) fn qh(&self, b: &[N]) -> Vec<Vec<N>> {
+        let mut out: Vec<Vec<N>> = Vec::with_capacity(self.fronts.len());
+        let mut left: Vec<Vec<N>> = vec![Vec::new(); self.fronts.len()];
+        for (s, fr) in self.fronts.iter().enumerate() {
+            let np = self.sf[s + 1] - self.sf[s];
+            let mf = fr.mf;
+            let mut bf = vec![N::ZERO; mf];
+            for (t, &i) in self.own[s].iter().enumerate() {
+                bf[t] = b[i];
             }
-            z[cols[t]] = acc.div(row[t]);
+            let mut t0 = self.own[s].len();
+            for &c in &self.kids[s] {
+                let l = std::mem::take(&mut left[c]);
+                bf[t0..t0 + l.len()].copy_from_slice(&l);
+                t0 += l.len();
+            }
+            for j in 0..np {
+                let tau = fr.taus[j];
+                if tau.abs() == 0.0 {
+                    continue;
+                }
+                let v = &fr.v[j * mf + j + 1..(j + 1) * mf];
+                let mut acc = bf[j];
+                for (vi, xi) in v.iter().zip(&bf[j + 1..]) {
+                    acc = acc + vi.conj() * *xi;
+                }
+                let g = tau.conj() * acc;
+                bf[j] = bf[j] - g;
+                for (vi, xi) in v.iter().zip(&mut bf[j + 1..]) {
+                    *xi = *xi - *vi * g;
+                }
+            }
+            left[s] = bf[np..np + fr.rcb].to_vec();
+            bf.truncate(np);
+            out.push(bf);
         }
+        out
     }
-    let mut out = vec![N::ZERO; n];
-    for (k, &col) in q.iter().enumerate() {
-        out[col] = z[k];
+
+    /// x (A's column numbers) from R x = c (by fronts)
+    pub(super) fn back(&self, c: &[Vec<N>]) -> Vec<N> {
+        let n = self.q.len();
+        let mut z = vec![N::ZERO; n];
+        for (s, fr) in self.fronts.iter().enumerate().rev() {
+            let cols = &self.scols[s];
+            let nf = cols.len();
+            for t in (0..self.sf[s + 1] - self.sf[s]).rev() {
+                let row = &fr.rv[t * nf..(t + 1) * nf];
+                let mut acc = c[s][t];
+                for (&col, &v) in cols[t + 1..].iter().zip(&row[t + 1..]) {
+                    acc = acc - v * z[col];
+                }
+                z[cols[t]] = acc.div(row[t]);
+            }
+        }
+        let mut out = vec![N::ZERO; n];
+        for (k, &col) in self.q.iter().enumerate() {
+            out[col] = z[k];
+        }
+        out
     }
-    Ok(out)
 }
 
 /// x = A^-1 b by Givens QR of A Q; Err(step) when |R(step, step)| is at or below tol (or R has no row there)
@@ -1640,7 +1767,7 @@ fn givens_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, q: Vec<usize>) -> Resul
             }
         }
         drop(tail);
-        dense_qr(r, m, m, &mut sm, &mut tb);
+        let _ = dense_qr(r, m, m, &mut sm, &mut tb);
         for jj in (0..m).rev() {
             let d = sm[jj + jj * r];
             if d.abs() <= tol {
@@ -1671,7 +1798,7 @@ fn givens_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, q: Vec<usize>) -> Resul
 /// trapezoid (the reflectors applied to the columns after), and b := Q^H b. By panels of NB columns: a panel's
 /// reflectors within it, then applied to each later column in turn (one column of the trailing matrix in cache
 /// for all of them)
-fn dense_qr<N: Sc>(r: usize, m: usize, np: usize, a: &mut [N], b: &mut [N]) {
+fn dense_qr<N: Sc>(r: usize, m: usize, np: usize, a: &mut [N], b: &mut [N]) -> Vec<N> {
     const NB: usize = 32;
     let mut taus = vec![N::ZERO; np];
     // H^H x for the reflector of column j (v(j) = 1 implicit, v below in a's column j)
@@ -1732,6 +1859,7 @@ fn dense_qr<N: Sc>(r: usize, m: usize, np: usize, a: &mut [N], b: &mut [N]) {
         each(b);
         j0 = j1;
     }
+    taus
 }
 
 #[cfg(test)]
