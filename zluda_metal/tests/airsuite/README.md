@@ -167,6 +167,9 @@ any other result fails the run. `--update-expected` records the current results.
   - `gen_misc.py`: `brx.idx{.uni}` (guards, repeated targets, inside a called `.func`), `bra.uni` loops,
     `stacksave` / `stackrestore` / `alloca` in both types (`.u32` with `.address_size 32`), and `trace.mark` in
     every form with a `.metadata_section` (`ctl_brx`, `ctl_bra`, `stack`, `misc_trace`).
+  - `gen_litmus.py`: memory-model litmus tests (`litmus`), from the tests of the PTX-formalization model
+    (`tests/memmodel/*.litmus`, imported into `litmus.json` with `gen_litmus.py --import CHECKOUT`) and from
+    `litmus/*.litmus` here. See "Memory ordering" below.
 
   A new generator is checked by corrupting its expected values: a copy of a case with one expected bit flipped must
   fail. Where it can, it is also checked against a broken implementation (for example `alloca` ignoring its
@@ -295,6 +298,30 @@ atomic and after every acquire (or stronger) one. `fence.sc` / `fence.acq_rel` /
 The Linux device runs on x86, whose ordering hides a missing fence, so `hand/message_passing` also states the
 fences its AIR must contain. A case can require things of its AIR with a comment line
 `// air-require: REGEX >= N`: the AIR of all its kernels must match REGEX at least N times.
+
+The `litmus` cases test the ordering itself. Each one comes from a litmus test of chapter 8. The import step runs the
+model's checker (`scripts/ptxmm.py` of PTX-formalization) and stores every outcome the model allows, and whether the
+test's own condition holds, in `litmus.json`. The case runs the test 4096 times (64 groups of 64 threads, 32 runs
+each, every run on its own locations). A third kernel checks that each run's registers are one of the allowed
+outcomes. If a run is not, the case fails and names the run. A test that fits in one CTA (the `_cta1` variants put
+all its threads in CTA 0) starts each run at a rendezvous: its threads spin until all of them have arrived, so they
+race each other.
+
+- Data races are undefined in PTX. Where the model finds a race in an execution, the values of that execution's
+  weak loads, the final values of its weak stores, and the values computed from them may be anything (`*` in the
+  case header). A test that forbids an outcome which those wildcards would then allow checks nothing, so it is
+  skipped (`skipped` in `litmus.json`, with the reason). So are tests that need aliases, proxies, `bar.arrive` or
+  conditional barriers. `litmus/race_free.litmus` holds race-free versions of the skipped store-buffering,
+  2+2W and message-passing tests, so the fences in them are tested.
+- Each case also requires its fences in its AIR: `air-require` counts `@air.atomic.fence` calls, at least one for
+  each `fence`, release, acquire or acq_rel instruction.
+- The tests detect real reorderings only where this device can show them. It runs the CTAs of a launch one after
+  another, so the tests across CTAs see one interleaving only; the `_cta1` variants run the same threads within one
+  CTA. On x86 the only reordering is a store moving after a later load (store buffering): the SB tests without
+  `fence.sc` show r0 = r1 = 0 in about 2% of runs, and with `fence.sc` never. Deleting the `fence.sc` of
+  `SB_relaxed_fence_sc_cta1` makes it fail (about 60 of 4096 runs) and fail its AIR requirement, and so does removing an outcome that the runs show
+  from the expectations. Other missing fences (message passing, load buffering) do not show here, only through the
+  AIR requirement. A Metal GPU can show them.
 
 ## binary64 on the Metal path
 
