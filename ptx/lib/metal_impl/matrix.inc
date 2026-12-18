@@ -604,6 +604,41 @@ extern "C++"
             u = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
         return mx_f32_f16_rn(u);
     }
+    // mx_f32_f16_rn and mx_pair_f16 without branches (each case computed, one selected), for the wmma path's 8
+    // results a lane, which then interleave (wmma f16 strict 118 -> 112 us); mma.sync's 4 (mx_mma_h_strict) are
+    // faster with the branches, which skip the work of a zero lo and of the rarer cases (hgemm_mma_h 43.3 -> 44.6)
+    MX_INL uint32_t mx_f32_f16_rn_sel(uint32_t u)
+    {
+        const uint32_t sg = (u >> 16) & 0x8000u, a = u & 0x7FFFFFFFu;
+        // normal (a >= 2^-14): the exponent rebiased, 13 bits rounded off (a carry into the exponent is right)
+        const uint32_t r = a - (112u << 23);
+        const uint32_t nrm = sg | ((r + 0xFFFu + ((r >> 13) & 1u)) >> 13);
+        // subnormal: m 2^(e - 150) in units of 2^-24 is m >> (126 - e), rounded (the shift clamped where unused)
+        const int sh = 126 - (int)(a >> 23);
+        const int sc = sh < 1 ? 1 : (sh > 25 ? 25 : sh);
+        const uint32_t m = (a & 0x7FFFFFu) | 0x800000u, q = m >> sc, rem = m & ((1u << sc) - 1u), half = 1u << (sc - 1);
+        const uint32_t sub = sg | (q + (uint32_t)((rem > half) | ((rem == half) & (q & 1u))));
+        uint32_t v = ((a == 0) | (sh > 25)) ? sg : sub;
+        v = a >= 0x38800000u ? nrm : v;
+        return a >= 0x477FF000u ? (sg | 0x7C00u) : v; // 65520 and up: infinity
+    }
+    // (the sum's value is unused for a zero lo)
+    MX_INL uint32_t mx_pair_f16_sel(float hi, float lo)
+    {
+        const float s = __zluda_nd_fadd_f32(hi, lo), bp = __zluda_nd_fsub_f32(s, hi);
+        const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
+        const uint32_t u = __builtin_bit_cast(uint32_t, s), a = u & 0x7FFFFFFFu;
+        // a midpoint: of normal binary16s (13 bits 0x1000), or of subnormal ones (spacing 2^-24: s's bits below
+        // 2^(sh + 1) of its significand m equal to 2^sh)
+        const int sh = 125 - (int)(a >> 23);
+        const int sc = sh < 0 ? 0 : (sh > 23 ? 23 : sh);
+        const uint32_t m = (a & 0x7FFFFFu) | 0x800000u;
+        const bool midS = (a != 0) & (sh >= 0) & (sh <= 23) & ((m & ((2u << sc) - 1u)) == (1u << sc));
+        const bool mid = a >= 0x38800000u ? (a & 0x1FFFu) == 0x1000u : midS;
+        const uint32_t step = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
+        const uint32_t v = (mid & (t != 0.0f)) ? step : u;
+        return mx_f32_f16_rn_sel(lo == 0.0f ? __builtin_bit_cast(uint32_t, hi) : v);
+    }
     // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
     // error term: the sum itself is the result)
     MX_INL uint32_t mx_fsum_result(float s, float e, bool half)
@@ -742,7 +777,7 @@ extern "C++"
             return (uint32_t)acc;
         }
         if (d.pair && ewd == 16)
-            return mx_pair_f16(d.hi, d.lo);
+            return mx_pair_f16_sel(d.hi, d.lo);
         if (d.pair)
             return __builtin_bit_cast(uint32_t, d.lo == 0.0f ? d.hi : __zluda_nd_fadd_f32(d.hi, d.lo));
         if (mxd_fast(cf))
