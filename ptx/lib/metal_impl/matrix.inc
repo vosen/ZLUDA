@@ -1430,35 +1430,50 @@ extern "C++"
     MX_MMA_H(8, bf16, MX_BF16, true, f32, 1)
     // m16n8k32 with 8-bit integer operands and s32 accumulators straight from PTX's fragments, in every mode (integer
     // sums are exact; without .satfinite they wrap, as here): register j of A holds 4 bytes of k = 4t..4t + 3
-    // (+ 16 for registers 2 and 3), rows g and g + 8 as for m16n8k16; B column g, k likewise
-    MX_INL int32_t mx_dot4(uint32_t a, uint32_t b, bool sa, bool sb)
+    // (+ 16 for registers 2 and 3), rows g and g + 8 as for m16n8k16; B column g, k likewise.
+    // Each lane first makes its own bytes exact f16s, two to a register (a signed byte biased to unsigned by the xor,
+    // 1024 + v by an or into the mantissa, then 1024 or 1152 subtracted: bitwise and f16 operations, no shifts but
+    // one per word), so that the shuffled registers feed binary32 fmas straight from their halves: the products
+    // (|ab| <= 2^16) and each call's sums of 32 (|sum| < 2^21) are integers below 2^24, exact in binary32 however
+    // the fmas round, and the integer-multiply / bit-field unit (shared by two schedulers; byte extraction took two
+    // of its operations per byte, besides the imadd per product) stays free.
+    MX_INL uint32_t mx_i8h(uint32_t x, bool s)
     {
-        int32_t s = 0;
-        MX_UNROLL for (int i = 0; i < 4; i++)
-        {
-            uint32_t x = (a >> (8 * i)) & 255, y = (b >> (8 * i)) & 255;
-            int32_t xv = sa ? (int32_t)(int8_t)x : (int32_t)x, yv = sb ? (int32_t)(int8_t)y : (int32_t)y;
-            s += xv * yv;
-        }
-        return s;
+        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+        const _Float16 o = s ? (_Float16)1152 : (_Float16)1024;
+        return __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, (x & 0x00FF00FFu) | 0x64006400u) - (h2){o, o});
     }
+    MX_INL float mx_i8lo(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)v); }
+    MX_INL float mx_i8hi(uint32_t v) { return (float)__builtin_bit_cast(_Float16, (uint16_t)(v >> 16)); }
 #define MX_MMA_M16N8K32_I8(NAME, SA, SB)                                                                     \
     mx_u32x4 FUNC(NAME)(mx_u32x4 a, mx_u32x2 b, mx_u32x4 c)                                                 \
     {                                                                                                       \
         const int l = mx_lane(), g = l >> 2, t = l & 3;                                                     \
-        int32_t d0 = (int32_t)c[0], d1 = (int32_t)c[1], d2 = (int32_t)c[2], d3 = (int32_t)c[3];             \
-        MX_UNROLL for (int j = 0; j < 4; j++)                                                               \
+        uint32_t ah[8], bh[4]; /* even bytes in [i], odd ones in [i + 4] ([i + 2] for B) */                 \
+        MX_UNROLL for (int i = 0; i < 4; i++)                                                               \
         {                                                                                                   \
-            uint32_t a0 = mx_shfl(a[0], 4 * g + j), a1 = mx_shfl(a[1], 4 * g + j);                          \
-            uint32_t a2 = mx_shfl(a[2], 4 * g + j), a3 = mx_shfl(a[3], 4 * g + j);                          \
-            uint32_t b00 = mx_shfl(b[0], 8 * t + j), b01 = mx_shfl(b[1], 8 * t + j);                        \
-            uint32_t b10 = mx_shfl(b[0], 8 * t + 4 + j), b11 = mx_shfl(b[1], 8 * t + 4 + j);                \
-            d0 = (int32_t)((uint32_t)d0 + (uint32_t)mx_dot4(a0, b00, SA, SB) + (uint32_t)mx_dot4(a2, b01, SA, SB)); \
-            d1 = (int32_t)((uint32_t)d1 + (uint32_t)mx_dot4(a0, b10, SA, SB) + (uint32_t)mx_dot4(a2, b11, SA, SB)); \
-            d2 = (int32_t)((uint32_t)d2 + (uint32_t)mx_dot4(a1, b00, SA, SB) + (uint32_t)mx_dot4(a3, b01, SA, SB)); \
-            d3 = (int32_t)((uint32_t)d3 + (uint32_t)mx_dot4(a1, b10, SA, SB) + (uint32_t)mx_dot4(a3, b11, SA, SB)); \
+            const uint32_t x = SA ? a[i] ^ 0x80808080u : a[i];                                              \
+            ah[i] = mx_i8h(x, SA), ah[i + 4] = mx_i8h(x >> 8, SA);                                          \
         }                                                                                                   \
-        return (mx_u32x4){(uint32_t)d0, (uint32_t)d1, (uint32_t)d2, (uint32_t)d3};                          \
+        MX_UNROLL for (int i = 0; i < 2; i++)                                                               \
+        {                                                                                                   \
+            const uint32_t x = SB ? b[i] ^ 0x80808080u : b[i];                                              \
+            bh[i] = mx_i8h(x, SB), bh[i + 2] = mx_i8h(x >> 8, SB);                                          \
+        }                                                                                                   \
+        float d0 = 0, d1 = 0, d2 = 0, d3 = 0;                                                               \
+        MX_UNROLL for (int j = 0; j < 4; j++)                                                               \
+            MX_UNROLL for (int h = 0; h < 4; h++) /* k = 4j + (h & 1) * 16 + byte, even / odd bytes by h >> 1 */ \
+            {                                                                                               \
+                const int ia = 2 * (h & 1) + 4 * (h >> 1), ib = (h & 1) + 2 * (h >> 1);                     \
+                const uint32_t x0 = mx_shfl(ah[ia], 4 * g + j), x1 = mx_shfl(ah[ia + 1], 4 * g + j);        \
+                const uint32_t y0 = mx_shfl(bh[ib], 8 * t + j), y1 = mx_shfl(bh[ib], 8 * t + 4 + j);        \
+                d0 = __builtin_fmaf(mx_i8hi(x0), mx_i8hi(y0), __builtin_fmaf(mx_i8lo(x0), mx_i8lo(y0), d0)); \
+                d1 = __builtin_fmaf(mx_i8hi(x0), mx_i8hi(y1), __builtin_fmaf(mx_i8lo(x0), mx_i8lo(y1), d1)); \
+                d2 = __builtin_fmaf(mx_i8hi(x1), mx_i8hi(y0), __builtin_fmaf(mx_i8lo(x1), mx_i8lo(y0), d2)); \
+                d3 = __builtin_fmaf(mx_i8hi(x1), mx_i8hi(y1), __builtin_fmaf(mx_i8lo(x1), mx_i8lo(y1), d3)); \
+            }                                                                                               \
+        return (mx_u32x4){c[0] + (uint32_t)(int32_t)d0, c[1] + (uint32_t)(int32_t)d1,                       \
+                          c[2] + (uint32_t)(int32_t)d2, c[3] + (uint32_t)(int32_t)d3};                      \
     }
     MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_s8_s8_s32, true, true)
     MX_MMA_M16N8K32_I8(mma_sync_aligned_m16n8k32_row_col_s32_u8_u8_s32, false, false)
