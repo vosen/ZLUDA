@@ -128,23 +128,34 @@ impl<'a>
 }
 
 pub(crate) fn get_current_device() -> Result<hipDevice_t, CUerror> {
-    STACK.with(|stack| {
-        stack
-            .try_borrow()
-            .map_err(|_| CUerror::UNKNOWN)
-            .and_then(|s| {
-                s.last()
-                    .ok_or(CUerror::INVALID_CONTEXT)
-                    .map(|(_, dev)| *dev)
-            })
-    })
+    STACK
+        .try_with(|stack| {
+            stack
+                .try_borrow()
+                .map_err(|_| CUerror::UNKNOWN)
+                .and_then(|s| {
+                    s.last()
+                        .ok_or(CUerror::INVALID_CONTEXT)
+                        .map(|(_, dev)| *dev)
+                })
+        })
+        .map_err(|_| CUerror::DEINITIALIZED)?
 }
 
 pub(crate) fn get_current_context() -> Result<CUcontext, CUerror> {
-    if let Some(ctx) = STACK.with(|stack| stack.borrow().last().copied().map(|(ctx, _)| ctx)) {
-        return Ok(ctx);
-    }
-    Err(CUerror::INVALID_CONTEXT)
+    STACK
+        .try_with(|stack| {
+            stack
+                .try_borrow()
+                .map_err(|_| CUerror::UNKNOWN)
+                .and_then(|s| {
+                    s.last()
+                        .copied()
+                        .ok_or(CUerror::INVALID_CONTEXT)
+                        .map(|(ctx, _)| ctx)
+                })
+        })
+        .map_err(|_| CUerror::DEINITIALIZED)?
 }
 
 pub(crate) unsafe fn get_limit(pvalue: *mut usize, limit: hipLimit_t) -> hipError_t {
@@ -192,30 +203,34 @@ impl Drop for SetDeviceOnDrop {
 
 pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
     let new_device = if raw_ctx.0 == ptr::null_mut() {
-        STACK.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            if let Some((_, old_device)) = stack.pop() {
-                if let Some((_, new_device)) = stack.last() {
-                    if old_device != *new_device {
-                        return Some(*new_device);
+        STACK
+            .try_with(|stack| {
+                let mut stack = stack.try_borrow_mut().map_err(|_| CUerror::UNKNOWN)?;
+                if let Some((_, old_device)) = stack.pop() {
+                    if let Some((_, new_device)) = stack.last() {
+                        if old_device != *new_device {
+                            return Ok(Some(*new_device));
+                        }
                     }
                 }
-            }
-            None
-        })
+                Ok(None)
+            })
+            .map_err(|_| CUerror::DEINITIALIZED)??
     } else {
         let ctx: &Context = FromCuda::<_, CUerror>::from_cuda(&raw_ctx)?;
         let device = ctx.device;
-        STACK.with(move |stack| {
-            let mut stack = stack.borrow_mut();
-            let last_device = stack.last().map(|(_, dev)| *dev);
-            stack.push((raw_ctx, device));
-            match last_device {
-                None => Some(device),
-                Some(last_device) if last_device != device => Some(device),
-                _ => None,
-            }
-        })
+        STACK
+            .try_with(move |stack| {
+                let mut stack = stack.try_borrow_mut().map_err(|_| CUerror::UNKNOWN)?;
+                let last_device = stack.last().map(|(_, dev)| *dev);
+                stack.push((raw_ctx, device));
+                Ok(match last_device {
+                    None => Some(device),
+                    Some(last_device) if last_device != device => Some(device),
+                    _ => None,
+                })
+            })
+            .map_err(|_| CUerror::DEINITIALIZED)??
     };
     if let Some(dev) = new_device {
         unsafe { hipSetDevice(dev)? };
@@ -225,10 +240,19 @@ pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
 
 pub(crate) fn get_current(pctx: &mut CUcontext) -> CUresult {
     match get_current_context() {
-        Ok(ctx) => *pctx = ctx,
-        Err(_) => *pctx = CUcontext(ptr::null_mut()),
+        Ok(ctx) => {
+            *pctx = ctx;
+            CUresult::SUCCESS
+        }
+        Err(CUerror::INVALID_CONTEXT) => {
+            *pctx = CUcontext(ptr::null_mut());
+            CUresult::SUCCESS
+        }
+        Err(err) => {
+            *pctx = CUcontext(ptr::null_mut());
+            Err(err)
+        }
     }
-    CUresult::SUCCESS
 }
 
 pub(crate) fn get_device(dev: &mut hipDevice_t) -> CUresult {
@@ -260,12 +284,14 @@ pub(crate) unsafe fn push_current_v2(ctx: CUcontext) -> CUresult {
 }
 
 pub(crate) unsafe fn pop_current(result: Option<&mut CUcontext>) -> CUresult {
-    let old_ctx_and_new_device = STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        stack
-            .pop()
-            .map(|(ctx, _)| (ctx, stack.last().map(|(_, dev)| *dev)))
-    });
+    let old_ctx_and_new_device = STACK
+        .try_with(|stack| {
+            let mut stack = stack.try_borrow_mut().map_err(|_| CUerror::UNKNOWN)?;
+            Ok(stack
+                .pop()
+                .map(|(ctx, _)| (ctx, stack.last().map(|(_, dev)| *dev))))
+        })
+        .map_err(|_| CUerror::DEINITIALIZED)??;
     let ctx = match old_ctx_and_new_device {
         Some((old_ctx, new_device)) => {
             if let Some(new_device) = new_device {
@@ -398,5 +424,47 @@ mod tests {
             api.cuCtxSetCacheConfig_unchecked(CUfunc_cache::CU_FUNC_CACHE_PREFER_NONE),
             CUresult::ERROR_INVALID_CONTEXT
         );
+    }
+
+    #[test]
+    fn context_stack_access_during_tls_teardown_returns_deinitialized() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct TeardownProbe(Arc<AtomicBool>);
+
+        impl Drop for TeardownProbe {
+            fn drop(&mut self) {
+                assert_eq!(get_current_context(), Err(CUerror::DEINITIALIZED));
+                assert_eq!(get_current_device(), Err(CUerror::DEINITIALIZED));
+                let mut ctx = CUcontext(ptr::null_mut());
+                assert_eq!(get_current(&mut ctx), Err(CUerror::DEINITIALIZED));
+                assert_eq!(ctx, CUcontext(ptr::null_mut()));
+                assert_eq!(
+                    set_current(CUcontext(ptr::null_mut())),
+                    Err(CUerror::DEINITIALIZED)
+                );
+                assert_eq!(unsafe { pop_current(None) }, Err(CUerror::DEINITIALIZED));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        thread_local! {
+            static PROBE: RefCell<Option<TeardownProbe>> = const { RefCell::new(None) };
+        }
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_thread = Arc::clone(&ran);
+        std::thread::spawn(move || {
+            // Initialize PROBE before STACK so LIFO TLS teardown destroys STACK
+            // first, reproducing cudart calling into ZLUDA from a worker TLS dtor.
+            PROBE.with(|p| *p.borrow_mut() = Some(TeardownProbe(ran_thread)));
+            let _ = get_current_context();
+        })
+        .join()
+        .expect("worker thread panicked during TLS teardown");
+        assert!(ran.load(Ordering::SeqCst));
     }
 }
