@@ -589,7 +589,7 @@ extern "C++"
         const float t = __zluda_nd_fadd_f32(__zluda_nd_fsub_f32(hi, __zluda_nd_fsub_f32(s, bp)), __zluda_nd_fsub_f32(lo, bp));
         const uint32_t sb = __builtin_bit_cast(uint32_t, s);
         const float q = __zluda_nd_fmul_f32(__builtin_bit_cast(float, sb & 0x7F800000u), (sb & 0x7FFFFFu) ? 0x1p-24f : 0x1p-25f);
-        const bool ok = m == 0.0f || __zluda_nd_fadd_f32(__builtin_fabsf(t), __zluda_nd_fmul_f32(m, 0x1p-17f)) < q;
+        const bool ok = (m == 0.0f) | (__zluda_nd_fadd_f32(__builtin_fabsf(t), __zluda_nd_fmul_f32(m, 0x1p-17f)) < q);
         hi = lo == 0.0f ? hi : s;
         return ok;
     }
@@ -646,13 +646,16 @@ extern "C++"
         const int sh = 125 - (int)(a >> 23);
         const int sc = sh < 0 ? 0 : (sh > 23 ? 23 : sh);
         const uint32_t mm = (a & 0x7FFFFFu) | 0x800000u;
+        // (bitwise logic throughout: || and ?: on these became divergent branches, wmma_h's costliest code)
         const bool midS = (a != 0) & (sh >= 0) & (sh <= 23) & ((mm & ((2u << sc) - 1u)) == (1u << sc));
-        const bool mid = a >= 0x38800000u ? (a & 0x1FFFu) == 0x1000u : midS;
+        const bool big = a >= 0x38800000u;
+        const bool mid = (big & ((a & 0x1FFFu) == 0x1000u)) | (!big & midS);
         const float sp = __zluda_nd_fmul_f32(__builtin_bit_cast(float, u & 0x7F800000u), (u & 0x7FFFFFu) ? 0x1p-23f : 0x1p-24f);
         const float bnd = __zluda_nd_fmul_f32(m, 0x1p-17f), at = __builtin_fabsf(t);
-        ok = m == 0.0f || (mid ? at > bnd : __zluda_nd_fadd_f32(at, bnd) < sp);
+        ok = (m == 0.0f) | (mid & (at > bnd)) | (!mid & (__zluda_nd_fadd_f32(at, bnd) < sp));
         const uint32_t step = ((t < 0.0f) == (s < 0.0f)) ? u + 1u : u - 1u;
-        const uint32_t v = lo == 0.0f ? __builtin_bit_cast(uint32_t, hi) : ((mid & (t != 0.0f)) ? step : u);
+        const uint32_t w = (mid & (t != 0.0f)) ? step : u;
+        const uint32_t v = lo == 0.0f ? __builtin_bit_cast(uint32_t, hi) : w;
         return sel ? mx_f32_f16_rn_sel(v) : mx_f32_f16_rn(v);
     }
     // the compensated sum s + e as binary32 or binary16 bits (canonical NaNs; an infinite or NaN sum leaves a NaN
