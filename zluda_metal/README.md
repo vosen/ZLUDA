@@ -665,14 +665,14 @@ whichever gives the cheaper symbolic Cholesky factor (nested dissection for grid
 matrices), then supernodal Cholesky (from the lower triangle; dense blocks of columns sharing their rows below,
 relaxed by a few explicit zeros), multifrontal LU for mostly symmetric patterns (the same supernodes as fronts,
 threshold partial pivoting within each front, pivots delayed to the parent where none is acceptable, one step of
-iterative refinement) and otherwise left-looking LU with partial pivoting (Gilbert-Peierls), or Givens QR row by row
-(George-Heath, R's structure from the elimination tree of A^T A), so cost and memory follow the fill; left-looking
-LU and QR finish by a blocked dense factorization (its trailing updates on up to 8 threads) where the factors turn
-dense. 5-point 2D Laplacians of 90000 rows: Cholesky 0.45 s, LU 0.5 s, QR 3.1 s;
-7-point 3D, 27000 rows: 0.7 s (1.7 s up-looking), 0.8 s (5.9 s left-looking) and 13.9 s (scipy's SuperLU: 3.4 s
-for the LU); a 12000-row saddle-point matrix (zero diagonal block): LU 3.2 s (135 s left-looking); a random 8000 x
-8000 at 5 per row: LU 1.2 s, QR 11.4 s (80 s and 89 s with nested dissection alone and no dense tail; SuperLU
-5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the left-looking LU. Smaller matrices and a solve meeting a
+iterative refinement) and otherwise left-looking LU with partial pivoting (Gilbert-Peierls, finished by a blocked
+dense LU where the factors turn dense), or multifrontal Householder QR (fronts the supernodes of R's structure, from
+A^T A's elimination tree without forming it; Q never formed, b carried along), so cost and memory follow the fill;
+dense updates run on up to 8 threads. 5-point 2D Laplacians of 90000 rows: Cholesky 0.4 s, LU 0.5 s, QR 1.1 s;
+7-point 3D, 27000 rows: 0.4 s (1.7 s up-looking), 0.6 s (5.9 s left-looking) and 2.4 s (13.9 s by Givens rotations)
+(scipy's SuperLU: 3.4 s for the LU); a 12000-row saddle-point matrix (zero diagonal block): LU 3.2 s (135 s
+left-looking); a random 8000 x 8000 at 5 per row: LU 1.3 s, QR 6.2 s (80 s and 89 s with nested dissection alone,
+no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the left-looking LU. Smaller matrices and a solve meeting a
 pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
 Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
 own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without

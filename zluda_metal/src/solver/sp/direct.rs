@@ -9,7 +9,7 @@
 //!   pattern), each front a dense matrix of its entries and its children's contributions whose fully summed rows
 //!   and columns are factored with threshold partial pivoting (a pivot at least 0.1 of its column's largest, among
 //!   the fully summed rows), a column without one delayed to the parent front; one step of iterative refinement.
-//!   A 30^3 grid 5.9 s -> 0.8, a 300^2 grid 1.3 -> 0.5, a 12000-row saddle-point matrix (zero diagonal block)
+//!   A 30^3 grid 5.9 s -> 0.6, a 300^2 grid 1.3 -> 0.5, a 12000-row saddle-point matrix (zero diagonal block)
 //!   135 -> 3.2
 //! * LU otherwise (and the low-level csrlu, eigvsi): left-looking (Gilbert and Peierls: a sparse triangular solve per column, its pattern by depth-first search
 //!   on L's graph) with partial pivoting, A Q = P^T L U, while the factors are sparse; the trailing columns where
@@ -21,14 +21,16 @@
 //!   elimination tree postordered, its chains of columns with the same rows below (relaxed: a few explicit zeros
 //!   where that makes larger blocks) kept as dense blocks, each updated by the supernodes below with rows in it
 //!   (four of its columns at a time, on threads when large) and factored by a blocked dense Cholesky. A 30^3 grid:
-//!   1.66 s up-looking (one row of L per step), 0.72 supernodal
-//! * QR: Givens rotations row by row (George and Heath): R's structure first (that of the Cholesky factor of
-//!   (A Q)^T A Q, from its elimination tree, found from A Q without forming the product), then each row of A Q,
-//!   with its entry of b, is rotated into the rows of R in turn; Q is never formed, x = Q R^-1 (Q^H b). Where R's
-//!   structure turns dense (as LU's tail), the rows reaching it are stacked and finished by one blocked dense
-//!   Householder QR (ZLUDA_SPQR_DENSE=0 disables): the random 8000 x 8000 89 s -> 11.4, a 30^3 grid 18.6 -> 13.9
-//! * the dense tails' trailing updates (and Cholesky's large blocks) are spread over the machine's threads (at most
-//!   8) by columns
+//!   1.66 s up-looking (one row of L per step), 0.42 supernodal
+//! * QR: multifrontal Householder: R's structure is that of the Cholesky factor of (A Q)^T A Q (found from A Q
+//!   without forming the product), whose supernodes are the fronts; a row of A Q, with its entry of b, goes to the
+//!   front of its leftmost column, and each front stacks its rows and its children's leftover rows into a dense
+//!   matrix whose Householder QR (of its pivotal columns) gives R's rows there and the rows passed to the parent.
+//!   Q is never formed, x = Q R^-1 (Q^H b). The random 8000 x 8000 89 s (Givens) -> 6.2, a 30^3 grid 18.6 -> 2.4,
+//!   a 300^2 grid 3.1 -> 1.1. ZLUDA_SPQR_MF=0: Givens rotations row by row (George and Heath) into R's rows,
+//!   finished by a dense Householder QR where R turns dense (ZLUDA_SPQR_DENSE=0 disables that)
+//! * the dense trailing updates are spread over the machine's threads (at most 8) by columns, four columns at a
+//!   time (each entry of the panel loaded once for them)
 //!
 //! A pivot at or below tol (or a matrix that is not positive definite for Cholesky) returns `Err(step)` and the
 //! caller repeats the dense routine, which reports the singularity in the matrix's own column order; the steps
@@ -721,17 +723,7 @@ fn front_lu<N: Sc>(m: usize, k: usize, a: &mut [N], rows: &mut [usize], cols: &m
         if j0 > ps {
             let (lc, rest) = a.split_at_mut(j0 * m);
             let lc: &[N] = lc;
-            par_columns(rest, m, 2 * (m - j0) * (m - ps) * (j0 - ps), |_, col| {
-                for t in ps..j0 {
-                    let ut = col[t];
-                    if ut.abs() == 0.0 {
-                        continue;
-                    }
-                    for (x, &l) in col[t + 1..].iter_mut().zip(&lc[t * m + t + 1..(t + 1) * m]) {
-                        *x = *x - l * ut;
-                    }
-                }
-            });
+            par_groups(rest, m, 4, 2 * (m - j0) * (m - ps) * (j0 - ps), |_, cols| lu_cols(cols, m, lc, ps, j0));
         }
     }
     j0
@@ -1062,28 +1054,7 @@ fn dense_lu<N: Sc>(m: usize, a: &mut [N], tol: f64, fix: Option<f64>) -> (Vec<us
         // U's block row: L11^-1 A12, column by column, and the trailing update, the columns spread over threads
         let (lc, rest) = a.split_at_mut(j1 * m);
         let lc: &[N] = lc;
-        par_columns(rest, m, 2 * (m - j1) * (m - j1) * (j1 - j0), |_, col| {
-            for j in j0..j1 {
-                let u = col[j];
-                if u.abs() == 0.0 {
-                    continue;
-                }
-                for i in j + 1..j1 {
-                    col[i] = col[i] - lc[i + j * m] * u;
-                }
-            }
-            // the trailing update: col(j1..) -= L21 U12(:, c)
-            for j in j0..j1 {
-                let u = col[j];
-                if u.abs() == 0.0 {
-                    continue;
-                }
-                let l = &lc[j * m + j1..j * m + m];
-                for (t, &lv) in col[j1..m].iter_mut().zip(l) {
-                    *t = *t - lv * u;
-                }
-            }
-        });
+        par_groups(rest, m, 4, 2 * (m - j1) * (m - j1) * (j1 - j0), |_, cols| lu_cols(cols, m, lc, j0, j1));
         j0 = j1;
     }
     (perm, bad)
@@ -1098,20 +1069,105 @@ fn threads() -> usize {
 /// f(index, column) on each column (`len` entries, consecutive) of `data`, on as many threads as the machine has
 /// (at most 8) when `work` (about the flops) is worth it
 fn par_columns<N: Send>(data: &mut [N], len: usize, work: usize, f: impl Fn(usize, &mut [N]) + Sync) {
+    par_groups(data, len, 1, work, f)
+}
+
+/// f(first index, columns) on each group of `g` consecutive columns (`len` entries each; the last group can be
+/// smaller) of `data`, the groups spread over threads as par_columns
+fn par_groups<N: Send>(data: &mut [N], len: usize, g: usize, work: usize, f: impl Fn(usize, &mut [N]) + Sync) {
     let len = len.max(1);
     let ncol = data.len() / len;
-    let threads = threads().min(ncol);
+    let threads = threads().min(ncol.div_ceil(g));
     if threads <= 1 || work < 1 << 22 {
-        data.chunks_mut(len).enumerate().for_each(|(c, x)| f(c, x));
+        data.chunks_mut(len * g).enumerate().for_each(|(c, x)| f(c * g, x));
         return;
     }
-    let per = ncol.div_ceil(threads);
+    let per = ncol.div_ceil(threads).div_ceil(g) * g;
     std::thread::scope(|sc| {
         for (t, part) in data.chunks_mut(per * len).enumerate() {
             let f = &f;
-            sc.spawn(move || part.chunks_mut(len).enumerate().for_each(|(c, x)| f(t * per + c, x)));
+            sc.spawn(move || part.chunks_mut(len * g).enumerate().for_each(|(c, x)| f(t * per + c * g, x)));
         }
     });
+}
+
+/// x[t + 1..] -= L(t + 1.., t) x[t] for t in p0..p1 in turn, for each column x of `cols` (m entries each), L's
+/// columns in `lc` (m entries each): four columns at a time, each of L's entries loaded once for them
+fn lu_cols<N: Sc>(cols: &mut [N], m: usize, lc: &[N], p0: usize, p1: usize) {
+    if cols.len() != 4 * m {
+        for x in cols.chunks_mut(m) {
+            for t in p0..p1 {
+                let u = x[t];
+                if u.abs() == 0.0 {
+                    continue;
+                }
+                for (y, &l) in x[t + 1..].iter_mut().zip(&lc[t * m + t + 1..(t + 1) * m]) {
+                    *y = *y - l * u;
+                }
+            }
+        }
+        return;
+    }
+    let (x0, r) = cols.split_at_mut(m);
+    let (x1, r) = r.split_at_mut(m);
+    let (x2, x3) = r.split_at_mut(m);
+    for t in p0..p1 {
+        let (u0, u1, u2, u3) = (x0[t], x1[t], x2[t], x3[t]);
+        if u0.abs() == 0.0 && u1.abs() == 0.0 && u2.abs() == 0.0 && u3.abs() == 0.0 {
+            continue;
+        }
+        let l = &lc[t * m + t + 1..(t + 1) * m];
+        let n = l.len();
+        let (y0, y1, y2, y3) = (&mut x0[t + 1..][..n], &mut x1[t + 1..][..n], &mut x2[t + 1..][..n], &mut x3[t + 1..][..n]);
+        for i in 0..n {
+            let v = l[i];
+            y0[i] = y0[i] - v * u0;
+            y1[i] = y1[i] - v * u1;
+            y2[i] = y2[i] - v * u2;
+            y3[i] = y3[i] - v * u3;
+        }
+    }
+}
+
+/// The reflectors j0..j1 (v(j) = 1 implicit, v below in `panel`'s column j, r entries each) applied in turn to the
+/// four columns of `cols` (H^H x), each of v's entries loaded once for them
+fn qr_cols4<N: Sc>(cols: &mut [N], r: usize, panel: &[N], taus: &[N], j0: usize, j1: usize) {
+    let (x0, rest) = cols.split_at_mut(r);
+    let (x1, rest) = rest.split_at_mut(r);
+    let (x2, x3) = rest.split_at_mut(r);
+    for j in j0..j1 {
+        let tau = taus[j];
+        if tau.abs() == 0.0 {
+            continue;
+        }
+        let v = &panel[j * r + j + 1..(j + 1) * r];
+        let n = v.len();
+        let (mut s0, mut s1, mut s2, mut s3) = (x0[j], x1[j], x2[j], x3[j]);
+        {
+            let (y0, y1, y2, y3) = (&x0[j + 1..][..n], &x1[j + 1..][..n], &x2[j + 1..][..n], &x3[j + 1..][..n]);
+            for i in 0..n {
+                let vc = v[i].conj();
+                s0 = s0 + vc * y0[i];
+                s1 = s1 + vc * y1[i];
+                s2 = s2 + vc * y2[i];
+                s3 = s3 + vc * y3[i];
+            }
+        }
+        let tc = tau.conj();
+        let (f0, f1, f2, f3) = (tc * s0, tc * s1, tc * s2, tc * s3);
+        x0[j] = x0[j] - f0;
+        x1[j] = x1[j] - f1;
+        x2[j] = x2[j] - f2;
+        x3[j] = x3[j] - f3;
+        let (y0, y1, y2, y3) = (&mut x0[j + 1..][..n], &mut x1[j + 1..][..n], &mut x2[j + 1..][..n], &mut x3[j + 1..][..n]);
+        for i in 0..n {
+            let vi = v[i];
+            y0[i] = y0[i] - vi * f0;
+            y1[i] = y1[i] - vi * f1;
+            y2[i] = y2[i] - vi * f2;
+            y3[i] = y3[i] - vi * f3;
+        }
+    }
 }
 
 /// The first `nc` columns of the lower Cholesky factor of a Hermitian matrix (m x nc column-major, the lower
@@ -1232,12 +1288,23 @@ const CANCEL: f64 = 8.0 * f64::EPSILON;
 /// Above this many entries in A^T A's pattern (counted with repeats), QR orders A + A^T instead
 const ATA_LIMIT: usize = 1 << 25;
 
-/// x = A^-1 b by Givens QR of A Q; Err(step) when |R(step, step)| is at or below tol (or R has no row there)
+/// x = A^-1 b by sparse QR: multifrontal Householder (ZLUDA_SPQR_MF=0: Givens row by row); Err(step) when
+/// |R(step, step)| is at or below tol (or R has no row there)
 pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, usize> {
+    let q = qr_order(a);
+    if std::env::var("ZLUDA_SPQR_MF").as_deref() == Ok("0") {
+        givens_qr_solve(a, b, tol, q)
+    } else {
+        mf_qr_solve(a, b, tol, q)
+    }
+}
+
+/// QR's fill-reducing column order: of A^T A's pattern (columns sharing a row), or of A + A^T's when that would be
+/// large
+fn qr_order<N: Sc>(a: &Csr<N>) -> Vec<usize> {
     let n = a.n;
     let work: usize = (0..n).map(|i| (a.rp[i + 1] - a.rp[i]).pow(2)).sum();
-    let q = if work <= ATA_LIMIT {
-        // the column intersection graph: columns sharing a row
+    if work <= ATA_LIMIT {
         let mut adj = vec![Vec::new(); n];
         for i in 0..n {
             let cs = &a.ci[a.rp[i]..a.rp[i + 1]];
@@ -1252,7 +1319,150 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
         more::fill_order(&adj)
     } else {
         more::fill_order(&more::sym_graph(n, &a.rp, &a.ci))
-    };
+    }
+}
+
+/// Multifrontal Householder QR of A Q (Q the order q, postordered): the fronts are the supernodes of R's structure
+/// (that of the Cholesky factor of (A Q)^T A Q, from the pattern with an entry (leftmost(i), k) for each column k
+/// of each row i); a row of A goes to the front of its leftmost column, with its entry of b. Each front stacks its
+/// rows and its children's contributions (and their entries of b) into a dense matrix, whose Householder QR of its
+/// pivotal columns gives R's rows there and the rows passed on to the parent; Q is never formed, b goes along.
+/// Then back substitution.
+fn mf_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, mut q: Vec<usize>) -> Result<Vec<N>, usize> {
+    let n = a.n;
+    let none = usize::MAX;
+    // A's rows: sorted, duplicates summed, exact zeros dropped (A's own column numbers)
+    let arows: Vec<Vec<(usize, N)>> = (0..n)
+        .map(|i| {
+            let mut r: Vec<(usize, N)> = (a.rp[i]..a.rp[i + 1]).map(|k| (a.ci[k], a.v[k])).collect();
+            r.sort_by_key(|e| e.0);
+            let mut out: Vec<(usize, N)> = Vec::with_capacity(r.len());
+            for (c, v) in r {
+                match out.last_mut() {
+                    Some(l) if l.0 == c => l.1 = l.1 + v,
+                    _ => out.push((c, v)),
+                }
+            }
+            out.retain(|e| e.1.abs() != 0.0);
+            out
+        })
+        .collect();
+    let Symb { sf, sn, rows: scols, parent } = symbolic(n, &mut q, true, |p| {
+        let pinv = inverse(p);
+        let mut up: Vec<Vec<usize>> = (0..n).map(|k| vec![k]).collect();
+        for r in &arows {
+            if let Some(lm) = r.iter().map(|e| pinv[e.0]).min() {
+                for &(c, _) in r {
+                    if pinv[c] != lm {
+                        up[pinv[c]].push(lm);
+                    }
+                }
+            }
+        }
+        up
+    });
+    let ns = sf.len() - 1;
+    let qinv = inverse(&q);
+    // each front's rows of A
+    let mut own: Vec<Vec<usize>> = vec![Vec::new(); ns];
+    for (i, r) in arows.iter().enumerate() {
+        if let Some(lm) = r.iter().map(|e| qinv[e.0]).min() {
+            own[sn[lm]].push(i);
+        }
+    }
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); ns];
+    for s in 0..ns {
+        if parent[s] != none {
+            kids[parent[s]].push(s);
+        }
+    }
+    // a front's contribution: rows x its columns past the pivotal ones (column-major), and their entries of b
+    let mut cbs: Vec<Option<(usize, Vec<N>, Vec<N>)>> = (0..ns).map(|_| None).collect();
+    // R by fronts: np rows x the front's columns (row-major), and Q^H b's entries
+    let mut rs: Vec<(Vec<N>, Vec<N>)> = Vec::with_capacity(ns);
+    let mut cpos = vec![0usize; n];
+    for s in 0..ns {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let cols = &scols[s];
+        let (nf, np) = (cols.len(), e - f);
+        for (t, &c) in cols.iter().enumerate() {
+            cpos[c] = t;
+        }
+        let kcb: Vec<(usize, usize, Vec<N>, Vec<N>)> = kids[s]
+            .iter()
+            .filter_map(|&c| cbs[c].take().map(|(r, v, bv)| (c, r, v, bv)))
+            .collect();
+        let mf = own[s].len() + kcb.iter().map(|k| k.1).sum::<usize>();
+        if mf < np {
+            return Err(f + mf);
+        }
+        let mut fm = vec![N::ZERO; mf * nf];
+        let mut bf = Vec::with_capacity(mf);
+        for (t, &i) in own[s].iter().enumerate() {
+            for &(c, v) in &arows[i] {
+                fm[cpos[qinv[c]] * mf + t] = v;
+            }
+            bf.push(b[i]);
+        }
+        let mut t0 = own[s].len();
+        for (c, r, v, bv) in &kcb {
+            let ccols = &scols[*c][sf[*c + 1] - sf[*c]..];
+            for (k, &col) in ccols.iter().enumerate() {
+                fm[cpos[col] * mf + t0..cpos[col] * mf + t0 + r].copy_from_slice(&v[k * r..(k + 1) * r]);
+            }
+            bf.extend_from_slice(bv);
+            t0 += r;
+        }
+        drop(kcb);
+        dense_qr(mf, nf, np, &mut fm, &mut bf);
+        let mut rv = vec![N::ZERO; np * nf];
+        for t in 0..np {
+            let d = fm[t * mf + t];
+            if d.abs() <= tol {
+                return Err(f + t);
+            }
+            for c in t..nf {
+                rv[t * nf + c] = fm[c * mf + t];
+            }
+        }
+        // the rows below the pivotal ones, as far as they can be nonzero (upper trapezoidal), to the parent
+        let r = mf.min(nf) - np;
+        if r > 0 && parent[s] != none {
+            let mut v = vec![N::ZERO; r * (nf - np)];
+            for k in 0..nf - np {
+                v[k * r..(k + 1) * r].copy_from_slice(&fm[(np + k) * mf + np..(np + k) * mf + np + r]);
+            }
+            cbs[s] = Some((r, v, bf[np..np + r].to_vec()));
+        }
+        bf.truncate(np);
+        rs.push((rv, bf));
+    }
+    // R z = Q^H b, the fronts in reverse
+    let mut z = vec![N::ZERO; n];
+    for s in (0..ns).rev() {
+        let (f, e) = (sf[s], sf[s + 1]);
+        let cols = &scols[s];
+        let nf = cols.len();
+        let (rv, c) = &rs[s];
+        for t in (0..e - f).rev() {
+            let row = &rv[t * nf..(t + 1) * nf];
+            let mut acc = c[t];
+            for (&col, &v) in cols[t + 1..].iter().zip(&row[t + 1..]) {
+                acc = acc - v * z[col];
+            }
+            z[cols[t]] = acc.div(row[t]);
+        }
+    }
+    let mut out = vec![N::ZERO; n];
+    for (k, &col) in q.iter().enumerate() {
+        out[col] = z[k];
+    }
+    Ok(out)
+}
+
+/// x = A^-1 b by Givens QR of A Q; Err(step) when |R(step, step)| is at or below tol (or R has no row there)
+fn givens_qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64, q: Vec<usize>) -> Result<Vec<N>, usize> {
+    let n = a.n;
     let qinv = inverse(&q);
     let none = usize::MAX;
     // the rows of A Q: sorted, duplicates summed, exact zeros dropped
@@ -1430,7 +1640,7 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
             }
         }
         drop(tail);
-        dense_qr(r, m, &mut sm, &mut tb);
+        dense_qr(r, m, m, &mut sm, &mut tb);
         for jj in (0..m).rev() {
             let d = sm[jj + jj * r];
             if d.abs() <= tol {
@@ -1457,12 +1667,13 @@ pub(super) fn qr_solve<N: Sc>(a: &Csr<N>, b: &[N], tol: f64) -> Result<Vec<N>, u
     Ok(out)
 }
 
-/// Householder QR of the column-major r x m `a` (r >= m) in place, R in its upper triangle, and b := Q^H b. By
-/// panels of NB columns: a panel's reflectors within it, then applied to each later column in turn (one column of
-/// the trailing matrix in cache for all of them)
-fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
+/// Householder QR of the first np columns of the column-major r x m `a` (np <= r, m) in place, R in its upper
+/// trapezoid (the reflectors applied to the columns after), and b := Q^H b. By panels of NB columns: a panel's
+/// reflectors within it, then applied to each later column in turn (one column of the trailing matrix in cache
+/// for all of them)
+fn dense_qr<N: Sc>(r: usize, m: usize, np: usize, a: &mut [N], b: &mut [N]) {
     const NB: usize = 32;
-    let mut taus = vec![N::ZERO; m];
+    let mut taus = vec![N::ZERO; np];
     // H^H x for the reflector of column j (v(j) = 1 implicit, v below in a's column j)
     let apply = |vcol: &[N], tau: N, j: usize, x: &mut [N]| {
         let mut s = x[j];
@@ -1476,8 +1687,8 @@ fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
         }
     };
     let mut j0 = 0;
-    while j0 < m {
-        let j1 = (j0 + NB).min(m);
+    while j0 < np {
+        let j1 = (j0 + NB).min(np);
         for j in j0..j1 {
             let (done, rest) = a.split_at_mut((j + 1) * r);
             let col = &mut done[j * r..];
@@ -1502,7 +1713,7 @@ fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
                 apply(col, taus[j], j, &mut rest[(k - j - 1) * r..(k - j) * r]);
             }
         }
-        let (panel, rest) = a.split_at_mut(j1 * r);
+        let (panel, rest) = a[..m * r].split_at_mut(j1 * r);
         let (panel, taus_): (&[N], &[N]) = (panel, &taus);
         let each = |x: &mut [N]| {
             for j in j0..j1 {
@@ -1511,7 +1722,13 @@ fn dense_qr<N: Sc>(r: usize, m: usize, a: &mut [N], b: &mut [N]) {
                 }
             }
         };
-        par_columns(rest, r, 4 * (m - j1) * (r - j0) * (j1 - j0), |_, x| each(x));
+        par_groups(rest, r, 4, 4 * (m - j1) * (r - j0) * (j1 - j0), |_, x| {
+            if x.len() == 4 * r {
+                qr_cols4(x, r, panel, taus_, j0, j1)
+            } else {
+                x.chunks_mut(r).for_each(each)
+            }
+        });
         each(b);
         j0 = j1;
     }
