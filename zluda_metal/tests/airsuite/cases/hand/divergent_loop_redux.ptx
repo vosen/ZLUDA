@@ -1,0 +1,50 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// lanes iterate lane % 5 times; in iteration j the lanes still iterating (lane % 5 > j: every one of them computes
+// that member mask) sum their lane ids with redux.sync.add; each lane accumulates the sums it took part in.
+// spec: PTX ISA 9.7.13.11 redux.sync (membermask: the threads that execute it together)
+.visible .entry loop(.param .u64 p_out)
+{
+    .reg .u32 %l, %n, %j, %acc, %m, %r, %q5;
+    .reg .u64 %o, %off;
+    .reg .pred %more, %ge;
+    mov.u32 %l, %laneid;
+    rem.u32 %n, %l, 5;
+    mov.u32 %acc, 0;
+    mov.u32 %j, 0;
+LOOP:
+    setp.lt.u32 %more, %j, %n;
+    @!%more bra DONE;
+    // the member mask of iteration j: the lanes with lane % 5 > j
+    mov.u32 %m, 0;
+    mov.u32 %q5, 0;
+MASK:
+    rem.u32 %r, %q5, 5;
+    setp.gt.u32 %ge, %r, %j;
+    @%ge bfi.b32 %m, 1, %m, %q5, 1;
+    add.u32 %q5, %q5, 1;
+    setp.lt.u32 %ge, %q5, 32;
+    @%ge bra MASK;
+    redux.sync.add.u32 %r, %l, %m;
+    add.u32 %acc, %acc, %r;
+    add.u32 %j, %j, 1;
+    bra LOOP;
+DONE:
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %l, 4;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %acc;
+    ret;
+}
+
+.buffer OUT .u32 [32];
+.launch loop <<< 1, 32 >>> (OUT);
+.expect OUT .u32 = {
+    0, 391, 670, 862, 961, 0, 391, 670,
+    862, 961, 0, 391, 670, 862, 961, 0,
+    391, 670, 862, 961, 0, 391, 670, 862,
+    961, 0, 391, 670, 862, 961, 0, 391
+};

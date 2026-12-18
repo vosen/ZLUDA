@@ -40,7 +40,7 @@ fn clang_ptx() -> String {
 
 #[test]
 fn air_is_well_formed() {
-    let module = compile::compile_ptx(&clang_ptx(), compile::Options { keep_text: true }).unwrap();
+    let module = compile::compile_ptx(&clang_ptx(), compile::Options { keep_text: true, ..Default::default() }).unwrap();
     let air = module.air_text.unwrap();
     assert!(air.contains("target triple = \"air64-apple-macosx"));
     assert!(air.contains("!air.version"));
@@ -63,13 +63,16 @@ fn air_is_well_formed() {
             "AMD intrinsic left: {}",
             ctx()
         );
+        // (helper names survive in inlined block labels: only calls and declarations count)
         assert!(
-            !line.contains("__zluda"),
+            !((line.contains("call ") || line.starts_with("declare")) && line.contains("@__zluda")),
             "unresolved ZLUDA helper: {}",
             ctx()
         );
+        // (a device pointer may become an integer: legalizeForAirReader gives an atomic's object a pointer of its
+        // own as inttoptr(ptrtoint p); threadgroup and thread pointers may not)
         assert!(
-            !line.contains("ptrtoint"),
+            !line.contains("ptrtoint") || line.contains("ptrtoint ptr addrspace(1) "),
             "pointer to integer cast left: {}",
             ctx()
         );
@@ -106,8 +109,9 @@ fn metallib_round_trip() {
     assert!(compile::read_metallib(&broken).is_err());
 }
 
+// Metal has no binary64: the AIR computes it with integers (air_lower's softF64)
 #[test]
-fn fp64_is_rejected() {
+fn fp64_is_emulated() {
     let ptx = r#"
 .version 7.0
 .target sm_70
@@ -125,8 +129,14 @@ fn fp64_is_rejected() {
     ret;
 }
 "#;
-    let err = compile::compile_ptx(ptx, compile::Options::default()).unwrap_err();
-    assert!(err.contains("64-bit floating point"), "{err}");
+    // (doubles stay in the AIR where the AIR writer or the Linux shim takes them: the emulation is asked for)
+    let module =
+        compile::compile_ptx(ptx, compile::Options { keep_text: true, emulate_f64: true, ..Default::default() }).unwrap();
+    let air = module.air_text.unwrap();
+    assert!(air.contains("define"), "no kernel in the AIR");
+    for line in air.lines().filter(|l| !l.starts_with(';')) {
+        assert!(!line.contains("double"), "binary64 left in the AIR: {line}");
+    }
 }
 
 #[test]
@@ -135,6 +145,9 @@ fn cuda_api_vadd() {
     ptx.push(0);
     unsafe {
         assert_eq!(cuInit(0), CUDA_SUCCESS);
+        let mut ctx = std::ptr::null_mut();
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), CUDA_SUCCESS);
+        assert_eq!(cuCtxSetCurrent(ctx), CUDA_SUCCESS);
         let mut module = std::ptr::null_mut();
         assert_eq!(
             cuModuleLoadData(&mut module, ptx.as_ptr().cast()),
@@ -190,5 +203,6 @@ fn cuda_api_vadd() {
             assert_eq!(cuMemFree_v2(p), CUDA_SUCCESS);
         }
         assert_eq!(cuModuleUnload(module), CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(0), CUDA_SUCCESS);
     }
 }

@@ -1,0 +1,69 @@
+.version 8.7
+.target sm_100a
+.address_size 64
+// clusterlaunchcontrol: the work-stealing loop.  Each CTA processes its own block index, then asks to cancel a CTA
+// that has not started (try_cancel into a shared response, completed through an mbarrier's transaction count); while
+// the response says canceled, it processes the canceled CTA's index (get_first_ctaid, the vector and the ::x forms)
+// and asks again.  Whether a request succeeds is up to the implementation, and a canceled CTA never runs, so every
+// block index is processed exactly once whatever the responses are: OUT[i] counts the visits of index i (thread 0),
+// OUT[48 + i] sums the thread indices of its visits (496 = 0 + .. + 31).
+// spec: PTX ISA 9.7.13.x clusterlaunchcontrol.try_cancel, clusterlaunchcontrol.query_cancel, 9.7.13.15 mbarrier
+.visible .entry k(.param .u64 p_out)
+{
+    .shared .align 16 .b8 resp[16];
+    .shared .align 8 .b64 mbar;
+    .reg .b32 %t, %bx, %ph, %x, %y, %z, %x2;
+    .reg .b64 %st, %off, %g, %o;
+    .reg .b128 %rr;
+    .reg .pred %p, %t0, %c;
+    ld.param.u64 %o, [p_out];
+    mov.u32 %t, %tid.x;
+    mov.u32 %bx, %ctaid.x;
+    setp.eq.u32 %t0, %t, 0;
+    @%t0 mbarrier.init.shared::cta.b64 [mbar], 1;
+    fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+    mov.u32 %ph, 0;
+WORK:
+    mul.wide.u32 %off, %bx, 4;
+    add.u64 %g, %o, %off;
+    @%t0 red.global.add.u32 [%g], 1;
+    red.global.add.u32 [%g+192], %t;
+    @%t0 mbarrier.arrive.expect_tx.shared::cta.b64 %st, [mbar], 16;
+    @%t0 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar];
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p, [mbar], %ph;
+    @!%p bra WAIT;
+    xor.b32 %ph, %ph, 1;
+    ld.shared.b128 %rr, [resp];
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 %c, %rr;
+    // every thread has read the response before thread 0 asks again
+    bar.sync 0;
+    @!%c bra DONE;
+    clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 {%x, %y, %z, _}, %rr;
+    clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %x2, %rr;
+    // (the two forms agree; y and z are 0 in a 1-D grid)
+    setp.ne.u32 %p, %x, %x2;
+    @%p trap;
+    mov.u32 %bx, %x;
+    bra WORK;
+DONE:
+    ret;
+}
+
+.buffer OUT .u32 [96];
+.launch k <<< 48, 32 >>> (OUT);
+.expect OUT .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    496, 496, 496, 496, 496, 496, 496, 496,
+    496, 496, 496, 496, 496, 496, 496, 496,
+    496, 496, 496, 496, 496, 496, 496, 496,
+    496, 496, 496, 496, 496, 496, 496, 496,
+    496, 496, 496, 496, 496, 496, 496, 496,
+    496, 496, 496, 496, 496, 496, 496, 496
+};

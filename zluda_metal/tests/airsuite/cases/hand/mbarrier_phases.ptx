@@ -1,0 +1,77 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// the phase and count rules of mbarrier, in one thread (results in order):
+//   init 10; arrive.noComplete 3 -> state s1: pending_count(s1) = 10 (the state before the arrive);
+//   arrive.noComplete 2 -> 7; arrive_drop.noComplete 1 -> 5 (and the expected count of later phases is 9);
+//   test_wait(s1) = 0 (phase 0 incomplete); arrive 4 -> 4, completes phase 0; test_wait(s1) = 1;
+//   phase 1: arrive 9 (the dropped arrival is gone) -> 9, test_wait = 1, try_wait.parity 1 = 1;
+//   inval, init 1: expect_tx 16 then arrive -> test_wait 0 (tx-count 16 pending); complete_tx 10 -> 0;
+//   complete_tx 6 -> 1; try_wait.parity 0 = 1.
+// spec: PTX ISA 9.7.13.15 mbarrier (init, inval, expect_tx, complete_tx, arrive{.noComplete}, arrive_drop,
+// test_wait, try_wait.parity, pending_count; phase completion: pending arrivals and tx-count both zero)
+.visible .entry phases(.param .u64 p_out)
+{
+    .shared .align 8 .b64 mb;
+    .reg .u32 %m, %c, %v;
+    .reg .u64 %o, %s1, %s2, %s3, %s4, %s5, %s6;
+    .reg .pred %p;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %m, mb;
+    mbarrier.init.shared.b64 [%m], 10;
+    mbarrier.arrive.noComplete.shared.b64 %s1, [%m], 3;
+    mbarrier.pending_count.b64 %c, %s1;
+    st.global.u32 [%o], %c;
+    mbarrier.arrive.noComplete.shared.b64 %s2, [%m], 2;
+    mbarrier.pending_count.b64 %c, %s2;
+    st.global.u32 [%o+4], %c;
+    mbarrier.arrive_drop.noComplete.shared.b64 %s3, [%m], 1;
+    mbarrier.pending_count.b64 %c, %s3;
+    st.global.u32 [%o+8], %c;
+    mbarrier.test_wait.shared.b64 %p, [%m], %s1;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+12], %v;
+    mbarrier.arrive.shared.b64 %s4, [%m], 4;
+    mbarrier.pending_count.b64 %c, %s4;
+    st.global.u32 [%o+16], %c;
+    mbarrier.test_wait.shared.b64 %p, [%m], %s1;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+20], %v;
+    mbarrier.arrive.shared.b64 %s5, [%m], 9;
+    mbarrier.pending_count.b64 %c, %s5;
+    st.global.u32 [%o+24], %c;
+    mbarrier.test_wait.shared.b64 %p, [%m], %s5;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+28], %v;
+    mbarrier.try_wait.parity.shared.b64 %p, [%m], 1;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+32], %v;
+    mbarrier.inval.shared.b64 [%m];
+    mbarrier.init.shared.b64 [%m], 1;
+    mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%m], 16;
+    mbarrier.arrive.shared.b64 %s6, [%m];
+    mbarrier.test_wait.shared.b64 %p, [%m], %s6;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+36], %v;
+    mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [%m], 10;
+    mbarrier.test_wait.shared.b64 %p, [%m], %s6;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+40], %v;
+    mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [%m], 6;
+    mbarrier.test_wait.shared.b64 %p, [%m], %s6;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+44], %v;
+    mbarrier.try_wait.parity.shared.b64 %p, [%m], 0;
+    selp.u32 %v, 1, 0, %p;
+    st.global.u32 [%o+48], %v;
+    ret;
+}
+
+.buffer OUT .u32 [13];
+.launch phases <<< 1, 1 >>> (OUT);
+.expect OUT .u32 = {
+    10, 7, 5, 0, 4, 1, 9, 1,
+    1, 0, 0, 1, 1
+};

@@ -81,18 +81,39 @@
         uint32_t off = a >= b ? (a - b) % st : a;
         return b + (uint32_t)r * st + off;
     }
+    // A descriptor holds bits 4-17 of a shared memory address. On the AGX path a shared address is the offset in the
+    // threadgroup's window and is used as it is (both anchors are null there). On the Metal path (air_lower.cpp
+    // resolves the anchors per kernel) the pointer is rebuilt from a known one whose address agrees in its low 18 bits:
+    // the dynamic shared memory when the address lies in it, else the static .shared variables (within 128 KiB of
+    // the anchor, one of them), so the access is a GEP from a threadgroup pointer, which Metal can express.
+    SHARED_SPACE uint8_t *__zluda_metal_shared_anchor(uint32_t dynamic);
+    uint32_t __zluda_metal_dynamic_smem_size();
+    MX_INL const SHARED_SPACE uint8_t *tn_shptr(uint32_t a)
+    {
+        SHARED_SPACE uint8_t *st = __zluda_metal_shared_anchor(0), *dy = __zluda_metal_shared_anchor(1);
+        if (dy)
+        {
+            uint32_t off = (a - (uint32_t)(uintptr_t)dy) & 0x3FFFFu;
+            if (off < __zluda_metal_dynamic_smem_size() || !st) return dy + off;
+        }
+        if (st) return st + (((int32_t)((a - (uint32_t)(uintptr_t)st) << 14)) >> 14);
+        return (const SHARED_SPACE uint8_t *)(uintptr_t)a;
+    }
+    // the full (32-bit) address of a descriptor's address
+    MX_INL uint32_t tn_shaddr(uint32_t a) { return (uint32_t)(uintptr_t)tn_shptr(a); }
     MX_INL uint32_t tn_rdsh(uint32_t a, int nb)
     {
-        if (nb == 1) return *(const SHARED_SPACE uint8_t *)(uintptr_t)a;
-        if (nb == 2) return *(const SHARED_SPACE uint16_t *)(uintptr_t)a;
-        return *(const SHARED_SPACE uint32_t *)(uintptr_t)a;
+        const SHARED_SPACE uint8_t *p = tn_shptr(a);
+        if (nb == 1) return *p;
+        if (nb == 2) return *(const SHARED_SPACE uint16_t *)p;
+        return *(const SHARED_SPACE uint32_t *)p;
     }
     // element (mn, k) of the tile of descriptor d (wgElem), w bits per element
     MX_INL uint32_t tn_elem(const TnDesc &d, bool km, int w, int mn, int k)
     {
         int bo = tn_eo(d.swz, km, 128 / w, mn, k, d.lbo * 8 / w, d.sbo * 8 / w) * w;
         int a = tn_swizzle(d.swz, d.start + (bo >> 3), d.base);
-        return (tn_rdsh(tn_smap((uint32_t)a, d.cta), w >= 8 ? w / 8 : 1) >> (bo & 7)) & mx_mask(w);
+        return (tn_rdsh(d.cta >= 0 ? tn_smap(tn_shaddr((uint32_t)a), d.cta) : (uint32_t)a, w >= 8 ? w / 8 : 1) >> (bo & 7)) & mx_mask(w);
     }
     // negation of float elements (imm-scale = -1): the sign bit
     MX_INL uint32_t tn_neg(int t, bool neg, uint32_t v)
@@ -583,6 +604,9 @@ extern "C++"
                 }
             }
         }
+        // the warp's stores (.sync.aligned: all of its lanes) are visible to all of its lanes' later loads (the
+        // cells a lane reads are other lanes' writes)
+        air_simdgroup_barrier(1, 1);
     }
 }
 #define TN_LDST(NV)                                                                                     \
@@ -603,6 +627,12 @@ extern "C++"
     TN_LDST(32)
     TN_LDST(64)
     TN_LDST(128)
+    // tcgen05.ld.red .x128: 128 values and the reduction value
+    typedef uint32_t tn_u32x136 __attribute__((ext_vector_type(136)));
+    tn_u32x136 FUNC(tcgen05_ld_136)(uint32_t ta, uint32_t h, uint32_t off, uint64_t ctl)
+    {
+        return tn_ld<tn_u32x136, 136>(ta, h, off, ctl);
+    }
 
     // ---------------------------------------------------------------- tcgen05.mma
 #define TN_S16 14
@@ -694,15 +724,17 @@ extern "C++"
         if (tn_ewT(t) == 4) return 2 * (int)((nib >> (2 * (j >> 1))) & 3) + (j & 1);
         return (int)((nib >> (2 * j)) & 3);
     }
-    // tcNib
-    MX_INL uint32_t tn_tcnib(int t, int r, uint32_t mc, uint32_t sel, int c, int kp, int cta)
+    // tcNib (Figures 287-292): eight chunks per row (.kind::f16 / ::ti16 / ::tf32): column mc + sel; in each block of
+    // 16 rows, lane 8 (c / 4) + r % 8 of the block holds chunks 4 (c / 4) .. + 3 of rows r % 8 (nibbles 0-3) and
+    // r % 8 + 8 (nibbles 4-7); sixteen chunks: row r's lane, columns mc, mc + 1. A block of 16 rows is at lanes
+    // 16 (r / 16), or, in the half-datapath layouts (half: Layouts F and C), at lanes 32 (r / 16) + al, as A and D
+    MX_INL uint32_t tn_tcnib(int t, int r, uint32_t mc, uint32_t sel, int c, int kp, int cta, bool half, int al)
     {
+        const int base = half ? 32 * (r / 16) + al : 16 * (r / 16);
         if ((2 * kp) / tn_spCwT(t) <= 8)
-            return (tn_word(16 * (r / 16) + 8 * (c / 4) + r % 8, mc + sel, cta) >> (16 * ((r % 16) / 8) + 4 * (c % 4))) & 15;
-        return (tn_word(r, mc + c / 8, cta) >> (4 * (c % 8))) & 15;
+            return (tn_word(base + 8 * (c / 4) + r % 8, mc + sel, cta) >> (16 * ((r % 16) / 8) + 4 * (c % 4))) & 15;
+        return (tn_word(base + r % 16, mc + c / 8, cta) >> (4 * (c % 8))) & 15;
     }
-    // tcHalfM: the M field halved (each CTA of a cta_group::2 pair computes half the rows)
-    MX_INL uint32_t tn_halfM(uint32_t id) { return (id & ~(31u << 24)) | ((((id >> 24) & 31u) / 2u) << 24); }
     // block scale factor (tcScaleF): st 1 UE8M0, 2 UE5M3, 0 UE4M3
     MX_INL MxF tn_scaleF(int st, uint32_t x)
     {
@@ -751,11 +783,15 @@ extern "C++"
         const int sv = (ctl >> 12) & 3;
         const uint32_t dcol = (xx[0] + xx[1]) & 65535u;
         const uint32_t ta = xx[2] + xx[3];
-        const uint32_t id = ev >= 0 ? tn_halfM(xx[4]) : xx[4];
+        // the lane alignment (0 or 16) of the half-datapath layouts, from the lane fields of d-tmem / a-tmem
+        const int dal = (int)(((xx[0] + xx[1]) >> 16) & 16), aal = (int)((ta >> 16) & 16);
+        const int mal = (int)(((xx[5] + xx[6]) >> 16) & 16);
+        const uint32_t id = xx[4];
         const uint32_t mcol = (xx[5] + xx[6]) & 65535u, lcol = (xx[7] + xx[8]) & 65535u;
         const uint32_t sacol = (xx[9] + xx[10]) & 65535u, sbcol = (xx[11] + xx[12]) & 65535u;
         const uint32_t sc = ws ? 0u : xx[14];
-        const int md = tn_isMx(kind) ? (int)((id >> 27) & 3) * 128 : (int)((id >> 24) & 31) * 16;
+        // a CTA of a .cta_group::2 pair holds half of M's rows
+        const int md = (tn_isMx(kind) ? (int)((id >> 27) & 3) * 128 : (int)((id >> 24) & 31) * 16) / (ev >= 0 ? 2 : 1);
         const int n = (int)((id >> 17) & 63) * 8;
         const int K = tn_tcK(kind, id);
         const int ks = sp ? 2 * K : K;
@@ -770,6 +806,10 @@ extern "C++"
         const bool kmA = !((id >> 15) & 1), kmB = !((id >> 16) & 1);
         const uint32_t sel = id & 3;
         if (md > 512 || n > 512 || ks > 256 || md == 0 || n == 0) return;
+        // Layout F (M = 64 without .ws, Figure 222) and Layout C (M = 128 .cta_group::2 sparse: 64 rows per CTA,
+        // Figure 216): rows 16 w .. 16 w + 15 in lanes 32 w + alignment ..; the other layouts: row r in lane r
+        const bool half = md == 64 && !ws && (ev < 0 || sp);
+#define TN_RL(r, al) (half ? 32 * ((r) / 16) + (al) + (r) % 16 : (r))
         TnDesc dA = tn_tcdesc(da), dB = tn_tcdesc(db);
         dA.cta = cta;
         dB.cta = cta;
@@ -787,7 +827,18 @@ extern "C++"
                 {
                     TnDesc dP = dB;
                     dP.cta = nn < n2 ? ev : od;
-                    v = tn_tcneg(bt, negB, tn_se(dP, kmB, bt, nn % n2, kk, K));
+                    if (lut)
+                    {
+                        // the CTA's own index rows and lookup tables (its half of N)
+                        const int nh = nn % n2;
+                        int bp = 192 * (int)((db >> 53) & 1) + 3 * kk;
+                        uint32_t lo = tn_elem(dP, true, 8, nh, bp >> 3);
+                        uint32_t hi = (bp & 7) + 3 > 8 ? tn_elem(dP, true, 8, nh, (bp >> 3) + 1) << 8 : 0u;
+                        uint32_t j = ((lo | hi) >> (bp & 7)) & 7;
+                        v = tn_tcneg(bt, negB, (tn_word(nh / 8, lcol + j / 4, dP.cta) >> (8 * (j % 4))) & 255);
+                    }
+                    else
+                        v = tn_tcneg(bt, negB, tn_se(dP, kmB, bt, nn % n2, kk, K));
                 }
                 else if (!tn_zero(hz, zm, md, n, nn))
                 {
@@ -806,7 +857,9 @@ extern "C++"
                 WB[kk * 512 + nn] = v;
             }
         // A (md x ks): the tile (tcTileA), the sparse expansion (tcSpExp), .ashift
-        const int spt = ((kind == 6 || kind == 7) && ((id >> 12) & 1)) ? MX_S8 : at;
+        // the sparse granularity (9.7.18.10.9): 2:4 of single elements for .kind::f8f6f4 / ::mxf8f6f4 whatever the
+        // element type, and for .kind::mxf4 / ::mxf4nvf4 with SparsityVersion v1; 4:8 in pairs for those with v0
+        const int spt = ((kind == 6 || kind == 7) ? ((id >> 12) & 1) : (kind == 2 || kind == 5)) ? MX_S8 : at;
         for (int r = 0; r < md; r++)
         {
             const int r0 = ash ? (r > 0 ? r - 1 : 0) : r;
@@ -819,18 +872,18 @@ extern "C++"
                 else if (tn_sub(at) && at != MX_E2M1 && K == 64)
                 {
                     int bp = 6 * kk;
-                    uint64_t lo = tn_word(r0, (ta & 65535u) + bp / 32, cta);
-                    uint64_t hi = (bp % 32) + 6 > 32 ? (uint64_t)tn_word(r0, (ta & 65535u) + bp / 32 + 1, cta) << 32 : 0;
+                    uint64_t lo = tn_word(TN_RL(r0, aal), (ta & 65535u) + bp / 32, cta);
+                    uint64_t hi = (bp % 32) + 6 > 32 ? (uint64_t)tn_word(TN_RL(r0, aal), (ta & 65535u) + bp / 32 + 1, cta) << 32 : 0;
                     v = (uint32_t)(((lo | hi) >> (bp % 32)) & 63);
                 }
                 else
-                    v = (tn_word(r0, (ta & 65535u) + (kk * ewa) / 32, cta) >> ((kk * ewa) % 32)) & mx_mask(ewa);
+                    v = (tn_word(TN_RL(r0, aal), (ta & 65535u) + (kk * ewa) / 32, cta) >> ((kk * ewa) % 32)) & mx_mask(ewa);
                 v = tn_tcneg(at, negA, v);
                 int pos = kk;
                 if (sp)
                 {
                     const int nz = tn_spNzT(spt), cw = tn_spCwT(spt);
-                    uint32_t nib = tn_tcnib(spt, r0, mcol, sel, kk / nz, K, cta);
+                    uint32_t nib = tn_tcnib(spt, r0, mcol, sel, kk / nz, K, cta, half, mal);
                     pos = cw * (kk / nz) + tn_spPosT(spt, nib, kk % nz);
                 }
                 if (pos < ks) row[pos] = v;
@@ -864,11 +917,23 @@ extern "C++"
         // the products, row by row
         for (int r = 0; r < md; r++)
         {
-            const bool off = hm && r < 256 && ((xx[16 + r / 32] >> (r % 32)) & 1);
+            // disable-output-lane: a bit per lane of the Tensor Memory
+            const int dl = TN_RL(r, dal);
+            // .cta_group::2: 256 bits, the pair's lanes numbered as Figures 211-216 number them (the even CTA's
+            // 0-127, the odd CTA's 128-255)
+            const int pl = ev >= 0 && cta == od ? 128 : 0;
             const uint32_t TN_GLOBAL *row = WA + r * 256;
             for (int c = 0; c < n; c++)
             {
-                uint32_t cv = en ? tn_word(r, dcol + c, cta) & mx_mask(ewd) : 0u;
+                // Layout B (M = 128 .cta_group::2 dense, Figure 213): the CTA's 64 rows in lanes 0-63 for columns
+                // 0 .. N/2 - 1 and in lanes 64-127 for N/2 .. N - 1; the figure leaves the latter's column open (Figure
+                // 214 gives 0x0040.0XXX for both halves): here d-tmem's column + c - N/2, N/2 columns in all
+                const bool rh = ev >= 0 && md == 64 && !sp && !ws && c >= n2;
+                const int dlc = rh ? dl + 64 : dl;
+                const uint32_t dcc = dcol + (rh ? c - n2 : c);
+                const int ml = pl + dlc;
+                const bool off = hm && ml < 256 && ((xx[16 + ml / 32] >> (ml % 32)) & 1);
+                uint32_t cv = en ? tn_word(dlc, dcc, cta) & mx_mask(ewd) : 0u;
                 uint32_t res;
                 if (isint)
                 {
@@ -877,6 +942,35 @@ extern "C++"
                         acc += tn_elemI(at, row[kk]) * tn_elemI(bt, WB[kk * 512 + c]);
                     if (sat) acc = acc < -2147483648ll ? -2147483648ll : acc > 2147483647ll ? 2147483647ll : acc;
                     res = (uint32_t)acc;
+                }
+                else if (__zluda_fp_fast && !sat)
+                {
+                    // fast modes: compensated binary32 sum (matrix.inc mxd_fast)
+                    float s = 0, e = 0;
+                    if (en)
+                    {
+                        MxF cf = ewd == 16 ? mx_decIEEE(cv, 11, 5, 16) : mx_decIEEE(cv, 24, 8, 32);
+                        if (sc > 0 && cf.cls == 0 && !bs)
+                            cf.e -= (int)sc;
+                        s = mx_tof(cf);
+                    }
+                    if (!bs && at <= MX_TF32 && bt <= MX_TF32)
+                        // f16 / bf16 / tf32: exact binary32 elements and products (matrix.inc mxd_add)
+                        for (int kk = 0; kk < ks; kk++)
+                            mx_fsum_add(s, e, mx_elemf32(at, row[kk]) * mx_elemf32(bt, WB[kk * 512 + c]));
+                    else
+                        for (int kk = 0; kk < ks; kk++)
+                        {
+                            MxF p = mx_mul(mx_elemF(at, row[kk]), mx_elemF(bt, WB[kk * 512 + c]));
+                            if (bs)
+                            {
+                                int j = kk / blk;
+                                p = mx_mul(p, tn_scaleF(st, WS[r * 8 + j]));
+                                p = mx_mul(p, tn_scaleF(st, WS[4096 + c * 8 + j]));
+                            }
+                            mx_fsum_add(s, e, mx_tof(p));
+                        }
+                    res = mx_fsum_result(s, e, ewd == 16);
                 }
                 else
                 {
@@ -909,9 +1003,10 @@ extern "C++"
                     res = ewd == 16 ? (uint32_t)mxa_round(acc, 11, 5, 16, 0, sat)
                                     : (uint32_t)mxa_round(acc, 24, 8, 32, 0, sat);
                 }
-                if (!off) *tn_cell(r, dcol + c, cta) = res;
+                if (!off) *tn_cell(dlc, dcc, cta) = res;
             }
         }
+#undef TN_RL
     }
     // ctl bit 16: .cta_group::2, the products of both CTAs of the pair (tc_mma; no peer CTA: nothing)
     MX_INL void tn_mma_cg(tn_u32x32 x, uint64_t da, uint64_t db, uint64_t zm, bool en, uint64_t ctl)

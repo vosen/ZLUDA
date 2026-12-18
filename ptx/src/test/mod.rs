@@ -53,3 +53,13 @@ fn operands_ptx() {
     parse_and_assert(vector_add);
 }
 
+// (the NVIDIA-compiled vectorAdd modules upstream tests with are not used here: see CLAUDE.md)
+#[test]
+fn vector_add_hand_ptx() -> Result<(), TranslateError> {
+    compile_and_assert(include_str!("vector_add_hand.ptx"))
+}
+
+#[test]
+fn debug_module_hand_ptx() -> Result<(), TranslateError> {
+    compile_and_assert(include_str!("debug_module_hand.ptx"))
+}

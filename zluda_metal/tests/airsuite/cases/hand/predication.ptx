@@ -1,0 +1,72 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// guarded instructions (@p, @!p), predicate logic (or.pred, xor.pred, not.pred), setp with two destinations
+// p|q, selp on a predicate, and a predicate stored through selp.
+// spec: PTX ISA 9.3 Predicated Execution, 9.7.7.2 setp, 9.7.7.3 selp, 9.7.9.1 and / or / xor / not on .pred
+.visible .entry pred(.param .u64 p_out)
+{
+    .reg .u32 %t, %a, %b, %r, %r2, %m, %e, %qv;
+    .reg .u64 %p, %off;
+    .reg .pred %gt, %le, %eq, %even, %any, %odd, %lt, %hi, %q;
+    mov.u32 %t, %tid.x;
+    mul.lo.u32 %a, %t, 5;
+    rem.u32 %a, %a, 17;
+    rem.u32 %b, %t, 7;
+    mov.u32 %r, 0;
+    setp.gt.u32 %gt|%le, %a, %b;
+    @%gt add.u32 %r, %r, 100;
+    @%le add.u32 %r, %r, 1000;
+    setp.eq.u32 %eq, %a, %b;
+    and.b32 %e, %t, 1;
+    setp.eq.u32 %even, %e, 0;
+    or.pred %any, %eq, %even;
+    @%any add.u32 %r, %r, 7;
+    and.b32 %m, %a, 1;
+    setp.ne.u32 %odd, %m, 0;
+    selp.u32 %r2, %a, %b, %odd;
+    setp.lt.u32 %lt, %a, %b;
+    setp.gt.u32 %hi, %t, 31;
+    xor.pred %q, %lt, %hi;
+    not.pred %q, %q;
+    not.pred %q, %q;
+    selp.u32 %qv, 1, 0, %q;
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 12;
+    add.u64 %p, %p, %off;
+    st.global.u32 [%p], %r;
+    st.global.u32 [%p+4], %r2;
+    st.global.u32 [%p+8], %qv;
+    ret;
+}
+
+.buffer OUT .u32 [192];
+.launch pred <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    1007, 0, 0, 100, 5, 0, 107, 2,
+    0, 100, 15, 0, 1007, 3, 1, 100,
+    5, 0, 107, 13, 0, 100, 1, 0,
+    107, 1, 0, 100, 11, 0, 107, 3,
+    0, 1007, 4, 0, 107, 9, 0, 100,
+    6, 0, 107, 0, 0, 100, 7, 0,
+    107, 2, 0, 1000, 3, 1, 107, 5,
+    0, 100, 5, 0, 107, 15, 0, 100,
+    3, 0, 107, 1, 0, 100, 13, 0,
+    1007, 1, 1, 100, 4, 0, 107, 11,
+    0, 100, 6, 0, 107, 0, 0, 100,
+    9, 0, 107, 2, 0, 1000, 3, 1,
+    107, 7, 1, 100, 5, 1, 1007, 6,
+    0, 100, 5, 1, 107, 1, 1, 100,
+    15, 1, 1007, 3, 1, 100, 4, 1,
+    107, 13, 1, 1000, 1, 0, 107, 0,
+    1, 100, 11, 1, 107, 2, 1, 100,
+    3, 1, 107, 9, 1, 100, 5, 1,
+    1007, 6, 0, 100, 7, 1, 107, 1,
+    1, 1000, 2, 0, 107, 5, 1, 100,
+    4, 1, 107, 15, 1, 1000, 3, 0,
+    107, 0, 1, 100, 13, 1, 1007, 1,
+    0, 100, 3, 1, 107, 11, 1, 100,
+    5, 1, 1007, 6, 0, 100, 9, 1
+};

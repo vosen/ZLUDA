@@ -1,0 +1,84 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// two kernels of one module share a .global array and a .global counter: the first fills the array and counts
+// its threads with atom.add; the second, launched after it, reads both (a later launch sees an earlier one's writes)
+// and computes prefix sums of the array from a .shared copy.
+// spec: PTX ISA 5.1.2 Global State Space (module-scope variables keep their values across launches),
+// 9.7.13.5 atom, 5.1.5 Shared State Space, 9.7.13.4 bar.sync
+.global .align 4 .u32 tab[96];
+.global .align 4 .u32 filled;
+
+.visible .entry fill()
+{
+    .reg .u32 %t, %v, %old;
+    .reg .u64 %p, %off;
+    mov.u32 %t, %tid.x;
+    mad.lo.u32 %v, %t, %t, 7;
+    mov.u64 %p, tab;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %p, %p, %off;
+    st.global.u32 [%p], %v;
+    atom.global.add.u32 %old, [filled], 1;
+    ret;
+}
+
+.visible .entry scan(.param .u64 p_out)
+{
+    .shared .align 4 .u32 sh[96];
+    .reg .u32 %t, %v, %acc, %i, %n, %x;
+    .reg .u64 %p, %off, %s, %o;
+    .reg .pred %q;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 4;
+    mov.u64 %p, tab;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %v, [%p];
+    mov.u64 %s, sh;
+    add.u64 %p, %s, %off;
+    st.shared.u32 [%p], %v;
+    bar.sync 0;
+    mov.u32 %acc, 0;
+    mov.u32 %i, 0;
+LOOP:
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %p, %s, %off;
+    ld.shared.u32 %x, [%p];
+    add.u32 %acc, %acc, %x;
+    add.u32 %i, %i, 1;
+    setp.le.u32 %q, %i, %t;
+    @%q bra LOOP;
+    shl.b32 %x, %t, 8;
+    xor.b32 %acc, %acc, %x;
+    ld.global.u32 %n, [filled];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %p, %o, %off;
+    st.global.u32 [%p], %acc;
+    setp.ne.u32 %q, %t, 0;
+    @%q bra DONE;
+    st.global.u32 [%o+384], %n;
+DONE:
+    ret;
+}
+
+.buffer OUT .u32 [97];
+.launch fill <<<1, 96>>> ();
+.launch scan <<<1, 96>>> (OUT);
+.expect OUT .u32 = {
+    0x00000007, 0x0000010F, 0x0000021A, 0x0000032A, 0x00000441, 0x00000561, 0x0000068C, 0x000007C4,
+    0x0000090B, 0x00000863, 0x00000BCE, 0x0000094E, 0x00000EE5, 0x00000E95, 0x00000A60, 0x00000A48,
+    0x0000164F, 0x00001677, 0x00001AC2, 0x00001932, 0x00001FC9, 0x00001889, 0x00001974, 0x0000068C,
+    0x00000BD3, 0x00000F4B, 0x000002F6, 0x000000D6, 0x000002ED, 0x00003F3D, 0x00003BC8, 0x00003690,
+    0x00000D97, 0x000010DF, 0x0000146A, 0x0000183A, 0x00006451, 0x000060B1, 0x00006D5C, 0x00007654,
+    0x00007F9B, 0x00007733, 0x00004F1E, 0x0000475E, 0x00005FF5, 0x000056E5, 0x0000AA30, 0x0000A3D8,
+    0x0000A5DF, 0x0000AE47, 0x00009B12, 0x00008042, 0x000089D9, 0x0000FDD9, 0x0000E244, 0x0000D71C,
+    0x0000D463, 0x0000C01B, 0x00013C46, 0x000128E6, 0x00011DFD, 0x00010D8D, 0x00010198, 0x00017020,
+    0x00011F27, 0x00012EAF, 0x0001C2BA, 0x0001D14A, 0x0001E061, 0x0001F201, 0x00018C2C, 0x00019AE4,
+    0x0001BA2B, 0x00024E03, 0x0002566E, 0x0002796E, 0x00020505, 0x00022D35, 0x00023600, 0x0002DF68,
+    0x0002F96F, 0x00029217, 0x00028F62, 0x0002AB52, 0x000347E9, 0x00036529, 0x00031B14, 0x00033DAC,
+    0x0003D0F3, 0x0003FEEB, 0x00039D96, 0x0003BCF6, 0x0004550D, 0x000477DD, 0x00041368, 0x00042FB0,
+    0x00000060
+};

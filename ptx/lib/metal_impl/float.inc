@@ -16,7 +16,7 @@
         return a;
     }
     // the sum, exact or with the shifted-out bits jammed into bit 0 (enough for one rounding to
-    // at most 24 bits of precision)
+    // at most 59 bits of precision: binary64's 53 included)
     static inline XF xf_add(XF a, XF b, int rm)
     {
         if (a.c == XF_NAN || b.c == XF_NAN)
@@ -51,6 +51,60 @@
             return xf_fin(a.s, a.m - mb, a.e);
         return xf_fin(b.s, mb - a.m, a.e);
     }
+    // 128-bit magnitudes (binary64 products), as two words
+    struct U128
+    {
+        uint64_t hi, lo;
+    };
+    static inline U128 u128_mul(uint64_t a, uint64_t b)
+    {
+        uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32, b0 = b & 0xFFFFFFFFu, b1 = b >> 32;
+        uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
+        return U128{p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (mid << 32) | (p00 & 0xFFFFFFFFu)};
+    }
+    static inline int u128_bitlen(U128 v) { return v.hi ? 64 + xf_bitlen(v.hi) : xf_bitlen(v.lo); }
+    static inline U128 u128_shl(U128 v, int s)
+    {
+        if (s <= 0)
+            return v;
+        if (s >= 128)
+            return U128{0, 0};
+        if (s >= 64)
+            return U128{v.lo << (s - 64), 0};
+        return U128{(v.hi << s) | (v.lo >> (64 - s)), v.lo << s};
+    }
+    // shifted right, the shifted-out bits jammed into bit 0
+    static inline U128 u128_shr_jam(U128 v, int s)
+    {
+        if (s <= 0)
+            return v;
+        if (s >= 128)
+            return U128{0, (v.hi | v.lo) != 0};
+        U128 r;
+        bool st;
+        if (s >= 64)
+        {
+            st = v.lo != 0 || (s > 64 && (v.hi << (128 - s)) != 0);
+            r = U128{0, s == 64 ? v.hi : v.hi >> (s - 64)};
+        }
+        else
+        {
+            st = (v.lo << (64 - s)) != 0;
+            r = U128{v.hi >> s, (v.lo >> s) | (v.hi << (64 - s))};
+        }
+        r.lo |= st;
+        return r;
+    }
+    // (-1)^s v 2^e as an XF of at most 62 bits (xf_n61), exact or with the shifted-out bits jammed into bit 0:
+    // enough for one rounding to at most 59 bits of precision
+    static inline XF xf_from128(bool s, U128 v, int e)
+    {
+        int n = u128_bitlen(v);
+        if (n <= 62)
+            return xf_fin(s, v.lo, e);
+        return xf_fin(s, u128_shr_jam(v, n - 62).lo, e + (n - 62));
+    }
     static inline XF xf_mul(XF a, XF b)
     {
         if (a.c == XF_NAN || b.c == XF_NAN)
@@ -62,26 +116,73 @@
                 return xf_nan();
             return xf_inf(s);
         }
-        return xf_fin(s, a.m * b.m, a.e + b.e);
+        return xf_from128(s, u128_mul(a.m, b.m), a.e + b.e);
     }
+    // a * b + c with one rounding: the product is exact (128 bits) when it is added
     static inline XF xf_fma(XF a, XF b, XF c, int rm)
     {
         XF p = xf_mul(a, b);
-        if (p.c == XF_FIN && c.c == XF_FIN && p.m == 0 && c.m == 0)
+        if (p.c != XF_FIN || c.c != XF_FIN)
+            return xf_add(p, c, rm);
+        if (p.m == 0 && c.m == 0)
             return xf_fin(p.s == c.s ? p.s : rm == RM_RM, 0, 0);
-        return xf_add(p, c, rm);
+        if (p.m == 0)
+            return c;
+        U128 P = u128_mul(a.m, b.m);
+        if (c.m == 0 || u128_bitlen(P) <= 62)
+            return xf_add(p, c, rm);
+        // both magnitudes with their leading bit at bit 125, the smaller one aligned (jammed) to the larger one
+        int sp = 125 - (u128_bitlen(P) - 1), sc = 125 - (xf_bitlen(c.m) - 1);
+        U128 x = u128_shl(P, sp), y = u128_shl(U128{0, c.m}, sc);
+        int ex = a.e + b.e - sp, ey = c.e - sc;
+        bool sx = p.s, sy = c.s;
+        if (ex < ey)
+        {
+            U128 t = x;
+            x = y;
+            y = t;
+            int te = ex;
+            ex = ey;
+            ey = te;
+            bool ts = sx;
+            sx = sy;
+            sy = ts;
+        }
+        y = u128_shr_jam(y, ex - ey);
+        U128 r;
+        bool rs = sx;
+        if (sx == sy)
+        {
+            r.lo = x.lo + y.lo;
+            r.hi = x.hi + y.hi + (r.lo < x.lo);
+        }
+        else
+        {
+            bool xge = x.hi > y.hi || (x.hi == y.hi && x.lo >= y.lo);
+            if (x.hi == y.hi && x.lo == y.lo)
+                return xf_fin(rm == RM_RM, 0, 0);
+            if (!xge)
+            {
+                U128 t = x;
+                x = y;
+                y = t;
+                rs = sy;
+            }
+            r.lo = x.lo - y.lo;
+            r.hi = x.hi - y.hi - (x.lo < y.lo);
+        }
+        return xf_from128(rs, r, ex);
     }
-    // quotient of finite nonzero values with >= p + 4 bits and a jammed sticky bit
+    // quotient of finite nonzero values with >= p + 4 bits and a jammed sticky bit (p <= 58)
     static inline XF xf_div_fin(XF x, XF y, int p)
     {
-        // mantissas normalized to p bits (p <= 30): q = (mx << (p + 4)) / my
+        // mantissas normalized to p bits: q = (mx << (p + 4)) / my, by restoring division
         int sx = p - xf_bitlen(x.m), sy = p - xf_bitlen(y.m);
-        uint64_t mx = x.m << sx, my = y.m << sy;
-        uint64_t num = mx << (p + 4);
-        uint64_t q = 0, r = 0;
-        for (int i = 2 * p + 4; i >= 0; i--)
+        uint64_t mx = sx >= 0 ? x.m << sx : x.m >> -sx, my = sy >= 0 ? y.m << sy : y.m >> -sy;
+        uint64_t q = mx >= my, r = mx >= my ? mx - my : mx;
+        for (int i = 0; i < p + 4; i++)
         {
-            r = (r << 1) | ((num >> i) & 1);
+            r <<= 1;
             q <<= 1;
             if (r >= my)
             {
@@ -117,17 +218,18 @@
             return x;
         if (x.s)
             return xf_nan();
-        // n = m * 2^k with 2 (p + 4) + 2 bits and an even exponent
+        // n = m * 2^k with 2 (p + 4) + 2 bits (p <= 58: at most 126) and an even exponent
         int k = 2 * (p + 4) + 2 - xf_bitlen(x.m);
         if (k < 0)
             k = 0;
         if ((x.e - k) & 1)
             k++;
-        uint64_t n = x.m << k;
+        U128 n = u128_shl(U128{0, x.m}, k);
         uint64_t r = 0, rem = 0;
-        for (int i = 62; i >= 0; i -= 2)
+        for (int i = 126; i >= 0; i -= 2)
         {
-            rem = (rem << 2) | ((n >> i) & 3);
+            uint64_t d = i >= 64 ? (n.hi >> (i - 64)) & 3 : (n.lo >> i) & 3;
+            rem = (rem << 2) | d;
             uint64_t t = (r << 2) | 1;
             r <<= 1;
             if (rem >= t)
@@ -195,19 +297,14 @@
                 return canon_nan(t);
             r = na ? b : a;
         }
-        else if (xs_ || (a & mag) != 0 || (b & mag) != 0)
-        {
-            XF x = xdec_t(xs_ ? a & mag : a, t, false), y = xdec_t(xs_ ? b & mag : b, t, false);
-            int c = xf_cmp(x, y);
-            if (c < 0)
-                r = isMin ? a : b;
-            else if (c > 0)
-                r = isMin ? b : a;
-            else
-                r = isMin ? (a | b) : (a & b);
-        }
         else
-            r = isMin ? (a | b) : (a & b);
+        {
+            // the order of the sign-magnitude bits (a < b): for .xorsign.abs of the magnitudes; -0 below +0, which
+            // gives min a | b and max a & b for zeros of two signs, and equal values are equal bits
+            uint64_t x = xs_ ? a & mag : a, y = xs_ ? b & mag : b;
+            bool sx = x & sbit, lt = sx != (bool)(y & sbit) ? sx : sx ? x > y : x < y;
+            r = isMin ? (lt ? a : b) : (lt ? b : a);
+        }
         return xs_ ? ((r & mag) | xs) : r;
     }
 
@@ -243,24 +340,91 @@
         default: return xf_fma(x, y, z, rm);
         }
     }
-    // add / sub / mul of halves to nearest without .ftz / .sat / .relu: the f32 operation, rounded once
-    // more (innocuous double rounding: 24 >= 2 * 11 + 2 and 2 * 8 + 2). f16 operands, their sums and
-    // products are normal f32 values (multiples of 2^-24, products of 2^-48), so the hardware's
-    // flushing f32 ALU is exact; bf16 shares f32's exponent range and uses the IEEE operations.
-    static inline bool f_half_fast(uint32_t op, uint32_t t, uint64_t a, uint64_t b, uint64_t *r)
+    // add / sub / mul of halves to nearest without .ftz / .sat: the f32 operation, rounded once more (innocuous
+    // double rounding: 24 >= 2 * 11 + 2 and 2 * 8 + 2). f16 operands, their sums and products are normal f32
+    // values (multiples of 2^-24, products of 2^-48), so the hardware's flushing f32 ALU is exact. fma of halves:
+    // x y exact in f32, x y + z rounded to odd at 24 bits (TwoSum's error decides the last bit), then to half
+    // (24 >= 11 + 2: rounding to odd first makes the second rounding the correctly rounded one); every value
+    // is a multiple of 2^-48, never subnormal. bf16 (f32's exponent range): the same in f32 where nothing can be
+    // subnormal: operands normal or zero; a zero or flushed result only where it is an exact zero (x == -y,
+    // a zero factor); fma's product normal or an exact zero, its operands above 2^-111 / 2^-119 (TwoSum's
+    // error, a multiple of their last bits, then normal), its sum above 2^-100 or an exact zero; else the exact path. .relu: a
+    // negative result to +0 (a NaN stays the canonical NaN). Infinities and NaNs as IEEE f32 gives them.
+    static inline uint32_t f_ro_sum(float p, float z, float *sp)
     {
-        if (op > 2 || t != T_F16)
+        // RN(p + z) and TwoSum's error; *sp rounded to odd (the error's direction, where the sum's last bit is even)
+        float s = p + z, bb = s - p;
+        float e = (p - (s - bb)) + (z - bb);
+        uint32_t sb = __builtin_bit_cast(uint32_t, s);
+        if (e != 0.0f && !(sb & 1u) && (sb & 0x7F800000u) != 0x7F800000u) // (an overflowed sum stays infinite)
+            sb += ((e > 0.0f) == (s > 0.0f)) ? 1u : (uint32_t)-1;
+        *sp = __builtin_bit_cast(float, sb);
+        return 1;
+    }
+    static inline bool f_half_fast(uint32_t op, uint32_t t, uint64_t a, uint64_t b, uint64_t c, bool relu, uint64_t *r)
+    {
+        if (t != T_F16 && t != T_BF16)
             return false;
+        uint32_t ex = t == T_F16 ? 0x7C00u : 0x7F80u, v16;
+        if (t == T_F16)
         {
             float x = (float)__builtin_bit_cast(_Float16, (uint16_t)a), y = (float)__builtin_bit_cast(_Float16, (uint16_t)b);
-            float v = op == 0 ? x + y : op == 1 ? x - y : x * y;
-            uint16_t h = __builtin_bit_cast(uint16_t, (_Float16)v);
-            *r = ((h & 0x7FFF) > 0x7C00) ? 0x7FFF : h;
-            return true;
+            float v;
+            if (op <= 2)
+                v = op == 0 ? x + y : op == 1 ? x - y : x * y;
+            else
+            {
+                float z = (float)__builtin_bit_cast(_Float16, (uint16_t)c), p = x * y;
+                if (((a & ex) == ex) | ((b & ex) == ex) | ((c & ex) == ex))
+                    v = p + z; // an infinity or NaN operand: IEEE f32 gives the result (0 inf a NaN)
+                else
+                    f_ro_sum(p, z, &v);
+            }
+            // (a NaN result: v is a NaN exactly where its rounding to half is one)
+            v16 = v != v ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)v);
         }
-        // bf16: subnormal bf16 values are subnormal f32 ones; a constant operation of them would be
-        // folded with the kernel's denormal mode before the IEEE tagging applies: the exact path
-        return false;
+        else
+        {
+            auto sub = [&](uint64_t h) { return (h & 0x7F80u) == 0 && (h & 0x7Fu) != 0; };
+            if (sub(a) || sub(b) || (op == 3 && sub(c)))
+                return false;
+            float x = __builtin_bit_cast(float, (uint32_t)a << 16), y = __builtin_bit_cast(float, (uint32_t)b << 16);
+            float v;
+            if (op <= 2)
+            {
+                v = op == 0 ? x + y : op == 1 ? x - y : x * y;
+                if ((__builtin_bit_cast(uint32_t, v) & 0x7F800000u) == 0 &&
+                    !(op == 2 ? (x == 0.0f || y == 0.0f) : (op == 0 ? x == -y : x == y)))
+                    return false;
+            }
+            else
+            {
+                float z = __builtin_bit_cast(float, (uint32_t)c << 16), p = x * y;
+                uint32_t pb = __builtin_bit_cast(uint32_t, p), pe = (pb >> 23) & 255, ze = ((uint32_t)c >> 7) & 255;
+                bool fin = ((a & ex) != ex) & ((b & ex) != ex) & ((c & ex) != ex);
+                if (!fin)
+                    // x y finite (possibly beyond f32: p would be infinite) with an infinite or NaN z: z; else IEEE
+                    v = ((a & ex) != ex) & ((b & ex) != ex) ? z : p + z;
+                else
+                {
+                    if (pe == 255 || (pe < 16 && p != 0.0f) || (pe == 0 && !(x == 0.0f || y == 0.0f)) || (ze < 8 && z != 0.0f))
+                        return false;
+                    f_ro_sum(p, z, &v);
+                    // (an exact zero, p = -z or two zeros: p + z, the IEEE signed zero; TwoSum cannot tell it
+                    // from a flushed sum)
+                    if (((__builtin_bit_cast(uint32_t, v) >> 23) & 255) < 27)
+                    {
+                        if (p != -z)
+                            return false;
+                        v = p + z;
+                    }
+                }
+            }
+            uint32_t u = __builtin_bit_cast(uint32_t, v);
+            v16 = (u & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFu : (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+        }
+        *r = (relu && (v16 & 0x8000u) && (v16 & 0x7FFFu) <= ex) ? 0u : v16;
+        return true;
     }
     static inline uint64_t f_elem(uint64_t a, uint64_t b, uint64_t c, uint32_t ctrl)
     {
@@ -268,8 +432,26 @@
         int rm = (ctrl >> 9) & 7;
         bool ftz = (ctrl & F_FTZ) && t != T_F64;
         uint64_t fast;
-        if (rm == RM_RN && f_pf(ctrl, t) == 0 && !(ctrl & F_OOB) && f_half_fast(op, t, a, b, &fast))
+        if (rm == RM_RN && (f_pf(ctrl, t) & ~PF_RELU) == 0 && !(ctrl & F_OOB) && op <= 3 &&
+            f_half_fast(op, t, a, b, c, f_pf(ctrl, t) & PF_RELU, &fast))
             return fast;
+        auto subn = [](uint64_t u) { return (uint32_t)((u & 0x7FFFFFFFu) - 1u) < 0x7FFFFFu; };
+        if (t == T_F32 && op <= 3 && rm == RM_RN && (ctrl & F_SAT) && (f_pf(ctrl, t) & ~(PF_SAT | PF_FTZ)) == 0 &&
+            !(ctrl & F_OOB) && !(ftz && (subn(a) || subn(b) || (op == 3 && subn(c)))))
+        {
+            // {add,sub,mul,fma}.rn.sat{.ftz}.f32: the IEEE operation (subnormals kept; with .ftz, subnormal operands
+            // take the exact path: flushing them here in front of the IEEE operation is dropped by LLVM in a flushing
+            // module), then clamped on the bits: a NaN and a negative nonzero to +0, -0 kept, above 1 to 1; .ftz
+            // flushes a subnormal result to +0
+            float x = __builtin_bit_cast(float, (uint32_t)a), y = __builtin_bit_cast(float, (uint32_t)b);
+            float v = op == 0 ? __zluda_ieee_fadd_f32(x, y)
+                      : op == 1 ? __zluda_ieee_fsub_f32(x, y)
+                      : op == 2 ? __zluda_ieee_fmul_f32(x, y)
+                                : __zluda_ieee_fma_f32(x, y, __builtin_bit_cast(float, (uint32_t)c));
+            uint32_t u = __builtin_bit_cast(uint32_t, v), m = u & 0x7FFFFFFFu;
+            uint32_t r = m > 0x7F800000u ? 0u : (u >> 31) ? (m ? 0u : u) : m >= 0x3F800000u ? 0x3F800000u : u;
+            return (ftz && (r & 0x7F800000u) == 0) ? (r & 0x80000000u) : r;
+        }
         if (op >= 4)
         {
             bool isMin = op == 4 || op == 6;
@@ -361,6 +543,20 @@
         return r;
     }
 
+    // mul.{bf16x2,f16x2}.atype.ctype d, a, c with a cross-type c (ISA 9.7.5.4): d[i] = a[i] * convert(c[i]),
+    // the conversion and the product to nearest; ctrl as fop with the c type in bits 20-23
+    uint32_t FUNC(fmul_cross)(uint32_t a, uint32_t c, uint32_t ctrl)
+    {
+        uint32_t t = (ctrl >> 4) & 15, ct = (ctrl >> 20) & 15;
+        uint32_t r = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            uint64_t cv = xfin(xdec_t((c >> (16 * i)) & 0xFFFF, ct, false), t, RM_RN, 0, 0, 0, false);
+            r |= (uint32_t)f_elem((a >> (16 * i)) & 0xFFFF, cv, 0, (ctrl & ~(15u << 20) & ~F_PK & ~15u) | 2u) << (16 * i);
+        }
+        return r;
+    }
+
     // ---------------------------------------------------------------- alternate floating point x4 (exec_altfp)
     // element type codes: 0 e5m2x4 1 e4m3x4 2 e3m2x4 3 e2m3x4 4 e2m1x4 5 e2m1p4x4 6 ue8m0x4
     static inline XF alt4_elem(uint32_t k, uint32_t v, int i)
@@ -418,6 +614,32 @@
     // cmp code: 0 eq 1 ne 2 lt 3 le 4 gt 5 ge 6 equ 7 neu 8 ltu 9 leu 10 gtu 11 geu 12 num 13 nan
     static inline bool f_cmp(uint32_t cmpc, uint32_t t, uint64_t a, uint64_t b, bool ftz)
     {
+        if (t_int(t))
+        {
+            // integer sources (set / setp with an f16 / bf16 destination or two destinations): the
+            // width and signedness of the type; lo ls hi hs are lt le gt ge on unsigned types
+            int w = t_iw(t);
+            uint64_t m = w == 64 ? ~0ull : (1ull << w) - 1;
+            a &= m;
+            b &= m;
+            int c;
+            if (t_signed(t))
+            {
+                int64_t x = (int64_t)(a << (64 - w)) >> (64 - w), y = (int64_t)(b << (64 - w)) >> (64 - w);
+                c = x < y ? -1 : x > y;
+            }
+            else
+                c = a < b ? -1 : a > b;
+            switch (cmpc % 6)
+            {
+            case 0: return c == 0;
+            case 1: return c != 0;
+            case 2: return c < 0;
+            case 3: return c <= 0;
+            case 4: return c > 0;
+            default: return c >= 0;
+            }
+        }
         if (ftz)
         {
             a = flush_bits(a, t);
@@ -451,11 +673,13 @@
         default: return v;
         }
     }
-    // ctrl: 0-3 cmp, 4-7 source type, 8 packed source, 9-10 BoolOp (0 none 1 and 2 or 3 xor), 11 .ftz, 12 negate c
+    // ctrl: 0-3 cmp, 4-7 source type (bit 13: + 16, the integer types), 8 packed source, 9-10 BoolOp (0 none 1 and
+    // 2 or 3 xor), 11 .ftz, 12 negate c
+    static inline uint32_t cmp_t(uint32_t ctrl) { return ((ctrl >> 4) & 15) | ((ctrl >> 9) & 16); }
     typedef uint32_t PredPair __attribute__((ext_vector_type(2)));
     PredPair FUNC(fsetp_pair)(uint32_t a, uint32_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         bool r0 = bool_op(bop, f_cmp(ctrl & 15, t, a & 0xFFFF, b & 0xFFFF, ctrl & (1u << 11)), cc);
         bool r1 = bool_op(bop, f_cmp(ctrl & 15, t, a >> 16, b >> 16, ctrl & (1u << 11)), cc);
@@ -466,16 +690,36 @@
     bool FUNC(fsetp_16)(uint16_t a, uint16_t b, bool c, uint32_t ctrl);
     bool FUNC(fsetp_32)(uint32_t a, uint32_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
     }
     bool FUNC(fsetp_16)(uint16_t a, uint16_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
     }
+    bool FUNC(fsetp_64)(uint64_t a, uint64_t b, bool c, uint32_t ctrl)
+    {
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
+        bool cc = (ctrl & (1u << 12)) ? !c : c;
+        return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
+    }
+    // setp.CmpOp{.BoolOp}{.ftz}.type p|q, a, b{, {!}c} on a scalar type (ISA 9.7.7.2):
+    // p = BoolOp(t, c), q = BoolOp(!t, c)
+#define FSETP2(SN, ST) \
+    PredPair FUNC(fsetp2_##SN)(ST a, ST b, bool c, uint32_t ctrl) \
+    { \
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3; \
+        bool cc = (ctrl & (1u << 12)) ? !c : c; \
+        bool v = f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)); \
+        return PredPair{bool_op(bop, v, cc), bool_op(bop, !v, cc)}; \
+    } \
+    bool FUNC(fsetp2_##SN##_hi)(ST a, ST b, bool c, uint32_t ctrl) { return __zluda_ptx_impl_fsetp2_##SN(a, b, c, ctrl).y; }
+    FSETP2(16, uint16_t)
+    FSETP2(32, uint32_t)
+    FSETP2(64, uint64_t)
     // set: dst type in bits 16-20 (cvt type codes), its "true" value 1.0 or all ones
     static inline uint64_t set_true(uint32_t dt)
     {
@@ -501,6 +745,8 @@
     FSET(32, uint32_t, 16, uint16_t)
     FSET(16, uint16_t, 32, uint32_t)
     FSET(32, uint32_t, 32, uint32_t)
+    FSET(16, uint16_t, 64, uint64_t)
+    FSET(32, uint32_t, 64, uint64_t)
 
     // RN(sqrt x) of a binary32 x with IEEE subnormals: a subnormal m 2^-149 = 2m 2^-150 has the root
     // RN(sqrt(2m)) 2^-75 (2m < 2^24 converts exactly; the scaling is exact, the root normal), so the root itself
@@ -541,10 +787,9 @@
 #else
             float fr = op == 1 ? __zluda_ieee_sqrt_f32(fx) : __zluda_ieee_fdiv_f32(fx, fy);
 #endif
-            uint32_t r = __builtin_bit_cast(uint32_t, fr);
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (fr != fr)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, fr));
         }
         XF x = xdec_t(op == 2 ? 0x3F800000u : a, T_F32, ftz), y = xdec_t(op == 2 ? a : b, T_F32, ftz);
         XF v = op == 1 ? xf_sqrt(x, 24) : xf_div(x, y, 24);
@@ -669,10 +914,9 @@
 #define ND_SUB __zluda_nd_fsub_f32
 #define ND_MUL __zluda_nd_fmul_f32
 #define ND_FMA __zluda_nd_fma_f32
-    // RN(T 2^m (h + l)) with T = F_EXP2_32[j], if certain
-    static inline float f_exp_round(int j, int m, float h, float l)
+    // RN(T 2^m (h + l)) with T = th + tl = F_EXP2_32[j], if certain
+    static inline float f_exp_round(float th, float tl, int m, float h, float l)
     {
-        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h);
         float pl = ND_ADD(ND_FMA(th, h, -ph), ND_FMA(th, l, ND_MUL(tl, h)));
         return ND_MUL(ND_ADD(ph, pl), __builtin_bit_cast(float, (uint32_t)(m + 127) << 23));
@@ -683,6 +927,11 @@
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(a, 0x1.715476p+5f, shift), shift);
         int k = (int)kf;
+        // the table's pairs first: they depend on k alone, and their loads' latency then overlaps the evaluation
+        int j = k & 31, m = k >> 5;
+        int jm = (32 - j) & 31, mm = -m - (j != 0);
+        float tlp, thp = f_tab_pair(F_EXP2_32, j, &tlp);
+        float tlm, thm = f_tab_pair(F_EXP2_32, jm, &tlm);
         float r1 = ND_FMA(-kf, 0x1.62ep-6f, a);
         float p = ND_MUL(kf, 0x1.0bf8p-20f);
         // TwoSum(r1, -p)
@@ -704,10 +953,8 @@
         float g1 = ND_SUB(1.0f, s), u1 = ND_SUB(ND_SUB(1.0f, g1), s);
         float g2 = ND_ADD(g1, hz), u2 = ND_ADD(ND_SUB(g1, g2), hz);
         float lm = ND_ADD(ND_ADD(u1, u2), ND_SUB(ceven, odd));
-        int j = k & 31, m = k >> 5;
-        int jm = (32 - j) & 31, mm = -m - (j != 0);
-        *ep = f_exp_round(j, m, h2, lp);
-        *em = f_exp_round(jm, mm, g2, lm);
+        *ep = f_exp_round(thp, tlp, m, h2, lp);
+        *em = f_exp_round(thm, tlm, mm, g2, lm);
     }
     // The operands (bits) where f_exp2_all's float-float value rounds the wrong way (it is within about 2^-44 of
     // 2^x; these 2^x are closer than that to a rounding boundary), found by the exhaustive check against the model
@@ -744,6 +991,9 @@
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(x, 32.0f, shift), shift);
         int k = (int)kf;
+        // the table's pair next (it depends on k alone)
+        int j = k & 31, m = k >> 5;
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float f = ND_FMA(-kf, 0.03125f, x);
         float s = ND_MUL(f, 0x1.62e430p-1f);
         float rl = ND_FMA(f, -0x1.05c610p-29f, ND_FMA(f, 0x1.62e430p-1f, -s));
@@ -756,8 +1006,6 @@
         float h1 = ND_ADD(1.0f, s), t1 = ND_ADD(ND_SUB(1.0f, h1), s);
         float h2 = ND_ADD(h1, hz), t2 = ND_ADD(ND_SUB(h1, h2), hz);
         float lp = ND_ADD(ND_ADD(t1, t2), ND_ADD(odd, ceven));
-        int j = k & 31, m = k >> 5;
-        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h2);
         float pl = ND_ADD(ND_FMA(th, h2, -ph), ND_FMA(th, lp, ND_MUL(tl, h2)));
         uint32_t r;
@@ -820,7 +1068,8 @@
         float ep, em;
         f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
         float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
-        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
+        // (2^-12 <= |x| < 20: num in [2^-11, 2^29], den in [2, 2^29], the bounded division)
+        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdivq_f32(num, den));
         if ((uint32_t)(e >> 32) == ua)
             r = (uint32_t)e;
         return r;
@@ -909,6 +1158,21 @@
         return flush_bits(e, T_F64) & hi;
     }
 
+    // rsqrt.approx.f64 (ISA 9.7.3.16, subnormals supported): 1 / sqrt(a) from the root to 57 bits, the quotient
+    // rounded once to nearest
+    uint64_t FUNC(frsqrt_f64)(uint64_t a)
+    {
+        XF x = xdec_t(a, T_F64, false);
+        if (x.c == XF_NAN || (x.s && !(x.c == XF_FIN && x.m == 0)))
+            return 0x7FFFFFFFFFFFFFFFull;
+        if (x.c == XF_INF)
+            return 0;
+        if (x.m == 0)
+            return (x.s ? 1ull << 63 : 0) | 0x7FF0000000000000ull;
+        XF one = xdec_t(0x3FF0000000000000ull, T_F64, false);
+        return xfin(xf_div(one, xf_sqrt(x, 53), 53), T_F64, RM_RN, 0, 0, 0, false);
+    }
+
     // div.approx{.ftz}.f32 (divApprox): the quotient correctly rounded, except for 2^126 < |b|
     uint32_t FUNC(fdiv_approx_f32)(uint32_t a, uint32_t b, uint32_t ctrl)
     {
@@ -934,14 +1198,14 @@
             // the root of a binary32 value is never subnormal (2^-74.5 <= s < 2^64, or 0, inf, NaN), nor is 1 / s:
             // the division needs no subnormal handling, and the root none either once a subnormal operand is scaled
             float s = f_sqrt_rn(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(1.0f, s));
+            float rf = __zluda_nd_fdiv_f32(1.0f, s);
 #else
             float s = __zluda_ieee_sqrt_f32(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_ieee_fdiv_f32(1.0f, s));
+            float rf = __zluda_ieee_fdiv_f32(1.0f, s);
 #endif
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (rf != rf)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, rf));
         }
         XF x = xdec_t(a, T_F32, ftz);
         XF r = xround_t(xf_sqrt(x, 24), T_F32, RM_RN, 0, 0, false);
@@ -974,11 +1238,41 @@
         v.e += k;
         return xfin(v, t, RM_RN, pf, 0, 0, false);
     }
-    uint16_t FUNC(fex2h_16)(uint16_t a, uint32_t ctrl) { return (uint16_t)f_ex2h(a, (ctrl >> 4) & 15, ctrl & F_FTZ); }
+    uint32_t FUNC(fex2_f32)(uint32_t a, uint32_t ctrl);
+    // ex2.approx of a half or bfloat: the operand widened exactly, the correctly rounded binary32 2^x (fex2_f32's
+    // fast path), rounded to the type (to nearest even: half by the conversion, bfloat on the bits); the double
+    // rounding is innocuous for every operand of both types but the half 0x11c5 (2^x just above 1 + 2^-11, its
+    // float exactly that midpoint: the exhaustive check), taken apart. .ftz flushes a subnormal
+    // operand to a zero (2^0 = 1) and a subnormal result to +0; NaN the canonical one
+    static inline uint64_t f_ex2h_any(uint64_t a, uint32_t t, bool ftz)
+    {
+#ifndef ZLUDA_NO_FAST_PATHS
+        if (t == T_F16 || t == T_BF16)
+        {
+            uint32_t h = (uint32_t)a & 0xFFFFu, ex = t == T_F16 ? 0x7C00u : 0x7F80u;
+            if (ftz && (h & ex) == 0)
+                h &= 0x8000u;
+            uint32_t u = t == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)h)) : h << 16;
+            if (t == T_F16 && h == 0x11C5u)
+                return 0x3C01u;
+            uint32_t r = __zluda_ptx_impl_fex2_f32(u, 0);
+            uint32_t b;
+            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+                b = 0x7FFFu;
+            else if (t == T_F16)
+                b = __builtin_bit_cast(uint16_t, (_Float16)__builtin_bit_cast(float, r));
+            else
+                b = (r + 0x7FFFu + ((r >> 16) & 1u)) >> 16;
+            return (ftz && (b & ex) == 0) ? 0u : b;
+        }
+#endif
+        return f_ex2h(a, t, ftz);
+    }
+    uint16_t FUNC(fex2h_16)(uint16_t a, uint32_t ctrl) { return (uint16_t)f_ex2h_any(a, (ctrl >> 4) & 15, ctrl & F_FTZ); }
     uint32_t FUNC(fex2h_32)(uint32_t a, uint32_t ctrl)
     {
         uint32_t t = (ctrl >> 4) & 15;
-        return (uint32_t)f_ex2h(a & 0xFFFF, t, ctrl & F_FTZ) | ((uint32_t)f_ex2h(a >> 16, t, ctrl & F_FTZ) << 16);
+        return (uint32_t)f_ex2h_any(a & 0xFFFF, t, ctrl & F_FTZ) | ((uint32_t)f_ex2h_any(a >> 16, t, ctrl & F_FTZ) << 16);
     }
     // ex2.approx{.ftz}.f32: 2^x correctly rounded (exp2_r; subnormal results, .ftz flushes the operand and the
     // result). ctrl: 12 .ftz
@@ -1088,7 +1382,8 @@
         *e = ND_ADD(ND_SUB(a, ND_SUB(s, bb)), ND_SUB(b, bb));
         return s;
     }
-    static inline bool f_lg2_fast(int E, int i, float m, float *out)
+    // any: return the value even when it cannot be shown correctly rounded (its error is below 2^-40 relative)
+    static inline bool f_lg2_fast(int E, int i, float m, float *out, bool any = false)
     {
         float inv = F_LG2_INV[i];
         float p = ND_MUL(m, inv);
@@ -1122,7 +1417,7 @@
         float v = ND_ADD(s2, low);
         float d = ND_ADD(ND_SUB(s2, v), low);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
-        if (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v)
+        if (!any && (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v))
             return false;
         *out = v;
         return true;
@@ -1199,6 +1494,12 @@
         if (f_lg2_fast(E, i, m, &v))
             return __builtin_bit_cast(uint32_t, v);
 #endif
+        // no binary64 (Metal): the fast path's value, within 2^-40 relative of log2 x (lg2.approx: 2^-22)
+        if (__zluda_no_f64())
+        {
+            f_lg2_fast(E, i, m, &v, true);
+            return __builtin_bit_cast(uint32_t, v);
+        }
         return f_lg2_exact(E, i, m);
     }
 
@@ -1321,12 +1622,13 @@
         float cml = ND_FMA(zl, -0.5f, ND_MUL(ND_MUL(zh, zh), ND_FMA(zh, -0x1.6c16c2p-10f, 0x1.555556p-5f)));
         return SinCosRed{k, sh, srh, srl, cmh, cml};
     }
-    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out)
+    // any: return the value even when it cannot be shown correctly rounded (its absolute error is far below 2^-30)
+    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out, bool any = false)
     {
         int k = q.k;
         float sh = q.sh, srh = q.srh, srl = q.srl, cmh = q.cmh, cml = q.cml;
         int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
-        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
+        if (!any && (js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
             return false;
         float Sl, Sh = f_tab_pair(F_SIN_64, js, &Sl), Cl, Ch = f_tab_pair(F_SIN_64, jc, &Cl);
         float a1 = ND_MUL(Sh, cmh);
@@ -1340,14 +1642,14 @@
         float v = ND_ADD(bb2, lo);
         float d = ND_ADD(ND_SUB(bb2, v), lo);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
-        if (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v)
+        if (!any && (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v))
             return false;
         *out = v;
         return true;
     }
-    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    static inline bool f_sincos_fast(float ax, bool iscos, float *out, bool any = false)
     {
-        return f_sincos_fin(f_sincos_red(ax), iscos, out);
+        return f_sincos_fin(f_sincos_red(ax), iscos, out, any);
     }
 #undef ND_ADD
 #undef ND_SUB
@@ -1355,6 +1657,28 @@
 #undef ND_FMA
     uint32_t FUNC(fsincos_f32)(uint32_t a, uint32_t ctrl)
     {
+        if (ctrl & 2)
+        {
+            // .2pi (ISA 9.7.3.18 / 9.7.3.19): a in cycles. a - n for the nearest integer n is exact (both are
+            // multiples of the ulp of a, |a - n| <= 1/2), then the angle 2 pi (a - n) in [-pi, pi]
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if ((ctrl & F_FTZ) && ua < 0x00800000u)
+                a &= 0x80000000u;
+            else if (ua < 0x7F800000u)
+            {
+                float x = __builtin_bit_cast(float, a);
+                float r = 0.0f;
+                if (ua < 0x4B000000u) // |a| < 2^23; beyond, a is an integer
+                {
+                    int n = (int)(x + (x < 0.0f ? -0.5f : 0.5f));
+                    r = x - (float)n;
+                }
+                a = __builtin_bit_cast(uint32_t, __zluda_nd_fmul_f32(r, 6.28318530717958647692f));
+                if (r == 0.0f)
+                    a = 0;
+            }
+            ctrl &= ~2u;
+        }
         bool issin = !(ctrl & 1), ftz = ctrl & F_FTZ;
         uint32_t pf = ftz ? PF_FTZ : 0;
 #ifndef ZLUDA_NO_FAST_PATHS
@@ -1371,6 +1695,42 @@
                 return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
         }
 #endif
+        if (__zluda_no_f64())
+        {
+            // no binary64 (Metal): within the ISA's error bounds rather than correctly rounded (sin / cos.approx.f32:
+            // absolute error 2^-20.5 on [-2 pi, 2 pi], 2^-14.7 on [-100 pi, 100 pi], nothing promised beyond)
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if (ua >= 0x7F800000u)
+                return 0x7FFFFFFF;
+            if (ua < 0x39800000u)
+                return issin ? (ftz && ua < 0x00800000u ? a & 0x80000000u : a) : 0x3F800000u;
+            float v;
+            if (ua < 0x45800000u) // |x| < 4096: the fast path's Cody-Waite reduction keeps its products exact
+            {
+                f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v, true);
+                return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
+            }
+            // Payne-Hanek in integers, the reduced argument in binary32
+            XF xr = xdec_t(a, T_F32, ftz);
+            uint64_t y = ph_reduce(xr.m, xr.e);
+            int q = (int)(y >> 62);
+            int64_t f = (int64_t)(y & ((1ull << 62) - 1));
+            if (f >= (1ll << 61))
+            {
+                f -= 1ll << 62;
+                q = (q + 1) & 3;
+            }
+            float r = (float)f * 0x1p-62f * 1.57079632679489661923f;
+            int k = issin ? q : (q + 1) & 3;
+            f_sincos_fast(__builtin_fabsf(r), k & 1, &v, true);
+            if (!(k & 1) && r < 0.0f)
+                v = -v;
+            if (k & 2)
+                v = -v;
+            if (issin && xr.s)
+                v = -v;
+            return __builtin_bit_cast(uint32_t, v);
+        }
         XF x = xdec_t(a, T_F32, ftz);
         if (x.c != XF_FIN)
             return 0x7FFFFFFF;
@@ -1472,4 +1832,10 @@
     {
         int32_t v = isMax ? (a > b ? a : b) : (a < b ? a : b);
         return v < 0 ? 0 : v;
+    }
+    // add.sat.u32 (ISA 9.7.1.1): the sum clamped to 0..0xFFFFFFFF
+    uint32_t FUNC(iadd_sat_u32)(uint32_t a, uint32_t b)
+    {
+        uint32_t r = a + b;
+        return r < a ? 0xFFFFFFFFu : r;
     }

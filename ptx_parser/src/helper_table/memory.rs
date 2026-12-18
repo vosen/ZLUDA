@@ -256,7 +256,7 @@ fn report_code(m: &[&str]) -> u64 {
     0
 }
 
-fn red_op(m: &[&str]) -> Option<u64> {
+pub(super) fn red_op(m: &[&str]) -> Option<u64> {
     ["add", "min", "max", "inc", "dec", "and", "or", "xor"]
         .iter()
         .position(|o| m.contains(o))
@@ -274,8 +274,83 @@ fn to_shared(m: &[&str]) -> bool {
     }
 }
 
-fn vec_or_none<'i>(op: Option<&Op<'i>>) -> Op<'i> {
-    op.cloned().unwrap_or(ast::ParsedOperand::VecPack(Vec::new()))
+/// the elements of a vector operand `{a, b}` (a scalar: one element)
+fn vec_items<'i>(o: &Op<'i>) -> Vec<Option<ast::RegOrImmediate<&'i str>>> {
+    match o {
+        ast::ParsedOperand::VecPack(v) => v.clone(),
+        ast::ParsedOperand::Reg(r) => vec![Some(ast::RegOrImmediate::Reg(*r))],
+        ast::ParsedOperand::Imm(v) => vec![Some(ast::RegOrImmediate::Imm(*v))],
+        _ => Vec::new(),
+    }
+}
+
+fn tensor_rank(m: &[&str]) -> Option<u64> {
+    ["1d", "2d", "3d", "4d", "5d"].iter().position(|d| has(m, d)).map(|i| i as u64 + 1)
+}
+
+/// `[tensorMap{, gAddrToOverride}{, attributeOverrideInfo}, tensorCoords]` (9.7.10.28.5.2) as the operands of the
+/// tma helpers: the base address override (0: none), vector A (the coordinates, then the im2colInfo values; with
+/// .override_attribute the lower strides), vector B (the sizes, the upper strides, the ctaMask, then ctrl)
+pub(super) fn tensor_operands<'i>(
+    m: &[&str],
+    h: &HOp<'i>,
+    info: Option<&Op<'i>>,
+    mask: Option<&Op<'i>>,
+    ctrl: u64,
+) -> Result<(Op<'i>, Op<'i>, Op<'i>), String> {
+    let n = tensor_rank(m).ok_or("tensor dimension")?;
+    let ga = has(m, "override::global_address");
+    let attr = has(m, "override::global_dim") || has(m, "override::global_dim_stride");
+    let it = &h.items[..];
+    let (g, rest) = if ga {
+        let [g, rest @ ..] = it else { return Err("override::global_address operands".into()) };
+        (g.clone(), rest)
+    } else {
+        (imm(0), it)
+    };
+    let zero = || Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(0)));
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    // .override::global_dim without the strides: [{dims}, {coords}] at every rank, the coordinates as given (the
+    // formal model's tmOperand; the ISA leaves non-zero coordinates undefined here, so both readings agree)
+    let dims_only = attr && !has(m, "override::global_dim_stride") && rest.len() == 2;
+    if dims_only {
+        let [ds, cs] = rest else { return Err("override::global_dim operands".into()) };
+        a = vec_items(cs);
+        b = vec_items(ds);
+        if b.len() > 5 {
+            return Err("override::global_dim operands".into());
+        }
+        b.resize(6, zero());
+    } else if attr {
+        // the coordinates are zero (otherwise undefined): A carries the lower strides
+        let (ds, ls, up) = match rest {
+            [ds, _cs] if n == 1 => (ds, None, None),
+            [ds, ls, up, _cs] => (ds, Some(ls), Some(up)),
+            _ => return Err("override_attribute operands".into()),
+        };
+        b = vec_items(ds);
+        if let Some(ls) = ls {
+            a = vec_items(ls);
+        }
+        b.resize(5, zero());
+        b.push(up.map(|u| vec_items(u).remove(0)).unwrap_or_else(zero));
+    } else {
+        let [cs] = rest else { return Err("tensor coordinates".into()) };
+        a = vec_items(cs);
+        if let Some(info) = info {
+            a.resize(5, zero());
+            a.extend(vec_items(info));
+        }
+        b.resize(6, zero());
+    }
+    if a.len() > 8 {
+        return Err("tensor operands".into());
+    }
+    a.resize(8, zero());
+    b.push(mask.map(|x| vec_items(x).remove(0)).unwrap_or_else(zero));
+    let ctrl = ctrl | ((ga as u64) << 11) | ((attr as u64) << 10) | (n << 12) | ((dims_only as u64) << 15);
+    b.push(Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(ctrl))));
+    Ok((g, ast::ParsedOperand::VecPack(a), ast::ParsedOperand::VecPack(b)))
 }
 
 /// cp.async.bulk.tensor / cp.reduce.async.bulk.tensor / cp.async.bulk.prefetch.tensor
@@ -283,60 +358,9 @@ fn tensor<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     if has(m, "prefetch") {
         return Call::new("mem_nop").build();
     }
-    if m.iter().any(|x| x.starts_with("multicast")) {
-        // [dst], [tmap, {coords}], [mbar], ctaMask{, cache-policy}: tile mode
-        if ops.len() < 4 || !ops[0].addr || !ops[1].addr || !ops[2].addr {
-            return err("cp.async.bulk.tensor multicast operands");
-        }
-        if m.iter().any(|x| x.starts_with("im2col") || x.starts_with("tile::gather4")) {
-            return err("cp.async.bulk.tensor multicast im2col / gather4");
-        }
-        let [cs] = &ops[1].items[..] else { return err("cp.async.bulk.tensor coordinates") };
-        let mask = if has(m, "multicast::cluster::32b") { ops[3].op.clone() } else { ops[3].op.clone() };
-        return Call::new("tma_load_mc")
-            .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
-            .src(ops[1].op.clone(), ScalarType::U64)
-            .src_vec(cs.clone(), 8, ScalarType::S32)
-            .src_space(ops[2].op.clone(), ScalarType::B64, StateSpace::Shared)
-            .src(mask, if has(m, "multicast::cluster::32b") { ScalarType::B32 } else { ScalarType::B16 })
-            .imm((report_code(m) << 4) | ((has(m, "cta_group::2") as u64) << 8))
-            .build();
-    }
-    if has(m, "override::global_dim") || has(m, "override::global_dim_stride") {
-        // [dst], [tmap, gaddr, {dims}, {lower strides}, upper, {coords}], [mbar]: coordinates, dims and strides go in
-        // one vector (rank n: n + n + n - 1 <= 8)
-        let [g, ds, rest @ ..] = &ops.get(1).map(|o| &o.items[..]).unwrap_or(&[])[..] else {
-            return err("override::global_dim operands");
-        };
-        let (ls, up, cs) = match rest {
-            [ls, up, cs] => (Some(ls), up.clone(), cs),
-            [cs] => (None, imm(0), cs),
-            _ => return err("override::global_dim operands"),
-        };
-        let elems = |o: &Op<'i>| match o {
-            ast::ParsedOperand::VecPack(v) => v.clone(),
-            _ => Vec::new(),
-        };
-        let n = elems(cs).len();
-        let mut all = elems(cs);
-        all.extend(elems(ds));
-        if let Some(ls) = ls {
-            all.extend(elems(ls));
-        }
-        if n == 0 || n > 3 || all.len() > 8 || ops.len() < 3 {
-            return err("override::global_dim rank");
-        }
-        return Call::new(format!("tma_load_ov{n}"))
-            .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
-            .src(ops[1].op.clone(), ScalarType::U64)
-            .src(g.clone(), ScalarType::U64)
-            .src_vec(ast::ParsedOperand::VecPack(all), 8, ScalarType::B32)
-            .src_space(ops[2].op.clone(), ScalarType::B64, StateSpace::Shared)
-            .src(up, ScalarType::B16)
-            .build();
-    }
+    let hint = has(m, "L2::cache_hint");
     if to_shared(m) {
-        // [dst], [tmap, {coords}], [mbar]{, im2colInfo}{, cache-policy}
+        // [dst], [tmap, ...], [mbar]{, im2colInfo}{, ctaMask}{, cache-policy}
         if ops.len() < 3 || !ops[0].addr || !ops[1].addr || !ops[2].addr {
             return err("cp.async.bulk.tensor operands");
         }
@@ -353,34 +377,46 @@ fn tensor<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         } else {
             (0, 0)
         };
-        let ctrl = mode | (imd << 2) | (report_code(m) << 4);
-        if has(m, "override::global_address") {
-            let [g, cs] = &ops[1].items[..] else { return err("override::global_address operands") };
-            return Call::new("tma_load_ga")
-                .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
-                .src(ops[1].op.clone(), ScalarType::U64)
-                .src(g.clone(), ScalarType::U64)
-                .src_vec(cs.clone(), 8, ScalarType::S32)
-                .src_space(ops[2].op.clone(), ScalarType::B64, StateSpace::Shared)
-                .imm(ctrl)
-                .build();
+        let mc = m.iter().any(|x| x.starts_with("multicast"));
+        let mut rest = &ops[3..];
+        if hint && !rest.is_empty() {
+            rest = &rest[..rest.len() - 1];
         }
-        let [cs] = &ops[1].items[..] else { return err("cp.async.bulk.tensor coordinates") };
-        let inf = if mode == 2 { ops.get(3).filter(|o| matches!(o.op, ast::ParsedOperand::VecPack(_))).map(|o| &o.op) } else { None };
-        return Call::new("tma_load")
+        let info = if mode == 2 && !rest.is_empty() && matches!(rest[0].op, ast::ParsedOperand::VecPack(_)) {
+            let i = &rest[0].op;
+            rest = &rest[1..];
+            Some(i)
+        } else {
+            None
+        };
+        let mask = if mc {
+            let Some(x) = rest.first() else { return err("cp.async.bulk.tensor ctaMask") };
+            Some(&x.op)
+        } else {
+            None
+        };
+        let ctrl = mode
+            | (imd << 2)
+            | (report_code(m) << 4)
+            | ((has(m, "cta_group::2") as u64) << 8)
+            | ((mc as u64) << 9);
+        let (g, a, b) = match tensor_operands(m, &ops[1], info, mask, ctrl) {
+            Ok(x) => x,
+            Err(e) => return err(e),
+        };
+        return Call::new("tma_load_x")
             .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
             .src(ops[1].op.clone(), ScalarType::U64)
-            .src_vec(cs.clone(), 8, ScalarType::S32)
+            .src(g, ScalarType::U64)
+            .src_vec(a, 8, ScalarType::S32)
+            .src_vec(b, 8, ScalarType::S32)
             .src_space(ops[2].op.clone(), ScalarType::B64, StateSpace::Shared)
-            .src_vec(vec_or_none(inf), 8, ScalarType::S32)
-            .imm(ctrl)
             .build();
     }
-    // [tmap, {coords}], [src]{, cache-policy}
+    // [tmap, ...], [src]{, cache-policy}
     if ops.len() < 2 || !ops[0].addr || !ops[1].addr {
         return err("cp.async.bulk.tensor store operands");
     }
-    let [cs] = &ops[0].items[..] else { return err("cp.async.bulk.tensor coordinates") };
     let op = if has(m, "reduce") {
         let Some(o) = red_op(m) else { return err("cp.reduce.async.bulk.tensor operation") };
         o
@@ -396,16 +432,21 @@ fn tensor<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     } else {
         0
     };
-    Call::new("tma_store")
+    let (g, a, b) = match tensor_operands(m, &ops[0], None, None, op | (mode << 4)) {
+        Ok(x) => x,
+        Err(e) => return err(e),
+    };
+    Call::new("tma_store_x")
         .src(ops[0].op.clone(), ScalarType::U64)
-        .src_vec(cs.clone(), 8, ScalarType::S32)
+        .src(g, ScalarType::U64)
+        .src_vec(a, 8, ScalarType::S32)
+        .src_vec(b, 8, ScalarType::S32)
         .src_space(ops[1].op.clone(), ScalarType::B8, StateSpace::Shared)
-        .imm(op | (mode << 4))
         .build()
 }
 
 /// element type code of a bulk reduction (memory.inc red_elem) and its size
-fn red_type(t: &str) -> Option<(u64, u64)> {
+pub(super) fn red_type(t: &str) -> Option<(u64, u64)> {
     Some(match t {
         "u32" | "b32" => (2, 4),
         "s32" => (3, 4),
@@ -450,6 +491,20 @@ fn bulk<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         (0, (0, 1))
     };
     let ctrl = rop | (rty.0 << 4) | (rty.1 << 8) | (report_code(m) << 12) | ((has(m, "cp_mask") as u64) << 16);
+    if has(m, "ignore_oob") {
+        // [dst], [src], size, ignoreBytesLeft, ignoreBytesRight, [mbar]{, cache_policy} (global -> shared::cta only)
+        let (Some(l), Some(r), Some(mb)) = (ops.get(3), ops.get(4), ops.get(5).filter(|o| o.addr)) else {
+            return err("cp.async.bulk.ignore_oob operands");
+        };
+        return Call::new("bulk_g2s_oob")
+            .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
+            .src_space(ops[1].op.clone(), ScalarType::B8, StateSpace::Global)
+            .src(ops[2].op.clone(), ScalarType::U32)
+            .src(l.op.clone(), ScalarType::U32)
+            .src(r.op.clone(), ScalarType::U32)
+            .src_space(mb.op.clone(), ScalarType::B64, StateSpace::Shared)
+            .build();
+    }
     if to_shared(m) {
         // [dst], [src], size, [mbar]: from global (or from the CTA's own shared memory)
         let Some(mb) = ops.get(3).filter(|o| o.addr) else { return err("cp.async.bulk mbarrier operand") };
@@ -466,8 +521,14 @@ fn bulk<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
             .imm(ctrl)
             .build();
     }
-    // global <- shared::cta: [dst], [src], size{, byteMask}{, cache-policy}
-    let mask = if has(m, "cp_mask") { ops.get(3).map(|o| o.op.clone()).unwrap_or(imm(0xFFFF)) } else { imm(0xFFFF) };
+    // global <- shared::cta: [dst], [src], size{, cache_policy}{, byteMask}
+    let mi = if has(m, "L2::cache_hint") { 4 } else { 3 };
+    let mask = if has(m, "cp_mask") {
+        let Some(o) = ops.get(mi) else { return err("cp.async.bulk.cp_mask byteMask operand") };
+        o.op.clone()
+    } else {
+        imm(0xFFFF)
+    };
     Call::new("bulk_s2g")
         .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Global)
         .src_space(ops[1].op.clone(), ScalarType::B8, StateSpace::Shared)
@@ -486,50 +547,72 @@ fn tensormap<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
             .src_space(s.op.clone(), ScalarType::B8, StateSpace::Shared)
             .build();
     }
-    if !has(m, "replace") {
+    // the address operand: .shared::cta, .global, .const, .param{::entry} pointers, generic otherwise; the helper's
+    // name gets the space's suffix
+    let space = if has(m, "shared::cta") || has(m, "shared") {
+        (StateSpace::Shared, "_s")
+    } else if has(m, "global") {
+        (StateSpace::Global, "")
+    } else if has(m, "const") {
+        (StateSpace::Const, "_c")
+    } else if has(m, "param") || has(m, "param::entry") {
+        (StateSpace::ParamEntry, "_p")
+    } else {
+        (StateSpace::Generic, "_g")
+    };
+    if has(m, "query") {
+        // tensormap.query.alloc_class_large{.ss}.b1024 p, [addr]
+        let [p, a] = ops else { return err("tensormap.query operands") };
+        if !has(m, "alloc_class_large") {
+            return err("tensormap.query");
+        }
+        return Call::new(format!("tensormap_qlarge{}", space.1))
+            .dst(p.op.clone(), ScalarType::Pred)
+            .src_space(a.op.clone(), ScalarType::B8, space.0)
+            .build();
+    }
+    if !has(m, "replace") || matches!(space.0, StateSpace::Const | StateSpace::ParamEntry) {
         return None;
     }
+    // field codes of memory.inc tm_replace; 11: the allocation class alone
     let fields = [
         "global_address", "rank", "box_dim", "global_dim", "global_stride", "element_stride", "elemtype",
         "interleave_layout", "swizzle_mode", "swizzle_atomicity", "fill_mode",
     ];
-    let Some(f) = fields.iter().position(|x| m.contains(x)) else { return err("tensormap.replace field") };
-    let vt = if has(m, "b64") { ScalarType::B64 } else { ScalarType::B32 };
+    // allocation class: 0 small, 1 large, 2 unchanged (.alloc_same); .global_address without one sets small
+    let class = if has(m, "alloc_large") {
+        1
+    } else if has(m, "alloc_same") {
+        2
+    } else {
+        0
+    };
+    let call = Call::new(format!("tensormap_rep{}", space.1));
+    let Some(f) = fields.iter().position(|x| m.contains(x)) else {
+        // tensormap.replace.mode.alloc_class{.ss}.b1024 [addr]
+        if !(has(m, "alloc_small") || has(m, "alloc_large")) {
+            return err("tensormap.replace field");
+        }
+        let [a] = ops else { return err("tensormap.replace operands") };
+        return call
+            .src_space(a.op.clone(), ScalarType::B8, space.0)
+            .imm(11)
+            .imm(0)
+            .src(imm(class), ScalarType::B64)
+            .build();
+    };
     let (a, ord, v) = match ops {
         [a, o, v] => (a, o.op.clone(), v),
-        [a, v] => (a, imm(0), v),
+        [a, v] => (a, imm(if f == 0 { class } else { 0 }), v),
         _ => return err("tensormap.replace operands"),
     };
-    let v = if vt == ScalarType::B32 {
-        // the helper takes the new value as 64 bits; a 32-bit register goes through a b32 slot
-        return Call::new(if has(m, "shared::cta") { "tensormap_replace32_s" } else { "tensormap_replace32" })
-            .src_space_or_int(a, has(m, "shared::cta"))
-            .imm(f as u64)
-            .src(ord, ScalarType::U32)
-            .src(v.op.clone(), ScalarType::B32)
-            .build();
-    } else {
-        v
-    };
-    Call::new(if has(m, "shared::cta") { "tensormap_replace_s" } else { "tensormap_replace" })
-        .src_space_or_int(a, has(m, "shared::cta"))
+    // the new value goes in as 64 bits (a .b32 register is zero-extended: insert_implicit_conversions widens
+    // helper sources)
+    call.src_space(a.op.clone(), ScalarType::B8, space.0)
         .imm(f as u64)
         .src(ord, ScalarType::U32)
         .src(v.op.clone(), ScalarType::B64)
         .build()
-}
-
-trait AddrSrc<'i> {
-    fn src_space_or_int(self, a: &HOp<'i>, shared: bool) -> Self;
-}
-impl<'i> AddrSrc<'i> for Call<'i> {
-    fn src_space_or_int(self, a: &HOp<'i>, shared: bool) -> Self {
-        if shared {
-            self.src_space(a.op.clone(), ScalarType::B8, StateSpace::Shared)
-        } else {
-            self.src(a.op.clone(), ScalarType::U64)
-        }
-    }
 }
 
 /// mbarrier.{test,try}_wait.phase_type::primary waitComplete|reportPredicate, reportValue, [a], state: the model
@@ -537,7 +620,8 @@ impl<'i> AddrSrc<'i> for Call<'i> {
 pub(super) fn extra<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> Vec<ast::Instruction<ParsedOperandStr<'i>>> {
     if base == "mbarrier" && (has(m, "test_wait") || has(m, "try_wait")) && ops.len() >= 3 && ops[2].addr && !ops[1].addr {
         return vec![ast::Instruction::Mov {
-            data: ast::MovDetails { typ: ast::Type::Scalar(ScalarType::B32) },
+            // "Operand reportValue must be of type .b8" (9.7.15.16.19)
+            data: ast::MovDetails { typ: ast::Type::Scalar(ScalarType::B8) },
             arguments: ast::MovArgs { dst: ops[1].op.clone(), src: imm(0) },
         }];
     }
@@ -566,7 +650,9 @@ fn atom_type(t: &str) -> Option<(u64, u64)> {
 /// red ... [a], b{, pol}. Lane-serialised read-modify-write (memory.inc atom_*): a SIMD group runs until a barrier.
 fn atom_red<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     let red = base == "red";
-    if red && has(m, "async") {
+    // red.async{.mmio}.release.scope{.global}.add.type [a], b (9.7.15.7): "a strong memory operation with .release
+    // semantics" whose completion "synchronizes with the end of the CTA": the red below (.mmio: a single access)
+    if red && has(m, "async") && ops.len() == 3 {
         // red.async{.sem}{.scope}{.ss}.completion.op.type [a], b, [mbar]
         let ops_ = ["add", "min", "max", "inc", "dec", "and", "or", "xor"];
         let op = ops_.iter().position(|o| m.contains(o))? as u64 + 1;
@@ -614,14 +700,16 @@ fn atom_red<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         _ => ScalarType::B32,
     };
     if let Some(n) = vec {
-        let c = Call::new(format!("atom_v{n}_{sfx}"));
+        // 32-bit elements (.f32, .f16x2, .bf16x2) or 16-bit ones (.f16, .bf16)
+        let (h, et) = if size == 2 { ("h", ScalarType::B16) } else { ("", ScalarType::B32) };
+        let c = Call::new(format!("atom_v{n}{h}_{sfx}"));
         let c = match d {
-            Some(d) if !d.sink => c.dst_vec(d.op.clone(), n, ScalarType::B32),
+            Some(d) if !d.sink => c.dst_vec(d.op.clone(), n, et),
             _ => c,
         };
         return c
-            .src_space(a, ScalarType::B32, space)
-            .src_vec(b.op.clone(), n, ScalarType::B32)
+            .src_space(a, et, space)
+            .src_vec(b.op.clone(), n, et)
             .imm(ctrl)
             .build();
     }
@@ -680,28 +768,35 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                     .src(a.op.clone(), ScalarType::B128)
                     .build();
             }
-            err("mov.b128 form")
+            // mov.b128 d, a: register to register
+            Call::new("mov_b128_copy").dst(d.op.clone(), ScalarType::B128).src(a.op.clone(), ScalarType::B128).build()
         }
-        // alloca.u64 ptr, size{, align}; stacksave.u64 ptr; stackrestore.u64 ptr
-        "alloca" if m == ["u64"] => {
-            let (d, n, al) = match ops {
-                [d, n] => (d, n.op.clone(), imm(8)),
-                [d, n, a] => (d, n.op.clone(), a.op.clone()),
-                _ => return err("alloca operands"),
-            };
-            Call::new("alloca_u64")
-                .dst(d.op.clone(), ScalarType::U64)
-                .src(n, ScalarType::U64)
-                .src(al, ScalarType::U32)
-                .build()
-        }
-        "stacksave" if m == ["u64"] => {
-            let [d] = ops else { return err("stacksave operands") };
-            Call::new("stacksave_u64").dst(d.op.clone(), ScalarType::U64).build()
-        }
-        "stackrestore" if m == ["u64"] => {
-            let [a] = ops else { return err("stackrestore operands") };
-            Call::new("stackrestore_u64").src(a.op.clone(), ScalarType::U64).build()
+        // alloca.type ptr, size{, immAlign}; stacksave.type ptr; stackrestore.type ptr; .type = .u32 / .u64
+        "alloca" | "stacksave" | "stackrestore" if m == ["u64"] || m == ["u32"] => {
+            let t = if m == ["u64"] { ScalarType::U64 } else { ScalarType::U32 };
+            let name = format!("{base}_{}", m[0]);
+            match (base, ops) {
+                ("alloca", [d, n]) | ("alloca", [d, n, _]) => {
+                    let al = match ops {
+                        [_, _, a] => {
+                            // a 32-bit integer constant, a power of 2 not above 2^23
+                            match a.op {
+                                ast::ParsedOperand::Imm(ast::ImmediateValue::U64(v))
+                                    if v.is_power_of_two() && v <= 1 << 23 => {}
+                                ast::ParsedOperand::Imm(ast::ImmediateValue::S64(v))
+                                    if v > 0 && (v as u64).is_power_of_two() && v <= 1 << 23 => {}
+                                _ => return err("alloca alignment"),
+                            }
+                            a.op.clone()
+                        }
+                        _ => imm(8),
+                    };
+                    Call::new(&name).dst(d.op.clone(), t).src(n.op.clone(), t).src(al, ScalarType::U32).build()
+                }
+                ("stacksave", [d]) => Call::new(&name).dst(d.op.clone(), t).build(),
+                ("stackrestore", [a]) => Call::new(&name).src(a.op.clone(), t).build(),
+                _ => err("stack instruction operands"),
+            }
         }
         // mapa{.shared::cluster}.type d, a, rank;  getctarank{.shared::cluster}.type d, a
         "mapa" => {
@@ -710,7 +805,8 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                 (true, false) => ("mapa_c32", ScalarType::U32),
                 (true, true) => ("mapa_c64", ScalarType::U64),
                 (false, true) => ("mapa_g64", ScalarType::U64),
-                (false, false) => return err("mapa.u32 generic"),
+                // a 32-bit generic address (.address_size 32)
+                (false, false) => ("mapa_g32", ScalarType::U32),
             };
             Call::new(name).dst(d.op.clone(), t).src(a.op.clone(), t).src(r.op.clone(), ScalarType::U32).build()
         }
@@ -720,7 +816,7 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                 (true, false) => ("getctarank_c32", ScalarType::U32),
                 (true, true) => ("getctarank_c64", ScalarType::U64),
                 (false, true) => ("getctarank_g64", ScalarType::U64),
-                (false, false) => return err("getctarank.u32 generic"),
+                (false, false) => ("getctarank_g32", ScalarType::U32),
             };
             Call::new(name).dst(d.op.clone(), ScalarType::U32).src(a.op.clone(), t).build()
         }
@@ -733,15 +829,49 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             }
         }
         // st.async{.sem}{.scope}{.ss}.completion{.vec}.type [a], b, [mbar]
+        // st.async{.mmio}.release.scope{.global}.type [a], b (ISA 9.7.10.12): a release store at the scope (its
+        // completion is not observable otherwise)
+        "st" if has(m, "async") && ops.len() == 2 => {
+            let [a, b] = ops else { return err("st.async operands") };
+            let Some(a) = addr(a) else { return err("st.async address") };
+            let t = m.iter().rev().find_map(|x| scalar(x))?;
+            let scope = if has(m, "sys") { crate::MemScope::Sys } else { crate::MemScope::Gpu };
+            Some(Ok(ast::Instruction::St {
+                data: ast::StData {
+                    qualifier: ast::LdStQualifier::Release(scope),
+                    state_space: if has(m, "global") { StateSpace::Global } else { StateSpace::Generic },
+                    caching: ast::StCacheOperator::Writeback,
+                    typ: ast::Type::Scalar(t),
+                },
+                arguments: ast::StArgs { src1: a, src2: b.op.clone() },
+            }))
+        }
         "st" if has(m, "async") => {
             let [a, b, mb] = ops else { return err("st.async operands") };
             let (Some(a), Some(mb)) = (addr(a), addr(mb)) else { return err("st.async address") };
-            if m.iter().any(|x| x.starts_with('v') && x[1..].parse::<u32>().is_ok()) {
-                return err("st.async vector");
-            }
-            let size = m.iter().rev().find_map(|x| atom_type(x)).map(|x| x.1).unwrap_or(4);
+            let n = m.iter().find_map(|x| match *x {
+                "v2" => Some(2u8),
+                "v4" => Some(4),
+                _ => None,
+            });
+            let size = if has(m, "b128") { 16 } else { m.iter().rev().find_map(|x| atom_type(x)).map(|x| x.1).unwrap_or(4) };
             let sp = shared_or_generic(m);
-            let bits = if size == 8 { ScalarType::B64 } else { ScalarType::B32 };
+            let bits = match size {
+                16 => ScalarType::B128,
+                8 => ScalarType::B64,
+                _ => ScalarType::B32,
+            };
+            if let Some(n) = n {
+                // .v2 / .v4 of 32- or 64-bit elements
+                if size == 16 {
+                    return err("st.async vector of b128");
+                }
+                return Call::new(format!("st_async{}x{}{}", size * 8, n, suffix(sp)))
+                    .src_space(a, bits, sp)
+                    .src_vec(b.op.clone(), n, bits)
+                    .src_space(mb, ScalarType::B64, sp)
+                    .build();
+            }
             Call::new(format!("st_async{}{}", size * 8, suffix(sp)))
                 .src_space(a, bits, sp)
                 .src(b.op.clone(), bits)
@@ -753,7 +883,9 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             let [a, n, ..] = ops else { return err("st.bulk operands") };
             let Some(a) = addr(a) else { return err("st.bulk address") };
             let sp = shared_or_generic(m);
-            Call::new(format!("st_bulk{}", suffix(sp))).src_space(a, ScalarType::B8, sp).src(n.op.clone(), ScalarType::U64).build()
+            // size: a 32- or 64-bit operand (ISA 9.7.10.14) of at most 2^24: a 32-bit slot takes both (a 64-bit
+            // register is truncated, PTX's relaxed source rule)
+            Call::new(format!("st_bulk{}", suffix(sp))).src_space(a, ScalarType::B8, sp).src(n.op.clone(), ScalarType::U32).build()
         }
         "clusterlaunchcontrol" => {
             if has(m, "try_cancel") {
@@ -769,16 +901,23 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             // query_cancel: the response is always the failure response (0)
             let Some(d) = ops.first() else { return err("clusterlaunchcontrol.query_cancel operands") };
             let t = if has(m, "pred") { ScalarType::Pred } else { ScalarType::B32 };
-            if let ast::ParsedOperand::VecPack(_) = d.op {
-                return err("clusterlaunchcontrol.query_cancel vector");
+            // get_first_ctaid.v4.b32.b128 {x, y, z, _}: the vector form (the ctaid of the failure response is undefined: 0)
+            if let ast::ParsedOperand::VecPack(v) = &d.op {
+                if v.len() != 4 {
+                    return err("clusterlaunchcontrol.query_cancel vector");
+                }
+                return Call::new("mem_zero32x4").dst_vec(d.op.clone(), 4, ScalarType::B32).build();
             }
             Call::new(if t == ScalarType::Pred { "mem_false" } else { "mem_zero32" }).dst(d.op.clone(), t).build()
         }
-        "griddepcontrol" | "setmaxnreg" => Call::new("mem_nop").build(),
+        // pmevent{.mask} a: a performance monitor event (no observable effect on the program)
+        "griddepcontrol" | "setmaxnreg" | "pmevent" => Call::new("mem_nop").build(),
+        // brkpt: "suspends execution"; with no debugger attached the kernel stops as trap does
+        "brkpt" if ops.is_empty() => Some(Ok(ast::Instruction::Trap {})),
         "ldu" => {
             let [d, a] = ops else { return err("ldu operands") };
             let Some(a) = addr(a) else { return err("ldu address") };
-            let t = m.iter().rev().find_map(|x| scalar(x))?;
+            let t = m.iter().rev().find_map(|x| if *x == "b128" { Some(ScalarType::B128) } else { scalar(x) })?;
             let vec = m.iter().find_map(|x| match *x {
                 "v2" => Some(2u8),
                 "v4" => Some(4),
@@ -799,9 +938,28 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                 arguments: ast::LdArgs { dst: d.op.clone(), src: a },
             }))
         }
-        // fence.proxy.* (asynchronous operations complete at issue), and the fence forms the grammar lacks: a
-        // SIMD group runs until a barrier, so no reordering is observable
-        "fence" if ops.len() <= 2 => Call::new("mem_fence").build(),
+        // a fence with a .sem (9.7.15.4): fence.sc / acq_rel / acquire / release.scope, fence.mbarrier_init.release,
+        // the .sync_restrict forms, and the proxy fences with a .sem (fence.proxy.proxykind.sem.scope, the
+        // uni-directional .tensormap::generic / .async::generic / fabric forms, fence.alias.sync_restrict::read): each
+        // takes part in release / acquire patterns between threads, so it is a memory fence of its scope (a cluster
+        // is ordered at the device's); SIMD groups run concurrently and memory is weakly ordered on Metal
+        // (fence.scope without a .sem is fence.acq_rel.scope)
+        "fence" if ops.len() <= 2
+            && (!has(m, "proxy") || ["sc", "acq_rel", "acquire", "release"].iter().any(|s| has(m, s))) => {
+            let data = if has(m, "cta") {
+                crate::MemScope::Cta
+            } else if has(m, "sys") {
+                crate::MemScope::Sys
+            } else {
+                crate::MemScope::Gpu
+            };
+            Some(Ok(ast::Instruction::Membar { data }))
+        }
+        // the bi-directional proxy fences without a .sem, fence.proxy.proxykind and its synonym membar.proxy.proxykind:
+        // they order one thread's accesses between proxies, and the asynchronous proxies' operations complete at issue
+        // here (aliased addresses are one location), so they are ordered already
+        "fence" if ops.is_empty() && has(m, "proxy") => Call::new("mem_fence").build(),
+        "membar" if ops.is_empty() && m.first() == Some(&"proxy") => Call::new("mem_fence").build(),
         "isspacep" => {
             // isspacep.space p, a;  a is a generic address (decided statically, air_lower.cpp resolveIsSpacep)
             let [p, a] = ops else { return err("isspacep operands") };

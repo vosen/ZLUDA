@@ -1,0 +1,56 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// .alias bar, foo: "Program can use either fAlias or fAlisee identifiers to reference function defined with fAliasee"
+// spec: PTX ISA 11.3.3 .alias
+.visible .func (.param .u32 r) twice(.param .u32 p)
+{
+    .reg .u32 %v;
+    ld.param.u32 %v, [p];
+    mad.lo.u32 %v, %v, 2, 7;
+    st.param.u32 [r], %v;
+    ret;
+}
+.visible .func (.param .u32 r) twice_alias(.param .u32 p);
+.alias twice_alias, twice;
+
+.visible .entry k(.param .u64 p_out)
+{
+    .reg .u32 %t, %x, %y;
+    .reg .u64 %o, %a;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    {
+        .param .u32 pa;
+        .param .u32 ra;
+        st.param.u32 [pa], %t;
+        call (ra), twice, (pa);
+        ld.param.u32 %x, [ra];
+    }
+    {
+        .param .u32 pb;
+        .param .u32 rb;
+        st.param.u32 [pb], %x;
+        call (rb), twice_alias, (pb);
+        ld.param.u32 %y, [rb];
+    }
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch k <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    21, 25, 29, 33, 37, 41, 45, 49,
+    53, 57, 61, 65, 69, 73, 77, 81,
+    85, 89, 93, 97, 101, 105, 109, 113,
+    117, 121, 125, 129, 133, 137, 141, 145,
+    149, 153, 157, 161, 165, 169, 173, 177,
+    181, 185, 189, 193, 197, 201, 205, 209,
+    213, 217, 221, 225, 229, 233, 237, 241,
+    245, 249, 253, 257, 261, 265, 269, 273
+};

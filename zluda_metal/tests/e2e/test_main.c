@@ -494,6 +494,204 @@ static void test_device_globals(CUmodule m)
     report("device_globals (__device__ variables via cuModuleGetGlobal, __constant__ table)", before);
 }
 
+// samples xs/ys through texture t with tex2d_sample; out holds 4 floats per sample
+static void sample2d(CUmodule m, CUtexObject t, const float *xs, const float *ys, int n, float *out)
+{
+    CUdeviceptr dx = dalloc(n * 4), dy = dalloc(n * 4), dout = dalloc(n * 16);
+    CU(cuMemcpyHtoD(dx, xs, n * 4));
+    CU(cuMemcpyHtoD(dy, ys, n * 4));
+    void *args[] = {&t, &dx, &dy, &dout, &n};
+    CU(cuLaunchKernel(get(m, "tex2d_sample"), 1, 1, 1, 64, 1, 1, 0, NULL, args, NULL));
+    CU(cuMemcpyDtoH(out, dout, n * 16));
+    cuMemFree(dx);
+    cuMemFree(dy);
+    cuMemFree(dout);
+}
+
+static int near(float a, float b) { return fabsf(a - b) <= 1e-3f * fmaxf(1.0f, fabsf(b)); }
+
+static void test_textures(CUmodule m)
+{
+    int before = failures;
+    enum { W = 8, H = 4 };
+    // a W x H single-channel float array: texel (x, y) = x + 10 y
+    float img[H][W];
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            img[y][x] = (float)(x + 10 * y);
+    CUDA_ARRAY_DESCRIPTOR ad = {W, H, 0x20 /* FLOAT */, 1};
+    CUarray arr;
+    CU(cuArrayCreate_v2(&arr, &ad));
+    CUDA_MEMCPY2D cp = {0};
+    cp.srcMemoryType = 1; // host
+    cp.srcHost = img;
+    cp.srcPitch = W * 4;
+    cp.dstMemoryType = 3; // array
+    cp.dstArray = arr;
+    cp.WidthInBytes = W * 4;
+    cp.Height = H;
+    CU(cuMemcpy2D_v2(&cp));
+    CUDA_RESOURCE_DESC rd;
+    memset(&rd, 0, sizeof rd);
+    rd.resType = 0; // array
+    rd.res.array.hArray = arr;
+    CUDA_TEXTURE_DESC td;
+    memset(&td, 0, sizeof td);
+    td.addressMode[0] = td.addressMode[1] = 1; // clamp
+    CUtexObject tp, tl, tn;
+    CU(cuTexObjectCreate(&tp, &rd, &td, NULL)); // point, unnormalized
+    td.filterMode = 1;
+    CU(cuTexObjectCreate(&tl, &rd, &td, NULL)); // linear, unnormalized
+    td.flags = 2;                               // normalized coordinates
+    td.addressMode[0] = td.addressMode[1] = 0;  // wrap
+    td.filterMode = 0;
+    CU(cuTexObjectCreate(&tn, &rd, &td, NULL));
+    CUDA_RESOURCE_DESC back;
+    CU(cuTexObjectGetResourceDesc(&back, tp));
+    check("texture resource desc", back.resType == 0 && back.res.array.hArray == arr, "round trip");
+
+    float xs[6] = {0.5f, 3.5f, 7.5f, 100.0f, -3.0f, 2.0f}, ys[6] = {0.5f, 2.5f, 3.5f, 1.5f, 0.5f, 1.0f}, out[6 * 4];
+    sample2d(m, tp, xs, ys, 6, out);
+    float want_p[6] = {0, 23, 37, 17, 0, 12};
+    int bad = 0;
+    for (int i = 0; i < 6; i++)
+        bad += !near(out[4 * i], want_p[i]) || out[4 * i + 1] != 0 || out[4 * i + 3] != 1;
+    check("tex2D point/clamp", bad == 0, "texels");
+    // linear: (1.0, 0.5) lies halfway between texels 0 and 1 of row 0; (2.0, 1.0) between rows 0 and 1, x 1 and 2
+    float xl[3] = {1.0f, 2.0f, 4.25f}, yl[3] = {0.5f, 1.0f, 2.5f}, wl[3] = {0.5f, 6.5f, 23.75f};
+    sample2d(m, tl, xl, yl, 3, out);
+    bad = 0;
+    for (int i = 0; i < 3; i++)
+        bad += !near(out[4 * i], wl[i]);
+    check("tex2D linear", bad == 0, "filtered values");
+    if (bad)
+        printf("  linear got %g %g %g\n", out[0], out[4], out[8]);
+    // normalized + wrap: u = (x + 0.5) / W, 1.25 wraps to 0.25
+    float xn[2] = {(3 + 0.5f) / W, 1.0f + (2 + 0.5f) / W}, yn[2] = {(1 + 0.5f) / H, -1.0f + (3 + 0.5f) / H};
+    sample2d(m, tn, xn, yn, 2, out);
+    check("tex2D normalized/wrap", near(out[0], 13) && near(out[4], 32), "wrapped texels");
+
+    // a surface over a float array: write then read in one kernel, and copy the array back to the host
+    CUDA_ARRAY3D_DESCRIPTOR sd = {W, H, 0, 0x20, 1, 0x02 /* SURFACE_LDST */};
+    CUarray sarr;
+    CU(cuArray3DCreate_v2(&sarr, &sd));
+    CUDA_RESOURCE_DESC sr;
+    memset(&sr, 0, sizeof sr);
+    sr.resType = 0;
+    sr.res.array.hArray = sarr;
+    CUsurfObject so;
+    CU(cuSurfObjectCreate(&so, &sr));
+    CUdeviceptr dout = dalloc(W * H * 4);
+    int w = W, h = H;
+    void *args[] = {&so, &dout, &w, &h};
+    CU(cuLaunchKernel(get(m, "surf2d_rw"), 1, H, 1, 32, 1, 1, 0, NULL, args, NULL));
+    float sv[H][W], rv[H][W];
+    CU(cuMemcpyDtoH(rv, dout, sizeof rv));
+    memset(&cp, 0, sizeof cp);
+    cp.srcMemoryType = 3;
+    cp.srcArray = sarr;
+    cp.dstMemoryType = 1;
+    cp.dstHost = sv;
+    cp.dstPitch = W * 4;
+    cp.WidthInBytes = W * 4;
+    cp.Height = H;
+    CU(cuMemcpy2D_v2(&cp));
+    bad = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            bad += sv[y][x] != (float)(x + 100 * y) || rv[y][x] != 2.0f * (float)(x + 100 * y);
+    check("surf2Dwrite/surf2Dread + array copy back", bad == 0, "surface texels");
+
+    // a texture over pitched linear memory (rows padded)
+    CUdeviceptr pm;
+    size_t pitch;
+    CU(cuMemAllocPitch_v2(&pm, &pitch, W * 4, H, 4));
+    cp.srcMemoryType = 1;
+    cp.srcHost = img;
+    cp.srcPitch = W * 4;
+    cp.srcArray = 0;
+    cp.dstMemoryType = 2;
+    cp.dstDevice = pm;
+    cp.dstPitch = pitch;
+    cp.dstHost = 0;
+    CU(cuMemcpy2D_v2(&cp));
+    memset(&rd, 0, sizeof rd);
+    rd.resType = 3; // pitch2D
+    rd.res.pitch2D.devPtr = pm;
+    rd.res.pitch2D.format = 0x20;
+    rd.res.pitch2D.numChannels = 1;
+    rd.res.pitch2D.width = W;
+    rd.res.pitch2D.height = H;
+    rd.res.pitch2D.pitchInBytes = pitch;
+    memset(&td, 0, sizeof td);
+    td.addressMode[0] = td.addressMode[1] = 1;
+    CUtexObject tpitch;
+    CU(cuTexObjectCreate(&tpitch, &rd, &td, NULL));
+    float xp[2] = {5.5f, 6.5f}, yp[2] = {3.5f, 2.5f};
+    sample2d(m, tpitch, xp, yp, 2, out);
+    check("tex2D pitch2D", near(out[0], 35) && near(out[4], 26), "pitched texels");
+
+    // tex1Dfetch over linear int memory, uchar4 array read as normalized floats
+    int lin[64];
+    for (int i = 0; i < 64; i++)
+        lin[i] = i * i - 7;
+    CUdeviceptr dl = dalloc(sizeof lin), dli = dalloc(sizeof lin);
+    CU(cuMemcpyHtoD(dl, lin, sizeof lin));
+    memset(&rd, 0, sizeof rd);
+    rd.resType = 2; // linear
+    rd.res.linear.devPtr = dl;
+    rd.res.linear.format = 0x0a; // SIGNED_INT32
+    rd.res.linear.numChannels = 1;
+    rd.res.linear.sizeInBytes = sizeof lin;
+    memset(&td, 0, sizeof td);
+    td.flags = 1; // read as integer
+    CUtexObject t1;
+    CU(cuTexObjectCreate(&t1, &rd, &td, NULL));
+    int n = 64, got[64];
+    void *a1[] = {&t1, &dli, &n};
+    CU(cuLaunchKernel(get(m, "tex1d_fetch"), 1, 1, 1, 64, 1, 1, 0, NULL, a1, NULL));
+    CU(cuMemcpyDtoH(got, dli, sizeof got));
+    bad = 0;
+    for (int i = 0; i < 64; i++)
+        bad += got[i] != lin[i];
+    check("tex1Dfetch linear int", bad == 0, "fetched values");
+
+    unsigned char rgba[2][2][4] = {{{0, 51, 255, 102}, {255, 0, 0, 255}}, {{1, 2, 3, 4}, {10, 20, 30, 40}}};
+    CUDA_ARRAY_DESCRIPTOR cd = {2, 2, 0x01 /* UNSIGNED_INT8 */, 4};
+    CUarray carr;
+    CU(cuArrayCreate_v2(&carr, &cd));
+    CU(cuMemcpyHtoA_v2(carr, 0, rgba, sizeof rgba));
+    unsigned char rb[2][2][4];
+    CU(cuMemcpyAtoH_v2(rb, carr, 0, sizeof rb));
+    check("HtoA / AtoH", memcmp(rb, rgba, sizeof rb) == 0, "array bytes");
+    memset(&rd, 0, sizeof rd);
+    rd.resType = 0;
+    rd.res.array.hArray = carr;
+    memset(&td, 0, sizeof td);
+    CUtexObject tc;
+    CU(cuTexObjectCreate(&tc, &rd, &td, NULL));
+    float xc[1] = {0.5f}, yc[1] = {0.5f};
+    sample2d(m, tc, xc, yc, 1, out);
+    check("tex2D uchar4 normalized float", near(out[0], 0) && near(out[1], 0.2f) && near(out[2], 1) && near(out[3], 0.4f),
+          "channels");
+
+    CU(cuTexObjectDestroy(tp));
+    CU(cuTexObjectDestroy(tl));
+    CU(cuTexObjectDestroy(tn));
+    CU(cuTexObjectDestroy(tpitch));
+    CU(cuTexObjectDestroy(t1));
+    CU(cuTexObjectDestroy(tc));
+    CU(cuSurfObjectDestroy(so));
+    CU(cuArrayDestroy(arr));
+    CU(cuArrayDestroy(sarr));
+    CU(cuArrayDestroy(carr));
+    cuMemFree(pm);
+    cuMemFree(dl);
+    cuMemFree(dli);
+    cuMemFree(dout);
+    report("textures and surfaces (arrays, pitch2D, linear, point/linear filtering, wrap/clamp)", before);
+}
+
 static void test_api(void)
 {
     int before = failures;
@@ -570,6 +768,7 @@ int main(int argc, char **argv)
     test_math(m);
     test_shared_scan(m);
     test_device_globals(m);
+    test_textures(m);
     CU(cuModuleUnload(m));
     CU(cuCtxDestroy(ctx));
     printf("%d checks, %d failures\n", checks, failures);

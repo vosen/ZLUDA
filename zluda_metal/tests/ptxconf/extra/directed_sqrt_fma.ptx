@@ -1,0 +1,72 @@
+// ZLUDA: square roots and fused multiply-adds with a directed rounding in a kernel whose every instruction has that
+// rounding (the region's mode: ZLUDA emits the plain intrinsics; air_lower.cpp resolveFPModes makes them
+// constrained, they were rounded to nearest). Expected bits from exact rational arithmetic.
+// Run: ptxconf.py --backend agx tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry k_rz(.param .u64 px, .param .u64 py, .param .u64 pz, .param .u64 qx, .param .u64 qy, .param .u64 qz,
+    .param .u64 os, .param .u64 of, .param .u64 ss, .param .u64 sf)
+{
+    .reg .b32 %r<4>; .reg .b64 %rd<24>; .reg .f64 %fd<8>; .reg .f32 %f<8>;
+    mov.u32 %r0, %tid.x; mul.wide.u32 %rd1, %r0, 8; mul.wide.u32 %rd2, %r0, 4;
+    ld.param.u64 %rd3, [px]; add.s64 %rd3, %rd3, %rd1; ld.global.f64 %fd1, [%rd3];
+    ld.param.u64 %rd4, [py]; add.s64 %rd4, %rd4, %rd1; ld.global.f64 %fd2, [%rd4];
+    ld.param.u64 %rd5, [pz]; add.s64 %rd5, %rd5, %rd1; ld.global.f64 %fd3, [%rd5];
+    ld.param.u64 %rd6, [qx]; add.s64 %rd6, %rd6, %rd2; ld.global.f32 %f1, [%rd6];
+    ld.param.u64 %rd7, [qy]; add.s64 %rd7, %rd7, %rd2; ld.global.f32 %f2, [%rd7];
+    ld.param.u64 %rd8, [qz]; add.s64 %rd8, %rd8, %rd2; ld.global.f32 %f3, [%rd8];
+    sqrt.rz.f64 %fd4, %fd1; fma.rz.f64 %fd5, %fd1, %fd2, %fd3;
+    sqrt.rz.f32 %f4, %f1; fma.rz.f32 %f5, %f1, %f2, %f3;
+    ld.param.u64 %rd9, [os]; add.s64 %rd9, %rd9, %rd1; st.global.f64 [%rd9], %fd4;
+    ld.param.u64 %rd10, [of]; add.s64 %rd10, %rd10, %rd1; st.global.f64 [%rd10], %fd5;
+    ld.param.u64 %rd11, [ss]; add.s64 %rd11, %rd11, %rd2; st.global.f32 [%rd11], %f4;
+    ld.param.u64 %rd12, [sf]; add.s64 %rd12, %rd12, %rd2; st.global.f32 [%rd12], %f5;
+    ret;
+}
+
+.visible .entry k_rp(.param .u64 px, .param .u64 py, .param .u64 pz, .param .u64 qx, .param .u64 qy, .param .u64 qz,
+    .param .u64 os, .param .u64 of, .param .u64 ss, .param .u64 sf)
+{
+    .reg .b32 %r<4>; .reg .b64 %rd<24>; .reg .f64 %fd<8>; .reg .f32 %f<8>;
+    mov.u32 %r0, %tid.x; mul.wide.u32 %rd1, %r0, 8; mul.wide.u32 %rd2, %r0, 4;
+    ld.param.u64 %rd3, [px]; add.s64 %rd3, %rd3, %rd1; ld.global.f64 %fd1, [%rd3];
+    ld.param.u64 %rd4, [py]; add.s64 %rd4, %rd4, %rd1; ld.global.f64 %fd2, [%rd4];
+    ld.param.u64 %rd5, [pz]; add.s64 %rd5, %rd5, %rd1; ld.global.f64 %fd3, [%rd5];
+    ld.param.u64 %rd6, [qx]; add.s64 %rd6, %rd6, %rd2; ld.global.f32 %f1, [%rd6];
+    ld.param.u64 %rd7, [qy]; add.s64 %rd7, %rd7, %rd2; ld.global.f32 %f2, [%rd7];
+    ld.param.u64 %rd8, [qz]; add.s64 %rd8, %rd8, %rd2; ld.global.f32 %f3, [%rd8];
+    sqrt.rp.f64 %fd4, %fd1; fma.rp.f64 %fd5, %fd1, %fd2, %fd3;
+    sqrt.rp.f32 %f4, %f1; fma.rp.f32 %f5, %f1, %f2, %f3;
+    ld.param.u64 %rd9, [os]; add.s64 %rd9, %rd9, %rd1; st.global.f64 [%rd9], %fd4;
+    ld.param.u64 %rd10, [of]; add.s64 %rd10, %rd10, %rd1; st.global.f64 [%rd10], %fd5;
+    ld.param.u64 %rd11, [ss]; add.s64 %rd11, %rd11, %rd2; st.global.f32 [%rd11], %f4;
+    ld.param.u64 %rd12, [sf]; add.s64 %rd12, %rd12, %rd2; st.global.f32 [%rd12], %f5;
+    ret;
+}
+
+.buffer X .u64 = { 4611686018427387904, 4613937818241073152, 4602776997644523589, 4621819117588971520, 9094988921128908188, 118622047889322841, 4619567317775286272, 4591870180066957722 };
+.buffer Y .u64 = { 4609434218613702656, 13835621005235585024, 4614162998222441677, 4599075939470750515, 4457293557087583675, 4724470029964279808, 13827852295878370918, 4607632778762754458 };
+.buffer Z .u64 = { 4591870180066957722, 4607182418800017408, 13822988408280810783, 4352464011485697175, 18168793919187977823, 4611686018427387904, 4617878467915022336, 13815962792862112809 };
+.buffer A .u32 = { 1073741824, 1077936128, 1057147480, 1092616192, 1900671690, 228737632, 1088421888, 1036831949 };
+.buffer B .u32 = { 1069547520, 3222274048, 1078355558, 1050253722, 786163455, 1283818416, 3207803699, 1066192077 };
+.buffer C .u32 = { 1036831949, 1065353216, 3198744003, 814313567, 3909376337, 1073741824, 1085276160, 3185657774 };
+.buffer Srz .u64 [8];
+.buffer Frz .u64 [8];
+.buffer Trz .u32 [8];
+.buffer Grz .u32 [8];
+.launch k_rz <<< 1, 8 >>> (X, Y, Z, A, B, C, Srz, Frz, Trz, Grz);
+.expect Srz .u64 = { 4609047870845172684, 4610479282544200874, 4604613319596224875, 4614303235046005586, 6850974717710472879, 2362753625475748981, 4613140121109330153, 4599368272914696463 };
+.expect Frz .u64 = { 4614162998222441676, 13841531979746508800, 4608325387349447766, 4613937818241073151, 8697610172735443920, 4611686018427387904, 4603579539098121014, 4355160983652364452 };
+.expect Trz .u32 = { 1068827891, 1071494103, 1060567896, 1078616769, 1482907561, 646978940, 1076450301, 1050798235 };
+.expect Grz .u32 = { 1078355558, 3233284096, 1067482160, 1077936128, 3909376250, 1073741824, 1058642331, 832485458 };
+.buffer Srp .u64 [8];
+.buffer Frp .u64 [8];
+.buffer Trp .u32 [8];
+.buffer Grp .u32 [8];
+.launch k_rp <<< 1, 8 >>> (X, Y, Z, A, B, C, Srp, Frp, Trp, Grp);
+.expect Srp .u64 = { 4609047870845172685, 4610479282544200875, 4604613319596224876, 4614303235046005587, 6850974717710472880, 2362753625475748982, 4613140121109330154, 4599368272914696464 };
+.expect Frp .u64 = { 4614162998222441677, 13841531979746508800, 4608325387349447767, 4613937818241073152, 8697610172735443920, 4611686018427387905, 4603579539098121014, 4355160983652364452 };
+.expect Trp .u32 = { 1068827892, 1071494104, 1060567897, 1078616770, 1482907562, 646978941, 1076450302, 1050798236 };
+.expect Grp .u32 = { 1078355559, 3233284096, 1067482161, 1077936129, 3909376250, 1073741825, 1058642331, 832485458 };

@@ -914,7 +914,15 @@ fn join_modes(
                 kernel_attributes: None,
                 ..
             }) => {
-                let ret_bb = cfg.functions_rets.get(name).unwrap();
+                // a function without `ret` (its paths end in exit or trap) never returns to a caller: as for a
+                // declaration in fixup_function_calls, its entry block stands in for the return block
+                let ret_bb = match cfg.functions_rets.get(name) {
+                    Some(bb) => bb,
+                    None => match cfg.basic_blocks.get(name) {
+                        Some(bb) => bb,
+                        None => return Some(Err(error_unreachable())),
+                    },
+                };
                 let weights = cfg.graph.node_weight(*ret_bb).unwrap();
                 let modes = ResolvedInstructionModes {
                     denormal_f32: weights.denormal_f32.exit.map(DenormalMode::to_ftz),
@@ -2124,6 +2132,13 @@ enum ExtendedMode<T: Eq + PartialEq> {
     Kernel(SpirvWord),
 }
 
+/// mma / wgmma / wmma / tcgen05.mma helpers (ptx_parser helper_table matrix.rs, tensor.rs)
+fn is_matrix_helper(name: &str) -> bool {
+    ["mma", "wgmma", "wmma", "tcgen05_mma"]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
 fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
     match inst {
         // TODO: review it when implementing virtual calls
@@ -2137,7 +2152,6 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
         | ast::Instruction::Ld { .. }
         | ast::Instruction::St { .. }
         | ast::Instruction::Prmt { .. }
-        | ast::Instruction::Helper { .. }
         | ast::Instruction::Activemask { .. }
         | ast::Instruction::Membar { .. }
         | ast::Instruction::Trap {}
@@ -2180,7 +2194,6 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
         | ast::Instruction::ReduxSync { .. }
         | ast::Instruction::GridDepControl { .. }
         | ast::Instruction::LdMatrix { .. }
-        | ast::Instruction::Mma { .. }
         | ast::Instruction::Prefetch { .. }
         | ast::Instruction::CreatePolicyFractional { .. }
         | ast::Instruction::Dp2a { .. }
@@ -2189,6 +2202,17 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
         | ast::Instruction::Suld { .. }
         | ast::Instruction::Sust { .. }
         | ast::Instruction::Copysign { .. } => InstructionModes::none(),
+        // the other helpers (ptx_parser helper_table) are exact or apply their .ftz and rounding themselves
+        ast::Instruction::Helper { data, .. } if !is_matrix_helper(&data.name) => InstructionModes::none(),
+        // mma and the helper library's matrix products sum in plain binary32 operations in the fast modes, which
+        // expect subnormals kept and rounding to nearest. Without a mode of their own they took the kernel's, which
+        // flushes where no other instruction keeps subnormals: an mma-only kernel lost subnormal products.
+        ast::Instruction::Mma { .. } | ast::Instruction::Helper { .. } => InstructionModes {
+            denormal_f32: Some(DenormalMode::Preserve),
+            denormal_f16f64: Some(DenormalMode::Preserve),
+            rounding_f32: Some(RoundingMode::NearestEven),
+            rounding_f16f64: Some(RoundingMode::NearestEven),
+        },
         ast::Instruction::Add {
             data: ast::ArithDetails::Integer(_),
             ..

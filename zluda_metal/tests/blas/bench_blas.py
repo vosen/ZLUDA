@@ -7,6 +7,7 @@ made (one JSON line per launch). Results are not checked here (tests/blas/test_b
   bench_blas.py [--lib LIB] [-k SUBSTR] [--json OUT]
 """
 import argparse
+import collections
 import ctypes
 import json
 import os
@@ -38,7 +39,20 @@ def cases():
             f = "cublasSgemm_v2" if dt == np.float32 else "cublasDgemm_v2"
             return getattr(b.l, f)(b.h, ta, tb, m, n, k, ctypes.byref(al), c_void_p(pa), lda, c_void_p(pb), ldb,
                                    ctypes.byref(be), c_void_p(pc), m)
-        return ("%sgemm %dx%dx%d" % ("s" if dt == np.float32 else "d", m, n, k), run)
+        t = "" if ta == tb == 0 else " " + "NT"[ta] + "NT"[tb]
+        return ("%sgemm %dx%dx%d%s" % ("s" if dt == np.float32 else "d", m, n, k, t), run)
+
+    def batched(m, n, k, batch):
+        def run(b):
+            pa = b.dev(rng.standard_normal(m * k * batch).astype(np.float32))
+            pb = b.dev(rng.standard_normal(k * n * batch).astype(np.float32))
+            pc = b.dev(np.zeros(m * n * batch, np.float32))
+            al, be = ctypes.c_float(1.0), ctypes.c_float(0.0)
+            ll = ctypes.c_longlong
+            return b.l.cublasSgemmStridedBatched(b.h, 0, 0, m, n, k, ctypes.byref(al), c_void_p(pa), m, ll(m * k),
+                                                 c_void_p(pb), k, ll(k * n), ctypes.byref(be), c_void_p(pc), m,
+                                                 ll(m * n), batch)
+        return ("sgemm batched %dx%dx%d x%d" % (m, n, k, batch), run)
 
     def hgemm(m, n, k):
         def run(b):
@@ -50,6 +64,16 @@ def cases():
             return b.l.cublasHgemm(b.h, 0, 0, m, n, k, ctypes.byref(one), c_void_p(pa), m, c_void_p(pb), k,
                                    ctypes.byref(zero), c_void_p(pc), m)
         return ("hgemm %dx%dx%d" % (m, n, k), run)
+
+    def gemm_i8(m, n, k):
+        def run(b):
+            pa = b.dev(rng.integers(-128, 128, m * k, dtype=np.int8))
+            pb = b.dev(rng.integers(-128, 128, k * n, dtype=np.int8))
+            pc = b.dev(np.zeros(m * n, np.int32))
+            al, be = ctypes.c_int32(1), ctypes.c_int32(0)
+            return b.l.cublasGemmEx(b.h, 0, 0, m, n, k, ctypes.byref(al), c_void_p(pa), 3, m, c_void_p(pb), 3, k,
+                                    ctypes.byref(be), c_void_p(pc), 10, m, 72, 0)
+        return ("gemmex i8 %dx%dx%d" % (m, n, k), run)
 
     def gemv(dt, m, n, t):
         def run(b):
@@ -85,13 +109,37 @@ def cases():
             return b.l.cublasIsamax_v2(b.h, n, c_void_p(px), 1, ctypes.byref(r))
         return ("isamax %d" % n, run)
 
+    def trsm(m, n, side=0, uplo=0, trans=0):
+        def run(b):
+            k = m if side == 0 else n
+            a = rng.standard_normal((k, k)).astype(np.float32) * 0.1 + np.eye(k, dtype=np.float32) * 4
+            pa = b.dev(a)
+            pb = b.dev(rng.standard_normal(m * n).astype(np.float32))
+            al = ctypes.c_float(1.0)
+            return b.l.cublasStrsm_v2(b.h, side, uplo, trans, 0, m, n, ctypes.byref(al), c_void_p(pa), k,
+                                      c_void_p(pb), m)
+        return ("strsm %s%s%s %dx%d" % ("LR"[side], "LU"[uplo], "NT"[trans], m, n), run)
+
+    def trsv(n, uplo=0, trans=0):
+        def run(b):
+            a = rng.standard_normal((n, n)).astype(np.float32) * 0.1 + np.eye(n, dtype=np.float32) * 4
+            pa = b.dev(a)
+            px = b.dev(rng.standard_normal(n).astype(np.float32))
+            return b.l.cublasStrsv_v2(b.h, uplo, trans, 0, n, c_void_p(pa), n, c_void_p(px), 1)
+        return ("strsv %s%s %d" % ("LU"[uplo], "NT"[trans], n), run)
+
     out = []
     for s in (256, 512, 1024):
         out.append(gemm(np.float32, s, s, s))
     out += [gemm(np.float32, 250, 250, 250), gemm(np.float32, 500, 500, 500), gemm(np.float32, 1000, 1000, 1000),
-            gemm(np.float32, 255, 257, 129), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
-            hgemm(512, 512, 512), gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
-            gemv(np.float64, 1000, 1000, 0), dot(1000000), nrm2(1000000), amax(1000000)]
+            gemm(np.float32, 255, 257, 129), gemm(np.float32, 40, 40, 40), gemm(np.float32, 100, 100, 100),
+            gemm(np.float32, 50, 41, 70), gemm(np.float32, 512, 512, 512, 1, 0),
+            gemm(np.float32, 512, 512, 512, 0, 1), gemm(np.float32, 512, 512, 512, 1, 1), batched(64, 64, 64, 32),
+            batched(128, 128, 64, 16), gemm(np.float64, 128, 128, 128), hgemm(256, 256, 256),
+            hgemm(512, 512, 512), gemm_i8(256, 256, 256), gemm_i8(512, 512, 512),
+            gemv(np.float32, 1000, 1000, 0), gemv(np.float32, 1000, 1000, 1),
+            gemv(np.float64, 1000, 1000, 0), trsm(256, 256), trsm(512, 512), trsm(500, 300, 1, 1, 1), trsv(200), trsv(200, 1, 1),
+            dot(1000000), nrm2(1000000), amax(1000000)]
     return out
 
 
@@ -122,9 +170,16 @@ def main():
         open(STATS, "w").close()
         st = run(b)
         lines = [json.loads(x) for x in open(STATS)]
+        for x in lines:
+            if x["time_us"] is None:
+                print("  untimed launch: %s %s" % (x["kernel"], x.get("timing_error", "")), flush=True)
         t = sum(x["time_us"] or 0 for x in lines)
         res[name] = t
-        print("%-24s %10.1f us  (%d launches: %s)%s" % (name, t, len(lines), ", ".join(sorted({x["kernel"] for x in lines})),
+        per = collections.Counter()
+        for x in lines:
+            per[x["kernel"]] += x["time_us"] or 0
+        print("%-24s %10.1f us  (%d launches: %s)%s" % (name, t, len(lines),
+                                                         ", ".join("%s %.1f" % kv for kv in per.most_common()),
                                                          "" if st == 0 else "  status %d" % st), flush=True)
     if a.json:
         json.dump(res, open(a.json, "w"), indent=1)

@@ -426,10 +426,12 @@ fn air2agx_flags() -> String {
     // PTX's NaN results are the canonical 0x7fffffff (AGXUsage.rst, canonical-nan)
     // (strict floating point mode only; fast keeps the hardware's NaN bits).
     // Wide constants go in uniform registers, which the launcher fills from the
-    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels.
+    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels. A 32-bit division by a kernel
+    // parameter (in uniforms since the parameter buffer is passed by reference) multiplies by a reciprocal the
+    // launcher computes (extension 7, `launch_values`).
     std::env::var("ZLUDA_AGX_FLAGS").unwrap_or_else(|_| match crate::compile::FpMode::from_env() {
-        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants".into(),
-        _ => "-agx-uniform-constants".into(),
+        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants -agx-launch-divisors".into(),
+        _ => "-agx-uniform-constants -agx-launch-divisors".into(),
     })
 }
 
@@ -875,23 +877,23 @@ impl Kernel {
         // an error of the functional model is the kernel's own fault (src/cuda.rs: a sticky context error)
         let st = res.map_err(|e| format!("{DEVICE_FAULT}{e}"))?;
         last_stats().lock().unwrap().push((r.name.clone(), st.instructions));
-        if let Some(Ok((us, _))) = &timing {
+        if let Some(Ok((us, _, _))) = &timing {
             if us.is_finite() {
                 *SIM_CLOCK_NS.lock().unwrap() += us * 1000.0;
             }
         }
         if let Some(path) = std::env::var_os("ZLUDA_AGX_STATS") {
             use std::io::Write;
-            let (time_us, cycles, err) = match timing {
-                Some(Ok(t)) => (t.0, t.1, String::new()),
-                Some(Err(e)) => (f64::NAN, f64::NAN, e),
-                None => (f64::NAN, f64::NAN, String::new()),
+            let (time_us, cycles, lines, err) = match timing {
+                Some(Ok(t)) => (t.0, t.1, t.2, String::new()),
+                Some(Err(e)) => (f64::NAN, f64::NAN, 0, e),
+                None => (f64::NAN, f64::NAN, 0, String::new()),
             };
             let line = serde_json::json!({
                 "kernel": r.name, "grid": grid, "block": block, "instructions": st.instructions,
                 "time_us": if time_us.is_finite() { serde_json::json!(time_us) } else { serde_json::Value::Null },
                 "core_cycles": if cycles.is_finite() { serde_json::json!(cycles) } else { serde_json::Value::Null },
-                "gprs": r.gprs, "code_bytes": self.code.len(), "timing_error": err,
+                "gprs": r.gprs, "code_bytes": self.code.len(), "code_lines": lines, "timing_error": err,
             });
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let _ = writeln!(f, "{line}");
@@ -902,8 +904,9 @@ impl Kernel {
 }
 
 /// The AGX Performance Simulator's prediction of the dispatch (CUDA-runtime launch profile, each
-/// SIMD group's path from the functional model over the launch's memory): (microseconds, core cycles).
-fn time_dispatch(d: &Dispatch, mem: &Memory, r: &Record) -> Result<(f64, f64), String> {
+/// SIMD group's path from the functional model over the launch's memory): (microseconds, core cycles,
+/// distinct 64-byte code lines the first wave executed).
+fn time_dispatch(d: &Dispatch, mem: &Memory, r: &Record) -> Result<(f64, f64, u64), String> {
     use agx_sim::dispatch::{self, Launch};
     static PARAMS: OnceLock<Result<agx_sim::cost::Params, String>> = OnceLock::new();
     let p = PARAMS.get_or_init(agx_sim::cost::Params::new).as_ref().map_err(|e| e.clone())?;
@@ -926,5 +929,5 @@ fn time_dispatch(d: &Dispatch, mem: &Memory, r: &Record) -> Result<(f64, f64), S
     let prepared = func::PreparedDispatch::new(d)?;
     let tracer = |wg: [u32; 3]| prepared.trace_workgroup(mem, wg);
     let rep = dispatch::simulate_with(&d.code, &l, p, Some(&tracer))?;
-    Ok((rep.time_ns / 1000.0, rep.core_cycles))
+    Ok((rep.time_ns / 1000.0, rep.core_cycles, rep.code_lines))
 }

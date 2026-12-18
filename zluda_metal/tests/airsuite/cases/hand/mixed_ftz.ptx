@@ -1,0 +1,46 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// one kernel with both binary32 denormal behaviours: add.rn.f32 / mul.rn.f32 keep subnormals, add.rn.ftz.f32 /
+// mul.rn.ftz.f32 flush subnormal operands and results to zeros of the same sign.
+// spec: PTX ISA 9.7.3.1 add, 9.7.3.3 mul (.ftz; "By default, subnormal numbers are supported")
+.visible .entry mix(.param .u64 p_in, .param .u64 p_out)
+{
+    .reg .u32 %t;
+    .reg .u64 %p, %o, %off;
+    .reg .f32 %a, %b, %r;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %p, [p_in];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %p, %p, %off;
+    ld.global.f32 %a, [%p];
+    ld.global.f32 %b, [%p+4];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 16;
+    add.u64 %o, %o, %off;
+    add.rn.f32 %r, %a, %b;
+    st.global.f32 [%o], %r;
+    add.rn.ftz.f32 %r, %a, %b;
+    st.global.f32 [%o+4], %r;
+    mul.rn.f32 %r, %a, 0f3F000000;
+    st.global.f32 [%o+8], %r;
+    mul.rn.ftz.f32 %r, %a, 0f3F000000;
+    st.global.f32 [%o+12], %r;
+    ret;
+}
+
+.buffer IN .u32 = {
+    0x1, 0x2, 0x400000, 0x400000, 0x80000010, 0x3, 0x3F800000, 0x1,
+    0x800000, 0x80000001, 0x7FFFFF, 0x1, 0x40000000, 0x3F800000, 0x80400000, 0x80000001
+};
+.buffer OUT .u32 [32];
+.launch mix <<< 1, 8 >>> (IN, OUT);
+.expect OUT .u32 = {
+    0x3, 0x0, 0x0, 0x0, 0x800000, 0x0, 0x200000, 0x0,
+    0x8000000D, 0x0, 0x80000008, 0x80000000, 0x3F800000, 0x3F800000, 0x3F000000, 0x3F000000,
+    0x7FFFFF, 0x800000, 0x400000, 0x0, 0x800000, 0x0, 0x400000, 0x0,
+    0x40400000, 0x40400000, 0x3F800000, 0x3F800000, 0x80400001, 0x80000000, 0x80200000, 0x80000000
+};

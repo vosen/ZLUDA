@@ -1,0 +1,104 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// binary64 conversions and bit handling: ld/st.global.v2.f64, cvt to and from f32 / s32 / u32 / s64 in each
+// rounding mode, cvt.rmi / rpi.f64.f64, mov.b64 {lo, hi} unpacking and packing, min / max / abs / neg,
+// testp.finite / subnormal with selp.
+// spec: PTX ISA 9.7.9.21 cvt (float to integer: saturating; integer to float; float to float), 9.7.9.10 mov
+// (vector unpack / pack), 9.7.4.9 min / 9.7.4.10 max (-0.0 < +0.0), 9.7.4.6 abs, 9.7.4.7 neg, 9.7.4.2 testp
+.visible .entry conv(.param .u64 p_out32, .param .u64 p_out64, .param .u64 p_in)
+{
+    .reg .u32 %t, %lo, %hi, %i, %u;
+    .reg .u64 %o, %q, %p, %off, %l, %z;
+    .reg .f32 %f, %g;
+    .reg .f64 %a, %b, %c, %e, %n, %m, %x;
+    .reg .pred %fin, %sub;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %p, [p_in];
+    cvta.to.global.u64 %p, %p;
+    mul.wide.u32 %off, %t, 16;
+    add.u64 %p, %p, %off;
+    ld.global.v2.f64 {%a, %b}, [%p];
+    ld.param.u64 %o, [p_out32];
+    cvta.to.global.u64 %o, %o;
+    add.u64 %o, %o, %off;
+    cvt.rn.f32.f64 %f, %a;
+    cvt.rz.f32.f64 %g, %a;
+    cvt.rzi.s32.f64 %i, %b;
+    cvt.rpi.u32.f64 %u, %b;
+    st.global.v4.b32 [%o], {%f, %g, %i, %u};
+    ld.param.u64 %q, [p_out64];
+    cvta.to.global.u64 %q, %q;
+    mul.wide.u32 %off, %t, 96;
+    add.u64 %q, %q, %off;
+    cvt.f64.f32 %c, %f;
+    cvt.rni.s64.f64 %l, %b;
+    st.global.v2.b64 [%q], {%c, %l};
+    cvt.rm.f64.s64 %c, %l;
+    cvt.rmi.f64.f64 %e, %a;
+    st.global.v2.f64 [%q+16], {%c, %e};
+    cvt.rpi.f64.f64 %e, %b;
+    mov.b64 {%lo, %hi}, %a;
+    xor.b32 %hi, %hi, 0x80000000;
+    mov.b64 %n, {%lo, %hi};
+    st.global.v2.f64 [%q+32], {%e, %n};
+    min.f64 %m, %a, %b;
+    max.f64 %x, %a, %b;
+    st.global.v2.f64 [%q+48], {%m, %x};
+    abs.f64 %m, %a;
+    neg.f64 %x, %b;
+    st.global.v2.f64 [%q+64], {%m, %x};
+    testp.finite.f64 %fin, %a;
+    testp.subnormal.f64 %sub, %a;
+    selp.f64 %m, 0d3FF0000000000000, 0dBFF0000000000000, %fin;
+    selp.u64 %z, 1, 0, %sub;
+    st.global.v2.b64 [%q+80], {%m, %z};
+    ret;
+}
+
+.buffer IN .f64 = {
+    0d3FF8000000000000, 0dC004000000000000, 0dBFB999999999999A, 0d7E37E43C8800759C,
+    0d00003739A252B281, 0dC01F000000000000, 0d4450000000000001, 0d419D6F3456000000,
+    0d8000000000000000, 0d3FE0000000000000, 0d7FF0000000000000, 0dC415AF1D78B58C40,
+    0d3FD5555555555555, 0dC1E0000000133333, 0d40EFFC0800000000, 0d432FF973CAFA8001
+};
+.buffer O32 .b32 [32];
+.buffer O64 .b64 [96];
+.launch conv <<<1, 8>>> (O32, O64, IN);
+.expect O32 .b32 = {
+    0x3FC00000, 0x3FC00000, 0xFFFFFFFE, 0x00000000,
+    0xBDCCCCCD, 0xBDCCCCCC, 0x7FFFFFFF, 0xFFFFFFFF,
+    0x00000000, 0x00000000, 0xFFFFFFF9, 0x00000000,
+    0x62800000, 0x62800000, 0x075BCD15, 0x075BCD16,
+    0x80000000, 0x80000000, 0x00000000, 0x00000001,
+    0x7F800000, 0x7F800000, 0x80000000, 0x00000000,
+    0x3EAAAAAB, 0x3EAAAAAA, 0x80000000, 0x00000000,
+    0x477FE040, 0x477FE040, 0x7FFFFFFF, 0xFFFFFFFF
+};
+.expect O64 .b64 = {
+    0x3FF8000000000000, 0xFFFFFFFFFFFFFFFE, 0xC000000000000000, 0x3FF0000000000000,
+    0xC000000000000000, 0xBFF8000000000000, 0xC004000000000000, 0x3FF8000000000000,
+    0x3FF8000000000000, 0x4004000000000000, 0x3FF0000000000000, 0x0000000000000000,
+    0xBFB99999A0000000, 0x7FFFFFFFFFFFFFFF, 0x43DFFFFFFFFFFFFF, 0xBFF0000000000000,
+    0x7E37E43C8800759C, 0x3FB999999999999A, 0xBFB999999999999A, 0x7E37E43C8800759C,
+    0x3FB999999999999A, 0xFE37E43C8800759C, 0x3FF0000000000000, 0x0000000000000000,
+    0x0000000000000000, 0xFFFFFFFFFFFFFFF8, 0xC020000000000000, 0x0000000000000000,
+    0xC01C000000000000, 0x80003739A252B281, 0xC01F000000000000, 0x00003739A252B281,
+    0x00003739A252B281, 0x401F000000000000, 0x3FF0000000000000, 0x0000000000000001,
+    0x4450000000000000, 0x00000000075BCD16, 0x419D6F3458000000, 0x4450000000000001,
+    0x419D6F3458000000, 0xC450000000000001, 0x419D6F3456000000, 0x4450000000000001,
+    0x4450000000000001, 0xC19D6F3456000000, 0x3FF0000000000000, 0x0000000000000000,
+    0x8000000000000000, 0x0000000000000000, 0x0000000000000000, 0x8000000000000000,
+    0x3FF0000000000000, 0x0000000000000000, 0x8000000000000000, 0x3FE0000000000000,
+    0x0000000000000000, 0xBFE0000000000000, 0x3FF0000000000000, 0x0000000000000000,
+    0x7FF0000000000000, 0x8000000000000000, 0xC3E0000000000000, 0x7FF0000000000000,
+    0xC415AF1D78B58C40, 0xFFF0000000000000, 0xC415AF1D78B58C40, 0x7FF0000000000000,
+    0x7FF0000000000000, 0x4415AF1D78B58C40, 0xBFF0000000000000, 0x0000000000000000,
+    0x3FD5555560000000, 0xFFFFFFFF7FFFFFFF, 0xC1E0000000200000, 0x0000000000000000,
+    0xC1E0000000000000, 0xBFD5555555555555, 0xC1E0000000133333, 0x3FD5555555555555,
+    0x3FD5555555555555, 0x41E0000000133333, 0x3FF0000000000000, 0x0000000000000000,
+    0x40EFFC0800000000, 0x000FFCB9E57D4000, 0x432FF973CAFA8000, 0x40EFFC0000000000,
+    0x432FF973CAFA8002, 0xC0EFFC0800000000, 0x40EFFC0800000000, 0x432FF973CAFA8001,
+    0x40EFFC0800000000, 0xC32FF973CAFA8001, 0x3FF0000000000000, 0x0000000000000000
+};

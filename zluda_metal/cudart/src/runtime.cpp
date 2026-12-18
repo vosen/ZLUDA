@@ -833,9 +833,12 @@ cudaError_t cudaMemcpy2DAsync(void *d, size_t dp_, const void *s, size_t sp, siz
                               cudaStream_t st) {
   return copy2D(d, dp_, s, sp, w, h, k, st, true);
 }
+cudaError_t copy3DArrays(const cudaMemcpy3DParms *p, cudaStream_t st, bool async);
 static cudaError_t copy3D(const cudaMemcpy3DParms *p, cudaStream_t st, bool async) {
-  if (!p || p->srcArray || p->dstArray)
-    return set(p ? cudaErrorNotSupported : cudaErrorInvalidValue);
+  if (!p)
+    return set(cudaErrorInvalidValue);
+  if (p->srcArray || p->dstArray)
+    return copy3DArrays(p, st, async);
   const cudaPitchedPtr &s = p->srcPtr, &d = p->dstPtr;
   size_t sSlice = s.pitch * s.ysize, dSlice = d.pitch * d.ysize;
   for (size_t z = 0; z < p->extent.depth; z++) {
@@ -1134,3 +1137,428 @@ cudaError_t cudaGraphExecDestroy(cudaGraphExec_t e) {
 }
 
 } // extern "C"
+
+// ---- arrays, texture and surface objects: the driver's, with runtime descriptions translated ----
+extern "C" {
+typedef struct CUarray_st *CUarray;
+typedef struct CUmipmappedArray_st *CUmipmappedArray;
+struct CUDA_ARRAY3D_DESCRIPTOR_st {
+  size_t Width, Height, Depth;
+  unsigned Format, NumChannels, Flags;
+};
+struct CUDA_MEMCPY3D_st {
+  size_t srcXInBytes, srcY, srcZ, srcLOD;
+  int srcMemoryType;
+  const void *srcHost;
+  CUdeviceptr srcDevice;
+  CUarray srcArray;
+  void *reserved0;
+  size_t srcPitch, srcHeight;
+  size_t dstXInBytes, dstY, dstZ, dstLOD;
+  int dstMemoryType;
+  void *dstHost;
+  CUdeviceptr dstDevice;
+  CUarray dstArray;
+  void *reserved1;
+  size_t dstPitch, dstHeight;
+  size_t WidthInBytes, Height, Depth;
+};
+struct CUDA_RESOURCE_DESC_st {
+  int resType;
+  unsigned long long res[16];
+  unsigned flags;
+};
+struct CUDA_TEXTURE_DESC_st {
+  int addressMode[3];
+  int filterMode;
+  unsigned flags, maxAnisotropy;
+  int mipmapFilterMode;
+  float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp, borderColor[4];
+  int reserved[12];
+};
+struct CUDA_RESOURCE_VIEW_DESC_st {
+  int format;
+  size_t width, height, depth;
+  unsigned firstMipmapLevel, lastMipmapLevel, firstLayer, lastLayer;
+  unsigned reserved[16];
+};
+CUresult cuArray3DCreate_v2(CUarray *, const CUDA_ARRAY3D_DESCRIPTOR_st *);
+CUresult cuArray3DGetDescriptor_v2(CUDA_ARRAY3D_DESCRIPTOR_st *, CUarray);
+CUresult cuArrayDestroy(CUarray);
+CUresult cuMipmappedArrayCreate(CUmipmappedArray *, const CUDA_ARRAY3D_DESCRIPTOR_st *, unsigned);
+CUresult cuMipmappedArrayGetLevel(CUarray *, CUmipmappedArray, unsigned);
+CUresult cuMipmappedArrayDestroy(CUmipmappedArray);
+CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D_st *);
+CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D_st *, CUstream);
+CUresult cuTexObjectCreate(unsigned long long *, const CUDA_RESOURCE_DESC_st *, const CUDA_TEXTURE_DESC_st *,
+                           const CUDA_RESOURCE_VIEW_DESC_st *);
+CUresult cuTexObjectDestroy(unsigned long long);
+CUresult cuTexObjectGetTextureDesc(CUDA_TEXTURE_DESC_st *, unsigned long long);
+CUresult cuSurfObjectCreate(unsigned long long *, const CUDA_RESOURCE_DESC_st *);
+CUresult cuSurfObjectDestroy(unsigned long long);
+}
+
+namespace {
+enum { CU_MEMORYTYPE_ARRAY_ = 3 };
+// cudaChannelFormatDesc -> (CUarray_format, channels); 0 format: not representable
+void cuFormat(const cudaChannelFormatDesc &d, unsigned *fmt, unsigned *ch) {
+  int bits = d.x;
+  *ch = (d.x > 0) + (d.y > 0) + (d.z > 0) + (d.w > 0);
+  *fmt = 0;
+  if (d.f == cudaChannelFormatKindFloat)
+    *fmt = bits == 16 ? 0x10 : bits == 32 ? 0x20 : 0;
+  else if (d.f == cudaChannelFormatKindUnsigned)
+    *fmt = bits == 8 ? 0x01 : bits == 16 ? 0x02 : bits == 32 ? 0x03 : 0;
+  else if (d.f == cudaChannelFormatKindSigned)
+    *fmt = bits == 8 ? 0x08 : bits == 16 ? 0x09 : bits == 32 ? 0x0a : 0;
+}
+cudaChannelFormatDesc rtFormat(unsigned fmt, unsigned ch) {
+  int bits = (fmt & 0xf) == 1 || fmt == 0x08 ? 8 : fmt == 0x02 || fmt == 0x09 || fmt == 0x10 ? 16 : 32;
+  cudaChannelFormatKind k = fmt >= 0x10   ? cudaChannelFormatKindFloat
+                            : fmt >= 0x08 ? cudaChannelFormatKindSigned
+                                          : cudaChannelFormatKindUnsigned;
+  return cudaCreateChannelDesc(bits, ch > 1 ? bits : 0, ch > 2 ? bits : 0, ch > 3 ? bits : 0, k);
+}
+cudaError_t arrayDesc(CUDA_ARRAY3D_DESCRIPTOR_st *a, const cudaChannelFormatDesc *d, cudaExtent e, unsigned flags) {
+  if (!d)
+    return set(cudaErrorInvalidValue);
+  cuFormat(*d, &a->Format, &a->NumChannels);
+  if (!a->Format || (a->NumChannels != 1 && a->NumChannels != 2 && a->NumChannels != 4))
+    return set(cudaErrorInvalidChannelDescriptor);
+  a->Width = e.width;
+  a->Height = e.height;
+  a->Depth = e.depth;
+  a->Flags = flags;
+  return cudaSuccess;
+}
+// one end of a copy: an array, or memory whose kind is the copy kind's (unified for cudaMemcpyDefault)
+void endPtr(int *type, const void **host, CUdeviceptr *dev, const void *p, bool device, cudaMemcpyKind k) {
+  if (k == cudaMemcpyDefault) {
+    *type = CU_MEMORYTYPE_UNIFIED;
+    *dev = dp(p);
+  } else if (device) {
+    *type = CU_MEMORYTYPE_DEVICE;
+    *dev = dp(p);
+  } else {
+    *type = CU_MEMORYTYPE_HOST;
+    *host = p;
+  }
+}
+bool srcIsDev(cudaMemcpyKind k) { return k == cudaMemcpyDeviceToHost || k == cudaMemcpyDeviceToDevice; }
+bool dstIsDev(cudaMemcpyKind k) { return k == cudaMemcpyHostToDevice || k == cudaMemcpyDeviceToDevice; }
+cudaError_t run3D(CUDA_MEMCPY3D_st &c, cudaStream_t s, bool async) {
+  return chk(async ? cuMemcpy3DAsync_v2(&c, cs(s)) : cuMemcpy3D_v2(&c));
+}
+// A 2D copy with either end an array (nullptr: linear memory at ptr with pitch)
+cudaError_t copyArray2D(cudaArray_t da, size_t dx, size_t dy, void *dptr, size_t dpitch, cudaArray_const_t sa, size_t sx,
+                        size_t sy, const void *sptr, size_t spitch, size_t w, size_t h, cudaMemcpyKind k,
+                        cudaStream_t s, bool async) {
+  ENSURE();
+  CUDA_MEMCPY3D_st c;
+  memset(&c, 0, sizeof c);
+  if (sa) {
+    c.srcMemoryType = CU_MEMORYTYPE_ARRAY_;
+    c.srcArray = (CUarray)sa;
+  } else {
+    endPtr(&c.srcMemoryType, &c.srcHost, &c.srcDevice, sptr, srcIsDev(k), k);
+    c.srcPitch = spitch;
+  }
+  if (da) {
+    c.dstMemoryType = CU_MEMORYTYPE_ARRAY_;
+    c.dstArray = (CUarray)da;
+  } else {
+    const void *hp = nullptr;
+    endPtr(&c.dstMemoryType, &hp, &c.dstDevice, dptr, dstIsDev(k), k);
+    c.dstHost = (void *)hp;
+    c.dstPitch = dpitch;
+  }
+  c.srcXInBytes = sx;
+  c.srcY = sy;
+  c.dstXInBytes = dx;
+  c.dstY = dy;
+  c.WidthInBytes = w;
+  c.Height = h;
+  c.Depth = 1;
+  return run3D(c, s, async);
+}
+} // namespace
+
+struct cudaChannelFormatDesc cudaCreateChannelDesc(int x, int y, int z, int w, enum cudaChannelFormatKind f) {
+  cudaChannelFormatDesc d = {x, y, z, w, f};
+  return d;
+}
+cudaError_t cudaMalloc3DArray(cudaArray_t *a, const cudaChannelFormatDesc *d, cudaExtent e, unsigned int flags) {
+  ENSURE();
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (cudaError_t err = arrayDesc(&ad, d, e, flags))
+    return err;
+  return chk(cuArray3DCreate_v2((CUarray *)a, &ad));
+}
+cudaError_t cudaMallocArray(cudaArray_t *a, const cudaChannelFormatDesc *d, size_t w, size_t h, unsigned int flags) {
+  return cudaMalloc3DArray(a, d, make_cudaExtent(w, h, 0), flags);
+}
+cudaError_t cudaMallocMipmappedArray(cudaMipmappedArray_t *m, const cudaChannelFormatDesc *d, cudaExtent e,
+                                     unsigned int levels, unsigned int flags) {
+  ENSURE();
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (cudaError_t err = arrayDesc(&ad, d, e, flags))
+    return err;
+  return chk(cuMipmappedArrayCreate((CUmipmappedArray *)m, &ad, levels));
+}
+cudaError_t cudaGetMipmappedArrayLevel(cudaArray_t *a, cudaMipmappedArray_const_t m, unsigned int level) {
+  ENSURE();
+  return chk(cuMipmappedArrayGetLevel((CUarray *)a, (CUmipmappedArray)m, level));
+}
+cudaError_t cudaFreeMipmappedArray(cudaMipmappedArray_t m) {
+  ENSURE();
+  return m ? chk(cuMipmappedArrayDestroy((CUmipmappedArray)m)) : cudaSuccess;
+}
+cudaError_t cudaFreeArray(cudaArray_t a) {
+  ENSURE();
+  return a ? chk(cuArrayDestroy((CUarray)a)) : cudaSuccess;
+}
+cudaError_t cudaArrayGetInfo(cudaChannelFormatDesc *d, cudaExtent *e, unsigned int *flags, cudaArray_t a) {
+  ENSURE();
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (CUresult r = cuArray3DGetDescriptor_v2(&ad, (CUarray)a))
+    return chk(r);
+  if (d)
+    *d = rtFormat(ad.Format, ad.NumChannels);
+  if (e)
+    *e = make_cudaExtent(ad.Width, ad.Height, ad.Depth);
+  if (flags)
+    *flags = ad.Flags;
+  return cudaSuccess;
+}
+cudaError_t cudaGetChannelDesc(cudaChannelFormatDesc *d, cudaArray_const_t a) {
+  return cudaArrayGetInfo(d, nullptr, nullptr, (cudaArray_t)a);
+}
+cudaError_t cudaMemcpy2DToArray(cudaArray_t dst, size_t wo, size_t ho, const void *src, size_t sp, size_t w, size_t h,
+                                cudaMemcpyKind k) {
+  return copyArray2D(dst, wo, ho, nullptr, 0, nullptr, 0, 0, src, sp, w, h, k, 0, false);
+}
+cudaError_t cudaMemcpy2DToArrayAsync(cudaArray_t dst, size_t wo, size_t ho, const void *src, size_t sp, size_t w,
+                                     size_t h, cudaMemcpyKind k, cudaStream_t s) {
+  return copyArray2D(dst, wo, ho, nullptr, 0, nullptr, 0, 0, src, sp, w, h, k, s, true);
+}
+cudaError_t cudaMemcpy2DFromArray(void *dst, size_t dpitch, cudaArray_const_t src, size_t wo, size_t ho, size_t w,
+                                  size_t h, cudaMemcpyKind k) {
+  return copyArray2D(nullptr, 0, 0, dst, dpitch, src, wo, ho, nullptr, 0, w, h, k, 0, false);
+}
+cudaError_t cudaMemcpy2DFromArrayAsync(void *dst, size_t dpitch, cudaArray_const_t src, size_t wo, size_t ho,
+                                       size_t w, size_t h, cudaMemcpyKind k, cudaStream_t s) {
+  return copyArray2D(nullptr, 0, 0, dst, dpitch, src, wo, ho, nullptr, 0, w, h, k, s, true);
+}
+cudaError_t cudaMemcpy2DArrayToArray(cudaArray_t dst, size_t dwo, size_t dho, cudaArray_const_t src, size_t swo,
+                                     size_t sho, size_t w, size_t h, cudaMemcpyKind k) {
+  return copyArray2D(dst, dwo, dho, nullptr, 0, src, swo, sho, nullptr, 0, w, h, k, 0, false);
+}
+// the deprecated 1D forms: count bytes from (wOffset, hOffset), wrapping into the following rows
+cudaError_t cudaMemcpyToArray(cudaArray_t dst, size_t wo, size_t ho, const void *src, size_t n, cudaMemcpyKind k) {
+  ENSURE();
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (CUresult r = cuArray3DGetDescriptor_v2(&ad, (CUarray)dst))
+    return chk(r);
+  size_t row = ad.Width * ((ad.Format & 0xf) == 1 || ad.Format == 0x08 ? 1 : ad.Format == 0x02 || ad.Format == 0x09 || ad.Format == 0x10 ? 2 : 4) * ad.NumChannels;
+  if (wo == 0 && n % row == 0)
+    return cudaMemcpy2DToArray(dst, 0, ho, src, row, row, n / row, k);
+  if (wo + n <= row)
+    return cudaMemcpy2DToArray(dst, wo, ho, src, n, n, 1, k);
+  return set(cudaErrorInvalidValue);
+}
+cudaError_t cudaMemcpyFromArray(void *dst, cudaArray_const_t src, size_t wo, size_t ho, size_t n, cudaMemcpyKind k) {
+  ENSURE();
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (CUresult r = cuArray3DGetDescriptor_v2(&ad, (CUarray)src))
+    return chk(r);
+  size_t row = ad.Width * ((ad.Format & 0xf) == 1 || ad.Format == 0x08 ? 1 : ad.Format == 0x02 || ad.Format == 0x09 || ad.Format == 0x10 ? 2 : 4) * ad.NumChannels;
+  if (wo == 0 && n % row == 0)
+    return cudaMemcpy2DFromArray(dst, row, src, 0, ho, row, n / row, k);
+  if (wo + n <= row)
+    return cudaMemcpy2DFromArray(dst, n, src, wo, ho, n, 1, k);
+  return set(cudaErrorInvalidValue);
+}
+
+namespace {
+void resourceDesc(CUDA_RESOURCE_DESC_st *r, const cudaResourceDesc *d) {
+  memset(r, 0, sizeof *r);
+  r->resType = d->resType;
+  unsigned fmt, ch;
+  switch (d->resType) {
+  case cudaResourceTypeArray:
+    r->res[0] = (unsigned long long)(uintptr_t)d->res.array.array;
+    break;
+  case cudaResourceTypeMipmappedArray:
+    r->res[0] = (unsigned long long)(uintptr_t)d->res.mipmap.mipmap;
+    break;
+  case cudaResourceTypeLinear:
+    cuFormat(d->res.linear.desc, &fmt, &ch);
+    r->res[0] = dp(d->res.linear.devPtr);
+    r->res[1] = fmt | (unsigned long long)ch << 32;
+    r->res[2] = d->res.linear.sizeInBytes;
+    break;
+  case cudaResourceTypePitch2D:
+    cuFormat(d->res.pitch2D.desc, &fmt, &ch);
+    r->res[0] = dp(d->res.pitch2D.devPtr);
+    r->res[1] = fmt | (unsigned long long)ch << 32;
+    r->res[2] = d->res.pitch2D.width;
+    r->res[3] = d->res.pitch2D.height;
+    r->res[4] = d->res.pitch2D.pitchInBytes;
+    break;
+  }
+}
+// the runtime keeps each object's descriptions for the cudaGet*ObjectResourceDesc queries
+std::mutex g_objMu;
+std::unordered_map<unsigned long long, cudaResourceDesc> g_objRes;
+std::unordered_map<unsigned long long, cudaTextureDesc> g_objTex;
+} // namespace
+
+cudaError_t cudaCreateTextureObject(cudaTextureObject_t *t, const cudaResourceDesc *res, const cudaTextureDesc *td,
+                                    const cudaResourceViewDesc *view) {
+  ENSURE();
+  if (!t || !res || !td)
+    return set(cudaErrorInvalidValue);
+  CUDA_RESOURCE_DESC_st r;
+  resourceDesc(&r, res);
+  CUDA_TEXTURE_DESC_st c;
+  memset(&c, 0, sizeof c);
+  for (int i = 0; i < 3; i++)
+    c.addressMode[i] = td->addressMode[i];
+  c.filterMode = td->filterMode;
+  c.flags = (td->readMode == cudaReadModeElementType ? 1 : 0) | (td->normalizedCoords ? 2 : 0) |
+            (td->sRGB ? 0x10 : 0) | (td->disableTrilinearOptimization ? 0x20 : 0) | (td->seamlessCubemap ? 0x40 : 0);
+  c.maxAnisotropy = td->maxAnisotropy;
+  c.mipmapFilterMode = td->mipmapFilterMode;
+  c.mipmapLevelBias = td->mipmapLevelBias;
+  c.minMipmapLevelClamp = td->minMipmapLevelClamp;
+  c.maxMipmapLevelClamp = td->maxMipmapLevelClamp;
+  for (int i = 0; i < 4; i++)
+    c.borderColor[i] = td->borderColor[i];
+  CUDA_RESOURCE_VIEW_DESC_st v;
+  if (view) {
+    memset(&v, 0, sizeof v);
+    v.format = view->format;
+    v.width = view->width;
+    v.height = view->height;
+    v.depth = view->depth;
+    v.firstMipmapLevel = view->firstMipmapLevel;
+    v.lastMipmapLevel = view->lastMipmapLevel;
+    v.firstLayer = view->firstLayer;
+    v.lastLayer = view->lastLayer;
+  }
+  CUresult rr = cuTexObjectCreate(t, &r, &c, view ? &v : nullptr);
+  if (!rr) {
+    std::lock_guard<std::mutex> l(g_objMu);
+    g_objRes[*t] = *res;
+    g_objTex[*t] = *td;
+  }
+  return chk(rr);
+}
+cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t) {
+  ENSURE();
+  if (!t)
+    return cudaSuccess;
+  {
+    std::lock_guard<std::mutex> l(g_objMu);
+    g_objRes.erase(t);
+    g_objTex.erase(t);
+  }
+  return chk(cuTexObjectDestroy(t));
+}
+cudaError_t cudaGetTextureObjectResourceDesc(cudaResourceDesc *res, cudaTextureObject_t t) {
+  std::lock_guard<std::mutex> l(g_objMu);
+  auto it = g_objRes.find(t);
+  if (!res || it == g_objRes.end() || !g_objTex.count(t))
+    return set(cudaErrorInvalidValue);
+  *res = it->second;
+  return cudaSuccess;
+}
+cudaError_t cudaGetTextureObjectTextureDesc(cudaTextureDesc *td, cudaTextureObject_t t) {
+  std::lock_guard<std::mutex> l(g_objMu);
+  auto it = g_objTex.find(t);
+  if (!td || it == g_objTex.end())
+    return set(cudaErrorInvalidValue);
+  *td = it->second;
+  return cudaSuccess;
+}
+cudaError_t cudaCreateSurfaceObject(cudaSurfaceObject_t *s, const cudaResourceDesc *res) {
+  ENSURE();
+  if (!s || !res)
+    return set(cudaErrorInvalidValue);
+  CUDA_RESOURCE_DESC_st r;
+  resourceDesc(&r, res);
+  CUresult rr = cuSurfObjectCreate(s, &r);
+  if (!rr) {
+    std::lock_guard<std::mutex> l(g_objMu);
+    g_objRes[*s] = *res;
+  }
+  return chk(rr);
+}
+cudaError_t cudaDestroySurfaceObject(cudaSurfaceObject_t s) {
+  ENSURE();
+  if (!s)
+    return cudaSuccess;
+  {
+    std::lock_guard<std::mutex> l(g_objMu);
+    g_objRes.erase(s);
+  }
+  return chk(cuSurfObjectDestroy(s));
+}
+cudaError_t cudaGetSurfaceObjectResourceDesc(cudaResourceDesc *res, cudaSurfaceObject_t s) {
+  std::lock_guard<std::mutex> l(g_objMu);
+  auto it = g_objRes.find(s);
+  if (!res || it == g_objRes.end() || g_objTex.count(s))
+    return set(cudaErrorInvalidValue);
+  *res = it->second;
+  return cudaSuccess;
+}
+
+namespace {
+size_t elemBytes(cudaArray_const_t a) {
+  CUDA_ARRAY3D_DESCRIPTOR_st ad;
+  if (cuArray3DGetDescriptor_v2(&ad, (CUarray)a))
+    return 0;
+  unsigned f = ad.Format;
+  return ((f & 0xf) == 1 || f == 0x08 ? 1 : f == 0x02 || f == 0x09 || f == 0x10 ? 2 : 4) * ad.NumChannels;
+}
+} // namespace
+// cudaMemcpy3D with an array end: positions and the extent's width count elements of the array (bytes otherwise)
+cudaError_t copy3DArrays(const cudaMemcpy3DParms *p, cudaStream_t st, bool async) {
+  ENSURE();
+  size_t eb = elemBytes(p->srcArray ? (cudaArray_const_t)p->srcArray : (cudaArray_const_t)p->dstArray);
+  if (!eb)
+    return set(cudaErrorInvalidResourceHandle);
+  CUDA_MEMCPY3D_st c;
+  memset(&c, 0, sizeof c);
+  cudaMemcpyKind k = p->kind;
+  if (p->srcArray) {
+    c.srcMemoryType = CU_MEMORYTYPE_ARRAY_;
+    c.srcArray = (CUarray)p->srcArray;
+    c.srcXInBytes = p->srcPos.x * eb;
+  } else {
+    endPtr(&c.srcMemoryType, &c.srcHost, &c.srcDevice, p->srcPtr.ptr, srcIsDev(k), k);
+    c.srcPitch = p->srcPtr.pitch;
+    c.srcHeight = p->srcPtr.ysize;
+    c.srcXInBytes = p->srcPos.x;
+  }
+  if (p->dstArray) {
+    c.dstMemoryType = CU_MEMORYTYPE_ARRAY_;
+    c.dstArray = (CUarray)p->dstArray;
+    c.dstXInBytes = p->dstPos.x * eb;
+  } else {
+    const void *hp = nullptr;
+    endPtr(&c.dstMemoryType, &hp, &c.dstDevice, p->dstPtr.ptr, dstIsDev(k), k);
+    c.dstHost = (void *)hp;
+    c.dstPitch = p->dstPtr.pitch;
+    c.dstHeight = p->dstPtr.ysize;
+    c.dstXInBytes = p->dstPos.x;
+  }
+  c.srcY = p->srcPos.y;
+  c.srcZ = p->srcPos.z;
+  c.dstY = p->dstPos.y;
+  c.dstZ = p->dstPos.z;
+  c.WidthInBytes = p->extent.width * eb;
+  c.Height = p->extent.height ? p->extent.height : 1;
+  c.Depth = p->extent.depth ? p->extent.depth : 1;
+  return run3D(c, st, async);
+}

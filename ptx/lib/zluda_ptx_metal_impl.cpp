@@ -44,10 +44,12 @@ extern "C"
     // AIR intrinsics
     // ---------------------------------------------------------------------
     // mem_flags: 1 = device, 2 = threadgroup; scope: 1 = threadgroup
-    void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
-    void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
-    uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
-    uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
+    // (convergent: the set of threads executing a barrier or a SIMD-group operation together must not change, so
+    // no optimisation may move one across control flow, duplicate or merge it)
+    __attribute__((convergent)) void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
+    __attribute__((convergent)) void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
+    __attribute__((convergent)) uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
+    __attribute__((convergent)) uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
     float air_fast_sqrt(float) __asm("air.fast_sqrt.f32");
     float air_fast_rsqrt(float) __asm("air.fast_rsqrt.f32");
     float air_fast_exp2(float) __asm("air.fast_exp2.f32");
@@ -65,6 +67,16 @@ extern "C"
     float __zluda_ieee_sqrt_f32(float);
     float __zluda_ieee_fma_f32(float, float, float);
 
+    // true when the target has no binary64 (the Metal path; the AGX path emulates it): air_lower.cpp replaces it with
+    // the constant before inlining, so a helper's binary64 branch below `if (__zluda_no_f64())` is removed
+    __attribute__((const)) bool __zluda_no_f64(void);
+    // true when the module has a bar.arrive (air_lower.cpp, like __zluda_no_f64): an arrival does not wait, so every
+    // CTA barrier of the module is the software one of metal_impl/warp.inc, whatever its thread count
+    __attribute__((const)) bool __zluda_bar_arrive(void);
+    // true when the SIMD groups of a threadgroup run concurrently (the Metal path: a waiting thread polls; the AGX
+    // model runs them one after the other up to a barrier, so a wait yields with threadgroup barriers there)
+    __attribute__((const)) bool __zluda_simd_concurrent(void);
+
     // Binary32 operations whose operands and results are never subnormal (proven, or checked exhaustively, by
     // the helper using them): every denormal mode gives the IEEE result, so air_lower.cpp
     // (lowerNoDenormalHelperCalls) emits the plain operation (llvm.sqrt for the root), rounding to nearest, without
@@ -73,6 +85,10 @@ extern "C"
     __attribute__((const)) float __zluda_nd_fsub_f32(float, float);
     __attribute__((const)) float __zluda_nd_fmul_f32(float, float);
     __attribute__((const)) float __zluda_nd_fdiv_f32(float, float);
+    // a / b with a and b finite, nonzero and of magnitude in [2^-100, 2^100]: the correctly rounded quotient as the
+    // refined reciprocal and Markstein's correction on the operands themselves, without the general division's
+    // exponent scaling and its zero, infinity and NaN cases (every intermediate is then a normal float)
+    __attribute__((const)) float __zluda_nd_fdivq_f32(float, float);
     __attribute__((const)) float __zluda_nd_fma_f32(float, float, float);
     __attribute__((const)) float __zluda_nd_sqrt_f32(float);
 
@@ -137,11 +153,64 @@ extern "C"
     // ---------------------------------------------------------------------
     // Synchronization
     // ---------------------------------------------------------------------
-    void FUNC(bar_sync)(uint32_t) { air_wg_barrier(3, 1); }
+    void __zluda_ptx_impl_bar_sync_count(uint32_t id, uint32_t count);
+    void FUNC(bar_sync)(uint32_t id)
+    {
+        if (__zluda_bar_arrive())
+            __zluda_ptx_impl_bar_sync_count(id, 0);
+        else
+            air_wg_barrier(3, 1);
+    }
 
     static uint32_t ballot32(bool value) { return (uint32_t)air_simd_ballot(value); }
 
     uint32_t FUNC(activemask)() { return ballot32(true); }
+
+    // the hardware's SIMD-group reductions (over the active lanes; AGX simd_reduce)
+    __attribute__((convergent)) uint32_t air_simd_sum_u32(uint32_t) __asm("air.simd_sum.u.i32");
+    __attribute__((convergent)) uint32_t air_simd_min_u32(uint32_t) __asm("air.simd_min.u.i32");
+    __attribute__((convergent)) uint32_t air_simd_max_u32(uint32_t) __asm("air.simd_max.u.i32");
+    __attribute__((convergent)) uint32_t air_simd_min_s32(uint32_t) __asm("air.simd_min.s.i32");
+    __attribute__((convergent)) uint32_t air_simd_max_s32(uint32_t) __asm("air.simd_max.s.i32");
+    __attribute__((convergent)) uint32_t air_simd_and_u32(uint32_t) __asm("air.simd_and.u.i32");
+    __attribute__((convergent)) uint32_t air_simd_or_u32(uint32_t) __asm("air.simd_or.u.i32");
+    __attribute__((convergent)) uint32_t air_simd_xor_u32(uint32_t) __asm("air.simd_xor.u.i32");
+
+    // the lanes of `part` whose value equals v. Two hardware reductions (OR and AND over the active lanes) give the
+    // bits in which the values differ; with few of them (small keys, bins, equal values) one ballot per differing bit
+    // narrows the part down to the lanes that agree with this one on each; otherwise every lane's value is compared
+    static inline uint32_t same_lanes(uint64_t v, uint32_t part, bool wide)
+    {
+        const uint32_t lo = (uint32_t)v, hi = wide ? (uint32_t)(v >> 32) : 0u;
+        const uint32_t dlo = air_simd_or_u32(lo) & ~air_simd_and_u32(lo);
+        const uint32_t dhi = wide ? air_simd_or_u32(hi) & ~air_simd_and_u32(hi) : 0u;
+        if (__builtin_popcount(dlo) + __builtin_popcount(dhi) <= 12)
+        {
+            uint32_t r = part;
+            for (uint32_t d = dlo; d; d &= d - 1)
+            {
+                const bool b = (lo >> __builtin_ctz(d)) & 1u;
+                const uint32_t m = ballot32(b);
+                r &= b ? m : ~m;
+            }
+            for (uint32_t d = dhi; d; d &= d - 1)
+            {
+                const bool b = (hi >> __builtin_ctz(d)) & 1u;
+                const uint32_t m = ballot32(b);
+                r &= b ? m : ~m;
+            }
+            return r;
+        }
+        uint32_t r = 0;
+        for (uint16_t l = 0; l < 32; l++)
+        {
+            const uint32_t olo = air_simd_shuffle(lo, l);
+            const uint32_t ohi = wide ? air_simd_shuffle(hi, l) : 0u;
+            if (olo == lo && ohi == hi)
+                r |= 1u << l;
+        }
+        return r & part;
+    }
 
     bool FUNC(vote_sync_any_pred)(bool v, uint32_t) { return ballot32(v) != 0; }
     bool FUNC(vote_sync_any_pred_negate)(bool v, uint32_t) { return ballot32(!v) != 0; }
@@ -184,82 +253,28 @@ extern "C"
     SHFL_SYNC_IMPL(bfly, self ^ delta, >)
     SHFL_SYNC_IMPL(idx, (delta & ~section_mask) | subsection, >)
 
-    uint32_t FUNC(match_any_sync_b32)(uint32_t value, uint32_t)
+    uint32_t FUNC(match_any_sync_b32)(uint32_t value, uint32_t) { return same_lanes(value, ballot32(true), false); }
+    uint32_t FUNC(match_any_sync_b64)(uint64_t value, uint32_t) { return same_lanes(value, ballot32(true), true); }
+
+    // redux.sync over the active lanes: one hardware SIMD-group reduction
+    uint32_t FUNC(redux_sync_add_u32)(uint32_t src, uint32_t) { return air_simd_sum_u32(src); }
+    int32_t FUNC(redux_sync_add_s32)(int32_t src, uint32_t) { return (int32_t)air_simd_sum_u32((uint32_t)src); }
+    uint32_t FUNC(redux_sync_min_u32)(uint32_t src, uint32_t) { return air_simd_min_u32(src); }
+    int32_t FUNC(redux_sync_min_s32)(int32_t src, uint32_t) { return (int32_t)air_simd_min_s32((uint32_t)src); }
+    uint32_t FUNC(redux_sync_max_u32)(uint32_t src, uint32_t) { return air_simd_max_u32(src); }
+    int32_t FUNC(redux_sync_max_s32)(int32_t src, uint32_t) { return (int32_t)air_simd_max_s32((uint32_t)src); }
+
+    // bar.red.{and,or}.pred of the whole CTA: the count of threads whose predicate decides the result (false for and,
+    // true for or), metal_impl/warp.inc cta_count
+    static inline uint32_t cta_count(bool p);
+    bool FUNC(bar_red_and_pred)(uint32_t, bool predicate, bool invert_predicate)
     {
-        uint32_t result = 0;
-        for (uint16_t lane = 0; lane < 32; lane++)
-        {
-            uint32_t other = air_simd_shuffle(value, lane);
-            if (other == value)
-                result |= 1U << lane;
-        }
-        return result & ballot32(true);
+        return cta_count(!(predicate ^ invert_predicate)) == 0;
     }
-
-    uint32_t FUNC(match_any_sync_b64)(uint64_t value, uint32_t)
+    bool FUNC(bar_red_or_pred)(uint32_t, bool predicate, bool invert_predicate)
     {
-        uint32_t result = 0;
-        for (uint16_t lane = 0; lane < 32; lane++)
-        {
-            uint32_t lo = air_simd_shuffle((uint32_t)value, lane);
-            uint32_t hi = air_simd_shuffle((uint32_t)(value >> 32), lane);
-            if ((((uint64_t)hi << 32) | lo) == value)
-                result |= 1U << lane;
-        }
-        return result & ballot32(true);
+        return cta_count(predicate ^ invert_predicate) != 0;
     }
-
-#define REDUX_SYNC_IMPL(name, ptx_type, cpp_type, OP)                                  \
-    cpp_type FUNC(redux_sync_##name##_##ptx_type)(cpp_type src, uint32_t)            \
-    {                                                                                  \
-        uint32_t active = ballot32(true);                                              \
-        cpp_type acc = src;                                                            \
-        bool first = true;                                                             \
-        for (uint16_t lane = 0; lane < 32; lane++)                                     \
-        {                                                                              \
-            cpp_type other = (cpp_type)air_simd_shuffle((uint32_t)src, lane);          \
-            if (!(active & (1U << lane)))                                              \
-                continue;                                                              \
-            if (first)                                                                 \
-            {                                                                          \
-                acc = other;                                                           \
-                first = false;                                                         \
-            }                                                                          \
-            else                                                                       \
-                acc = OP(acc, other);                                                  \
-        }                                                                              \
-        return acc;                                                                    \
-    }
-#define OP_ADD(a, b) ((a) + (b))
-#define OP_MIN(a, b) ((a) < (b) ? (a) : (b))
-#define OP_MAX(a, b) ((a) > (b) ? (a) : (b))
-    REDUX_SYNC_IMPL(add, u32, uint32_t, OP_ADD)
-    REDUX_SYNC_IMPL(add, s32, int32_t, OP_ADD)
-    REDUX_SYNC_IMPL(min, u32, uint32_t, OP_MIN)
-    REDUX_SYNC_IMPL(min, s32, int32_t, OP_MIN)
-    REDUX_SYNC_IMPL(max, u32, uint32_t, OP_MAX)
-    REDUX_SYNC_IMPL(max, s32, int32_t, OP_MAX)
-
-    // bar.red.{and,or}.pred: a threadgroup-wide reduction through threadgroup memory
-    static SHARED_SPACE uint32_t bar_red_scratch;
-#define BAR_RED_IMPL(reducer, INIT, COMBINE)                                                     \
-    bool FUNC(bar_red_##reducer##_pred)(uint32_t, bool predicate, bool invert_predicate)       \
-    {                                                                                            \
-        bool p = predicate ^ invert_predicate;                                                   \
-        bool leader = __zluda_metal_thread_position_in_threadgroup(0) == 0 &&                    \
-                      __zluda_metal_thread_position_in_threadgroup(1) == 0 &&                    \
-                      __zluda_metal_thread_position_in_threadgroup(2) == 0;                      \
-        if (leader)                                                                              \
-            bar_red_scratch = INIT;                                                              \
-        air_wg_barrier(2, 1);                                                                    \
-        COMBINE;                                                                                 \
-        air_wg_barrier(2, 1);                                                                    \
-        bool result = bar_red_scratch != 0;                                                      \
-        air_wg_barrier(2, 1);                                                                    \
-        return result;                                                                           \
-    }
-    BAR_RED_IMPL(and, 1, if (!p) *(volatile SHARED_SPACE uint32_t *)&bar_red_scratch = 0u)
-    BAR_RED_IMPL(or, 0, if (p) *(volatile SHARED_SPACE uint32_t *)&bar_red_scratch = 1u)
 
     void FUNC(__assertfail)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {}
 
@@ -424,6 +439,7 @@ extern "C"
 #include "metal_impl/fallback_core.inc"
 #include "metal_impl/cvt.inc"
 #include "metal_impl/float.inc"
+#include "metal_impl/softf64.inc"
 #include "metal_impl/matrix.inc"
 #include "metal_impl/memory.inc"
 #include "metal_impl/tensor.inc"

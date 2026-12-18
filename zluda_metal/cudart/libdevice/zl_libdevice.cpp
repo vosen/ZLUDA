@@ -723,6 +723,425 @@ template <int W, class F> static inline int sum2(u32 a, u32 b, F f) {
 
 } // namespace zlm
 
+// ---- Single precision without double precision ----
+// Apple GPUs have no binary64: these binary32 functions use only binary32 operations (fma included), where LLVM
+// libc's versions compute in double. Our own code. The polynomials are Taylor series or Chebyshev interpolants we
+// fitted (in u = 1/x for erfcx), evaluated with Clenshaw's recurrence. Errors against the double precision C library
+// (tests/float_only_check.cpp): within 2 ulp, 3 for the inverse hyperbolic functions.
+namespace zlf {
+static inline unsigned bits(float x) { return __builtin_bit_cast(unsigned, x); }
+static inline float flt(unsigned u) { return __builtin_bit_cast(float, u); }
+static inline float fabs_(float x) { return __builtin_fabsf(x); }
+static inline float fma_(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+static inline float sqrt_(float x) { return __builtin_sqrtf(x); }
+static inline bool isnan_(float x) { return x != x; }
+static inline bool isinf_(float x) { return fabs_(x) == __builtin_inff(); }
+static inline float ldexp2_(float x, int e) {
+  // x * 2^e for e in [-252, 254], in two exact steps
+  int h = e / 2;
+  return x * flt((unsigned)(127 + h) << 23) * flt((unsigned)(127 + e - h) << 23);
+}
+static const float LN2_HI = 6.93145751953125e-1f, LN2_LO = 1.42860676e-6f; // LN2_HI has 9 trailing zero bits
+static const float INV_LN2 = 1.44269502e+0f;
+
+template <int N> static inline float clenshaw(const float (&c)[N], float y) {
+  float b1 = 0.0f, b2 = 0.0f;
+  for (int j = N - 1; j >= 1; j--) {
+    float t = fma_(2.0f * y, b1, c[j] - b2);
+    b2 = b1;
+    b1 = t;
+  }
+  return fma_(y, b1, c[0] - b2);
+}
+
+// with the low part of c[0]
+template <int N> static inline float clenshaw(const float (&c)[N], float c0lo, float y) {
+  float b1 = 0.0f, b2 = 0.0f;
+  for (int j = N - 1; j >= 1; j--) {
+    float t = fma_(2.0f * y, b1, c[j] - b2);
+    b2 = b1;
+    b1 = t;
+  }
+  return fma_(y, b1, (c[0] - b2) + c0lo);
+}
+
+// x = 2^e (1 + f), 1 + f in [sqrt(1/2), sqrt(2)): log(1 + f) = f - hfsq + s (hfsq + R(s^2)), s = f / (2 + f),
+// R the atanh series 2z/3 + 2z^2/5 + ... (|s| < 0.1716: five terms leave 2e-11)
+struct LogParts {
+  float e, f, hfsq, sr; // log(x) = e ln2 + f - hfsq + sr
+};
+static inline LogParts logParts(float x) {
+  unsigned ix = bits(x);
+  int k = 0;
+  if (ix < 0x00800000u) { // subnormal
+    x *= 16777216.0f;
+    ix = bits(x);
+    k = -24;
+  }
+  int e = (int)(ix - 0x3f3504f3u) >> 23; // the exponent of x / sqrt(1/2)
+  float m = flt(ix - ((unsigned)e << 23));
+  float f = m - 1.0f;
+  float s = f / (2.0f + f), z = s * s;
+  float R = z * fma_(z, fma_(z, fma_(z, fma_(z, 2.0f / 11, 2.0f / 9), 2.0f / 7), 2.0f / 5), 2.0f / 3);
+  float hfsq = 0.5f * f * f;
+  return {(float)(e + k), f, hfsq, s * (hfsq + R)};
+}
+static inline float logSpecial(float x, bool &done) {
+  done = true;
+  if (isnan_(x)) return x;
+  if (x < 0.0f) return __builtin_nanf("");
+  if (x == 0.0f) return -__builtin_inff();
+  if (isinf_(x)) return x;
+  done = false;
+  return 0.0f;
+}
+static inline float logf(float x) {
+  bool done;
+  float r = logSpecial(x, done);
+  if (done) return r;
+  LogParts p = logParts(x);
+  return fma_(p.e, LN2_HI, (p.f - (p.hfsq - (p.sr + p.e * LN2_LO))));
+}
+static inline float log2f(float x) {
+  bool done;
+  float r = logSpecial(x, done);
+  if (done) return r;
+  LogParts p = logParts(x);
+  float l = p.f - (p.hfsq - p.sr);
+  // l / ln2 as l * (INV_LN2 + 1.925963e-8)
+  return p.e + fma_(l, INV_LN2, l * 1.92596299e-8f);
+}
+static inline float log10f(float x) {
+  bool done;
+  float r = logSpecial(x, done);
+  if (done) return r;
+  LogParts p = logParts(x);
+  float l = p.f - (p.hfsq - p.sr);
+  const float L2_HI = 3.01025391e-1f, L2_LO = 4.60503907e-6f, IL10_HI = 4.34294462e-1f, IL10_LO = 1.29680432e-8f;
+  return fma_(p.e, L2_HI, fma_(l, IL10_HI, fma_(l, IL10_LO, p.e * L2_LO)));
+}
+static inline float log1pf(float x) {
+  if (isnan_(x) || x == __builtin_inff()) return x;
+  if (x == -1.0f) return -__builtin_inff();
+  if (x < -1.0f) return __builtin_nanf("");
+  if (fabs_(x) < 0x1p-24f) return x;
+  float u = 1.0f + x;
+  // log(1 + x) = log(u) + (x - (u - 1)) / u, u - 1 exact
+  float c = (x - (u - 1.0f)) / u;
+  LogParts p = logParts(u);
+  return fma_(p.e, LN2_HI, (p.f - (p.hfsq - (p.sr + fma_(p.e, LN2_LO, c)))));
+}
+
+// expm1(r), |r| <= 1/2: Taylor to r^9 / 9! (leaves 3e-9 relative)
+static inline float expm1Poly(float r) {
+  float p = fma_(r, 1.0f / 362880, 1.0f / 40320);
+  p = fma_(r, p, 1.0f / 5040);
+  p = fma_(r, p, 1.0f / 720);
+  p = fma_(r, p, 1.0f / 120);
+  p = fma_(r, p, 1.0f / 24);
+  p = fma_(r, p, 1.0f / 6);
+  p = fma_(r, p, 0.5f);
+  return fma_(r * r, p, r);
+}
+static inline float expm1f(float x) {
+  if (isnan_(x)) return x;
+  if (x > 88.7228394f) return __builtin_inff();
+  if (x < -17.3286800f) return -1.0f;
+  if (fabs_(x) < 0x1p-25f) return x;
+  if (fabs_(x) <= 0.5f) return expm1Poly(x);
+  float k = __builtin_rintf(x * INV_LN2);
+  float r = fma_(-k, LN2_LO, fma_(-k, LN2_HI, x)); // k LN2_HI exact
+  float p = expm1Poly(r);
+  int ki = (int)k;
+  if (ki <= -2) return fma_(ldexp2_(1.0f, ki), p + 1.0f, -1.0f);
+  if (ki <= 24) {
+    float t = ldexp2_(1.0f, ki);
+    return fma_(t, p, t - 1.0f); // t - 1 exact
+  }
+  // 2^k (p + 1 - 2^-k), 2^-k folded into p (below its ulp)
+  float t = ldexp2_(1.0f, ki - 1);
+  return 2.0f * fma_(t, p - ldexp2_(1.0f, -ki), t);
+}
+static const float TANH_SMALL[6] = {9.537369013e-01f, -4.494464397e-02f, 1.280390425e-03f, -3.695235500e-05f,
+                                   1.067871267e-06f, -3.083885147e-08f};
+static inline float tanhf(float x) {
+  float a = fabs_(x);
+  if (isnan_(x)) return x;
+  if (a < 0x1p-12f) return x;
+  // tanh(x) / x in t = x^2 on [0, 0.3025]
+  if (a < 0.55f) return x * clenshaw(TANH_SMALL, fma_(x * (2.0f / 0.3025f), x, -1.0f));
+  if (a > 9.01091290f) return __builtin_copysignf(1.0f, x);
+  float t = expm1f(2.0f * a);
+  return __builtin_copysignf(t / (t + 2.0f), x);
+}
+// e^a / 2 for a >= 88: 2 e^(a - 2 LN2_HI) (a - 2 LN2_HI exact) (1 - 2 LN2_LO), rounded once before the exact doubling
+static inline float expHalf(float a, float (*expf)(float)) {
+  if (a > 89.5f) return __builtin_inff();
+  float e = expf(a - 2.0f * LN2_HI);
+  return 2.0f * fma_(e, -2.0f * LN2_LO, e);
+}
+static inline float sinhf(float x, float (*expf)(float)) {
+  float a = fabs_(x);
+  if (isnan_(x) || a < 0x1p-12f) return x;
+  float r;
+  if (a < 1.0f) {
+    float t = expm1f(a);
+    r = 0.5f * (t + t / (t + 1.0f));
+  } else if (a < 88.0f) {
+    float e = expf(a);
+    r = 0.5f * e - 0.5f / e;
+  } else
+    r = expHalf(a, expf);
+  return __builtin_copysignf(r, x);
+}
+static inline float coshf(float x, float (*expf)(float)) {
+  float a = fabs_(x);
+  if (isnan_(x)) return a;
+  if (a < 88.0f) {
+    float e = expf(a);
+    return 0.5f * e + 0.5f / e;
+  }
+  return expHalf(a, expf);
+}
+
+// x^y = exp(y log x), log x in two floats
+static inline bool isInt(float y) { return __builtin_truncf(y) == y; }
+static inline bool isOddInt(float y) {
+  return isInt(y) && fabs_(y) < 16777216.0f && ((int)y & 1);
+}
+static inline float powf(float x, float y, float (*expf)(float)) {
+  if (y == 0.0f || x == 1.0f) return 1.0f;
+  if (isnan_(x) || isnan_(y)) return x + y;
+  float ax = fabs_(x);
+  if (isinf_(y)) {
+    if (ax == 1.0f) return 1.0f;
+    return (ax < 1.0f) == (y < 0.0f) ? __builtin_inff() : 0.0f;
+  }
+  bool odd = isOddInt(y);
+  if (x == 0.0f || isinf_(x)) {
+    float r = (x == 0.0f) == (y < 0.0f) ? __builtin_inff() : 0.0f;
+    return odd ? __builtin_copysignf(r, x) : r;
+  }
+  if (x < 0.0f && !isInt(y)) return __builtin_nanf("");
+  LogParts p = logParts(ax);
+  // log ax = e LN2_HI + f - hfsq + s (hfsq + R) in two floats: hfsq = f^2 / 2 and s = f / (2 + f) with their errors
+  float f = p.f, hf = 0.5f * f;
+  float hfsq = hf * f, hfsqErr = fma_(hf, f, -hfsq);
+  float d = 2.0f + f, dErr = (2.0f - d) + f;
+  float s = f / d, sLo = (fma_(-s, d, f) - s * dErr) / d;
+  float z = s * s;
+  float R = z * fma_(z, fma_(z, fma_(z, fma_(z, 2.0f / 11, 2.0f / 9), 2.0f / 7), 2.0f / 5), 2.0f / 3);
+  float w = hfsq + R, wErr = (hfsq - w) + R + hfsqErr; // R < hfsq
+  float sw = s * w, swErr = fma_(s, w, -sw) + fma_(s, wErr, sLo * w);
+  float a = f - hfsq;
+  float aErr = (f - a) - hfsq - hfsqErr; // |hfsq| < |f|
+  float t = p.e * LN2_HI;
+  float h = t + a;
+  float hErr = fabs_(t) >= fabs_(a) ? (t - h) + a : (a - h) + t;
+  float h2 = h + sw;
+  float h2Err = fabs_(h) >= fabs_(sw) ? (h - h2) + sw : (sw - h2) + h;
+  float l = h2Err + hErr + aErr + swErr + p.e * LN2_LO;
+  float lh = h2 + l, ll = l - (lh - h2);
+  // y log ax
+  float zh = y * lh;
+  float zl = fma_(y, lh, -zh) + y * ll;
+  float r;
+  if (zh > 89.0f) r = __builtin_inff();
+  else if (zh < -103.972084f) r = 0.0f;
+  else if (zh > 88.0f) {
+    // e^(zh + zl) = 2 e^(zh - ln2 + zl), zh - LN2_HI exact
+    float e = expf(zh - LN2_HI);
+    r = 2.0f * fma_(e, zl - LN2_LO, e);
+  } else {
+    r = expf(zh);
+    r = fma_(r, zl, r);
+  }
+  return x < 0.0f && odd ? -r : r;
+}
+static inline float powif(float x, int n, float (*expf)(float)) {
+  float r = powf(fabs_(x), (float)n, expf);
+  return (n & 1) && x < 0.0f ? -r : (n == 0 ? 1.0f : r);
+}
+
+// erf: |x| < 1, x P(x^2); erfc(x) = exp(-x^2) erfcx(x), erfcx fitted on [0.5, 2] in x and x erfcx(x) on [2, 10.1] in 1/x
+// erf(x) = x (K + t Q(t)), t = x^2 in [0, 1]; erfcx(x) on [0.5, 2] in x, x erfcx(x) on [2, 10.1] in 1/x
+static const float ERF_Q[6] = {-3.283568919e-01f, 4.510484636e-02f, -2.540757414e-03f, 1.189956893e-04f,
+                               -4.739880751e-06f, 1.636670959e-07f};
+static const float K_HI = 1.128379226e+00f, K_LO = -5.863538277e-08f; // 2 / sqrt(pi)
+static const float ERFCX_A[11] = {4.006822407e-01f, -1.739558727e-01f, 3.383702412e-02f, -6.032263394e-03f,
+                                  1.000274089e-03f, -1.558965305e-04f, 2.301444329e-05f, -3.237542160e-06f,
+                                  4.360690014e-07f, -5.644553269e-08f, 6.949047560e-09f};
+static const float ERFCX_A_LO = 1.233942104e-08f;
+static const float ERFCX_C[9] = {5.389260650e-01f, -2.573514357e-02f, -2.786738100e-03f, 4.024390364e-04f,
+                                 -1.235717536e-05f, -3.542314062e-06f, 6.541212088e-07f, -3.780329649e-08f,
+                                 -5.804424053e-09f};
+static const float ERFCX_C_LO = 1.806437844e-08f;
+static inline float erfSmall(float x) {
+  float t = x * x;
+  return fma_(x, K_HI, x * fma_(t, clenshaw(ERF_Q, fma_(2.0f * x, x, -1.0f)), K_LO));
+}
+// erfc(x) for x >= 0.5 (0 past 10.1)
+static inline float erfcPos(float x, float (*expf)(float)) {
+  if (x > 10.1f) return 0.0f;
+  float cx = x <= 2.0f ? clenshaw(ERFCX_A, ERFCX_A_LO, (2.0f * x - 2.5f) * (1.0f / 1.5f))
+                       : clenshaw(ERFCX_C, ERFCX_C_LO, (2.0f / x - (0.5f + 0.0990099013f)) * (1.0f / (0.5f - 0.0990099013f)));
+  // exp(-x^2) with x^2 in two floats
+  float xx = x * x, xe = fma_(x, x, -xx);
+  float e = expf(-xx);
+  e = fma_(e, -xe, e);
+  if (x <= 2.0f) return e * cx;
+  // e (cx / x), the quotient in two floats
+  float q = cx / x, qe = fma_(-q, x, cx) / x;
+  return fma_(e, q, e * qe);
+}
+static inline float erff(float x, float (*expf)(float)) {
+  float a = fabs_(x);
+  if (isnan_(x)) return x;
+  if (a < 1.0f) return erfSmall(x);
+  if (a > 3.92f) return __builtin_copysignf(1.0f, x);
+  return __builtin_copysignf(1.0f - erfcPos(a, expf), x);
+}
+static inline float erfcf(float x, float (*expf)(float)) {
+  if (isnan_(x)) return x;
+  if (x < -3.92f) return 2.0f;
+  if (fabs_(x) < 0.5f) return 1.0f - erfSmall(x);
+  float c = erfcPos(fabs_(x), expf);
+  return x < 0.0f ? 2.0f - c : c;
+}
+
+// asin(x) = x + x t Q(t), t = x^2, for |x| <= 1/2 (Q fitted on [0, 1/4]); beyond, with s = sqrt((1 - |x|) / 2)
+// (1 - |x| exact) in two floats, asin |x| = pi/2 - 2 asin(s)
+static const float ASIN_Q[6] = {1.772653461e-01f, 1.103943959e-02f, 4.619131505e-04f, 2.226440483e-05f,
+                                1.165955155e-06f, 6.426019183e-08f};
+static const float PIO2_HI = 1.57079637e+0f, PIO2_LO = -4.37113883e-8f, PI_HI = 3.14159274e+0f, PI_LO = -8.74227766e-8f;
+// asin(x) - x
+static inline float asinTail(float x) {
+  float t = x * x;
+  return x * t * clenshaw(ASIN_Q, fma_(8.0f, t, -1.0f));
+}
+static inline float twoSumHi(float a, float b, float &err) {
+  float s = a + b;
+  float bb = s - a;
+  err = (a - (s - bb)) + (b - bb);
+  return s;
+}
+// 2 asin(s) for s = sqrt(z): hi + lo
+static inline float twiceAsinSqrt(float z, float &lo) {
+  float s = sqrt_(z);
+  float sErr = fma_(-s, s, z) / (2.0f * s);
+  lo = 2.0f * (sErr + asinTail(s));
+  return 2.0f * s;
+}
+static inline float asinf(float x) {
+  float a = fabs_(x);
+  if (isnan_(x)) return x;
+  if (a > 1.0f) return __builtin_nanf("");
+  if (a < 0x1p-12f) return x;
+  if (a <= 0.5f) return x + asinTail(x);
+  float lo, hi = twiceAsinSqrt(0.5f * (1.0f - a), lo), e;
+  float h = twoSumHi(PIO2_HI, -hi, e);
+  return __builtin_copysignf(h + (e + (PIO2_LO - lo)), x);
+}
+static inline float acosf(float x) {
+  float a = fabs_(x), e;
+  if (isnan_(x)) return x;
+  if (a > 1.0f) return __builtin_nanf("");
+  if (a <= 0.5f) {
+    float h = twoSumHi(PIO2_HI, -x, e);
+    return h + (e + (PIO2_LO - asinTail(x)));
+  }
+  float lo, hi = twiceAsinSqrt(0.5f * (1.0f - a), lo);
+  if (x > 0.0f) return hi + lo;
+  float h = twoSumHi(PI_HI, -hi, e);
+  return h + (e + (PI_LO - lo));
+}
+static inline float asinhf(float x) {
+  float a = fabs_(x), r;
+  if (isnan_(x) || isinf_(x) || a < 0x1p-12f) return x;
+  if (a > 4096.0f) r = logf(a) + 6.93147182e-1f;
+  else if (a > 2.0f) r = logf(2.0f * a + 1.0f / (sqrt_(fma_(a, a, 1.0f)) + a));
+  else r = log1pf(a + a * a / (1.0f + sqrt_(fma_(a, a, 1.0f))));
+  return __builtin_copysignf(r, x);
+}
+static inline float acoshf(float x) {
+  if (isnan_(x)) return x;
+  if (x < 1.0f) return __builtin_nanf("");
+  if (isinf_(x)) return x;
+  if (x > 4096.0f) return logf(x) + 6.93147182e-1f;
+  if (x > 2.0f) return logf(2.0f * x - 1.0f / (x + sqrt_(fma_(x, x, -1.0f))));
+  float t = x - 1.0f;
+  return log1pf(t + sqrt_(fma_(t, t, 2.0f * t)));
+}
+static inline float atanhf(float x) {
+  float a = fabs_(x);
+  if (isnan_(x) || a < 0x1p-12f) return x;
+  if (a > 1.0f) return __builtin_nanf("");
+  if (a == 1.0f) return __builtin_copysignf(__builtin_inff(), x);
+  float r = a < 0.5f ? 0.5f * log1pf(2.0f * a + 2.0f * a * a / (1.0f - a)) : 0.5f * log1pf(2.0f * a / (1.0f - a));
+  return __builtin_copysignf(r, x);
+}
+
+static inline float cbrtf(float x) {
+  if (isnan_(x) || isinf_(x) || x == 0.0f) return x;
+  float a = fabs_(x);
+  float scale = 1.0f;
+  if (a < 0x1p-100f) {
+    a *= 0x1p+120f;
+    scale = 0x1p-40f;
+  }
+  float r = flt(bits(a) / 3 + 0x2a5137a0u); // within a few percent
+  for (int i = 0; i < 3; i++)
+    r = r - (r * r * r - a) / (3.0f * r * r);
+  // last step on the residual in two floats: r^3 - a = (r^2 r - a), r^2 with its error
+  float r2 = r * r, r2e = fma_(r, r, -r2);
+  float res = fma_(r2, r, -a) + r2e * r;
+  r = r - res / (3.0f * r2);
+  return __builtin_copysignf(r * scale, x);
+}
+static inline float hypotf(float x, float y) {
+  float a = fabs_(x), b = fabs_(y);
+  if (isinf_(a) || isinf_(b)) return __builtin_inff();
+  if (isnan_(a) || isnan_(b)) return a + b;
+  float hi = a > b ? a : b, lo = a > b ? b : a;
+  if (hi == 0.0f) return 0.0f;
+  // scale by a power of two near 1 / hi
+  int e = (int)((bits(hi) >> 23) & 0xff) - 127;
+  if (e < -126) e = -126;
+  float s = ldexp2_(1.0f, -e), hs = hi * s, ls = lo * s;
+  return ldexp2_(sqrt_(fma_(hs, hs, ls * ls)), e);
+}
+// sin(pi x), cos(pi x): x = n/2 + r, |r| <= 1/4 (exact), sin(pi r) = r (pi + t Sq(t)), cos(pi r) = 1 + t Cq(t),
+// t = r^2, the corrections fitted on [0, 1/16]
+static const float SINPI_Q[4] = {-5.088891983e+00f, 7.853154093e-02f, -2.888737945e-04f, 6.197324751e-07f};
+static const float COSPI_Q[4] = {-4.809905529e+00f, 1.242535785e-01f, -6.412969087e-04f, 1.770976382e-06f};
+static inline void sincospiParts(float x, int &n, float &sr, float &cr) {
+  float k = __builtin_rintf(2.0f * x);
+  float r = fma_(k, -0.5f, x);
+  n = (int)(long long)k & 3;
+  float t = r * r, y = fma_(32.0f, t, -1.0f);
+  sr = fma_(r, PI_HI, r * fma_(t, clenshaw(SINPI_Q, y), PI_LO));
+  cr = fma_(t, clenshaw(COSPI_Q, y), 1.0f);
+}
+static inline float sinpif(float x) {
+  if (isnan_(x) || isinf_(x)) return __builtin_nanf("");
+  if (fabs_(x) >= 8388608.0f) return __builtin_copysignf(0.0f, x); // integers
+  int n;
+  float s, c;
+  sincospiParts(x, n, s, c);
+  float r = n == 0 ? s : n == 1 ? c : n == 2 ? -s : -c;
+  return r == 0.0f ? __builtin_copysignf(0.0f, x) : r;
+}
+static inline float cospif(float x) {
+  if (isnan_(x) || isinf_(x)) return __builtin_nanf("");
+  if (fabs_(x) >= 16777216.0f) return 1.0f; // even integers
+  int n;
+  float s, c;
+  sincospiParts(x, n, s, c);
+  float r = n == 0 ? c : n == 1 ? -s : n == 2 ? -c : s;
+  return r == 0.0f ? 0.0f : r;
+}
+} // namespace zlf
+
 using namespace zlm;
 
 // =================================================================================================================
@@ -1108,34 +1527,34 @@ ZL double __nv_nextafter(double a, double b) { return LS::nextafter(a, b); }
 ZL float __nv_sinf(float x) { return LS::sinf(x); }
 ZL float __nv_cosf(float x) { return LS::cosf(x); }
 ZL float __nv_tanf(float x) { return LS::tanf(x); }
-ZL void __nv_sincosf(float x, float *s, float *c) { LS::sincosf(x, s, c); }
-ZL float __nv_sinpif(float x) { return LS::sinpif(x); }
-ZL float __nv_cospif(float x) { return LS::cospif(x); }
-ZL void __nv_sincospif(float x, float *s, float *c) { *s = LS::sinpif(x); *c = LS::cospif(x); }
-ZL float __nv_asinf(float x) { return LS::asinf(x); }
-ZL float __nv_acosf(float x) { return LS::acosf(x); }
+ZL void __nv_sincosf(float x, float *s, float *c) { *s = LS::sinf(x); *c = LS::cosf(x); }
+ZL float __nv_sinpif(float x) { return zlf::sinpif(x); }
+ZL float __nv_cospif(float x) { return zlf::cospif(x); }
+ZL void __nv_sincospif(float x, float *s, float *c) { *s = zlf::sinpif(x); *c = zlf::cospif(x); }
+ZL float __nv_asinf(float x) { return zlf::asinf(x); }
+ZL float __nv_acosf(float x) { return zlf::acosf(x); }
 ZL float __nv_atanf(float x) { return LS::atanf(x); }
 ZL float __nv_atan2f(float y, float x) { return LS::atan2f(y, x); }
-ZL float __nv_sinhf(float x) { return LS::sinhf(x); }
-ZL float __nv_coshf(float x) { return LS::coshf(x); }
-ZL float __nv_tanhf(float x) { return LS::tanhf(x); }
-ZL float __nv_asinhf(float x) { return LS::asinhf(x); }
-ZL float __nv_acoshf(float x) { return LS::acoshf(x); }
-ZL float __nv_atanhf(float x) { return LS::atanhf(x); }
+ZL float __nv_sinhf(float x) { return zlf::sinhf(x, LS::expf); }
+ZL float __nv_coshf(float x) { return zlf::coshf(x, LS::expf); }
+ZL float __nv_tanhf(float x) { return zlf::tanhf(x); }
+ZL float __nv_asinhf(float x) { return zlf::asinhf(x); }
+ZL float __nv_acoshf(float x) { return zlf::acoshf(x); }
+ZL float __nv_atanhf(float x) { return zlf::atanhf(x); }
 ZL float __nv_expf(float x) { return LS::expf(x); }
 ZL float __nv_exp2f(float x) { return LS::exp2f(x); }
 ZL float __nv_exp10f(float x) { return LS::exp10f(x); }
-ZL float __nv_expm1f(float x) { return LS::expm1f(x); }
-ZL float __nv_logf(float x) { return LS::logf(x); }
-ZL float __nv_log2f(float x) { return LS::log2f(x); }
-ZL float __nv_log10f(float x) { return LS::log10f(x); }
-ZL float __nv_log1pf(float x) { return LS::log1pf(x); }
-ZL float __nv_powf(float x, float y) { return LS::powf(x, y); }
-ZL float __nv_cbrtf(float x) { return LS::cbrtf(x); }
-ZL float __nv_rcbrtf(float x) { return 1.0f / LS::cbrtf(x); }
-ZL float __nv_hypotf(float x, float y) { return LS::hypotf(x, y); }
-ZL float __nv_rhypotf(float x, float y) { return 1.0f / LS::hypotf(x, y); }
-ZL float __nv_erff(float x) { return LS::erff(x); }
+ZL float __nv_expm1f(float x) { return zlf::expm1f(x); }
+ZL float __nv_logf(float x) { return zlf::logf(x); }
+ZL float __nv_log2f(float x) { return zlf::log2f(x); }
+ZL float __nv_log10f(float x) { return zlf::log10f(x); }
+ZL float __nv_log1pf(float x) { return zlf::log1pf(x); }
+ZL float __nv_powf(float x, float y) { return zlf::powf(x, y, LS::expf); }
+ZL float __nv_cbrtf(float x) { return zlf::cbrtf(x); }
+ZL float __nv_rcbrtf(float x) { return 1.0f / zlf::cbrtf(x); }
+ZL float __nv_hypotf(float x, float y) { return zlf::hypotf(x, y); }
+ZL float __nv_rhypotf(float x, float y) { return 1.0f / zlf::hypotf(x, y); }
+ZL float __nv_erff(float x) { return zlf::erff(x, LS::expf); }
 ZL float __nv_lgammaf(float x) { return LS::lgammaf(x); }
 
 ZL double __nv_sin(double x) { return LS::sin(x); }
@@ -1163,9 +1582,7 @@ ZL double __nv_rcbrt(double x) { return 1.0 / LS::cbrt(x); }
 ZL double __nv_hypot(double x, double y) { return LS::hypot(x, y); }
 ZL double __nv_rhypot(double x, double y) { return 1.0 / LS::hypot(x, y); }
 ZL double __nv_powi(double x, int n) { return LS::pow(x, (double)n); }
-ZL float __nv_powif(float x, int n) {
-  return (n < 16777216 && n > -16777216) ? LS::powf(x, (float)n) : (float)LS::pow((double)x, (double)n);
-}
+ZL float __nv_powif(float x, int n) { return zlf::powif(x, n, LS::expf); }
 
 // =================================================================================================================
 // Our own implementations (namespace zlm)
@@ -1194,7 +1611,7 @@ ZL double __nv_yn(int n, double x) { return yn_d(n, x); }
 ZL double __nv_cyl_bessel_i0(double x) { return i0_d(x); }
 ZL double __nv_cyl_bessel_i1(double x) { return i1_d(x); }
 // Float versions computed in double and rounded (accurate, but doubles are emulated on AGX: slow).
-ZL float __nv_erfcf(float x) { return (float)erfc_d(x); }
+ZL float __nv_erfcf(float x) { return zlf::erfcf(x, LS::expf); }
 ZL float __nv_erfcxf(float x) { return (float)erfcx_d(x); }
 ZL float __nv_erfinvf(float x) { return (float)erfinv_d(x); }
 ZL float __nv_erfcinvf(float x) { return (float)erfcinv_d(x); }

@@ -13,6 +13,17 @@ use std::ptr;
 pub static ZLUDA_PTX_METAL_IMPL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/zluda_ptx_metal_impl.bc"));
 
+/// The helper library to link: [`ZLUDA_PTX_METAL_IMPL`], or for development the bitcode file named by
+/// `ZLUDA_METAL_IMPL_BC` (built with build.rs's clang flags), read once, so that a helper change can be measured
+/// without rebuilding this crate
+fn impl_library() -> &'static [u8] {
+    static BC: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BC.get_or_init(|| match std::env::var_os("ZLUDA_METAL_IMPL_BC") {
+        Some(p) => std::fs::read(&p).unwrap_or_else(|e| panic!("ZLUDA_METAL_IMPL_BC {}: {e}", p.to_string_lossy())),
+        None => ZLUDA_PTX_METAL_IMPL.to_vec(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct KernelParam {
     pub offset: u64,
@@ -33,6 +44,52 @@ pub struct Kernel {
     pub globals_param_offset: Option<u64>,
     /// Where the launch's dynamic shared memory size (u32) goes in the parameter buffer (%dynamic_smem_size)
     pub dyn_smem_param_offset: Option<u64>,
+    /// Where the address of the launch's per-CTA global memory goes in the parameter buffer, and its bytes per CTA
+    pub percta: Option<(u64, u64)>,
+    /// `.reqnctapercluster` ([1, 1, 1] without): the launch runs a cluster of CTAs as one threadgroup
+    pub cluster: [u32; 3],
+    /// shared memory in device memory ([`Options::spill_shared`]): its offset in each CTA's per-CTA memory and its
+    /// bytes, which a launch zeroes (the helper library's state in it starts zeroed)
+    pub spill: Option<(u64, u64)>,
+    /// The kernel's launch directives (chapter 11), checked at launch
+    pub launch: LaunchDirectives,
+}
+
+/// What a kernel's performance-tuning and cluster directives require of its launches
+#[derive(Clone, Debug, Default)]
+pub struct LaunchDirectives {
+    /// `.reqntid` (11.5.3): the CTA must have exactly these dimensions
+    pub reqntid: Option<[u32; 3]>,
+    /// `.maxntid` (11.5.2): the CTA's thread count must not exceed the product
+    pub maxntid: Option<u64>,
+    /// `.reqnctapercluster` (11.8.1), as written
+    pub reqnctapercluster: Option<[u32; 3]>,
+    /// `.explicitcluster` (11.8.2): launched with cluster dimensions given at launch or by `.reqnctapercluster`
+    pub explicitcluster: bool,
+    /// `.blocksareclusters` (11.9.1): the launch's grid counts clusters of `.reqnctapercluster` CTAs
+    pub blocksareclusters: bool,
+}
+
+fn launch_directives(ast: &ptx_parser::Module) -> std::collections::HashMap<String, LaunchDirectives> {
+    use ptx_parser::{Directive, MethodName, TuningDirective as T};
+    let mut out = std::collections::HashMap::new();
+    for d in &ast.directives {
+        let Directive::Method(_, f) = d else { continue };
+        let MethodName::Kernel(name) = f.func_directive.name else { continue };
+        let mut l = LaunchDirectives::default();
+        for t in &f.tuning {
+            match *t {
+                T::ReqNtid(x, y, z) => l.reqntid = Some([x, y, z]),
+                T::MaxNtid(x, y, z) => l.maxntid = Some(x as u64 * y as u64 * z as u64),
+                T::ReqNCtaPerCluster(x, y, z) => l.reqnctapercluster = Some([x, y, z]),
+                T::ExplicitCluster => l.explicitcluster = true,
+                T::BlocksAreClusters => l.blocksareclusters = true,
+                _ => {}
+            }
+        }
+        out.insert(name.to_string(), l);
+    }
+    out
 }
 
 /// Writable module-scope device variable, a slice of the globals buffer
@@ -75,10 +132,16 @@ pub struct Options {
     pub keep_text: bool,
     /// keep doubles and directed roundings in the AIR (for llvm-air2agx, which emulates them)
     pub portable_air: bool,
+    /// emulate binary64 in the lowering itself, as for Metal with `ZLUDA_METAL_AIR_WRITER=0`, even where the AIR
+    /// writer or the Linux test shim would take the doubles (tests of the emulation)
+    pub emulate_f64: bool,
     /// floating point mode fast or fast-ftz (see [`FpMode`]): results within a few ulp of PTX's
     pub fp_fast: bool,
     /// floating point mode fast-ftz: binary32 denormals flushed
     pub fp_ftz: bool,
+    /// shared memory in per-CTA device memory (for a launch whose shared memory exceeds the threadgroup memory),
+    /// with this many bytes of dynamic shared memory
+    pub spill_shared: Option<u32>,
 }
 
 /// Floating point accuracy, ZLUDA_FP_MODE:
@@ -130,6 +193,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
             .join("\n")
     })?;
     lap("parse");
+    let launch = launch_directives(&ast);
     let module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
@@ -144,8 +208,30 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let main_bc = module.llvm_ir.write_bitcode_to_memory();
     let attributes_bc = module.attributes_ir.write_bitcode_to_memory();
     lap("translate");
-    let lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz)?;
+    let writer = if opts.portable_air { None } else { air_writer()? };
+    let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz,
+                                   // the writer emulates doubles and directed roundings; the Linux test shim runs both
+                                   // natively (directed roundings between switches of the host's rounding mode)
+                                   if !opts.emulate_f64
+                                       && (writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()))
+                                   {
+                                       2
+                                   } else {
+                                       0
+                                   },
+                                   opts.spill_shared)?;
+    for k in &mut lowered.kernels {
+        if let Some(l) = launch.get(&k.name) {
+            k.launch = l.clone();
+        }
+    }
     lap("air-lower");
+    {
+        if let Some(writer) = writer {
+            rewrite_for_metal(&writer, &mut lowered.kernels)?;
+            lap("air-write");
+        }
+    }
     let metallib = write_metallib(&lowered.kernels)?;
     lap("metallib");
     let module32 = module.metadata32.as_ref().map(|m| Module32 {
@@ -187,18 +273,23 @@ fn lower_to_air(
     portable_air: bool,
     fp_fast: bool,
     fp_ftz: bool,
+    keep_f64: i32,
+    spill_shared: Option<u32>,
 ) -> Result<Lowered, String> {
+    let impl_bc = impl_library();
     let input = ffi::ZludaAirInput {
         main_bc: main_bc.as_ptr(),
         main_len: main_bc.len(),
         attributes_bc: attributes_bc.as_ptr(),
         attributes_len: attributes_bc.len(),
-        impl_bc: ZLUDA_PTX_METAL_IMPL.as_ptr(),
-        impl_len: ZLUDA_PTX_METAL_IMPL.len(),
+        impl_bc: impl_bc.as_ptr(),
+        impl_len: impl_bc.len(),
         want_text: want_text as i32,
         portable_air: portable_air as i32,
         fp_fast: fp_fast as i32,
         fp_ftz: fp_ftz as i32,
+        keep_f64,
+        spill_shared: spill_shared.map_or(u64::MAX, |n| n as u64),
     };
     let mut output = ffi::ZludaAirOutput {
         kernels: ptr::null_mut(),
@@ -212,7 +303,13 @@ fn lower_to_air(
         reloc_count: 0,
     };
     let mut error = ptr::null_mut();
-    let result = unsafe { ffi::zluda_air_lower(&input, &mut output, &mut error) };
+    // one lowering at a time: cpp/air_lower.cpp keeps its options (keep_f64, fp modes, spilled shared memory, ...) in
+    // file-level globals, which two modules compiled at once with different options would share
+    static LOWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let result = {
+        let _one = LOWER.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { ffi::zluda_air_lower(&input, &mut output, &mut error) }
+    };
     if result != 0 {
         let msg = unsafe { CStr::from_ptr(error) }
             .to_string_lossy()
@@ -243,6 +340,10 @@ fn lower_to_air(
             globals_param_offset: (k.globals_param_offset != u64::MAX)
                 .then_some(k.globals_param_offset),
             dyn_smem_param_offset: (k.dyn_smem_param_offset != u64::MAX).then_some(k.dyn_smem_param_offset),
+            percta: (k.percta_param_offset != u64::MAX).then_some((k.percta_param_offset, k.percta_bytes)),
+            cluster: k.cluster.map(|d| d.max(1)),
+            spill: (k.spill_bytes != 0).then_some((k.spill_offset, k.spill_bytes)),
+            launch: LaunchDirectives::default(),
         });
     }
     let globals = (0..output.global_count)
@@ -272,6 +373,67 @@ fn lower_to_air(
         relocs,
         text,
     })
+}
+
+/// The tool that re-encodes our (current LLVM) AIR modules as the bitcode Metal's AIR reader accepts: the LLVM
+/// fork's `llc` (its AIR target's writer, typed pointers, LLVM-5-era records). `ZLUDA_METAL_AIR_WRITER` names it
+/// ("0" or "" disables the step); on macOS it is needed (Metal rejects the bitcode otherwise) and defaults to
+/// `llc-air` on the PATH (as for the AIR service backend); elsewhere (the Linux shim reads our bitcode as is) it
+/// runs only when set.
+fn air_writer() -> Result<Option<std::path::PathBuf>, String> {
+    match std::env::var_os("ZLUDA_METAL_AIR_WRITER") {
+        Some(v) if v.is_empty() || v == "0" => Ok(None),
+        Some(v) => Ok(Some(v.into())),
+        None if cfg!(target_os = "macos") || crate::backend::use_remote() => Ok(Some("llc-air".into())),
+        None => Ok(None),
+    }
+}
+
+/// Each kernel's AIR through the writer (in parallel): `llc -O0 -march=air -filetype=obj -air-output=air
+/// -air-prelowered`, which keeps our lowering and only legalizes what Metal cannot take (switch, fneg, bfloat
+/// functions, which Metal's compiler does not finish compiling, and doubles, emulated in software) before
+/// serializing
+fn rewrite_for_metal(writer: &std::path::Path, kernels: &mut [Kernel]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let run = |air: &[u8]| -> Result<Vec<u8>, String> {
+        let mut child = Command::new(writer)
+            .args(["-O0", "-march=air", "-filetype=obj", "-air-output=air", "-air-prelowered", "-", "-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("AIR writer {}: {e} (set ZLUDA_METAL_AIR_WRITER to the LLVM fork's llc)", writer.display()))?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (out, err) = std::thread::scope(|sc| {
+            sc.spawn(move || {
+                let _ = stdin.write_all(air);
+            });
+            let e = sc.spawn(move || {
+                let mut e = String::new();
+                let _ = stderr.read_to_string(&mut e);
+                e
+            });
+            let mut o = Vec::new();
+            let _ = stdout.read_to_end(&mut o);
+            (o, e.join().unwrap_or_default())
+        });
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() || out.is_empty() {
+            return Err(format!("AIR writer failed: {}", err.trim()));
+        }
+        Ok(out)
+    };
+    let results: Vec<Result<Vec<u8>, String>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = kernels.iter().map(|k| sc.spawn(|| run(&k.air))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("AIR writer thread panicked".into()))).collect()
+    });
+    for (k, r) in kernels.iter_mut().zip(results) {
+        k.air = r.map_err(|e| format!("kernel {}: {e}", k.name))?;
+    }
+    Ok(())
 }
 
 pub fn write_metallib(kernels: &[Kernel]) -> Result<Vec<u8>, String> {

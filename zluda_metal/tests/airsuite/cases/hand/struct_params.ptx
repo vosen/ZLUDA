@@ -1,0 +1,98 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// aggregates by value: a kernel parameter that is a 24-byte struct (.param .align 8 .b8 s[24]) read with ld.param
+// of each field's type at its offset (and as a .v2.u32), passed on to a .func by value, which returns a 12-byte
+// struct (.param .b8 r[12]) that the caller reads field by field. The .s8 field is sign-extended.
+// spec: PTX ISA 5.1.6.1 Kernel Function Parameters, 5.1.6.2 Device Function Parameters (aggregates as .b8 arrays
+// with .align), 9.7.9.8 ld.param, 9.7.12.2 call
+.func (.param .align 4 .b8 r[12]) combine(.param .align 8 .b8 s[24], .param .u32 k)
+{
+    .reg .u32 %a, %g, %k, %x, %lo, %hi, %d32, %e32, %z;
+    .reg .u64 %c;
+    .reg .u16 %d;
+    .reg .u16 %e;
+    .reg .s16 %f;
+    .reg .s32 %f32;
+    ld.param.u32 %a, [s];
+    ld.param.u32 %g, [s+20];
+    ld.param.u32 %k, [k];
+    mad.lo.u32 %x, %k, %g, %a;
+    ld.param.u64 %c, [s+8];
+    mov.b64 {%lo, %hi}, %c;
+    xor.b32 %lo, %lo, %hi;
+    xor.b32 %lo, %lo, %k;
+    ld.param.u16 %d, [s+16];
+    ld.param.u8 %e, [s+18];
+    ld.param.s8 %f, [s+19];
+    cvt.u32.u16 %d32, %d;
+    cvt.u32.u16 %e32, %e;
+    cvt.s32.s16 %f32, %f;
+    add.u32 %z, %d32, %e32;
+    add.u32 %z, %z, %f32;
+    st.param.u32 [r], %x;
+    st.param.u32 [r+4], %lo;
+    st.param.u32 [r+8], %z;
+    ret;
+}
+
+.visible .entry structk(.param .u64 p_out, .param .align 8 .b8 s[24])
+{
+    .reg .u32 %t, %x, %y, %z, %v0, %v1;
+    .reg .f32 %b;
+    .reg .u64 %o, %off, %c;
+    .reg .u16 %d;
+    .reg .u16 %e;
+    .reg .s16 %f;
+    .reg .u32 %a, %g;
+    mov.u32 %t, %tid.x;
+    ld.param.u32 %a, [s];
+    ld.param.u64 %c, [s+8];
+    ld.param.u16 %d, [s+16];
+    ld.param.u8 %e, [s+18];
+    ld.param.s8 %f, [s+19];
+    ld.param.u32 %g, [s+20];
+    {
+        .param .align 8 .b8 ps[24];
+        .param .u32 pk;
+        .param .align 4 .b8 pr[12];
+        st.param.u32 [ps], %a;
+        ld.param.f32 %b, [s+4];
+        st.param.f32 [ps+4], %b;
+        st.param.u64 [ps+8], %c;
+        st.param.u16 [ps+16], %d;
+        st.param.u8 [ps+18], %e;
+        st.param.s8 [ps+19], %f;
+        st.param.u32 [ps+20], %g;
+        st.param.u32 [pk], %t;
+        call (pr), combine, (ps, pk);
+        ld.param.u32 %x, [pr];
+        ld.param.u32 %y, [pr+4];
+        ld.param.u32 %z, [pr+8];
+    }
+    ld.param.v2.u32 {%v0, %v1}, [s];
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mul.wide.u32 %off, %t, 24;
+    add.u64 %o, %o, %off;
+    st.global.u32 [%o], %x;
+    st.global.u32 [%o+4], %y;
+    st.global.u32 [%o+8], %z;
+    st.global.f32 [%o+12], %b;
+    st.global.v2.u32 [%o+16], {%v0, %v1};
+    ret;
+}
+
+.buffer OUT .u32 [48];
+.launch structk <<<1, 8>>> (OUT, {0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x20, 0x40, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xEF, 0xBE, 0x7F, 0xFB, 0x0D, 0xF0, 0xFE, 0xCA});
+.expect OUT .u32 = {
+    0x01020304, 0x444444CC, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0xCC00F311, 0x444444CD, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0x96FFE31E, 0x444444CE, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0x61FED32B, 0x444444CF, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0x2CFDC338, 0x444444C8, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0xF7FCB345, 0x444444C9, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0xC2FBA352, 0x444444CA, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000,
+    0x8DFA935F, 0x444444CB, 0x0000BF69, 0x40200000, 0x01020304, 0x40200000
+};

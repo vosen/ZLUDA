@@ -1,0 +1,62 @@
+.version 8.0
+.target sm_90
+.address_size 64
+
+// elect.sync d|p, membermask: one leader among the threads of membermask (which one the ISA does not say); d is
+// the leader's lane in every thread, p is true in the leader alone. Each thread checks: the ballot of p is exactly
+// the bit of lane d, and lane d is in membermask; once with all 32 lanes, once in a divergent branch with the lanes
+// of membermask 0x0F0F0F0F (the other lanes write 7).
+// spec: PTX ISA 9.7.13.10 elect.sync
+.visible .entry elect(.param .u64 p_out)
+{
+    .reg .u32 %t, %lane, %d, %b, %bit, %ok, %v;
+    .reg .u64 %o, %off;
+    .reg .pred %p, %q, %in;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    mov.u32 %t, %tid.x;
+    mov.u32 %lane, %laneid;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %o, %o, %off;
+    elect.sync %d|%p, 0xffffffff;
+    vote.sync.ballot.b32 %b, %p, 0xffffffff;
+    shl.b32 %bit, 1, %d;
+    setp.eq.u32 %q, %b, %bit;
+    selp.u32 %ok, 1, 0, %q;
+    st.global.u32 [%o], %ok;
+    and.b32 %v, %lane, 4;
+    setp.eq.u32 %in, %v, 0;
+    mov.u32 %ok, 7;
+    @!%in bra SKIP;
+    elect.sync %d|%p, 0x0f0f0f0f;
+    vote.sync.ballot.b32 %b, %p, 0x0f0f0f0f;
+    shl.b32 %bit, 1, %d;
+    setp.eq.u32 %q, %b, %bit;
+    and.b32 %v, %bit, 0x0f0f0f0f;
+    setp.ne.and.u32 %q, %v, 0, %q;
+    selp.u32 %ok, 1, 0, %q;
+SKIP:
+    st.global.u32 [%o+4], %ok;
+    ret;
+}
+
+.buffer OUT .u32 [128];
+.launch elect <<< 1, 64 >>> (OUT);
+.expect OUT .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 7, 1, 7, 1, 7, 1, 7
+};

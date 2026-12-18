@@ -186,6 +186,7 @@ fn run_statements<'input>(
                                     packed: packed_var,
                                     unpacked: vec![Some(dst), Some(dst_pred_wide)],
                                     relaxed_type_check: false,
+                                    widen: false,
                                 }),
                                 Statement::Instruction(ast::Instruction::Cvt {
                                     data: ast::CvtDetails {
@@ -236,6 +237,7 @@ fn run_statements<'input>(
                                     packed: packed_var,
                                     unpacked: vec![Some(dst), Some(dst_pred_wide)],
                                     relaxed_type_check: false,
+                                    widen: false,
                                 }),
                                 Statement::Instruction(ast::Instruction::Cvt {
                                     data: ast::CvtDetails {

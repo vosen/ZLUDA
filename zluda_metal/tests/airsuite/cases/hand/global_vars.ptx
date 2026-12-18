@@ -1,0 +1,62 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// module-scope .global variables with initializers, written by one kernel and read by the next (two launches of
+// two kernels of one module); the host reads them back by name (cuModuleGetGlobal).
+// spec: PTX ISA 5.1.1 Global State Space, 5.4 Variables
+.global .align 8 .u64 counter = 1000;
+.global .align 4 .u32 table[4] = {10, 20, 30, 40};
+.global .align 4 .f32 scale = 0f40000000;
+
+.visible .entry bump()
+{
+    .reg .u64 %c;
+    .reg .u32 %t, %v;
+    .reg .u64 %p, %off;
+    .reg .f32 %f;
+    .reg .pred %first;
+    mov.u32 %t, %tid.x;
+    setp.eq.u32 %first, %t, 0;
+    @!%first bra TAB;
+    ld.global.u64 %c, [counter];
+    add.u64 %c, %c, 234;
+    st.global.u64 [counter], %c;
+    ld.global.f32 %f, [scale];
+    mul.rn.f32 %f, %f, 0f3FC00000;
+    st.global.f32 [scale], %f;
+TAB:
+    mov.u64 %p, table;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %p, %p, %off;
+    ld.global.u32 %v, [%p];
+    mad.lo.u32 %v, %v, 3, %t;
+    st.global.u32 [%p], %v;
+    ret;
+}
+
+.visible .entry gather(.param .u64 p_out)
+{
+    .reg .u64 %c, %p;
+    .reg .u32 %a, %b;
+    .reg .f32 %f;
+    ld.param.u64 %p, [p_out];
+    cvta.to.global.u64 %p, %p;
+    ld.global.u64 %c, [counter];
+    st.global.u64 [%p], %c;
+    ld.global.u32 %a, [table];
+    ld.global.u32 %b, [table+12];
+    add.u32 %a, %a, %b;
+    st.global.u32 [%p+8], %a;
+    ld.global.f32 %f, [scale];
+    st.global.f32 [%p+12], %f;
+    ret;
+}
+
+.buffer OUT .u32 [4];
+.launch bump <<< 1, 4 >>> ();
+.launch gather <<< 1, 1 >>> (OUT);
+.expect OUT .u32 = { 1234, 0, 153, 0f40400000 };
+.expect counter .u64 = { 1234 };
+.expect table .u32 = { 30, 61, 92, 123 };
+.expect scale .f32 = { 3.0 };

@@ -225,9 +225,16 @@ fn helper_instruction_impl<'a, 'input>(
     if end == 0 {
         return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
     }
-    // the opcode: tokens without whitespace between them
+    // the opcode: tokens without whitespace between them, up to a token that can only begin an operand (PTX needs
+    // no whitespace before a vector or address operand: `mma....f32{%r1, ...}`, `ld.global.b32 %r1,[%rd1]`)
     let mut k = 1;
-    while k < end && toks[k].1.start == toks[k - 1].1.end {
+    while k < end
+        && toks[k].1.start == toks[k - 1].1.end
+        && !matches!(
+            toks[k].0,
+            Token::LBrace | Token::LBracket | Token::LParen | Token::Comma | Token::Exclamation
+        )
+    {
         k += 1;
     }
     let opcode = &text[toks[0].1.start..toks[k - 1].1.end];
@@ -248,6 +255,15 @@ fn helper_instruction_impl<'a, 'input>(
             _ => {}
         }
         if (i == end || (matches!(t, Token::Comma) && depth == 0)) && i > start {
+            // trace.mark event-id event-label: the label may follow without a comma (the ISA's example); it only
+            // names metadata, so it is dropped
+            if opcode.starts_with("trace.mark") && i - start >= 2 && matches!(toks[i - 1].0, Token::Ident(_)) {
+                if let Some(h) = parse_hop(text, &toks[start..i - 1]) {
+                    ops.push(h);
+                    start = i + 1;
+                    continue;
+                }
+            }
             match parse_hop(text, &toks[start..i]) {
                 Some(h) => ops.push(h),
                 None => return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify)),

@@ -25,6 +25,10 @@ void zmtl_free_string(char *s);
 // Device memory: Metal buffers with shared storage, addressed by their GPU address
 int zmtl_mem_alloc(uint64_t size, uint64_t *gpu_address, char **error);
 int zmtl_mem_free(uint64_t gpu_address);
+// host memory the device reaches (cuMemHostRegister / cuMemHostAlloc): a no-copy buffer over the pages of
+// [host, host + size); *gpu_address is the device address of `host`. Unregistered by any device address inside it.
+int zmtl_register_host(void *host, uint64_t size, uint64_t *gpu_address, char **error);
+int zmtl_unregister_host(uint64_t gpu_address);
 // Host pointer for a device address (inside any live allocation), or null
 void *zmtl_host_pointer(uint64_t gpu_address, uint64_t *bytes_left);
 // Allocation containing `gpu_address`

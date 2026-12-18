@@ -59,6 +59,8 @@ fn run_statement<'input>(
     statement: UnconditionalStatement,
 ) -> Result<(), TranslateError> {
     let mut visitor = FlattenArguments::new(resolver, result);
+    // a helper's vector slots do not know the registers' width: the relaxed operand rules apply to their elements
+    visitor.helper = matches!(statement, Statement::Instruction(ast::Instruction::Helper { .. }));
     let new_statement = statement.visit_map(&mut visitor)?;
     visitor.result.push(new_statement);
     Ok(())
@@ -68,6 +70,7 @@ struct FlattenArguments<'a, 'input> {
     result: &'a mut Vec<ExpandedStatement>,
     resolver: &'a mut GlobalStringIdentResolver2<'input>,
     post_stmts: Vec<ExpandedStatement>,
+    helper: bool,
 }
 
 impl<'a, 'input> FlattenArguments<'a, 'input> {
@@ -79,6 +82,7 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
             result,
             resolver,
             post_stmts: Vec::new(),
+            helper: false,
         }
     }
 
@@ -100,9 +104,17 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
         };
         if state_space == ast::StateSpace::Reg {
             let (reg_type, reg_space) = self.resolver.get_typed(reg)?;
-            if *reg_space != ast::StateSpace::Reg {
-                return Err(error_mismatched_type());
-            }
+            // `var+imm` as a value (mov.u64 d, var+imm; cvta.global.u64 d, var+imm; mapa ..., var+imm, ...): the
+            // variable's address plus the offset, computed at the instruction's type (the add's operand takes the
+            // address of the variable, see insert_implicit_conversions)
+            let reg_type = if *reg_space != ast::StateSpace::Reg {
+                match type_ {
+                    ast::Type::Scalar(_) => type_,
+                    _ => return Err(error_mismatched_type()),
+                }
+            } else {
+                reg_type
+            };
             let reg_scalar_type = match reg_type {
                 ast::Type::Scalar(underlying_type) => *underlying_type,
                 _ => return Err(error_mismatched_type()),
@@ -273,7 +285,8 @@ impl<'a, 'input> FlattenArguments<'a, 'input> {
             typ: scalar_t,
             packed: temporary_vector,
             unpacked: vector_elements,
-            relaxed_type_check,
+            relaxed_type_check: relaxed_type_check || self.helper,
+            widen: self.helper && !is_dst,
         });
         if is_dst {
             self.post_stmts.push(statement);
@@ -304,7 +317,8 @@ impl<'a, 'b> ast::VisitorMap<ast::ParsedOperand<SpirvWord>, SpirvWord, Translate
                 self.vec_member(vec, member, type_space, is_dst)
             }
             ast::ParsedOperand::VecPack(vecs) => {
-                self.vec_pack(vecs, type_space, is_dst, relaxed_type_check)
+                let relaxed = relaxed_type_check || self.helper;
+                self.vec_pack(vecs, type_space, is_dst, relaxed)
             }
         }
     }

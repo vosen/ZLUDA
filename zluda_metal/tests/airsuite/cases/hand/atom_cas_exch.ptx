@@ -1,0 +1,127 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// a CAS loop (atom.global.cas.b32) incrementing a counter: every thread succeeds once, the old values it
+// succeeded with are 0..191 (flags); atom.exch.b32 by every thread then a second kernel: the returned old values
+// and the final value are exactly {0, 1..192} (flags); atom.cas.b64 / atom.add.u64 on 64-bit words.
+// spec: PTX ISA 9.7.13.5 atom (.cas .exch, .b32 .b64 .u64)
+.visible .entry cas(.param .u64 p_w, .param .u64 p_flags, .param .u64 p_xflags)
+{
+    .reg .u32 %t, %c, %g, %cur, %new, %old, %e;
+    .reg .u64 %w, %f, %off, %x, %cur64, %new64, %old64, %big;
+    .reg .pred %miss;
+    mov.u32 %t, %tid.x;
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %g, %c, 64, %t;
+    ld.param.u64 %w, [p_w];
+    cvta.to.global.u64 %w, %w;
+    ld.global.volatile.u32 %cur, [%w];
+RETRY:
+    add.u32 %new, %cur, 1;
+    atom.global.cas.b32 %old, [%w], %cur, %new;
+    setp.ne.u32 %miss, %old, %cur;
+    mov.u32 %cur, %old;
+    @%miss bra RETRY;
+    ld.param.u64 %f, [p_flags];
+    cvta.to.global.u64 %f, %f;
+    mul.wide.u32 %off, %old, 4;
+    add.u64 %f, %f, %off;
+    st.global.u32 [%f], 1;
+    // exchange in this thread's id + 1
+    add.u32 %e, %g, 1;
+    atom.global.exch.b32 %old, [%w+4], %e;
+    ld.param.u64 %x, [p_xflags];
+    cvta.to.global.u64 %x, %x;
+    mul.wide.u32 %off, %old, 4;
+    add.u64 %x, %x, %off;
+    st.global.u32 [%x], 1;
+    // 64-bit: add 2^32 + id, and a CAS loop adding 3 * 2^40
+    cvt.u64.u32 %big, %g;
+    add.u64 %big, %big, 4294967296;
+    atom.global.add.u64 %old64, [%w+8], %big;
+    ld.global.volatile.u64 %cur64, [%w+16];
+RETRY64:
+    add.u64 %new64, %cur64, 3298534883328;
+    atom.global.cas.b64 %old64, [%w+16], %cur64, %new64;
+    setp.ne.u64 %miss, %old64, %cur64;
+    mov.u64 %cur64, %old64;
+    @%miss bra RETRY64;
+    ret;
+}
+
+.visible .entry final(.param .u64 p_w, .param .u64 p_xflags)
+{
+    .reg .u32 %v;
+    .reg .u64 %w, %x, %off;
+    ld.param.u64 %w, [p_w];
+    cvta.to.global.u64 %w, %w;
+    ld.global.u32 %v, [%w+4];
+    ld.param.u64 %x, [p_xflags];
+    cvta.to.global.u64 %x, %x;
+    mul.wide.u32 %off, %v, 4;
+    add.u64 %x, %x, %off;
+    st.global.u32 [%x], 1;
+    ret;
+}
+
+.buffer W .u32 [6];
+.buffer FLAGS .u32 [192];
+.buffer XFLAGS .u32 [193];
+.launch cas <<< 3, 64 >>> (W, FLAGS, XFLAGS);
+.launch final <<< 1, 1 >>> (W, XFLAGS);
+.expect W .u32 = { 192 };
+.expect W .u64 @ 1 = { 824633739168, 633318697598976 };
+.expect FLAGS .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1
+};
+.expect XFLAGS .u32 = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1
+};

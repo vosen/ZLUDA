@@ -23,7 +23,8 @@ pub fn preprocess(text: &str) -> Cow<'_, str> {
 }
 
 fn rewrite_all(text: &str) -> String {
-    let s = drop_directives(text);
+    let s = resolve_aliases(text);
+    let s = drop_directives(&s);
     let s = fold_expressions(&s);
     let s = expand_param_names(&s);
     let s = array_operands(&s);
@@ -31,6 +32,8 @@ fn rewrite_all(text: &str) -> String {
     let s = vector_members_in_lists(&s);
     let s = per_cta_memory(&s);
     let s = bytes32_globals(&s);
+    let s = red_to_atom(&s);
+    let s = sm1x_float(&s);
     if super::preprocess_calls::needs_work(&s) {
         super::preprocess_calls::rewrite(&s)
     } else {
@@ -52,6 +55,8 @@ fn needs_work(text: &str) -> bool {
         || text.contains(".minperctamemory")
         || text.contains(".address_size 32")
         || text.contains("0b")
+        || text.contains("red.")
+        || text.contains("sm_1")
         || text.contains('[')
         || b.iter().any(|c| matches!(c, b'*' | b'/' | b'%' | b'&' | b'^' | b'~' | b'?' | b'<' | b'>' | b'(' | b'+' | b'-'))
 }
@@ -115,6 +120,60 @@ fn find_directive(t: &str, opaque: &[(usize, usize)], pat: &str, from: usize) ->
         start = end;
     }
     None
+}
+
+/// `.alias fAlias, fAliasee;` (11.3.3): fAlias, declared without a body, is another name of the defined function
+/// fAliasee. Its declaration is removed and its uses (calls, `mov` of its address, .calltargets) name fAliasee;
+/// the `.alias` statement itself is dropped with the other directives.
+fn resolve_aliases(text: &str) -> String {
+    let mut t = text.to_string();
+    let mut from = 0;
+    let mut pairs = Vec::new();
+    loop {
+        let op = opaque_ranges(&t);
+        let Some(p) = find_directive(&t, &op, ".alias", from) else { break };
+        let e = statement_end(&t, p);
+        let body = t[p + ".alias".len()..e].trim_end_matches(';');
+        let mut it = body.split(',').map(str::trim);
+        if let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) {
+            if !a.is_empty() && !b.is_empty() && a.bytes().all(is_word) && b.bytes().all(is_word) {
+                pairs.push((a.to_string(), b.to_string(), p, e));
+            }
+        }
+        from = e;
+    }
+    for (a, b, _, _) in pairs.iter().rev() {
+        let op = opaque_ranges(&t);
+        // the alias's declaration: a `.func` statement naming it and ending at ';' (no body)
+        let mut bytes = t.clone().into_bytes();
+        let mut from = 0;
+        let mut uses = Vec::new();
+        while let Some(p) = find_directive(&t, &op, a, from) {
+            let st = t[..p].rfind(|c| c == ';' || c == '{' || c == '}').map_or(0, |x| x + 1);
+            let head = &t[st..p];
+            let e = statement_end(&t, p);
+            if head.split_whitespace().any(|w| w == ".func") && !t[p..e].contains('{') {
+                blank(&mut bytes, st, e);
+                from = e;
+                continue;
+            }
+            if !head.trim_start().starts_with(".alias") {
+                uses.push(p);
+            }
+            from = p + a.len();
+        }
+        let blanked = String::from_utf8(bytes).unwrap();
+        let mut out = String::with_capacity(blanked.len());
+        let mut last = 0;
+        for p in uses {
+            out.push_str(&blanked[last..p]);
+            out.push_str(b);
+            last = p + a.len();
+        }
+        out.push_str(&blanked[last..]);
+        t = out;
+    }
+    t
 }
 
 /// the end of the statement starting at `p` (after its ';'), outside strings
@@ -1378,7 +1437,9 @@ const PCM_CTAS: u64 = 256;
 /// up to a multiple of 1024) at %perctamemoryoffset, the slices in CTA order: a module variable of PCM_CTAS slices per
 /// kernel, %perctamemorysize its constant, `mov.u64 d, %perctamemoryoffset` the address of the CTA's slice
 fn per_cta_memory(t: &str) -> String {
-    let Some(mut p) = t.find(".minperctamemory") else { return t.to_string() };
+    // the directive outside comments and strings
+    let next = |s: &str| find_directive(s, &opaque_ranges(s), ".minperctamemory", 0);
+    let Some(mut p) = next(t) else { return t.to_string() };
     let mut out = t.to_string();
     let mut n = 0;
     loop {
@@ -1429,7 +1490,7 @@ fn per_cta_memory(t: &str) -> String {
             // the `;` after a rewritten statement was consumed with it
             out.replace_range(bs..be, &nb);
         }
-        match out.find(".minperctamemory") {
+        match next(&out) {
             Some(q) => p = q,
             None => break,
         }
@@ -1562,4 +1623,181 @@ fn isspacep32(st: &str) -> String {
         "{pre}{{ .reg .u64 %__zluda_isp; cvt.u64.u32 %__zluda_isp, {}; {guard} {op} {}, %__zluda_isp; }}",
         a[1], a[0]
     )
+}
+
+// ------------------------------------------------------------------------------------------------ red
+/// `red{.sem}{.scope}{.space}.op.type [a], b;` (a reduction: an atom without its result) becomes
+/// `{ .reg .type %t; atom{.sem}{.scope}{.space}.op.type %t, [a], b; }` for the scalar forms the grammar's atom
+/// takes (integer and binary32 / binary64 add, min, max, inc, dec and bitwise operations): the device's own atomic
+/// instead of the helper library's lane-serialised read-modify-write. The other forms (vectors, half precision,
+/// .noftz, .async, cache hints) stay for the fallback parser.
+/// Each statement (the text before a `;` outside opaque ranges) that `f` rewrites, given its index among those
+/// rewritten so far, is replaced by `f`'s text (which carries its own `;`)
+fn rewrite_statements(t: &str, mut f: impl FnMut(&str, usize) -> Option<String>) -> String {
+    let op = opaque_ranges(t);
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let (mut last, mut i, mut n) = (0, 0, 0usize);
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && !matches!(b[i], b';' | b'{' | b'}') {
+            if let Some(&(_, e)) = op.iter().find(|&&(a, _)| a == i) {
+                i = e;
+            } else {
+                i += 1;
+            }
+        }
+        let end = i;
+        if i < b.len() {
+            i += 1;
+        }
+        let start = op.iter().filter(|&&(a, e)| a >= start && e <= end).map(|&(_, e)| e).max().unwrap_or(start);
+        if end >= b.len() || b[end] != b';' {
+            continue;
+        }
+        if let Some(repl) = f(&t[start..end], n) {
+            n += 1;
+            out.push_str(&t[last..start]);
+            out.push_str(&repl);
+            last = end + 1;
+        }
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
+/// `.target sm_10` .. `sm_13` (9.7.3): single precision instructions flush subnormal inputs and results whether or
+/// not they say `.ftz` (each with an .ftz form gets it). `mad.f32` without a rounding modifier: "When JIT-compiled
+/// for SM 2.0 devices, mad.f32 is implemented as a fused multiply-add (i.e., fma.rn.ftz.f32)" (9.7.3.6), and the
+/// device this crate compiles for is one
+fn sm1x_float(t: &str) -> String {
+    let op = opaque_ranges(t);
+    let mut from = 0;
+    let mut sm1x = false;
+    while let Some(p) = find_directive(t, &op, ".target", from) {
+        let e = t[p..].find('\n').map_or(t.len(), |e| p + e);
+        sm1x |= t[p + ".target".len()..e]
+            .split(',')
+            .any(|w| matches!(w.trim(), "sm_10" | "sm_11" | "sm_12" | "sm_13"));
+        from = e;
+    }
+    if !sm1x {
+        return t.to_string();
+    }
+    rewrite_statements(t, |stmt, _n| {
+        let s = stmt.trim_start();
+        let lead = &stmt[..stmt.len() - s.len()];
+        let (guard, rest) = if s.starts_with('@') {
+            let g = s.find(char::is_whitespace)?;
+            (&s[..g], s[g..].trim_start())
+        } else {
+            ("", s)
+        };
+        let sp = rest.find(char::is_whitespace)?;
+        let (opcode, operands) = (&rest[..sp], rest[sp..].trim());
+        let m: Vec<&str> = opcode.split('.').collect();
+        if m.len() < 2 || *m.last()? != "f32" || m.contains(&"ftz") {
+            return None;
+        }
+        // the other single precision instructions with an .ftz form: it goes before the type(s)
+        if matches!(
+            m[0],
+            "setp" | "set" | "min" | "max" | "abs" | "neg" | "div" | "rcp" | "sqrt" | "rsqrt" | "sin" | "cos" | "lg2" | "ex2"
+        ) {
+            let types = ["f32", "u32", "s32", "b32", "f16"];
+            let k = m.iter().rposition(|x| !types.contains(x))? + 1;
+            let mut mods: Vec<&str> = m[..k].to_vec();
+            mods.push("ftz");
+            mods.extend_from_slice(&m[k..]);
+            return Some(format!("{lead}{guard} {} {operands};", mods.join(".")));
+        }
+        if !matches!(m[0], "add" | "sub" | "mul" | "mad") {
+            return None;
+        }
+        let rounding = m.iter().any(|x| matches!(*x, "rn" | "rz" | "rm" | "rp"));
+        let sat = m.contains(&"sat");
+        if m[1..m.len() - 1].iter().any(|x| !matches!(*x, "rn" | "rz" | "rm" | "rp" | "ftz" | "sat")) {
+            return None;
+        }
+        if m[0] == "mad" && !rounding {
+            let sat = if sat { ".sat" } else { "" };
+            return Some(format!("{lead}{guard} fma.rn.ftz{sat}.f32 {operands};"));
+        }
+        // add{.rnd}.ftz{.sat}.f32
+        let mut mods: Vec<&str> = m[..m.len() - 1].iter().copied().filter(|x| *x != "sat").collect();
+        mods.push("ftz");
+        if sat {
+            mods.push("sat");
+        }
+        mods.push("f32");
+        Some(format!("{lead}{guard} {} {operands};", mods.join(".")))
+    })
+}
+
+fn red_to_atom(t: &str) -> String {
+    if !t.contains("red.") {
+        return t.to_string();
+    }
+    let op = opaque_ranges(t);
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let (mut last, mut i, mut n) = (0, 0, 0usize);
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && !matches!(b[i], b';' | b'{' | b'}') {
+            if let Some(&(_, e)) = op.iter().find(|&&(a, _)| a == i) {
+                i = e;
+            } else {
+                i += 1;
+            }
+        }
+        let end = i;
+        if i < b.len() {
+            i += 1;
+        }
+        let start = op.iter().filter(|&&(a, e)| a >= start && e <= end).map(|&(_, e)| e).max().unwrap_or(start);
+        if end >= b.len() || b[end] != b';' {
+            continue;
+        }
+        if let Some(repl) = red_stmt(&t[start..end], n) {
+            n += 1;
+            out.push_str(&t[last..start]);
+            out.push_str(&repl);
+            last = end + 1;
+        }
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
+fn red_stmt(stmt: &str, n: usize) -> Option<String> {
+    let s = stmt.trim_start();
+    let lead = &stmt[..stmt.len() - s.len()];
+    let (guard, rest) = if s.starts_with('@') {
+        let g = s.find(char::is_whitespace)?;
+        (&s[..g], s[g..].trim_start())
+    } else {
+        ("", s)
+    };
+    let rest = rest.strip_prefix("red.")?;
+    let sp = rest.find(char::is_whitespace)?;
+    let (mods, operands) = (&rest[..sp], rest[sp..].trim());
+    let m: Vec<&str> = mods.split('.').collect();
+    let ty = *m.last()?;
+    if !matches!(ty, "u32" | "s32" | "u64" | "s64" | "b32" | "b64" | "f32" | "f64") {
+        return None;
+    }
+    let ops = ["add", "min", "max", "and", "or", "xor", "inc", "dec"];
+    if m.iter().filter(|x| ops.contains(x)).count() != 1 {
+        return None;
+    }
+    let known = ["relaxed", "acquire", "release", "acq_rel", "cta", "cluster", "gpu", "sys", "global", "shared", "shared::cta"];
+    if m[..m.len() - 1].iter().any(|x| !ops.contains(x) && !known.contains(x)) {
+        return None;
+    }
+    if !operands.starts_with('[') || operands.matches(',').count() != 1 {
+        return None;
+    }
+    let mods = mods.replace("shared::cta", "shared");
+    Some(format!("{lead}{{ .reg .{ty} %__zl_red{n}; {guard} atom.{mods} %__zl_red{n}, {operands}; }}"))
 }

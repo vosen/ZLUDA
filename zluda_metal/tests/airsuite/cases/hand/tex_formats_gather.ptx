@@ -1,0 +1,76 @@
+.version 8.0
+.target sm_80
+.address_size 64
+// texture formats and gathers: an RGBA u8 texture (4 x 2, read normalized: channel values v / 255, normalized
+// coordinates, wrap, nearest) read with tex.2d.v4.f32.f32; tld4.r and tld4.a (the r / a channel of the four texels of
+// the bilinear footprint, in the order (i0, j1), (i1, j1), (i1, j0), (i0, j0)); an s32 one-channel 1-D texture of 6
+// texels read with integer coordinates (tex.1d.v4.s32.s32, a texel fetch, clamp: missing channels 0, alpha 1).
+// spec: PTX ISA 9.7.10.3 tex, 9.7.10.4 tld4, 5.3 (channel formats, normalized reads, address modes)
+.visible .entry k(.param .u64 tu, .param .u64 ts, .param .u64 coords, .param .u64 ix, .param .u64 out)
+{
+    .reg .f32 %x, %y, %r<16>;
+    .reg .b32 %t, %i, %s<4>;
+    .reg .u64 %h, %c, %o, %off, %p;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %c, [coords];
+    ld.param.u64 %p, [ix];
+    ld.param.u64 %o, [out];
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %c, %c, %off;
+    ld.global.v2.f32 {%x, %y}, [%c];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %p, %p, %off;
+    ld.global.s32 %i, [%p];
+    mul.wide.u32 %off, %t, 64;
+    add.u64 %o, %o, %off;
+    ld.param.u64 %h, [tu];
+    tex.2d.v4.f32.f32 {%r0, %r1, %r2, %r3}, [%h, {%x, %y}];
+    tld4.r.2d.v4.f32.f32 {%r4, %r5, %r6, %r7}, [%h, {%x, %y}];
+    tld4.a.2d.v4.f32.f32 {%r8, %r9, %r10, %r11}, [%h, {%x, %y}];
+    ld.param.u64 %h, [ts];
+    tex.1d.v4.s32.s32 {%s0, %s1, %s2, %s3}, [%h, {%i}];
+    st.global.v4.f32 [%o], {%r0, %r1, %r2, %r3};
+    st.global.v4.f32 [%o+16], {%r4, %r5, %r6, %r7};
+    st.global.v4.f32 [%o+32], {%r8, %r9, %r10, %r11};
+    st.global.v4.b32 [%o+48], {%s0, %s1, %s2, %s3};
+    ret;
+}
+
+.buffer IMG .u8 = {
+    11, 64, 117, 170, 48, 101, 154, 207,
+    85, 138, 191, 244, 122, 175, 228, 25,
+    102, 155, 208, 5, 139, 192, 245, 42,
+    176, 229, 26, 79, 213, 10, 63, 116
+};
+.buffer IMS .s32 = {
+    7, -1000010, 2000013, -3000016, 4000019, -5000022
+};
+.texture TU .u8 IMG .dims { 4, 2, 1 } .attrs { 4, 0, 0, 1, 1 };
+.texture TS .s32 IMS .dims { 6, 1, 1 } .attrs { 1, 0, 1, 0, 0 };
+.buffer COORDS .u32 = {
+    0x3E000000, 0x3E800000, 0x3F200000, 0x3F400000, 0xBE000000, 0x3F000000, 0x3F900000, 0x3FA00000,
+    0x3EC00000, 0x0, 0x3F600000, 0x3F600000, 0x3F000000, 0x3F000000, 0xBF200000, 0xBE800000
+};
+.buffer IX .s32 = {
+    0, 3, 5, -4, 9, 2, 1, 6
+};
+.buffer OUT .u32 [128];
+.launch k <<< 1, 8 >>> (TU, TS, COORDS, IX, OUT);
+.expect OUT .u32 = {
+    0x3D30B0B1, 0x3E808081, 0x3EEAEAEB, 0x3F2AAAAB, 0x3ECCCCCD, 0x3F0B8B8C, 0x3E40C0C1, 0x3D30B0B1,
+    0x3CA0A0A1, 0x3E28A8A9, 0x3F4FCFD0, 0x3F2AAAAB, 0x7, 0x0, 0x0, 0x1,
+    0x3F30B0B1, 0x3F65E5E6, 0x3DD0D0D1, 0x3E9E9E9F, 0x3EAAAAAB, 0x3EF4F4F5, 0x3F55D5D6, 0x3F30B0B1,
+    0x3F74F4F5, 0x3DC8C8C9, 0x3EE8E8E9, 0x3E9E9E9F, 0xFFD23930, 0x0, 0x0, 0x1,
+    0x3F55D5D6, 0x3D20A0A1, 0x3E7CFCFD, 0x3EE8E8E9, 0x3F55D5D6, 0x3ECCCCCD, 0x3D30B0B1, 0x3EF4F4F5,
+    0x3EE8E8E9, 0x3CA0A0A1, 0x3F2AAAAB, 0x3DC8C8C9, 0xFFB3B4AA, 0x0, 0x0, 0x1,
+    0x3D30B0B1, 0x3E808081, 0x3EEAEAEB, 0x3F2AAAAB, 0x3ECCCCCD, 0x3F0B8B8C, 0x3E40C0C1, 0x3D30B0B1,
+    0x3CA0A0A1, 0x3E28A8A9, 0x3F4FCFD0, 0x3F2AAAAB, 0x7, 0x0, 0x0, 0x1,
+    0x3E40C0C1, 0x3ECACACB, 0x3F1A9A9B, 0x3F4FCFD0, 0x3E40C0C1, 0x3EAAAAAB, 0x3F30B0B1, 0x3F0B8B8C,
+    0x3F4FCFD0, 0x3F74F4F5, 0x3E9E9E9F, 0x3E28A8A9, 0xFFB3B4AA, 0x0, 0x0, 0x1,
+    0x3F55D5D6, 0x3D20A0A1, 0x3E7CFCFD, 0x3EE8E8E9, 0x3EF4F4F5, 0x3D30B0B1, 0x3ECCCCCD, 0x3F55D5D6,
+    0x3DC8C8C9, 0x3F2AAAAB, 0x3CA0A0A1, 0x3EE8E8E9, 0x1E848D, 0x0, 0x0, 0x1,
+    0x3F30B0B1, 0x3F65E5E6, 0x3DD0D0D1, 0x3E9E9E9F, 0x3F0B8B8C, 0x3F30B0B1, 0x3EAAAAAB, 0x3E40C0C1,
+    0x3E28A8A9, 0x3E9E9E9F, 0x3F74F4F5, 0x3F4FCFD0, 0xFFF0BDB6, 0x0, 0x0, 0x1,
+    0x3F0B8B8C, 0x3F40C0C1, 0x3F75F5F6, 0x3E28A8A9, 0x3E40C0C1, 0x3EAAAAAB, 0x3F30B0B1, 0x3F0B8B8C,
+    0x3F4FCFD0, 0x3F74F4F5, 0x3E9E9E9F, 0x3E28A8A9, 0xFFB3B4AA, 0x0, 0x0, 0x1
+};

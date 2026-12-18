@@ -1,0 +1,44 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// .reqntid 8, 4, 2 launched with that block
+// spec: PTX ISA 11.5.2 .maxntid, 11.5.3 .reqntid, 11.5.4 .minnctapersm, 11.5.5 .maxnctapersm, 10.2 %ntid
+.visible .entry k(.param .u64 p_out) .reqntid 8, 4, 2
+{
+    .reg .u32 %t, %x, %y, %z, %v;
+    .reg .u64 %o, %a;
+    ld.param.u64 %o, [p_out];
+    cvta.to.global.u64 %o, %o;
+    // the linear thread index, and ntid.x * 10000 + ntid.y * 100 + ntid.z + tid.x
+    mov.u32 %x, %tid.x;
+    mov.u32 %y, %tid.y;
+    mov.u32 %z, %tid.z;
+    mov.u32 %v, %ntid.y;
+    mad.lo.u32 %t, %z, %v, %y;
+    mov.u32 %v, %ntid.x;
+    mad.lo.u32 %t, %t, %v, %x;
+    mul.lo.u32 %v, %v, 10000;
+    mov.u32 %y, %ntid.y;
+    mad.lo.u32 %v, %y, 100, %v;
+    mov.u32 %y, %ntid.z;
+    add.u32 %v, %v, %y;
+    add.u32 %y, %v, %x;
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %o, %a;
+    st.global.u32 [%a], %y;
+    ret;
+}
+
+.buffer OUT .u32 [64];
+.launch k <<< 1, (8, 4, 2) >>> (OUT);
+.expect OUT .u32 = {
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409,
+    80402, 80403, 80404, 80405, 80406, 80407, 80408, 80409
+};

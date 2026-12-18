@@ -31,6 +31,8 @@ pub(crate) struct Call<'i> {
     data: ast::HelperData,
     slots: [Option<Op<'i>>; 8],
     next_src: usize,
+    // a seventh source: build() reports it (a helper takes at most six)
+    overflow: bool,
 }
 
 impl<'i> Call<'i> {
@@ -39,6 +41,7 @@ impl<'i> Call<'i> {
             data: ast::HelperData::new(name),
             slots: Default::default(),
             next_src: 2,
+            overflow: false,
         }
     }
     pub fn dst(mut self, op: Op<'i>, t: ScalarType) -> Self {
@@ -59,6 +62,10 @@ impl<'i> Call<'i> {
     }
     pub fn src(mut self, op: Op<'i>, t: ScalarType) -> Self {
         let i = self.next_src;
+        if i >= 8 {
+            self.overflow = true;
+            return self;
+        }
         self.data = self.data.with(i, t);
         self.slots[i] = Some(op);
         self.next_src += 1;
@@ -66,6 +73,10 @@ impl<'i> Call<'i> {
     }
     pub fn src_space(mut self, op: Op<'i>, t: ScalarType, space: StateSpace) -> Self {
         let i = self.next_src;
+        if i >= 8 {
+            self.overflow = true;
+            return self;
+        }
         self.data = self.data.with_type(i, ast::Type::Scalar(t), space);
         self.slots[i] = Some(op);
         self.next_src += 1;
@@ -74,6 +85,10 @@ impl<'i> Call<'i> {
     /// a vector source (`{a, b}`), padded with zeros to `n` elements
     pub fn src_vec(mut self, op: Op<'i>, n: u8, t: ScalarType) -> Self {
         let i = self.next_src;
+        if i >= 8 {
+            self.overflow = true;
+            return self;
+        }
         let op = match op {
             ast::ParsedOperand::VecPack(mut v) => {
                 while v.len() < n as usize {
@@ -92,6 +107,9 @@ impl<'i> Call<'i> {
         self.src(imm(v), ScalarType::U32)
     }
     pub fn build(self) -> R<'i> {
+        if self.overflow {
+            return err(format!("helper {}: more than six sources", self.data.name));
+        }
         let [dst, dst2, src1, src2, src3, src4, src5, src6] = self.slots;
         Some(Ok(ast::Instruction::Helper {
             data: self.data,

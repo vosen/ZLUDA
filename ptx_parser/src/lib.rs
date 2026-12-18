@@ -183,48 +183,21 @@ impl<'a, 'input> Debug for PtxParserState<'a, 'input> {
 type PtxParser<'a, 'input> =
     Stateful<&'a [(Token<'input>, logos::Span)], PtxParserState<'a, 'input>>;
 
+/// `ld.param::entry` / `ld.param::func` (and `st.param::func`) name the parameter space the address must be in:
+/// a kernel's parameter from the kernel, a device function's from the function (PTX ISA 9.7.10.8). Whichever
+/// it is, it is the `.param` space of the function the instruction is in.
+fn plain_param(ss: StateSpace) -> StateSpace {
+    match ss {
+        StateSpace::ParamEntry | StateSpace::ParamFunc => StateSpace::Param,
+        s => s,
+    }
+}
+
 fn ident<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<&'input str> {
     trace(
         "ident",
         token::any.verify_map(|(t, _)| {
             if let Token::Ident(text) = t {
-                if matches!(
-                    text,
-                    "%envreg1"
-                        | "%envreg2"
-                        | "%envreg3"
-                        | "%envreg4"
-                        | "%envreg5"
-                        | "%envreg6"
-                        | "%envreg7"
-                        | "%envreg8"
-                        | "%envreg9"
-                        | "%envreg10"
-                        | "%envreg11"
-                        | "%envreg12"
-                        | "%envreg13"
-                        | "%envreg14"
-                        | "%envreg15"
-                        | "%envreg16"
-                        | "%envreg17"
-                        | "%envreg18"
-                        | "%envreg19"
-                        | "%envreg20"
-                        | "%envreg21"
-                        | "%envreg22"
-                        | "%envreg23"
-                        | "%envreg24"
-                        | "%envreg25"
-                        | "%envreg26"
-                        | "%envreg27"
-                        | "%envreg28"
-                        | "%envreg29"
-                        | "%envreg30"
-                        | "%envreg31"
-                        | "%envreg32"
-                ) {
-                    stream.state.errors.push(PtxError::UnsupportedSreg(text));
-                }
                 Some(text)
             } else if let Some(text) = t.opcode_text() {
                 Some(text)
@@ -667,6 +640,7 @@ fn directive<'a, 'input>(
                 function.map(|(linking, func)| Some(ast::Directive::Method(linking, func))),
                 file.map(|_| None),
                 section.map(|_| None),
+                metadata_section.map(|_| None),
                 (module_variable, Token::Semicolon)
                     .map(|((linking, var), _)| Some(ast::Directive::Variable(linking, var))),
             )),
@@ -742,14 +716,46 @@ fn section<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
     .parse_next(stream)
 }
 
+/// `.metadata_section { ... }` (11.2.1): metadata for performance tools (trace.mark event labels); nothing in it
+/// affects the program, so its contents are skipped (balanced braces)
+fn metadata_section<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
+    dot_ident.verify(|t: &&str| *t == ".metadata_section").void().parse_next(stream)?;
+    Token::LBrace.void().parse_next(stream)?;
+    let mut depth = 1usize;
+    let toks = stream.input;
+    for (i, (t, _)) in toks.iter().enumerate() {
+        match t {
+            Token::LBrace => depth += 1,
+            Token::RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    stream.input = &toks[i + 1..];
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ErrMode::from_error_kind(stream, ErrorKind::Verify))
+}
+
+/// a dwarf-line of `.section` (11.6.2): `label:`, `.b8 / .b16 / .b32 / .b64` lists of integers (negative ones
+/// included, 64-bit ones in `.b64` lines), `.b32 / .b64 label`, `label+imm` (a signed offset) and `label1-label2`
 fn section_dwarf_line<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<()> {
     alt((
         (section_label, Token::Colon).void(),
-        (Token::DotB32, section_label, opt((Token::Add, u32))).void(),
-        (Token::DotB64, section_label, opt((Token::Add, u32))).void(),
+        (
+            alt((Token::DotB32, Token::DotB64)),
+            section_label,
+            opt(alt((
+                (Token::Plus, int_immediate).void(),
+                (Token::Minus, alt((section_label, int_immediate.void()))).void(),
+            ))),
+        )
+            .void(),
         (
             any_bit_type,
-            separated::<_, _, (), _, _, _, _>(1.., u32, Token::Comma),
+            separated::<_, _, (), _, _, _, _>(1.., int_immediate, Token::Comma),
         )
             .void(),
     ))
@@ -774,28 +780,11 @@ fn function<'a, 'input>(
     ast::LinkingDirective,
     ast::Function<'input, &'input str, ast::Statement<ParsedOperand<&'input str>>>,
 )> {
-    let (linking, function) = trace(
-        "function",
-        (
-            linking_directives,
-            method_declaration,
-            repeat(0.., tuning_directive),
-            function_body,
-        )
-            .map(|(linking, func_directive, tuning, body)| {
-                (
-                    linking,
-                    ast::Function {
-                        func_directive,
-                        tuning,
-                        body,
-                    },
-                )
-            }),
-    )
-    .parse_next(stream)?;
-    stream.state.record_function(&function.func_directive);
-    Ok((linking, function))
+    let (linking, func_directive) = trace("function", (linking_directives, method_declaration)).parse_next(stream)?;
+    // the function is in scope in its own body (a recursive call)
+    stream.state.record_function(&func_directive);
+    let (tuning, body) = (repeat(0.., tuning_directive), function_body).parse_next(stream)?;
+    Ok((linking, ast::Function { func_directive, tuning, body }))
 }
 
 fn linking_directives<'a, 'input>(
@@ -809,6 +798,9 @@ fn linking_directives<'a, 'input>(
                 (Token::DotExtern, _) => empty.value(ast::LinkingDirective::EXTERN),
                 (Token::DotVisible, _) => empty.value(ast::LinkingDirective::VISIBLE),
                 (Token::DotWeak, _) => empty.value(ast::LinkingDirective::WEAK),
+                // 11.7.4 .common: a definition the linker merges with the others of its name (the largest wins);
+                // in one module it is the variable itself, linked as .weak
+                (Token::DotIdent(".common"), _) => empty.value(ast::LinkingDirective::WEAK),
                 _ => fail
             },
         )
@@ -829,6 +821,16 @@ fn tuning_directive<'a, 'input>(
         (Token::DotExplicitcluster, _) => empty.map(|_| ast::TuningDirective::ExplicitCluster),
         (Token::DotMaxclusterrank, _) => u32.map(ast::TuningDirective::MaxClusterRank),
         (Token::DotNoreturn, _) => empty.map(|_| ast::TuningDirective::NoReturn),
+        // 11.5.5: the old name of .minnctapersm
+        (Token::DotIdent(".maxnctapersm"), _) => u32.map(ast::TuningDirective::MinNCtaPerSm),
+        // 11.5.8 / 11.5.9: registers a callee preserves for its caller (no calling convention here)
+        (Token::DotIdent(".abi_preserve"), _) => u32.map(ast::TuningDirective::AbiPreserve),
+        (Token::DotIdent(".abi_preserve_control"), _) => u32.map(ast::TuningDirective::AbiPreserveControl),
+        // 11.9.1: the launch's grid counts clusters (zluda_metal multiplies it by .reqnctapercluster)
+        (Token::DotIdent(".blocksareclusters"), _) => empty.map(|_| ast::TuningDirective::BlocksAreClusters),
+        // 11.9.2: the source languages, strings or integer codes (no effect on the program)
+        (Token::DotIdent(".language"), _) => separated::<_, _, (), _, _, _, _>(1.., alt((Token::String.void(), u32.void())), Token::Comma)
+            .map(|_| ast::TuningDirective::Language),
         _ => fail
     }
     .parse_next(stream)
@@ -838,10 +840,12 @@ fn method_declaration<'a, 'input>(
     stream: &mut PtxParser<'a, 'input>,
 ) -> PResult<ast::MethodDeclaration<'input, &'input str>> {
     dispatch! {token::any;
-        (Token::DotEntry, _) => (ident, kernel_arguments).map(|(name, input_arguments)| ast::MethodDeclaration{
+        // 11.3.1: `.entry kernel-name kernel-body`, without a parameter list, is a kernel without parameters
+        (Token::DotEntry, _) => (ident, opt(kernel_arguments).map(Option::unwrap_or_default)).map(|(name, input_arguments)| ast::MethodDeclaration{
             return_arguments: Vec::new(), name: ast::MethodName::Kernel(name), input_arguments, shared_mem: None
         }),
-        (Token::DotFunc, _) => (opt(fn_arguments), ident, fn_arguments).map(|(return_arguments, name,input_arguments)| {
+        // 11.3.2: `.func fname function-body` (no parameter list) as well as `.func fname (param-list)`
+        (Token::DotFunc, _) => (opt(fn_arguments), ident, opt(fn_arguments).map(Option::unwrap_or_default)).map(|(return_arguments, name,input_arguments)| {
             let return_arguments = return_arguments.unwrap_or_else(|| Vec::new());
             let name = ast::MethodName::Func(name);
             ast::MethodDeclaration{ return_arguments, name, input_arguments, shared_mem: None }
@@ -2374,14 +2378,14 @@ derive_parser!(
                                  .f32, .f64 };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-st
-    st{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.vec}.type  [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st{.weak}{.ss}{.cop}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type  [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: weak.unwrap_or(RawLdStQualifier::Weak).into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: cop.unwrap_or(RawStCacheOperator::Wb).into(),
                 typ: ast::Type::maybe_vector(vec, type_)
             },
@@ -2392,46 +2396,46 @@ derive_parser!(
         Instruction::St {
             data: StData {
                 qualifier: volatile.into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st.relaxed.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st.relaxed instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: ast::LdStQualifier::Relaxed(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.release.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st.release.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st.release instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: ast::LdStQualifier::Release(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.mmio.relaxed.sys{.global}.type                                               [a], b => {
-        // (st.mmio.relaxed.sys instruction (MMIO store operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
+    st.mmio.sem.sys{.global}.type                                                   [a], b => {
+        // (st.mmio.{relaxed,release}.sys instruction (MMIO store operations)): MMIO does not change the result
         Instruction::St {
             data: ast::StData {
-                qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
+                qualifier: if sem == AtomSemantics::Release { ast::LdStQualifier::Release(MemScope::Sys) } else { ast::LdStQualifier::Relaxed(MemScope::Sys) },
                 state_space: global.unwrap_or(StateSpace::Generic),
                 caching: ast::StCacheOperator::Writeback,
                 typ: type_.into()
@@ -2440,8 +2444,11 @@ derive_parser!(
         }
     }
     .ss: StateSpace =           { .global, .local, .param{::func}, .shared{::cta, ::cluster} };
+    .sem: AtomSemantics =       { .relaxed, .release };
     .level::eviction_priority: EvictionPriority =
                                 { .L1::evict_normal, .L1::evict_unchanged, .L1::evict_first, .L1::evict_last, .L1::no_allocate };
+    .level2::eviction_priority: EvictionPriority =
+                                { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =        { .L2::cache_hint };
     .cop: RawStCacheOperator =  { .wb, .cg, .cs, .wt };
     .scope: MemScope =          { .cta, .cluster, .gpu, .sys };
@@ -2454,15 +2461,16 @@ derive_parser!(
     StateSpace =                { .global };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-ld
-    ld{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type   d, [a]{.unified}{, cache_policy} => {
+    ld{.weak}{.ss}{.cop}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type{.proxy::readonly}   d, [a]{.unified}{, cache_policy} => {
         let (a, unified) = a;
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || unified || cache_policy.is_some() {
+        // .proxy::readonly: the location is read-only for the kernel's lifetime, a plain load reads it
+        if proxy_readonly || level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || unified || cache_policy.is_some() {
             // (ld instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: weak.unwrap_or(RawLdStQualifier::Weak).into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: cop.unwrap_or(RawLdCacheOperator::Ca).into(),
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2477,7 +2485,7 @@ derive_parser!(
         Instruction::Ld {
             data: LdDetails {
                 qualifier: volatile.into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2485,14 +2493,14 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+    ld.relaxed.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.relaxed instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: ast::LdStQualifier::Relaxed(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2500,14 +2508,14 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.acquire.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+    ld.acquire.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.acquire instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: ast::LdStQualifier::Acquire(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2515,11 +2523,11 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.mmio.relaxed.sys{.global}.type                                                                       d, [a] => {
-        // (ld.mmio.relaxed.sys instruction (MMIO load operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
+    ld.mmio.sem.sys{.global}.type                                                                           d, [a] => {
+        // (ld.mmio.{relaxed,acquire}.sys instruction (MMIO load operations)): MMIO does not change the result
         Instruction::Ld {
             data: LdDetails {
-                qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
+                qualifier: if sem == AtomSemantics::Acquire { ast::LdStQualifier::Acquire(MemScope::Sys) } else { ast::LdStQualifier::Relaxed(MemScope::Sys) },
                 state_space: global.unwrap_or(StateSpace::Generic),
                 caching: ast::LdCacheOperator::Cached,
                 typ: type_.into(),
@@ -2529,9 +2537,12 @@ derive_parser!(
         }
     }
     .ss: StateSpace =                       { .const, .global, .local, .param{::entry, ::func}, .shared{::cta, ::cluster} };
+    .sem: AtomSemantics =                   { .relaxed, .acquire };
     .cop: RawLdCacheOperator =              { .ca, .cg, .cs, .lu, .cv };
     .level::eviction_priority: EvictionPriority =
                                             { .L1::evict_normal, .L1::evict_unchanged, .L1::evict_first, .L1::evict_last, .L1::no_allocate };
+    .level2::eviction_priority: EvictionPriority =
+                                            { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =                    { .L2::cache_hint };
     .level::prefetch_size: PrefetchSize =   { .L2::64B, .L2::128B, .L2::256B };
     .scope: MemScope =                      { .cta, .cluster, .gpu, .sys };
@@ -2540,17 +2551,18 @@ derive_parser!(
                                               .u8, .u16, .u32, .u64,
                                               .s8, .s16, .s32, .s64,
                                               .f32, .f64 };
+    .proxy::readonly =                      { .proxy::readonly };
     RawLdStQualifier =                      { .weak, .volatile };
     StateSpace =                            { .global };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-ld-global-nc
-    ld.global{.cop}.nc{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+    ld.global{.cop}.nc{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
         if let Some(cop) = cop {
             if let Some(level_eviction_priority) = level_eviction_priority {
                 state.errors.push(PtxError::SyntaxError(format!("cannot have both {} and {} in {:?}", cop, level_eviction_priority, state.text)));
             }
         }
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.global.nc instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
@@ -2568,6 +2580,8 @@ derive_parser!(
     .level::eviction_priority: EvictionPriority =
                                             { .L1::evict_normal, .L1::evict_unchanged,
                                               .L1::evict_first, .L1::evict_last, .L1::no_allocate};
+    .level2::eviction_priority: EvictionPriority =
+                                            { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =                    { .L2::cache_hint };
     .level::prefetch_size: PrefetchSize =   { .L2::64B, .L2::128B, .L2::256B };
     .vec: VectorPrefix  =                   { .v2, .v4, .v8 };
@@ -3815,9 +3829,8 @@ derive_parser!(
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-atom
     atom{.sem}{.scope}{.space}.op{.level::cache_hint}.type                                      d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom instruction with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3841,9 +3854,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.space}.exch{.level::cache_hint}.b128                                    d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom.exch.b128 instruction with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3856,9 +3868,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op{.level::cache_hint}.vec_32_bit.f32                     d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on f32 with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3871,9 +3882,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_16_bit}.half_word_type  d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on f16/bf16 with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -3886,9 +3896,8 @@ derive_parser!(
         }
     }
     atom{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_32_bit}.packed_type     d, [a], b{, cache_policy} => {
-        if level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("atom float operation on packed types with cache policy/cache hints".to_string()));
-        }
+        // the cache policy "is treated as a performance hint only" (9.7.15.5): no effect
+        let _ = (level_cache_hint, cache_policy);
         ast::Instruction::Atom {
             data: AtomDetails {
                 semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
@@ -4261,7 +4270,9 @@ derive_parser!(
     shfl.mode.b32  d[|p], a, b, c => {
         Instruction::Shfl  {
             data: ast::ShflDetails { mode },
-            arguments: ShflArgs { dst: d, dst_pred: p, src: a, src_lane: b, src_opts: c, src_membermask: None }
+            // the deprecated shfl: every thread of the warp takes part (shfl.sync with membermask 0xffffffff)
+            arguments: ShflArgs { dst: d, dst_pred: p, src: a, src_lane: b, src_opts: c,
+                src_membermask: Some(ast::ParsedOperand::Imm(ast::ImmediateValue::U64(0xFFFF_FFFF))) }
         }
     }
     shfl.sync.mode.b32  d[|p], a, b, c, membermask => {
@@ -5035,6 +5046,23 @@ mod tests {
     }
 
     #[test]
+    fn helper_instruction_without_space_before_vector_operand() {
+        // PTX needs no whitespace between the opcode and a `{` operand (tinygrad's inline asm writes it so)
+        let text = "
+            .version 7.4
+            .target sm_80
+            .address_size 64
+
+            .visible .entry k()
+            {
+                .reg .b32 %r<11>;
+                mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32{%r1, %r2, %r3, %r4}, {%r5, %r6, %r7, %r8},{%r9, %r10}, {%r1, %r2, %r3, %r4};
+                ret;
+            }";
+        assert!(parse_module_checked(text).is_ok());
+    }
+
+    #[test]
     fn report_unknown_directive() {
         let text = "
             .version 6.5
@@ -5090,6 +5118,47 @@ mod tests {
             errors[0],
             PtxError::UnrecognizedDirective(".global .bad_type foo;")
         ));
+    }
+
+    #[test]
+    fn section_spec_example() {
+        // the example of PTX ISA 11.6.2
+        let text = "
+.version 7.5
+.target sm_80, debug
+.address_size 64
+.section .debug_pubnames
+{
+    .b32    LpubNames_end0-LpubNames_begin0
+  LpubNames_begin0:
+    .b8     0x2b, 0x00, 0x00, 0x00, 0x02, 0x00
+    .b32    .debug_info
+  info_label1:
+    .b32    0x000006b5, 0x00000364, 0x61395a5f, 0x5f736f63
+    .b32    0x6e69616d, 0x63613031, 0x6150736f, 0x736d6172
+    .b8     0x00, 0x00, 0x00, 0x00, 0x00
+  LpubNames_end0:
+}
+.section .debug_info
+{
+    .b32 11430
+    .b8 2, 0
+    .b32 .debug_abbrev
+    .b8 8, 1, 108, 103, 101, 110, 102, 101, 58, 32, 69, 68, 71, 32, 52, 46, 49
+    .b8 0
+    .b32 3, 37, 176, -99
+    .b32 info_label1
+    .b32 .debug_loc+0x4
+    .b8 -11, 11, 112, 97
+    .b32 info_label1+12
+    .b64 -1
+    .b16 -5, -65535
+    .b64 0x123456789, 0xFFFFFFFFFFFFFFFF
+    .b64 info_label1-LpubNames_begin0
+}";
+        if let Err(e) = parse_module_checked(text) {
+            panic!("{:?}", e);
+        }
     }
 
     #[test]

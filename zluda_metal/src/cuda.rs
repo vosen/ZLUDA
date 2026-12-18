@@ -28,15 +28,22 @@ mod memory;
 mod occupancy;
 mod proc_address;
 mod stream;
+mod texture;
 
 pub use context::Context;
 pub use stream::{Event, Stream};
+pub use context::{cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain};
+pub(crate) use stream::library_sync;
 
 pub type CUresult = c_uint;
 pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
 
 pub use errors::*;
+// (for the integration tests: tests/pipeline.rs drives the driver API in-process)
+pub use context::{cuCtxCreate_v2, cuCtxDestroy_v2};
+pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
+pub(crate) use device::{CLOCK_KHZ, MEMORY_CLOCK_KHZ, UUID};
 
 /// Compute capability reported to applications
 const CC_MAJOR: c_int = 8;
@@ -89,6 +96,8 @@ pub struct Module {
     ctx: usize,
     /// `.target sm_XY`: XY (CU_FUNC_ATTRIBUTE_PTX_VERSION)
     target: c_int,
+    /// the PTX (recompiled for launches whose shared memory exceeds the threadgroup memory)
+    source: String,
 }
 
 pub struct Function {
@@ -108,6 +117,23 @@ pub struct Function {
     attrs: Mutex<FuncAttrs>,
     /// the module's device-runtime variables (printf, heap, clocks: src/device_rt.rs)
     devrt: crate::device_rt::Bindings,
+    /// per-CTA global memory (wgmma / tcgen05 scratch): the current buffer and its size, and the smaller ones it
+    /// replaced (a launch in flight may use them), freed with the function
+    percta: Mutex<(u64, u64, Vec<u64>)>,
+    /// this function compiled with its shared memory in device memory, by dynamic shared memory bytes (launches
+    /// whose shared memory exceeds the threadgroup memory), with its library
+    spills: Mutex<HashMap<u32, (Box<Function>, backend::Library)>>,
+    /// a variant of `spills`
+    spill_variant: bool,
+}
+impl Drop for Function {
+    fn drop(&mut self) {
+        if let Ok(p) = self.percta.get_mut() {
+            for a in p.2.iter().copied().chain((p.0 != 0).then_some(p.0)) {
+                backend::free(a);
+            }
+        }
+    }
 }
 unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
@@ -186,6 +212,18 @@ pub(crate) fn current_context_key() -> usize {
 /// [`ensure_current`] for src/device_rt.rs's entry points
 pub(crate) fn check_current() -> Result<(), CUresult> {
     ensure_current().map(|_| ())
+}
+
+/// What NVML (src/nvml.rs) reports of the device: name, total memory, memory in use, compute capability,
+/// multiprocessors, clock (kHz) and memory clock (kHz); initializes the driver (cuInit) if needed
+pub(crate) fn device_summary() -> Result<(String, u64, u64, (c_int, c_int), u32), CUresult> {
+    let r = unsafe { cuInit(0) };
+    if r != CUDA_SUCCESS {
+        return Err(r);
+    }
+    let g = global()?;
+    Ok((g.device.name.clone(), g.device.total_memory, memory::device_used(), (CC_MAJOR, CC_MINOR),
+        device::multiprocessors()))
 }
 
 /// The current context must exist and be usable (no sticky fault): CUDA_ERROR_INVALID_CONTEXT without one
@@ -391,7 +429,7 @@ unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresu
     for k in &compiled.kernels {
         dump(&format!("module{id}.{}.air", k.name), &k.air);
     }
-    let library = match backend::Library::new(&compiled.metallib) {
+    let library = match backend::Library::new(&compiled.metallib, &compiled.kernels) {
         Ok(l) => l,
         Err(e) => return report(e, CUDA_ERROR_INVALID_IMAGE),
     };
@@ -444,6 +482,7 @@ unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresu
         functions: Mutex::new(HashMap::new()),
         ctx,
         target: ptx_target(ptx),
+        source: ptx.to_string(),
     }));
     MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(m as usize, ctx);
     *module = m;
@@ -588,8 +627,25 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
     } else {
         vec![]
     };
+    let f = build_function(mp, info, kernel, explicit_params, hidden32, name, false);
+    let p = &*f as *const Function as *mut Function;
+    FUNCTIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(p as usize);
+    functions.insert(name.to_string(), f);
+    Ok(p)
+}
+
+unsafe fn build_function(
+    mp: *mut Module,
+    info: &compile::Kernel,
+    kernel: backend::Kernel,
+    explicit_params: Option<usize>,
+    hidden32: Vec<u64>,
+    name: &str,
+    spill_variant: bool,
+) -> Box<Function> {
+    let m = &*mp;
     let static_shared = kernel.static_shared.max(info.static_shared) as u32;
-    let f = Box::new(Function {
+    Box::new(Function {
         explicit_params,
         hidden32,
         info: info.clone(),
@@ -600,6 +656,7 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
             m.compiled.globals.iter().find(|g| g.name == n).map(|g| m.globals + g.offset)
         }),
         module: mp,
+        percta: Mutex::new((0, 0, vec![])),
         name: CString::new(name).unwrap_or_default(),
         library: AtomicU64::new(0),
         attrs: Mutex::new(FuncAttrs {
@@ -610,10 +667,51 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
             non_portable_cluster: 0,
             cluster_policy: 0,
         }),
-    });
-    let p = &*f as *const Function as *mut Function;
+        spills: Mutex::new(HashMap::new()),
+        spill_variant,
+    })
+}
+
+/// `f` compiled with its shared memory in per-CTA device memory, for `dynamic` bytes of dynamic shared memory
+/// (rounded up to 1 KiB): the module recompiled with compile::Options::spill_shared, the variant sharing the
+/// module's device-globals buffer (the same layout)
+unsafe fn spill_variant(func: *mut Function, dynamic: u32) -> Result<*mut Function, CUresult> {
+    let f = &*func;
+    let dynamic = dynamic.div_ceil(1024) * 1024;
+    let mut spills = f.spills.lock().map_err(|_| CUDA_ERROR_UNKNOWN)?;
+    if let Some((v, _)) = spills.get(&dynamic) {
+        return Ok(&**v as *const Function as *mut Function);
+    }
+    let m = &*f.module;
+    if m.compiled.module32.is_some() {
+        return Err(report("shared memory beyond the threadgroup memory in a .address_size 32 module".into(),
+                          CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES));
+    }
+    let name = f.name.to_str().unwrap_or_default();
+    let compiled = compile::compile_ptx(
+        &m.source,
+        compile::FpMode::from_env().apply(compile::Options {
+            portable_air: backend::use_agx(),
+            spill_shared: Some(dynamic),
+            ..Default::default()
+        }),
+    )
+    .map_err(|e| report(format!("compiling {name} with its shared memory in device memory: {e}"), CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES))?;
+    let same = compiled.globals.len() == m.compiled.globals.len()
+        && compiled.globals.iter().zip(&m.compiled.globals).all(|(a, b)| a.name == b.name && a.offset == b.offset && a.size == b.size);
+    if !same {
+        return Err(report(format!("{name} with its shared memory in device memory: another device-globals layout"),
+                          CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES));
+    }
+    let Some(info) = compiled.kernels.iter().find(|k| k.name == name) else { return Err(CUDA_ERROR_NOT_FOUND) };
+    dump(&format!("{name}.spill{dynamic}.air"), &info.air);
+    let library = backend::Library::new(&compiled.metallib, &compiled.kernels).map_err(|e| report(e, CUDA_ERROR_INVALID_IMAGE))?;
+    let kernel = library.kernel(name).map_err(|e| report(e, CUDA_ERROR_INVALID_IMAGE))?;
+    let v = build_function(f.module, info, kernel, None, vec![], name, true);
+    *v.attrs.lock().unwrap() = f.attrs.lock().unwrap().clone();
+    let p = &*v as *const Function as *mut Function;
     FUNCTIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(p as usize);
-    functions.insert(name.to_string(), f);
+    spills.insert(dynamic, (v, library));
     Ok(p)
 }
 
@@ -947,6 +1045,7 @@ pub(crate) unsafe fn prepare_launch(
     shared_mem_bytes: c_uint,
     kernel_params: *mut *mut c_void,
     extra: *mut *mut c_void,
+    launch_cluster: Option<[c_uint; 3]>,
 ) -> Result<KernelLaunch, CUresult> {
     let g = global()?;
     let f = function(func)?;
@@ -954,6 +1053,36 @@ pub(crate) unsafe fn prepare_launch(
     if threads == 0 || grid.contains(&0) {
         return Err(CUDA_ERROR_INVALID_VALUE);
     }
+    // the kernel's launch directives (PTX ISA chapter 11)
+    let ld = &f.info.launch;
+    if let Some(r) = ld.reqntid {
+        if block != r {
+            return Err(report(format!("block {block:?} differs from the kernel's .reqntid {r:?}"), CUDA_ERROR_INVALID_VALUE));
+        }
+    }
+    if let Some(m) = ld.maxntid {
+        if threads > m {
+            return Err(report(format!("block of {threads} threads exceeds the kernel's .maxntid ({m} threads)"),
+                              CUDA_ERROR_INVALID_VALUE));
+        }
+    }
+    if ld.explicitcluster && ld.reqnctapercluster.is_none() && launch_cluster.is_none()
+        && f.attrs.lock().unwrap().cluster.iter().all(|&c| c == 0)
+    {
+        return Err(report("the kernel's .explicitcluster needs cluster dimensions at launch".into(),
+                          CUDA_ERROR_INVALID_CLUSTER_SIZE));
+    }
+    // .blocksareclusters: the grid counts clusters of .reqnctapercluster CTAs
+    let grid = match (ld.blocksareclusters, ld.reqnctapercluster) {
+        (true, Some(c)) => {
+            let mut g2 = [0; 3];
+            for d in 0..3 {
+                g2[d] = grid[d].checked_mul(c[d]).ok_or(CUDA_ERROR_INVALID_VALUE)?;
+            }
+            g2
+        }
+        _ => grid,
+    };
     if block[0] > device::MAX_BLOCK[0] || block[1] > device::MAX_BLOCK[1] || block[2] > device::MAX_BLOCK[2]
         || grid[0] > device::MAX_GRID[0] || grid[1] > device::MAX_GRID[1] || grid[2] > device::MAX_GRID[2]
     {
@@ -975,8 +1104,23 @@ pub(crate) unsafe fn prepare_launch(
             CUDA_ERROR_INVALID_VALUE,
         ));
     }
-    if f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
-        return Err(CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
+    // (beyond the threadgroup memory: the function with its shared memory in device memory)
+    if !f.spill_variant && f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory
+        && std::env::var_os("ZLUDA_NO_SHARED_SPILL").is_none()
+        && shared_mem_bytes as u64 + f.info.static_shared <= device::SHARED_PER_BLOCK_OPTIN as u64 * 4
+    {
+        let v = spill_variant(func, shared_mem_bytes)?;
+        return prepare_launch(v, grid, block, shared_mem_bytes, kernel_params, extra, launch_cluster);
+    }
+    if !f.spill_variant && f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
+        let cluster: u32 = f.info.cluster.iter().product();
+        return Err(report(
+            format!("{} bytes of shared memory{} exceed the device's {} bytes of threadgroup memory",
+                    f.info.static_shared + shared_mem_bytes as u64,
+                    if cluster > 1 { format!(" (the {cluster} CTAs of a cluster run as one threadgroup)") } else { String::new() },
+                    g.device.max_threadgroup_memory),
+            CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+        ));
     }
     if f.kernel.agx().is_some() && occupancy::blocks_per_sm(f, threads as u32, shared_mem_bytes) == 0 {
         return Err(report(format!("a block of {threads} threads needs more registers than a core has"),
@@ -1033,7 +1177,63 @@ pub(crate) unsafe fn prepare_launch(
     if let Some(off) = f.info.dyn_smem_param_offset {
         params[off as usize..off as usize + 4].copy_from_slice(&shared_mem_bytes.to_ne_bytes());
     }
+    if let Some((off, bytes)) = f.info.percta {
+        let need = bytes * grid.iter().map(|&g| g as u64).product::<u64>();
+        let mut p = f.percta.lock().map_err(|_| CUDA_ERROR_UNKNOWN)?;
+        if p.1 < need {
+            let a = backend::alloc(need).map_err(|_| CUDA_ERROR_OUT_OF_MEMORY)?;
+            if p.0 != 0 {
+                let old = p.0;
+                p.2.push(old);
+            }
+            p.0 = a;
+            p.1 = need;
+        }
+        params[off as usize..off as usize + 8].copy_from_slice(&p.0.to_ne_bytes());
+    }
     Ok(KernelLaunch { f: func as usize, grid, block, shared: shared_mem_bytes, params })
+}
+
+/// The tensor-memory helpers' state in the per-CTA memory starts zeroed at every launch (their allocation table
+/// and locks; ptx/lib/metal_impl/tensor.inc: a 4 KiB page at TN_STATE_OFF in each TN_PERCTA region of a CTA's
+/// cluster). The rest of the region (wgmma scratch, tensor memory) is undefined at launch, as in CUDA. A kernel with
+/// wgmma alone has a scratch area only (not a multiple of TN_PERCTA).
+const TN_STATE_OFF: u64 = 1024 * 4 * 128;
+const TN_STATE_BYTES: u64 = 4096;
+const TN_PERCTA: u64 = TN_STATE_OFF + 4096 + 512 * 1024 * 4 + 512 * 256 * 4 + 256 * 512 * 4 + 8192 * 4;
+/// Spilled shared memory: each region's slice zeroed (the helper library's state, its mbarrier tables among them,
+/// starts zeroed; the program's .shared is undefined, so the whole slice may be)
+unsafe fn clear_spilled_shared(f: &Function, l: &KernelLaunch) {
+    let (Some((off, bytes)), Some((spill_off, spill_bytes))) = (f.info.percta, f.info.spill) else { return };
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&l.params[off as usize..off as usize + 8]);
+    let base = u64::from_ne_bytes(a);
+    let ctas: u64 = l.grid.iter().map(|&g| g as u64).product();
+    let Some((host, len)) = backend::host_pointer(base) else { return };
+    for r in 0..ctas {
+        let at = r * bytes + spill_off;
+        if at + spill_bytes <= len {
+            ptr::write_bytes(host.add(at as usize), 0, spill_bytes as usize);
+        }
+    }
+}
+
+unsafe fn clear_percta_state(f: &Function, l: &KernelLaunch) {
+    let Some((off, bytes)) = f.info.percta else { return };
+    if bytes == 0 || bytes % TN_PERCTA != 0 {
+        return;
+    }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&l.params[off as usize..off as usize + 8]);
+    let base = u64::from_ne_bytes(a);
+    let ctas: u64 = l.grid.iter().map(|&g| g as u64).product();
+    let Some((host, len)) = backend::host_pointer(base) else { return };
+    for region in 0..ctas * (bytes / TN_PERCTA) {
+        let at = region * TN_PERCTA + TN_STATE_OFF;
+        if at + TN_STATE_BYTES <= len {
+            ptr::write_bytes(host.add(at as usize), 0, TN_STATE_BYTES as usize);
+        }
+    }
 }
 
 /// Run a prepared launch on the device (in stream order, `cuda/stream.rs`): a fault of the kernel becomes the
@@ -1045,11 +1245,26 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
     } else {
         0
     };
+    // a kernel with .reqnctapercluster runs a cluster of C CTAs as one threadgroup: the grid divided by the cluster
+    // dims, the threadgroup's z (and its dynamic shared memory) multiplied by C (the AGX backend does it itself)
+    let (grid, block, dynamic_shared) = match f.info.cluster {
+        cd if cd.iter().product::<u32>() > 1 && f.kernel.agx().is_none() => {
+            if (0..3).any(|d| l.grid[d] % cd[d] != 0) {
+                return report(format!("grid {:?} is not a multiple of the cluster dims {:?}", l.grid, cd),
+                              CUDA_ERROR_INVALID_VALUE);
+            }
+            let n: u32 = cd.iter().product();
+            ([0, 1, 2].map(|d| l.grid[d] / cd[d]), [l.block[0], l.block[1], l.block[2] * n], dynamic_shared * n)
+        }
+        _ => (l.grid, l.block, dynamic_shared),
+    };
     let token = match crate::device_rt::before_launch(&f.devrt) {
         Ok(t) => t,
         Err(e) => return report(e, CUDA_ERROR_OUT_OF_MEMORY),
     };
-    let r = launch_result(f.kernel.launch(l.grid, l.block, &l.params, dynamic_shared));
+    clear_percta_state(f, l);
+    clear_spilled_shared(f, l);
+    let r = launch_result(f.kernel.launch(grid, block, &l.params, dynamic_shared));
     crate::device_rt::after_launch(&f.devrt, token);
     check_fault_record(f.fault, &f.info.name);
     r
@@ -1071,7 +1286,7 @@ pub unsafe extern "system" fn cuLaunchKernel(
 ) -> CUresult {
     tri!(ensure_current());
     let l = tri!(prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, extra));
+                                kernel_params, extra, None));
     stream::submit_to(stream, stream::Op::Kernel(l))
 }
 
@@ -1093,7 +1308,7 @@ pub unsafe extern "system" fn cuLaunchCooperativeKernel(
 ) -> CUresult {
     tri!(ensure_current());
     let l = tri!(prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, ptr::null_mut()));
+                                kernel_params, ptr::null_mut(), None));
     tri!(occupancy::check_cooperative(&l));
     stream::submit_to(stream, stream::Op::Kernel(l))
 }
@@ -1135,7 +1350,15 @@ pub unsafe extern "system" fn cuLaunchKernelEx(
     if c.num_attrs > 0 && c.attrs.is_null() {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    let l = tri!(prepare_launch(func, c.grid, c.block, c.shared_mem_bytes, kernel_params, extra));
+    // CLUSTER_DIMENSION given at launch (an .explicitcluster kernel needs it, or its own .reqnctapercluster)
+    let mut launch_cluster = None;
+    for i in 0..c.num_attrs as usize {
+        let a = &*c.attrs.add(i);
+        if a.id == 4 {
+            launch_cluster = Some([a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32]);
+        }
+    }
+    let l = tri!(prepare_launch(func, c.grid, c.block, c.shared_mem_bytes, kernel_params, extra, launch_cluster));
     for i in 0..c.num_attrs as usize {
         let a = &*c.attrs.add(i);
         match a.id {
@@ -1146,8 +1369,8 @@ pub unsafe extern "system" fn cuLaunchKernelEx(
             }
             4 => {
                 let d = [a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32];
-                let own = (*(l.f as *const Function)).kernel.agx().and_then(|k| k.record().cluster);
-                if d.iter().product::<u32>() > 1 && own != Some(d) {
+                let own = (*(l.f as *const Function)).info.cluster;
+                if d.iter().product::<u32>() > 1 && own != d {
                     return report("launch-time thread block clusters are not supported".into(),
                                   CUDA_ERROR_NOT_SUPPORTED);
                 }

@@ -1,0 +1,39 @@
+// ZLUDA: a denormal that one thread stores to shared memory and the others load after a barrier and use as a factor
+// (llvm-air2agx AGXStrictFP -agx-ieee-tg-store-tests: loaded values of such an array are tested where they are
+// stored, a workgroup flag standing for the loads' own tests). Thread 5 stores d = 2^-140, the others 1 + tid; each
+// thread computes r = d y + d y + d y + d y (one product and three fmas, y its own value) and r 2^100: (1 + tid) 2^-38
+// in IEEE binary32 with subnormals (numpy float32), 0 for tid 5 (d d underflows). The hardware's flushing gives 0.
+// Run: ptxconf.py --backend agx tests/ptxconf/extra
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry c(.param .u64 po)
+{
+    .reg .b32 %r<8>; .reg .f32 %f<12>; .reg .b64 %rd<8>; .reg .pred %p<2>;
+    .shared .align 4 .f32 s[32];
+    mov.u32 %r0, %tid.x;
+    cvt.rn.f32.u32 %f1, %r0;
+    add.rn.f32 %f1, %f1, 0f3F800000;
+    setp.eq.u32 %p1, %r0, 5;
+    selp.f32 %f1, 0f00000200, %f1, %p1;
+    mov.u32 %r1, s;
+    shl.b32 %r2, %r0, 2;
+    add.u32 %r3, %r1, %r2;
+    st.shared.f32 [%r3], %f1;
+    bar.sync 0;
+    ld.shared.f32 %f2, [%r1+20];
+    ld.shared.f32 %f3, [%r3];
+    mul.rn.f32 %f4, %f2, %f3;
+    fma.rn.f32 %f5, %f2, %f3, %f4;
+    fma.rn.f32 %f6, %f2, %f3, %f5;
+    fma.rn.f32 %f7, %f2, %f3, %f6;
+    mul.rn.f32 %f8, %f7, 0f71800000;
+    mul.wide.u32 %rd1, %r0, 4;
+    ld.param.u64 %rd2, [po]; add.s64 %rd2, %rd2, %rd1; st.global.f32 [%rd2], %f8;
+    ret;
+}
+
+.buffer O .u32 [32];
+.launch c <<< 1, 32 >>> (O);
+.expect O .u32 = { 746586112, 754974720, 759169024, 763363328, 765460480, 0, 769654784, 771751936, 772800512, 773849088, 774897664, 775946240, 776994816, 778043392, 779091968, 780140544, 780664832, 781189120, 781713408, 782237696, 782761984, 783286272, 783810560, 784334848, 784859136, 785383424, 785907712, 786432000, 786956288, 787480576, 788004864, 788529152 };
