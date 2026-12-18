@@ -663,11 +663,19 @@ The sparse API cusolverSp (`src/solver/sp.rs`, `tests/solver/test_solver_sp.py`)
 indices and either base: `cusolverSpCreate Destroy Set/GetStream`, `csrlsvqr` and `csrlsvchol` (device and `Host`),
 `csrlsvluHost`, `csreigvsi` (device and `Host`: inverse iteration with the shift mu0, until the Rayleigh quotient
 changes by at most eps relative) and `XcsrissymHost`. On the host in f64 / complex f64. Above 32 rows the three
-linear solvers factor sparsely (`src/solver/sp/direct.rs`): a nested-dissection ordering, then up-looking Cholesky
-(from the lower triangle), left-looking LU with partial pivoting (Gilbert-Peierls), or Givens QR row by row
-(George-Heath, R's structure from the elimination tree of A^T A), so cost and memory follow the fill. One thread, 5-point 2D
-Laplacians of 90000 rows: Cholesky 0.4 s, LU 1.3 s, QR 3.1 s; 7-point 3D, 27000 rows: 1.4 s, 7.3 s and 20 s (scipy's
-SuperLU: 3.4 s for the LU); `csreigvsi` factors A - mu0 I by the same LU. Smaller matrices and a solve meeting a
+linear solvers factor sparsely (`src/solver/sp/direct.rs`): nested dissection or approximate minimum degree,
+whichever gives the cheaper symbolic Cholesky factor (nested dissection for grids, minimum degree for irregular
+matrices), then supernodal Cholesky (from the lower triangle; dense blocks of columns sharing their rows below,
+relaxed by a few explicit zeros), multifrontal LU for mostly symmetric patterns (the same supernodes as fronts,
+threshold partial pivoting within each front, pivots delayed to the parent where none is acceptable, one step of
+iterative refinement) and otherwise left-looking LU with partial pivoting (Gilbert-Peierls, finished by a blocked
+dense LU where the factors turn dense), or multifrontal Householder QR (fronts the supernodes of R's structure, from
+A^T A's elimination tree without forming it; Q never formed, b carried along), so cost and memory follow the fill;
+dense updates run on up to 8 threads. 5-point 2D Laplacians of 90000 rows: Cholesky 0.4 s, LU 0.5 s, QR 1.1 s;
+7-point 3D, 27000 rows: 0.4 s (1.7 s up-looking), 0.6 s (5.9 s left-looking) and 2.4 s (13.9 s by Givens rotations)
+(scipy's SuperLU: 3.4 s for the LU); a 12000-row saddle-point matrix (zero diagonal block): LU 3.2 s (135 s
+left-looking); a random 8000 x 8000 at 5 per row: LU 1.3 s, QR 6.2 s (80 s and 89 s with nested dissection alone,
+no dense tail and Givens QR; SuperLU 5.2 s), on four cores. `csreigvsi` factors A - mu0 I by the left-looking LU. Smaller matrices and a solve meeting a
 pivot at or below tol use the dense routines: the CSR matrix into a dense workspace (at most 1 GiB: m up to 11585 real, 8192 complex), Householder QR,
 Cholesky of the lower triangle, or LU with partial pivoting; `singularity` the first pivot at or below tol in A's
 own column order (-1: none; past the dense workspace's size, the sparse factorization's step), `reorder` without
@@ -676,14 +684,15 @@ effect (the sparse path always orders).
 `XcsrqrAnalysisBatched` and `csrqrBufferInfoBatched` (one pattern, per-matrix least squares by Householder QR, m >= n),
 `csrlsqvqrHost` (QR with column pivoting: rank from tol, the basic solution, `p` with A(:, p) = QR, `min_norm`
 = |Ax - b|), `csreigsHost` (eigenvalues by the dense QR algorithm counted in the closed box), the reorderings
-`XcsrsymrcmHost` (reverse Cuthill-McKee), `XcsrsymmdqHost` / `XcsrsymamdHost` (minimum degree), `XcsrmetisndHost`
+`XcsrsymrcmHost` (reverse Cuthill-McKee), `XcsrsymmdqHost` / `XcsrsymamdHost` (approximate minimum degree on the
+quotient graph: 0.13 s for a random 8000 x 8000, where explicit minimum degree took 205 s), `XcsrmetisndHost`
 (nested dissection, options ignored), `Xcsrperm(_bufferSize)Host` (B = A(p, q), map carried) and `csrzfdHost`
 (maximum matching: A(P, :) zero-free, `numnz` the structural rank). Permutations are 0-based and valid, not
 NVIDIA's exact ones. The low-level info API (`src/solver/sp/low.rs`): `csrqr` (device and `Host`: `XcsrqrAnalysis`,
 `BufferInfo`, `Setup` with the shift mu, `Factor`, `ZeroPivot`, `Solve`), `csrchol` (device and `Host`, and `Diag`)
 and `csrluHost` (threshold partial pivoting; `XcsrluNnzHost`, `csrluExtractHost` with Q the identity and L's unit
 diagonal stored). `csrqr` is a dense host factorization; `csrchol` and `csrlu` are too up to 32 rows, and above that
-factor the sparse matrix in its own order (up-looking Cholesky; left-looking LU whose threshold keeps the
+factor the sparse matrix in its own order (supernodal Cholesky; left-looking LU whose threshold keeps the
 column's diagonal row), so memory follows the factors' fill: reorder first with the reorderings above and
 `Xcsrperm`, as with NVIDIA's.
 `tests/solver/test_solver.py` (numpy / scipy references).

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """ZLUDA's cusolverSp (src/solver/sp.rs) against numpy, for S / D / C / Z and index bases 0 / 1: csrlsvqr and
 csrlsvchol (device and Host forms) and csrlsvluHost on random sparse systems (x against numpy's solve, singularity
--1), the sparse factorizations on 2D grid systems (2500 and 22500 rows, the residual), their singularity reports (the
-first failing pivot of a matrix singular at a known column, at 12 and 60 rows), csreigvsi (24 and 2500 rows; device
-and Host) for an eigenvalue of a Hermitian matrix with known spectrum, and XcsrissymHost.
+-1), the sparse factorizations on 2D grid systems (2500, 22500 and 90000 rows) and irregular ones (1500 rows: the
+residual), their singularity reports (the first failing pivot of a matrix singular at a known column, at 12, 60 and
+1500 rows), csreigvsi (24 and 2500 rows; device and Host) for an eigenvalue of a Hermitian matrix with known
+spectrum, and XcsrissymHost.
 
   test_solver_sp.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -317,6 +318,17 @@ def lsv_sparse_grid(s):
         if sing != -1 or not r < 1e-10:
             print("  D%s 22500: singularity %d, residual %.3g" % (name, sing, r))
             e = 1.0
+    # 90000 rows: QR's dense tail meets a subnormal leading entry (rounding residue), whose reciprocal overflows
+    import scipy.sparse as sp
+    t = sp.diags([-1.4, 2.2, -0.6], [-1, 0, 1], shape=(300, 300))
+    big = (sp.kron(sp.eye(300), t) + sp.kron(t, sp.eye(300))).tocsr()
+    big.sort_indices()
+    b = s.rng.standard_normal(big.shape[0])
+    x, sing = lsv_csr(s, "cusolverSpDcsrlsvqrHost", big, b, np.float64, c_double, True, 0)
+    r = np.max(np.abs(big @ x - b)) / np.max(np.abs(b))
+    if sing != -1 or not r < 1e-10:
+        print("  DcsrlsvqrHost 90000: singularity %d, residual %.3g" % (sing, r))
+        e = 1.0
     return e, 0.5
 
 
@@ -345,6 +357,72 @@ def lsv_sparse_singular(s):
             if sing != 45:
                 print("  %s%s: singularity %d, want 45" % (p, name, sing))
                 e = 1.0
+    return e, 0.5
+
+
+@case
+def lsv_sparse_random(s):
+    """irregular matrices (random 1500 x 1500 at 5 per row): minimum degree ordering, and LU's dense tail; the
+    relative residual for every type, LU and QR, and a singular one (a zero column) still reported; Cholesky
+    (relaxed supernodes) of A A^H + I"""
+    import scipy.sparse as sp
+    e = 0.0
+    m = 1500
+    for p, dt, rt, tol in TYPES:
+        cx = np.issubdtype(dt, np.complexfloating)
+        a = sp.random(m, m, density=4.0 / m, random_state=s.rng, data_rvs=s.rng.standard_normal)
+        if cx:
+            a = a + 1j * sp.random(m, m, density=2.0 / m, random_state=s.rng, data_rvs=s.rng.standard_normal)
+        a = (a + sp.diags(s.rng.standard_normal(m) * 2)).tocsr()
+        a.sort_indices()
+        b = s.rng.standard_normal(m) + (1j * s.rng.standard_normal(m) if cx else 0)
+        ca = np.linalg.cond(a.toarray())
+        for name in ("csrlsvluHost", "csrlsvqr"):
+            x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), a, b, dt, rt, name.endswith("Host"), 0)
+            r = np.linalg.norm(a @ x - b) / np.linalg.norm(b)
+            e = max(e, r / tol / ca if sing == -1 else 1e9)
+        spd = (a @ a.conj().T + sp.eye(m)).tocsr()
+        spd.sort_indices()
+        ev = np.linalg.eigvalsh(spd.toarray())
+        for name in ("csrlsvcholHost", "csrlsvchol"):
+            x, sing = lsv_csr(s, "cusolverSp%s%s" % (p, name), spd, b, dt, rt, name.endswith("Host"), 0)
+            r = np.linalg.norm(spd @ x - b) / np.linalg.norm(b)
+            e = max(e, r / tol / (ev[-1] / ev[0]) if sing == -1 else 1e9)
+        z = a.tolil()
+        z[:, 700] = 0
+        z = z.tocsr()
+        z.eliminate_zeros()
+        _, sing = lsv_csr(s, "cusolverSp%scsrlsvluHost" % p, z, b, dt, rt, True, 0)
+        if sing != 700:
+            print("  %scsrlsvluHost: singularity %d, want 700" % (p, sing))
+            e = 1e9
+    return e, 10.0
+
+
+
+@case
+def lsv_sparse_kkt(s):
+    """a saddle-point matrix [[L, B], [0.7 B^T, 0]] (L a skewed 60 x 60 grid, B 3 entries per column, 4500 rows):
+    the symmetric pattern is factored multifrontally, its zero diagonal block by pivots delayed to the fronts that
+    hold their rows; the relative residual of csrlsvluHost for every type"""
+    import scipy.sparse as sp
+    e = 0.0
+    k, nb = 60, 900
+    t = sp.diags([-1.3, 2.2, -0.7], [-1, 0, 1], shape=(k, k))
+    lap = sp.kron(sp.eye(k), t) + sp.kron(t, sp.eye(k))
+    ri = np.concatenate([s.rng.choice(k * k, 3, replace=False) for _ in range(nb)])
+    for p, dt, rt, tol in TYPES:
+        cx = np.issubdtype(dt, np.complexfloating)
+        vals = s.rng.standard_normal(3 * nb) + (1j * s.rng.standard_normal(3 * nb) if cx else 0)
+        bm = sp.csr_matrix((vals, (ri, np.repeat(np.arange(nb), 3))), shape=(k * k, nb))
+        a = sp.bmat([[lap, bm], [bm.T * 0.7, None]]).tocsr()
+        a.sort_indices()
+        b = s.rng.standard_normal(a.shape[0]) + (1j * s.rng.standard_normal(a.shape[0]) if cx else 0)
+        x, sing = lsv_csr(s, "cusolverSp%scsrlsvluHost" % p, a, b, dt, rt, True, 0)
+        r = np.linalg.norm(a @ x - b) / np.linalg.norm(b)
+        if sing != -1 or not r < tol * 10:
+            print("  %scsrlsvluHost: singularity %d, residual %.3g" % (p, sing, r))
+            e = 1.0
     return e, 0.5
 
 

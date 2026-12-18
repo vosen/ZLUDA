@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """ZLUDA's cuBLASLt (src/blaslt.rs: cuBLAS's MLIR GEMM kernels plus the lt_epilogue kernel on the AGX backend),
 against numpy: D = epilogue(alpha op(A) op(B) + beta C [+ bias]) for f32, f64, f16 / bf16 (f16 / bf16 or f32
-outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D,
-strided batches, the algorithm API (ids, init, check, attributes), MatrixTransform, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
+outputs), column- and row-major layouts, transposes, padded leading dimensions, C distinct from or equal to D (NaN in
+C for beta 0: not read), strided batches, the algorithm API (ids, init, check, attributes), MatrixTransform, the epilogues RELU / BIAS / RELU_BIAS / GELU / GELU_BIAS, int8 A / B into an int32 C (exact) or an f32 C, and the descriptor / layout / heuristic API.
 
   test_blaslt.py [--lib LIB] [-k SUBSTR] [-v]
 """
@@ -126,6 +126,8 @@ def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, i
     A = rng.standard_normal((batch,) + ((m, k) if not ta else (k, m)))
     B = rng.standard_normal((batch,) + ((k, n) if not tb else (n, k)))
     C = rng.standard_normal((batch, m, n))
+    if beta == 0:
+        C[:] = np.nan  # beta 0: C is not read
     bias = rng.standard_normal((batch, m))
     if at == "i8":
         A, B = rng.integers(-128, 128, A.shape).astype(np.float64), rng.integers(-128, 128, B.shape).astype(np.float64)
@@ -167,7 +169,7 @@ def run_case(lt, at, ct, m, n, k, ta, tb, order, pad, batch, epi, alpha, beta, i
     got = load(from_dev(lt.cu.read(pd, len(Cb)), ct, (-1,)), order, ldc, C.shape, sc)
     opA = Ar.transpose(0, 2, 1) if ta else Ar
     opB = Br.transpose(0, 2, 1) if tb else Br
-    want = alpha * opA @ opB + beta * Cr
+    want = alpha * opA @ opB + (beta * Cr if beta else 0)
     if "bias" in epi:
         want = want + biasr.reshape(batch, m)[:, :, None]
     if "relu" in epi:
