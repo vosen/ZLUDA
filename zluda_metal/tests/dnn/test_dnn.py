@@ -647,6 +647,40 @@ def reduce_tensor(d):
     return err, 1.0
 
 
+@case
+def reduce_split(d):
+    """reductions of many elements into few outputs"""
+    err = 0.0
+    for dt, comp in ((np.float32, np.float32), (np.float64, np.float64), (np.float16, np.float32)):
+        a = (1 + 0.001 * rng.standard_normal((4, 3, 40, 50))).astype(dt)
+        a.reshape(-1)[::997] = 0  # zeros for the product skipping them
+        af = a.astype(np.float64)
+        for cshape in ((1, 3, 1, 1), (1, 1, 1, 1), (4, 1, 40, 1)):
+            ax = tuple(j for j in range(4) if cshape[j] == 1 and a.shape[j] > 1)
+            for op in range(9):
+                rd = c_void_p()
+                d.call("cudnnCreateReduceTensorDescriptor", ctypes.byref(rd))
+                d.call("cudnnSetReduceTensorDescriptor", rd, op, DT[comp], 0, 0, 0)
+                c0 = rng.standard_normal(cshape).astype(dt)
+                pa, pc = d.put(a), d.put(c0)
+                ad, cd = d.tensor(dt, a.shape), d.tensor(dt, cshape)
+                d.call("cudnnReduceTensor", d.h, rd, None, c_size_t(0), None, c_size_t(0), scal(1.0, comp), ad, pa,
+                       scal(0.5, comp), cd, pc)
+                fn = {0: lambda v: v.sum(axis=ax, keepdims=True), 1: lambda v: v.prod(axis=ax, keepdims=True),
+                      2: lambda v: v.min(axis=ax, keepdims=True), 3: lambda v: v.max(axis=ax, keepdims=True),
+                      4: lambda v: np.abs(v).max(axis=ax, keepdims=True), 5: lambda v: v.mean(axis=ax, keepdims=True),
+                      6: lambda v: np.abs(v).sum(axis=ax, keepdims=True),
+                      7: lambda v: np.sqrt((v * v).sum(axis=ax, keepdims=True)),
+                      8: lambda v: np.where(v == 0, 1, v).prod(axis=ax, keepdims=True)}[op]
+                want = fn(af) + 0.5 * c0.astype(np.float64)
+                tol = {np.float32: 2e-5, np.float64: 1e-12, np.float16: 2e-3}[dt]
+                e = rel(d.get_raw(pc, c0), want) / tol
+                if e > 1:
+                    print("  reduce_split %s %s op %d: %.3g" % (np.dtype(dt).name, cshape, op, e * tol))
+                err = max(err, e)
+    return err, 1.0
+
+
 # ------------------------------------------------------------------------------------------- batch normalization
 
 @case
@@ -654,8 +688,8 @@ def batchnorm(d):
     err = 0.0
     for dt in (np.float32, np.float64, np.float16):
         pt = np.float64 if dt == np.float64 else np.float32
-        for mode in (1, 0):
-            shape = (4, 3, 5, 6)
+        # (8, 3, 32, 32) spatial: reductions over 8192 elements
+        for mode, shape in ((1, (4, 3, 5, 6)), (0, (4, 3, 5, 6)), (1, (8, 3, 32, 32))):
             x = (rng.standard_normal(shape) * 2 + 1).astype(dt)
             xf = x.astype(np.float64)
             ax = (0, 2, 3) if mode == 1 else (0,)

@@ -44,16 +44,21 @@ def outer_strides(k, sh, stride_ats):
     return [k.load(sh, sa) for sa in stride_ats]
 
 
-def offsets(k, i, nd, sh, dims_at, stride_ats, outer=None):
+def offsets(k, i, nd, sh, dims_at, stride_ats, outer=None, magic_at=None):
     """the offsets of linear index i in each operand: i split over sh[dims_at ..+nd) (outermost first), the
-    coordinates times sh[stride_at ..+nd); outer: outer_strides(k, sh, stride_ats)"""
+    coordinates times sh[stride_at ..+nd); outer: outer_strides(k, sh, stride_ats); magic_at: the dims' magic
+    pairs (m, l) at sh[magic_at + 2 d ..], for i < 2^31 (no division)"""
     zero = k.const(0, "i32")
     # the dims but the outermost (whose coordinate is what is left of i: no division, none for one dim)
     with k.for_(0, k.sub(nd, 1), 1, [i] + [zero] * len(stride_ats)) as (j, carried):
         rem, offs = carried[0], carried[1:]
         d = k.sub(k.sub(nd, 1), j)
         dim = k.load(sh, k.add(dims_at, d) if not (isinstance(dims_at, int) and dims_at == 0) else d)
-        q = k.divu(rem, dim)
+        if magic_at is None:
+            q = k.divu(rem, dim)
+        else:
+            ma = k.add(magic_at, k.mul(d, 2))
+            q = k.shru(k.mului_ext(k.shl(rem, 1), k.load(sh, ma))[1], k.load(sh, k.add(ma, 1)))
         c = k.sub(rem, k.mul(q, dim))
         new = [k.add(o, k.mul(c, k.load(sh, k.add(sa, d)))) for o, sa in zip(offs, stride_ats)]
         k.yield_(q, *new)
@@ -87,6 +92,19 @@ def specialize(k, sel, codes, body):
         body(codes[0])
         f.else_()
         specialize(k, sel, codes[1:], body)
+
+
+def choose(k, cases, default, types):
+    """the values of the first case whose condition (an i1, made by its cond()) holds, else default(): each case
+    (cond, body) with body() emitting the values"""
+    if not cases:
+        return default()
+    cond, body = cases[0]
+    with k.if_(cond(), types) as f:
+        k.yield_(*body())
+        f.else_()
+        k.yield_(*choose(k, cases[1:], default, types))
+    return f.results
 
 
 def sigmoid(k, x):
@@ -144,7 +162,7 @@ def ew_loop(k, t, ct, nd, op, act):
     sas = [nd, k.mul(nd, 2), k.mul(nd, 3)]
     outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        oa, ob, oy = offsets(k, i, nd, "sh", 0, sas, outer)
+        oa, ob, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
         x1 = k.mul("al1", ld(k, "a", oa, t)) if op != 8 else None
         one = k.const(1.0, ct)
 
@@ -180,7 +198,7 @@ def act_bwd_loop(k, t, ct, nd, act):
     sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
     outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        oy, ody, ox, odx = offsets(k, i, nd, "sh", 0, sas, outer)
+        oy, ody, ox, odx = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
         g = ld(k, "dy", ody, t)
         zero, one = k.const(0.0, ct), k.const(1.0, ct)
 
@@ -223,11 +241,11 @@ def act_bwd_loop(k, t, ct, nd, act):
 
 def red_table(k):
     """the positions in a reduction's shape table: kept dims, 3 stride arrays over them, reduced dims, 3 stride
-    arrays over those"""
+    arrays over those, the reduced dims' magic pairs (src/dnn.rs red_table)"""
     nk, nr = "nk", "nr"
     k4 = k.mul(nk, 4)
     return {"dk": 0, "k0": nk, "k1": k.mul(nk, 2), "k2": k.mul(nk, 3), "dr": k4, "r0": k.add(k4, nr),
-            "r1": k.add(k4, k.mul(nr, 2)), "r2": k.add(k4, k.mul(nr, 3))}
+            "r1": k.add(k4, k.mul(nr, 2)), "r2": k.add(k4, k.mul(nr, 3)), "mr": k.add(k4, k.mul(nr, 4))}
 
 
 def combine(k, rop, a, b, ia=None, ib=None):
@@ -250,6 +268,9 @@ def combine(k, rop, a, b, ia=None, ib=None):
             (3, lambda: k.select(keep_b("ogt"), b, a)),
             (4, lambda: k.mul(a, k.select(k.cmpf("oeq", b, zero), one, b))),
         ], lambda: k.add(a, b), t)
+    if isinstance(rop, int):
+        take = keep_b("olt") if rop == 2 else keep_b("ogt") if rop == 3 else k.const(0, "i1")
+        return combine(k, rop, a, b), k.select(take, ib, ia)
     with k.if_(k.cmpi("eq", rop, 2), ["i1"]) as f:
         k.yield_(keep_b("olt"))
         f.else_()
@@ -270,31 +291,57 @@ def identity(k, rop, t):
                   lambda: k.const(0.0, t), t)
 
 
+def shfl_down(k, v, off):
+    """v of lane + off of this SIMD group (32 lanes; undefined past the last lane)"""
+    t = k.ty(v)
+    r = k.fresh("sh")
+    k.emit("%%%s, %%%s_ok = gpu.shuffle down %%%s, %%%s, %%%s : %s" % (
+        r, r, v, k.val(k.const(off, "i32"), "i32"), k.val(k.const(32, "i32"), "i32"), t))
+    k.types[r] = t
+    return r
+
+
+def simd_reduce(k, v, rop, iv=None):
+    """v combined over this SIMD group, in its lane 0"""
+    for off in (16, 8, 4, 2, 1):
+        b = shfl_down(k, v, off)
+        if iv is not None:
+            ib = shfl_down(k, iv, off)
+            v, iv = combine(k, rop, v, b, iv, ib)
+        else:
+            v = combine(k, rop, v, b)
+    return v, iv
+
+
 def wg_reduce(k, v, rop, sv, si=None, iv=None):
-    """the reduction of v over the workgroup (block size a power of 2 up to WG), in every thread"""
+    """the reduction of v over the workgroup (block size a power of 2 from 32 up to WG), in every thread: within
+    each SIMD group by shuffles, then over the groups' results by the first group"""
     tid = k.from_index(k.tid)
     bd = k.from_index(k.bdim)
-    k.store(v, sv, tid)
-    if si:
-        k.store(iv, si, tid)
+    t = k.ty(v)
+    lane = k.band(tid, 31)
+    sg = k.shru(tid, 5)
+    v, iv = simd_reduce(k, v, rop, iv if si else None)
+    with k.if_(k.cmpi("eq", lane, 0)):
+        k.store(v, sv, sg)
+        if si:
+            k.store(iv, si, sg)
+        k.yield_()
     k.barrier()
-    s = WG // 2
-    while s >= 1:
-        sc = k.const(s, "i32")
-        with k.if_(k.band(k.cmpi("ult", tid, sc), k.cmpi("ult", k.add(tid, sc), bd), "i1")):
-            a, b = k.load(sv, tid), k.load(sv, k.add(tid, sc))
+    with k.if_(k.cmpi("ult", tid, 32)):
+        ok = k.cmpi("ult", tid, k.shru(bd, 5))
+        w = k.select(ok, k.load(sv, k.minu(tid, WG // 32 - 1)), identity(k, rop, t))
+        wi = k.select(ok, k.load(si, k.minu(tid, WG // 32 - 1)), k.const(0x7FFFFFFF, "i32")) if si else None
+        w, wi = simd_reduce(k, w, rop, wi)
+        with k.if_(k.cmpi("eq", tid, 0)):
+            k.store(w, sv, k.const(WG // 32, "i32"))
             if si:
-                ia, ib = k.load(si, tid), k.load(si, k.add(tid, sc))
-                r, ri = combine(k, rop, a, b, ia, ib)
-                k.store(ri, si, tid)
-            else:
-                r = combine(k, rop, a, b)
-            k.store(r, sv, tid)
+                k.store(wi, si, k.const(WG // 32, "i32"))
             k.yield_()
-        k.barrier()
-        s //= 2
-    out = k.load(sv, k.const(0, "i32"))
-    oi = k.load(si, k.const(0, "i32")) if si else None
+        k.yield_()
+    k.barrier()
+    out = k.load(sv, k.const(WG // 32, "i32"))
+    oi = k.load(si, k.const(WG // 32, "i32")) if si else None
     k.barrier()
     return out, oi
 
@@ -316,23 +363,38 @@ def reduce_k(t, o):
     with k.for_(bid, "m", gd) as ob:
         oa, obb, oo = offsets(k, ob, "nk", "sh", tb["dk"], [tb["k0"], tb["k1"], tb["k2"]])
         mu = k.load("mean", ob)
-        init = identity(k, "rop", ct)
-        with k.for_(tid, "L", bd, [init, k.const(0x7FFFFFFF, "i32")]) as (j, (acc, ai)):
-            ra, rb = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
-            av = ld(k, "a", k.add(oa, ra), t)
 
-            def bv():
-                return ld(k, "b", k.add(obb, rb), t)
-            g = switch(k, "pre", [
-                (1, lambda: (lambda d: k.mul(d, d))(k.sub(av, mu))),
-                (2, lambda: k.mul(av, k.sub(bv(), mu))),
-                (3, lambda: k.math("absf", av)),
-                (4, lambda: k.mul(av, av)),
-            ], lambda: av, ct)
-            r, ri = combine(k, "rop", acc, g, ai, j)
-            k.yield_(r, ri)
-        acc, ai = k._last_for.results
-        tot, ti = wg_reduce(k, acc, "rop", "sv", "si", ai)
+        def elements(pre, rop):
+            """this thread's share of the reduction: (value, index)"""
+            init = identity(k, rop, ct)
+            with k.for_(tid, "L", bd, [init, k.const(0x7FFFFFFF, "i32")]) as (j, (acc, ai)):
+                ra, rb = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2], tb["mr"])
+                av = ld(k, "a", k.add(oa, ra), t)
+
+                def bv():
+                    return ld(k, "b", k.add(obb, rb), t)
+                g = switch(k, pre, [
+                    (1, lambda: (lambda d: k.mul(d, d))(k.sub(av, mu))),
+                    (2, lambda: k.mul(av, k.sub(bv(), mu))),
+                    (3, lambda: k.math("absf", av)),
+                    (4, lambda: k.mul(av, av)),
+                ], lambda: av, ct)
+                if isinstance(rop, int) and rop not in (2, 3):
+                    r, ri = combine(k, rop, acc, g), ai
+                else:
+                    r, ri = combine(k, rop, acc, g, ai, j)
+                k.yield_(r, ri)
+            acc, ai = k._last_for.results
+            # the tree over the workgroup in the same branch (its code only executed for this pair)
+            if isinstance(rop, int) and rop not in (2, 3):
+                tot, _ = wg_reduce(k, acc, rop, "sv")
+                return tot, ai
+            return wg_reduce(k, acc, rop, "sv", "si", ai)
+        # the (pre, rop) pairs the host uses get loops without branches; others the generic loop
+        pairs = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (2, 0), (3, 0), (3, 3), (4, 0)]
+        tot, ti = choose(k, [((lambda p, r: lambda: k.band(k.cmpi("eq", "pre", p), k.cmpi("eq", "rop", r), "i1"))(p, r),
+                              (lambda p, r: lambda: elements(p, r))(p, r)) for p, r in pairs],
+                         lambda: elements("pre", "rop"), [ct, "i32"])
         with k.if_(k.cmpi("eq", tid, 0)):
             lf = k.cast("uitofp", "L", ct)
             v = switch(k, "post", [(1, lambda: k.divf(tot, lf)), (2, lambda: k.math("sqrt", tot))], lambda: tot, ct)
@@ -361,24 +423,24 @@ def softmax(t):
     bd = k.from_index(k.bdim)
     bid = k.from_index(k.bid)
     gd = k.from_index(k.gdim)
-    sum_, max_ = k.const(0, "i32"), k.const(3, "i32")
+    sum_, max_ = 0, 3
     with k.for_(bid, "m", gd) as ob:
         ox, oy = offsets(k, ob, "nk", "sh", tb["dk"], [tb["k0"], tb["k1"]])
         ninf = k.const(float("-inf"), ct)
         with k.for_(tid, "L", bd, [ninf]) as (j, (acc,)):
-            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1])
+            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1], tb["mr"])
             v = ld(k, "x", k.add(ox, rx), t)
             k.yield_(k.select(k.cmpf("ogt", v, acc), v, acc))
         mx, _ = wg_reduce(k, k._last_for.results[0], max_, "sv")
         mx = k.select(k.cmpi("eq", "algo", 0), k.const(0.0, ct), mx)
         with k.for_(tid, "L", bd, [k.const(0.0, ct)]) as (j, (acc,)):
-            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1])
+            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1], tb["mr"])
             v = ld(k, "x", k.add(ox, rx), t)
             k.yield_(k.add(acc, k.math("exp", k.sub(v, mx))))
         s, _ = wg_reduce(k, k._last_for.results[0], sum_, "sv")
         ls = k.math("log", s)
         with k.for_(tid, "L", bd) as j:
-            rx, ry = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
+            rx, ry = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2], tb["mr"])
             v = k.sub(ld(k, "x", k.add(ox, rx), t), mx)
             r = k.select(k.cmpi("eq", "algo", 2), k.sub(v, ls), k.divf(k.math("exp", v), s))
             r = k.mul(r, "alpha")
@@ -406,13 +468,13 @@ def softmax_bwd(t):
     with k.for_(bid, "m", gd) as ob:
         oy, ody, odx = offsets(k, ob, "nk", "sh", tb["dk"], [tb["k0"], tb["k1"], tb["k2"]])
         with k.for_(tid, "L", bd, [k.const(0.0, ct)]) as (j, (acc,)):
-            ry, rdy = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
+            ry, rdy = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2], tb["mr"])
             g = ld(k, "dy", k.add(ody, rdy), t)
             yv = ld(k, "y", k.add(oy, ry), t)
             k.yield_(k.add(acc, k.select(islog, g, k.mul(g, yv))))
-        s, _ = wg_reduce(k, k._last_for.results[0], k.const(0, "i32"), "sv")
+        s, _ = wg_reduce(k, k._last_for.results[0], 0, "sv")
         with k.for_(tid, "L", bd) as j:
-            ry, rdy, rdx = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"], tb["r2"]], ro)
+            ry, rdy, rdx = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"], tb["r2"]], ro, tb["mr"])
             g = ld(k, "dy", k.add(ody, rdy), t)
             yv = ld(k, "y", k.add(oy, ry), t)
             r = k.select(islog, k.sub(g, k.mul(k.math("exp", yv), s)), k.mul(yv, k.sub(g, s)))
@@ -725,7 +787,7 @@ def bn_apply(t):
     sas = [nd, k.mul(nd, 2), k.mul(nd, 3)]
     outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, oy, op = offsets(k, i, nd, "sh", 0, sas, outer)
+        ox, oy, op = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
         v = k.load("var", op)
         one = k.const(1.0, ct)
         invstd = k.select(k.cmpi("ne", "inv", 0), v, k.divf(one, k.math("sqrt", k.add(v, "eps"))))
@@ -749,7 +811,7 @@ def bn_bwd(t):
     sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
     outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, ody, odx, op = offsets(k, i, nd, "sh", 0, sas, outer)
+        ox, ody, odx, op = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
         iv = k.load("invstd", op)
         xc = k.sub(ld(k, "x", ox, t), k.load("mean", op))
         g = ld(k, "dy", ody, t)
@@ -822,7 +884,7 @@ def dropout(t):
     sas = [nd, k.mul(nd, 2)]
     outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, oy = offsets(k, i, nd, "sh", 0, sas, outer)
+        ox, oy = offsets(k, i, nd, "sh", 0, sas, outer, k.mul(nd, len(sas) + 1))
         with k.if_(k.cmpi("ne", "bwd", 0), ["i1"]) as f:
             k.yield_(k.cmpi("ne", k.load("keep", i, "i8"), k.const(0, "i8")))
             f.else_()

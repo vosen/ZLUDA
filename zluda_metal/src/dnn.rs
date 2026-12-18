@@ -471,11 +471,7 @@ unsafe fn ew(t: Ty, e: &Ew, dims: &[i32], sa: &[i32], a: u64, sb: &[i32], b: u64
         return Ok(());
     }
     let n = i32n(n)?;
-    let mut tb = d.clone();
-    for v in &s {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&ew_table(&d, &s))?;
     launch1(&format!("ew_{}", t.sfx()), n as u64, &[
         i32a(n), i32a(d.len() as i32), ptr(tbl.0), i32a(e.op), i32a(e.act), t.arg(e.coef), t.arg(e.coef2), ptr(a),
         ptr(b), ptr(y), t.arg(e.al1), t.arg(e.al2), t.arg(e.post), t.arg(e.beta), i32a((e.beta != 0.0) as i32),
@@ -503,6 +499,32 @@ struct Red<'a> {
     post: i32,
 }
 
+/// An elementwise kernel's shape table: dims, a stride array per operand, the dims' magic divisors (gen_kernels.py
+/// offsets(..., magic_at = (operands + 1) nd))
+fn ew_table(d: &[i32], s: &[Vec<i32>]) -> Vec<i32> {
+    let mut tb = d.to_vec();
+    s.iter().for_each(|v| tb.extend_from_slice(v));
+    for &x in d {
+        let (m, l) = magic(x);
+        tb.extend_from_slice(&[m as i32, l]);
+    }
+    tb
+}
+
+/// A reduction's (or softmax's) shape table: kept dims and their 3 stride arrays, reduced dims and theirs, then the
+/// reduced dims' magic divisors (gen_kernels.py red_table)
+fn red_table(kd: &[i32], ks: &[Vec<i32>], rd: &[i32], rs: &[Vec<i32>]) -> Vec<i32> {
+    let mut tb = kd.to_vec();
+    ks.iter().for_each(|v| tb.extend_from_slice(v));
+    tb.extend_from_slice(rd);
+    rs.iter().for_each(|v| tb.extend_from_slice(v));
+    for &d in rd {
+        let (m, l) = magic(d);
+        tb.extend_from_slice(&[m as i32, l]);
+    }
+    tb
+}
+
 unsafe fn reduce(t: Ty, ot: Ty, r: &Red, a: u64, b: u64, mean: u64, out: u64, idx: Option<u64>, alpha: f64,
                  beta: f64) -> R {
     let (kd, ks) = simplify(r.kept, &[r.ka.to_vec(), r.kb.to_vec(), r.ko.to_vec()]);
@@ -512,15 +534,7 @@ unsafe fn reduce(t: Ty, ot: Ty, r: &Red, a: u64, b: u64, mean: u64, out: u64, id
     if m == 0 {
         return Ok(());
     }
-    let mut tb = kd.clone();
-    for v in &ks {
-        tb.extend_from_slice(v);
-    }
-    tb.extend_from_slice(&rd);
-    for v in &rs {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&red_table(&kd, &ks, &rd, &rs))?;
     let block = (l.max(1) as u32).next_power_of_two().clamp(32, 256);
     let grid = (m as u32).min(4096);
     let dummy;
@@ -1555,11 +1569,7 @@ entry! {
         };
         let (d, s) = simplify(dxt.dims(), &[yt.strides().to_vec(), dyt.strides().to_vec(), xs, dxt.strides().to_vec()]);
         let n = i32n(d.iter().map(|&v| v as u64).product())?;
-        let mut tb = d.clone();
-        for v in &s {
-            tb.extend_from_slice(v);
-        }
-        let tbl = table(&tb)?;
+        let tbl = table(&ew_table(&d, &s))?;
         let be = scal(t, beta)?;
         launch1(&format!("act_bwd_{}", t.sfx()), n as u64, &[
             i32a(n), i32a(d.len() as i32), ptr(tbl.0), i32a(a.mode), t.arg(a.coef), t.arg(a.swish_beta), ptr(y as u64),
@@ -1612,15 +1622,7 @@ unsafe fn softmax_launch(name: &str, t: Ty, mode: c_int, algo: c_int, ts: &[&Ten
     let (rd, rs) = simplify(&rd, &rs);
     let m = i32n(kd.iter().map(|&v| v as u64).product())?;
     let l = i32n(rd.iter().map(|&v| v as u64).product())?;
-    let mut tb = kd.clone();
-    for v in &ks {
-        tb.extend_from_slice(v);
-    }
-    tb.extend_from_slice(&rd);
-    for v in &rs {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&red_table(&kd, &ks, &rd, &rs))?;
     let block = (l.max(1) as u32).next_power_of_two().clamp(32, 256);
     let mut args = vec![i32a(m), i32a(kd.len() as i32), i32a(rd.len() as i32), i32a(l), ptr(tbl.0), i32a(algo)];
     args.extend(ps.iter().map(|&p| ptr(p)));
@@ -1902,11 +1904,7 @@ unsafe fn bn_apply(t: Ty, mode: c_int, x: &Tensor, xp: u64, y: &Tensor, yp: u64,
     let ps = bn_pstrides(mode, x, &pk);
     let (d, s) = simplify(x.dims(), &[x.strides().to_vec(), y.strides().to_vec(), ps]);
     let n = i32n(d.iter().map(|&v| v as u64).product())?;
-    let mut tb = d.clone();
-    for v in &s {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&ew_table(&d, &s))?;
     launch1(&format!("bn_apply_{}", t.sfx()), n as u64, &[
         i32a(n), i32a(d.len() as i32), ptr(tbl.0), ptr(xp), ptr(yp), ptr(scale), ptr(bias), ptr(mean), ptr(var),
         i32a(var_is_inv as i32), t.arg(eps), t.arg(alpha), t.arg(beta), i32a((beta != 0.0) as i32),
@@ -1943,16 +1941,14 @@ unsafe fn bn_forward_training(mode: c_int, alpha: f64, beta: f64, x: &Tensor, xp
     let l = bn_stats(t, mode, x, xp, mean.0, var.0)?;
     let run = rmean != 0 && rvar != 0;
     let pn = i32n(p)?;
+    // the mean and inverse deviation go to the caller's saved buffers when given (bn_apply reads them there)
+    let (sm, si) = if smean != 0 && sinv != 0 { (smean, sinv) } else { (mean.0, inv.0) };
     launch1(&format!("bn_fin_{}", pt.sfx()), p, &[
-        i32a(pn), ptr(mean.0), ptr(var.0), i32a(1), ptr(mean.0), ptr(inv.0), i32a(run as i32),
+        i32a(pn), ptr(mean.0), ptr(var.0), i32a(1), ptr(sm), ptr(si), i32a(run as i32),
         ptr(if run { rmean } else { mean.0 }), ptr(if run { rvar } else { var.0 }), pt.arg(factor), pt.arg(eps),
         pt.arg(l as f64),
     ])?;
-    if smean != 0 && sinv != 0 {
-        copy(pt, &[pn], &[1], mean.0, &[1], smean)?;
-        copy(pt, &[pn], &[1], inv.0, &[1], sinv)?;
-    }
-    bn_apply(t, mode, x, xp, y, yp, scale, bias, mean.0, inv.0, true, eps, alpha, beta)
+    bn_apply(t, mode, x, xp, y, yp, scale, bias, sm, si, true, eps, alpha, beta)
 }
 
 unsafe fn bn_backward(mode: c_int, ad: f64, bd: f64, ap: f64, bp: f64, x: &Tensor, xp: u64, dy: &Tensor, dyp: u64,
@@ -1991,11 +1987,7 @@ unsafe fn bn_backward(mode: c_int, ad: f64, bd: f64, ap: f64, bp: f64, x: &Tenso
     let ps = bn_pstrides(mode, x, &pk);
     let (d, s) = simplify(x.dims(), &[x.strides().to_vec(), dy.strides().to_vec(), dx.strides().to_vec(), ps]);
     let n = i32n(d.iter().map(|&v| v as u64).product())?;
-    let mut tb = d.clone();
-    for v in &s {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&ew_table(&d, &s))?;
     launch1(&format!("bn_bwd_{}", t.sfx()), n as u64, &[
         i32a(n), i32a(d.len() as i32), ptr(tbl.0), ptr(xp), ptr(dyp), ptr(dxp), ptr(scale), ptr(mean), ptr(inv),
         ptr(s1.0), ptr(s2.0), t.arg(l as f64), t.arg(ad), t.arg(bd), i32a((bd != 0.0) as i32),
@@ -2084,11 +2076,7 @@ unsafe fn dropout_launch(d: &Dropout, bwd: bool, x: &Tensor, xp: u64, y: &Tensor
     }
     // the reserve's index is the element's linear index over x's dims, which merging dims keeps
     let (dd, s) = simplify(x.dims(), &[x.strides().to_vec(), y.strides().to_vec()]);
-    let mut tb = dd.clone();
-    for v in &s {
-        tb.extend_from_slice(v);
-    }
-    let tbl = table(&tb)?;
+    let tbl = table(&ew_table(&dd, &s))?;
     let p = d.p.clamp(0.0, 1.0) as f64;
     let scale = if p < 1.0 { 1.0 / (1.0 - p) } else { 0.0 };
     let thresh = (p * (1u64 << 24) as f64).round() as u32;
