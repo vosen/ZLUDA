@@ -734,6 +734,33 @@ def plain_rows():
 
 tail += wmma_f16_emit(26, *plain_rows())
 
+# 27-30: full-precision data (every significand bit random), whose exact sums often sit on a binary32 tie (f16
+# products have 22 bits; ~7% of wmma .f32 outputs): strict mode's first pass cannot settle those, its exact-lo
+# second pass does (a granule test from the elements' actual lowest set bits would: L16-E380). 27: wmma .f32 .f16,
+# rows 8-15 a binary32 midpoint (C in [1, 2) plus 2^-24) with a residue of
+# +-2^-(24 + d) per column or none; 28 / 29: mma.sync m16n8k16 .f32 f16 / bf16; 30: .f16 accumulators
+def full_rows(bf, ncol, wide=False):
+    A = [[rnd_h(-8, 0, bf) for _ in range(16)] for _ in range(16)]
+    B = [[rnd_h(-8, 0, bf) for _ in range(ncol)] for _ in range(16)]
+    C = [[rnd_f32(-2, 2) for _ in range(ncol)] for _ in range(16)]
+    return A, B, C
+
+
+A, B, C = full_rows(False, 16)
+one = h_of(Fraction(1), False)
+for col in range(16):
+    B[0][col] = one
+    d = [None, 1, 2, 4, 6, 8, 10, 12][col % 8]
+    B[1][col] = 0 if d is None else h_of((-1) ** (col // 8) * Fraction(1, 1 << (12 + d)), False)
+for i in range(8, 16):
+    A[i] = [h_of(Fraction(1, 1 << 24), False), h_of(Fraction(1, 1 << 12), False)] + [0] * 14
+    C[i] = [0x3F800000 | r.randrange(1 << 23) for _ in range(16)]
+tail += wmma_case(27, False, 0, 0, (A, B, C))
+tail += case(28, False, 16, *full_rows(False, 8))
+tail += case(29, True, 16, *full_rows(True, 8))
+A, B, _ = full_rows(False, 8)
+tail += f16acc_case(30, 16, A, B, [[rnd_h(-3, 2, False) for _ in range(8)] for _ in range(16)])
+
 out = [".version 8.0", ".target sm_80", ".address_size 64", ""]
 for k in KERNELS:
     out += k
