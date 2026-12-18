@@ -39,23 +39,34 @@ def st(k, v, mem, i, t):
     k.store(k.cast("truncf", v, "f16") if t == "f16" else v, mem, i)
 
 
-def offsets(k, i, nd, sh, dims_at, stride_ats):
+def outer_strides(k, sh, stride_ats):
+    """the operands' outermost strides, loaded once before a loop of offsets(..., outer=)"""
+    return [k.load(sh, sa) for sa in stride_ats]
+
+
+def offsets(k, i, nd, sh, dims_at, stride_ats, outer=None):
     """the offsets of linear index i in each operand: i split over sh[dims_at ..+nd) (outermost first), the
-    coordinates times sh[stride_at ..+nd)"""
+    coordinates times sh[stride_at ..+nd); outer: outer_strides(k, sh, stride_ats)"""
     zero = k.const(0, "i32")
-    with k.for_(0, nd, 1, [i] + [zero] * len(stride_ats)) as (j, carried):
+    # the dims but the outermost (whose coordinate is what is left of i: no division, none for one dim)
+    with k.for_(0, k.sub(nd, 1), 1, [i] + [zero] * len(stride_ats)) as (j, carried):
         rem, offs = carried[0], carried[1:]
         d = k.sub(k.sub(nd, 1), j)
         dim = k.load(sh, k.add(dims_at, d) if not (isinstance(dims_at, int) and dims_at == 0) else d)
-        c = k.remu(rem, dim)
         q = k.divu(rem, dim)
+        c = k.sub(rem, k.mul(q, dim))
         new = [k.add(o, k.mul(c, k.load(sh, k.add(sa, d)))) for o, sa in zip(offs, stride_ats)]
         k.yield_(q, *new)
-    return k._last_for.results[1:]
+    res = k._last_for.results
+    outer = outer or outer_strides(k, sh, stride_ats)
+    return [k.add(o, k.mul(res[0], so)) for o, so in zip(res[1:], outer)]
 
 
 def switch(k, sel, cases, default, t):
-    """value of the case whose code equals sel (an i32), else default(); each case a function emitting its value"""
+    """value of the case whose code equals sel (an i32, or a Python int: the case chosen here), else default();
+    each case a function emitting its value"""
+    if isinstance(sel, int):
+        return dict(cases).get(sel, default)()
     if not cases:
         return default()
     code, fn = cases[0]
@@ -64,6 +75,18 @@ def switch(k, sel, cases, default, t):
         f.else_()
         k.yield_(switch(k, sel, cases[1:], default, t))
     return f.results[0]
+
+
+def specialize(k, sel, codes, body):
+    """body(code) under the branch where sel (an i32) equals code, body(None) where it is none of codes: a
+    switch hoisted out of a loop, each branch its own copy of the loop"""
+    if not codes:
+        body(None)
+        return
+    with k.if_(k.cmpi("eq", sel, codes[0])) as f:
+        body(codes[0])
+        f.else_()
+        specialize(k, sel, codes[1:], body)
 
 
 def sigmoid(k, x):
@@ -102,14 +125,32 @@ def ew(t):
                            ("coef", ct), ("coef2", ct), ("a", buf(t)), ("b", buf(t)), ("y", buf(t)), ("al1", ct),
                            ("al2", ct), ("post", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
+    # op and act chosen outside the element loop (one loop each, no branches in it); op 6 (copy) and act -1
+    # (none) are the defaults
+    k.ids()  # (cached) at the top, outside the branches
+    # (the host pairs activations only with add (bias + activation) and copy (activation forward): the other ops
+    # keep the activation's switch in their loop)
+    def per_op(op):
+        op = 6 if op is None else op
+        if op in (0, 6):
+            specialize(k, "act", [0, 1, 2, 3, 4, 6], lambda act: ew_loop(k, t, ct, nd, op, -1 if act is None else act))
+        else:
+            ew_loop(k, t, ct, nd, op, "act")
+    specialize(k, "op", [0, 1, 2, 3, 4, 5, 8], per_op)
+    return k.text()
+
+
+def ew_loop(k, t, ct, nd, op, act):
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3)]
+    outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        oa, ob, oy = offsets(k, i, nd, "sh", 0, [nd, k.mul(nd, 2), k.mul(nd, 3)])
-        x1 = k.mul("al1", ld(k, "a", oa, t))
+        oa, ob, oy = offsets(k, i, nd, "sh", 0, sas, outer)
+        x1 = k.mul("al1", ld(k, "a", oa, t)) if op != 8 else None
         one = k.const(1.0, ct)
 
         def two():
             return k.mul("al2", ld(k, "b", ob, t))
-        r = switch(k, "op", [
+        r = switch(k, op, [
             (0, lambda: k.add(x1, two())),
             (1, lambda: k.mul(x1, two())),
             (2, lambda: (lambda y2: k.select(k.cmpf("olt", y2, x1), y2, x1))(two())),
@@ -118,11 +159,10 @@ def ew(t):
             (5, lambda: k.sub(one, x1)),
             (8, lambda: k.add("al1", k.const(0.0, ct), ct)),
         ], lambda: x1, ct)
-        r = activation(k, r, "act", "coef", "coef2")
+        r = activation(k, r, act, "coef", "coef2")
         r = k.mul(r, "post")
         r = blend(k, r, "beta", "bnz", "y", oy, t)
         st(k, r, "y", oy, t)
-    return k.text()
 
 
 def act_bwd(t):
@@ -131,8 +171,16 @@ def act_bwd(t):
                                 ("coef2", ct), ("y", buf(t)), ("dy", buf(t)), ("x", buf(t)), ("dx", buf(t)),
                                 ("alpha", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
+    k.ids()
+    specialize(k, "act", [0, 1, 2, 3, 4, 6], lambda act: act_bwd_loop(k, t, ct, nd, -1 if act is None else act))
+    return k.text()
+
+
+def act_bwd_loop(k, t, ct, nd, act):
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        oy, ody, ox, odx = offsets(k, i, nd, "sh", 0, [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)])
+        oy, ody, ox, odx = offsets(k, i, nd, "sh", 0, sas, outer)
         g = ld(k, "dy", ody, t)
         zero, one = k.const(0.0, ct), k.const(1.0, ct)
 
@@ -165,11 +213,10 @@ def act_bwd(t):
             x = xv()
             s = sigmoid(k, k.mul("coef2", x))
             return k.mul(g, k.add(s, k.mul(k.mul("coef2", x), k.mul(s, k.sub(one, s)))))
-        r = switch(k, "act", [(0, sig), (1, relu), (2, tanh_), (3, clipped), (4, elu), (6, swish)], lambda: g, ct)
+        r = switch(k, act, [(0, sig), (1, relu), (2, tanh_), (3, clipped), (4, elu), (6, swish)], lambda: g, ct)
         r = k.mul(r, "alpha")
         r = blend(k, r, "beta", "bnz", "dx", odx, t)
         st(k, r, "dx", odx, t)
-    return k.text()
 
 
 # ------------------------------------------------------------------------------------- workgroup reductions
@@ -261,6 +308,7 @@ def reduce_k(t, o):
         workgroup=[("sv", "memref<%dx%s, 3>" % (WG, ct)), ("si", "memref<%dxi32, 3>" % WG)])
     k.ids()
     tb = red_table(k)
+    ro = outer_strides(k, "sh", [tb["r0"], tb["r1"], tb["r2"]])
     tid = k.from_index(k.tid)
     bd = k.from_index(k.bdim)
     bid = k.from_index(k.bid)
@@ -270,7 +318,7 @@ def reduce_k(t, o):
         mu = k.load("mean", ob)
         init = identity(k, "rop", ct)
         with k.for_(tid, "L", bd, [init, k.const(0x7FFFFFFF, "i32")]) as (j, (acc, ai)):
-            ra, rb = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]])
+            ra, rb = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
             av = ld(k, "a", k.add(oa, ra), t)
 
             def bv():
@@ -308,6 +356,7 @@ def softmax(t):
                workgroup=[("sv", "memref<%dx%s, 3>" % (WG, ct))])
     k.ids()
     tb = red_table(k)
+    ro = outer_strides(k, "sh", [tb["r0"], tb["r1"], tb["r2"]])
     tid = k.from_index(k.tid)
     bd = k.from_index(k.bdim)
     bid = k.from_index(k.bid)
@@ -317,19 +366,19 @@ def softmax(t):
         ox, oy = offsets(k, ob, "nk", "sh", tb["dk"], [tb["k0"], tb["k1"]])
         ninf = k.const(float("-inf"), ct)
         with k.for_(tid, "L", bd, [ninf]) as (j, (acc,)):
-            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]])
+            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1])
             v = ld(k, "x", k.add(ox, rx), t)
             k.yield_(k.select(k.cmpf("ogt", v, acc), v, acc))
         mx, _ = wg_reduce(k, k._last_for.results[0], max_, "sv")
         mx = k.select(k.cmpi("eq", "algo", 0), k.const(0.0, ct), mx)
         with k.for_(tid, "L", bd, [k.const(0.0, ct)]) as (j, (acc,)):
-            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]])
+            rx, = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"]], ro[:1])
             v = ld(k, "x", k.add(ox, rx), t)
             k.yield_(k.add(acc, k.math("exp", k.sub(v, mx))))
         s, _ = wg_reduce(k, k._last_for.results[0], sum_, "sv")
         ls = k.math("log", s)
         with k.for_(tid, "L", bd) as j:
-            rx, ry = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]])
+            rx, ry = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
             v = k.sub(ld(k, "x", k.add(ox, rx), t), mx)
             r = k.select(k.cmpi("eq", "algo", 2), k.sub(v, ls), k.divf(k.math("exp", v), s))
             r = k.mul(r, "alpha")
@@ -348,6 +397,7 @@ def softmax_bwd(t):
                workgroup=[("sv", "memref<%dx%s, 3>" % (WG, ct))])
     k.ids()
     tb = red_table(k)
+    ro = outer_strides(k, "sh", [tb["r0"], tb["r1"], tb["r2"]])
     tid = k.from_index(k.tid)
     bd = k.from_index(k.bdim)
     bid = k.from_index(k.bid)
@@ -356,13 +406,13 @@ def softmax_bwd(t):
     with k.for_(bid, "m", gd) as ob:
         oy, ody, odx = offsets(k, ob, "nk", "sh", tb["dk"], [tb["k0"], tb["k1"], tb["k2"]])
         with k.for_(tid, "L", bd, [k.const(0.0, ct)]) as (j, (acc,)):
-            ry, rdy = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]])
+            ry, rdy = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"]], ro[:2])
             g = ld(k, "dy", k.add(ody, rdy), t)
             yv = ld(k, "y", k.add(oy, ry), t)
             k.yield_(k.add(acc, k.select(islog, g, k.mul(g, yv))))
         s, _ = wg_reduce(k, k._last_for.results[0], k.const(0, "i32"), "sv")
         with k.for_(tid, "L", bd) as j:
-            ry, rdy, rdx = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"], tb["r2"]])
+            ry, rdy, rdx = offsets(k, j, "nr", "sh", tb["dr"], [tb["r0"], tb["r1"], tb["r2"]], ro)
             g = ld(k, "dy", k.add(ody, rdy), t)
             yv = ld(k, "y", k.add(oy, ry), t)
             r = k.select(islog, k.sub(g, k.mul(k.math("exp", yv), s)), k.mul(yv, k.sub(g, s)))
@@ -672,8 +722,10 @@ def bn_apply(t):
                                  ("scale", buf(ct)), ("bias", buf(ct)), ("mean", buf(ct)), ("var", buf(ct)),
                                  ("inv", "i32"), ("eps", ct), ("alpha", ct), ("beta", ct), ("bnz", "i32")])
     nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3)]
+    outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, oy, op = offsets(k, i, nd, "sh", 0, [nd, k.mul(nd, 2), k.mul(nd, 3)])
+        ox, oy, op = offsets(k, i, nd, "sh", 0, sas, outer)
         v = k.load("var", op)
         one = k.const(1.0, ct)
         invstd = k.select(k.cmpi("ne", "inv", 0), v, k.divf(one, k.math("sqrt", k.add(v, "eps"))))
@@ -694,8 +746,10 @@ def bn_bwd(t):
                                ("s1", buf(ct)), ("s2", buf(ct)), ("M", ct), ("alpha", ct), ("beta", ct),
                                ("bnz", "i32")])
     nd = "nd"
+    sas = [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)]
+    outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, ody, odx, op = offsets(k, i, nd, "sh", 0, [nd, k.mul(nd, 2), k.mul(nd, 3), k.mul(nd, 4)])
+        ox, ody, odx, op = offsets(k, i, nd, "sh", 0, sas, outer)
         iv = k.load("invstd", op)
         xc = k.sub(ld(k, "x", ox, t), k.load("mean", op))
         g = ld(k, "dy", ody, t)
@@ -765,8 +819,10 @@ def dropout(t):
                                 ("y", buf(t)), ("keep", buf("i8")), ("seed_lo", "i32"), ("seed_hi", "i32"),
                                 ("call", "i32"), ("thresh", "i32"), ("scale", ct)])
     nd = "nd"
+    sas = [nd, k.mul(nd, 2)]
+    outer = outer_strides(k, "sh", sas)
     with k.grid_loop("n") as i:
-        ox, oy = offsets(k, i, nd, "sh", 0, [nd, k.mul(nd, 2)])
+        ox, oy = offsets(k, i, nd, "sh", 0, sas, outer)
         with k.if_(k.cmpi("ne", "bwd", 0), ["i1"]) as f:
             k.yield_(k.cmpi("ne", k.load("keep", i, "i8"), k.const(0, "i8")))
             f.else_()

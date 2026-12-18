@@ -83,7 +83,10 @@ fn tmp(bytes: u64) -> Result<Tmp, cudnnStatus_t> {
 }
 
 fn table(v: &[i32]) -> Result<Tmp, cudnnStatus_t> {
-    Tmp::with(v).map_err(|e| fail(format!("cannot allocate a table: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+    // padded: a kernel may read the outermost stride of an operand with no dims, just past the end
+    let mut v = v.to_vec();
+    v.extend_from_slice(&[0; 4]);
+    Tmp::with(&v).map_err(|e| fail(format!("cannot allocate a table: {e}"), CUDNN_STATUS_ALLOC_FAILED))
 }
 
 fn i32n(v: u64) -> Result<i32, cudnnStatus_t> {
