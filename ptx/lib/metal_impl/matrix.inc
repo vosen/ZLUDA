@@ -118,10 +118,12 @@
         int K, M, N, at, bt, kind;
         int ct, dt, rnd, sat, bop, acol, bcol, nb, e43, bidA, tidA, bidB, tidB, sel;
         int na, nbr, nc, nd;
+        bool pregran; // the pair sums' element tests already made (mx_mma)
     };
     MX_INL MxCfg mx_cfg(uint32_t c0, uint32_t c1, uint32_t c2)
     {
         MxCfg c;
+        c.pregran = false;
         c.K = c0 & 511;
         c.M = (c0 >> 9) & 63;
         c.N = (c0 >> 15) & 63;
@@ -709,7 +711,7 @@ extern "C++"
         }
         if (d.pair)
         {
-            d.bad = d.bad || !mx_elem_gran(cf.at, av) || !mx_elem_gran(cf.bt, bv);
+            d.bad = d.bad || (!cf.pregran && (!mx_elem_gran(cf.at, av) || !mx_elem_gran(cf.bt, bv)));
             mx_xacc(d.hi, d.lo, d.bad, __zluda_nd_fmul_f32(mx_elemf32(cf.at, av), mx_elemf32(cf.bt, bv)));
             return;
         }
@@ -908,9 +910,10 @@ extern "C++"
     }
     // pair: strict mode's binary32-pair sums (see mx_mma), bad set where one was not exact
     MX_INL mx_u32x8 mx_mma_t(mx_u32x8 a, mx_u32x8 b, mx_u32x8 c, mx_u32x4 x, uint32_t ctl0, uint32_t ctl1, bool pair,
-                             bool &bad)
+                             bool &bad, bool pregran = false)
     {
-        const MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
+        MxCfg cf = mx_cfg(ctl0, ctl1, x[3]);
+        cf.pregran = pregran;
         if (mx_wmma_flt_ok(cf))
         {
             if (pair)
@@ -1090,7 +1093,21 @@ extern "C++"
         if (!__zluda_fp_fast && cf.at <= MX_TF32 && cf.bt <= MX_TF32 && cf.ct <= 1 && cf.dt <= 1 && !cf.sat &&
             cf.rnd == 0 && cf.kind != 4 && cf.kind != 5)
         {
-            const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad);
+            // wmma with bf16 / tf32 elements: the pair sums' element tests once, on the lane's own A and B registers
+            // rather than on each product's elements; every element is some lane's and is used by some product, so
+            // the vote below is the same (wmma bf16 strict 183.6 -> 121.8 us). Not f16, which has none.
+            const bool pre = mx_wmma_flt_ok(cf) && !(cf.at == MX_F16 && cf.bt == MX_F16);
+            if (pre)
+            {
+                bool g = true;
+                MX_UNROLL for (int j = 0; j < 8; j++)
+                {
+                    if (j < cf.na) g = g & mx_reg_gran(cf.at, a[j]);
+                    if (j < cf.nbr) g = g & mx_reg_gran(cf.bt, b[j]);
+                }
+                bad = !g;
+            }
+            const mx_u32x8 d = mx_mma_t(a, b, c, x, ctl0, ctl1, true, bad, pre);
             if ((uint32_t)air_simd_ballot(bad) == 0u)
                 return d;
         }
