@@ -5145,6 +5145,7 @@ dependencies = [
  "cuda_macros",
  "cuda_types",
  "dark_api",
+ "hip_runtime-sys",
  "range-alloc",
  "rkyv",
  "rustc-hash 2.1.2",
