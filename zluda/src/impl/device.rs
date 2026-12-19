@@ -242,6 +242,17 @@ pub(crate) fn get_attribute(
         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED => {
             return get_device_prop(pi, dev_idx, |props| props.timelineSemaphoreInteropSupported)
         }
+        CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED => {
+            #[cfg(target_os = "linux")]
+            {
+                *pi = 1;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                *pi = 0;
+            }
+            return Ok(());
+        }
         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => {
             return get_device_prop(pi, dev_idx, |props| props.gpuDirectRDMASupported)
         }
