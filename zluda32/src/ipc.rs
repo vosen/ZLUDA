@@ -11,11 +11,17 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use zluda_server_common::{Opcode, Serializer};
 
+// Access is serialized by GlobalState's mutex. Cache entries and shared-memory
+// replies must not outlive the allocation/context state protected by that lock.
 pub(crate) struct Server {
     local: zluda_server_common::Endpoint,
     remote: zluda_server_common::Endpoint,
     _child: Child,
     arena: stumpalo::Arena,
+    range_cache: crate::range_cache::RangeCache,
+    range_cache_enabled: bool,
+    texture_metadata: crate::texture_metadata::TextureMetadata,
+    texture_metadata_enabled: bool,
 }
 
 impl Server {
@@ -58,12 +64,121 @@ impl Server {
         zluda_windows::kill_child_on_process_exit(HANDLE(child.as_handle().as_raw_handle()))?;
         read_git_version(&local)?;
         let arena = stumpalo::Arena::new();
+        let range_cache_enabled = env::var("ZLUDA_PHYSX_RANGE_CACHE").as_deref() == Ok("1");
         Ok(Server {
             local,
             remote,
             _child: child,
             arena,
+            range_cache: Default::default(),
+            range_cache_enabled,
+            texture_metadata: Default::default(),
+            texture_metadata_enabled: env::var("ZLUDA_PHYSX_TEXREF_CACHE").as_deref() == Ok("1"),
         })
+    }
+
+    pub(crate) fn invalidate_caches(&mut self) {
+        self.range_cache.clear();
+        self.texture_metadata.clear();
+    }
+
+    // Only keep entries across calls that preserve both allocation ranges and
+    // texture metadata. New opcodes invalidate both caches by default.
+    fn prepare_caches(&mut self, opcode: &Opcode) {
+        if !self.range_cache_enabled && !self.texture_metadata_enabled {
+            return;
+        }
+        if !matches!(
+            opcode,
+            Opcode::cuMemGetAddressRange_v2
+                | Opcode::cuTexRefSetAddress_v2
+                | Opcode::cuTexRefSetFlags
+                | Opcode::cuTexRefSetFormat
+                | Opcode::cuMemcpyHtoD_v2
+                | Opcode::cuMemcpyHtoDAsync_v2
+                | Opcode::cuMemcpyDtoHAsync_v2
+                | Opcode::cuMemcpyDtoD_v2
+                | Opcode::cuMemcpyDtoDAsync_v2
+                | Opcode::cuMemsetD8_v2
+                | Opcode::cuLaunchKernel
+                | Opcode::cuCtxSynchronize
+                | Opcode::cuEventRecord
+                | Opcode::cuEventQuery
+                | Opcode::cuEventSynchronize
+                | Opcode::cuStreamQuery
+        ) {
+            self.invalidate_caches();
+        }
+    }
+
+    pub(crate) fn address_range(&mut self, pointer: u32) -> Result<(u32, u32), CUerror> {
+        if self.range_cache_enabled {
+            if let Some(reply) = self.range_cache.get(pointer) {
+                return Ok(reply);
+            }
+        }
+        let reply = self.remote_call_zero_copy::<zluda_server_common::cuMemGetAddressRange_v2Out>(
+            Opcode::cuMemGetAddressRange_v2,
+            zluda_server_common::cuMemGetAddressRange_v2In {
+                dptr: pointer.into(),
+            },
+        )?;
+        let base = reply.pbase.to_native();
+        let size = reply.psize.to_native();
+        if self.range_cache_enabled {
+            self.range_cache.insert(pointer, base, size);
+        }
+        Ok((base, size))
+    }
+
+    pub(crate) fn texture_flags(&mut self, handle: u32, flags: u32) -> Result<(), CUerror> {
+        if self.texture_metadata_enabled && self.texture_metadata.flags_match(handle, flags) {
+            return Ok(());
+        }
+        let result = self
+            .remote_call_zero_copy::<zluda_server_common::cuTexRefSetFlagsOut>(
+                Opcode::cuTexRefSetFlags,
+                zluda_server_common::cuTexRefSetFlagsIn {
+                    hTexRef: handle.into(),
+                    Flags: flags,
+                },
+            )
+            .map(|_| ());
+        if self.texture_metadata_enabled {
+            self.texture_metadata
+                .flags_result(handle, flags, result.is_ok());
+        }
+        result
+    }
+
+    pub(crate) fn texture_format(
+        &mut self,
+        handle: u32,
+        format: u32,
+        channels: i32,
+    ) -> Result<(), CUerror> {
+        if self.texture_metadata_enabled
+            && self
+                .texture_metadata
+                .format_matches(handle, format, channels)
+        {
+            return Ok(());
+        }
+        let result = self
+            .remote_call_zero_copy::<zluda_server_common::cuTexRefSetFormatOut>(
+                Opcode::cuTexRefSetFormat,
+                zluda_server_common::cuTexRefSetFormatIn {
+                    hTexRef: handle.into(),
+                    fmt: format.into(),
+                    NumPackedComponents: channels,
+                },
+            )
+            .map(|_| ());
+        if self.texture_metadata_enabled {
+            self.texture_metadata
+                .format_result(handle, format, channels, result.is_ok());
+        }
+        result
     }
 
     pub(crate) fn remote_call_zero_copy<Out: Portable + Clone>(
@@ -71,13 +186,17 @@ impl Server {
         opcode: Opcode,
         data: impl for<'a, 'b> Serialize<Serializer<'a, 'b>>,
     ) -> Result<Out, CUerror> {
+        self.prepare_caches(&opcode);
         self.remote.shared_memory.write_header(opcode as u32);
         self.remote.shared_memory.write_body(&data);
         unsafe { SignalObjectAndWait(*self.remote.event, *self.local.event, INFINITE, false) };
         let return_value = self.local.shared_memory.read_header();
         match NonZeroU32::new(return_value) {
             None => Ok(()),
-            Some(code) => Err(CUerror(code)),
+            Some(code) => {
+                self.invalidate_caches();
+                Err(CUerror(code))
+            }
         }?;
         Ok(self.local.shared_memory.read_body())
     }
@@ -87,6 +206,7 @@ impl Server {
         opcode: Opcode,
         data: impl for<'a, 'b> Serialize<Serializer<'a, 'b>>,
     ) -> Result<Out, CUerror> {
+        self.prepare_caches(&opcode);
         let opcode = opcode as u32;
         self.remote.shared_memory.write_header(opcode);
         let old_shmem = self
@@ -102,7 +222,10 @@ impl Server {
         let return_value = self.local.shared_memory.read_header();
         match NonZeroU32::new(return_value) {
             None => Ok(()),
-            Some(code) => Err(CUerror(code)),
+            Some(code) => {
+                self.invalidate_caches();
+                Err(CUerror(code))
+            }
         }?;
         Ok(self.local.shared_memory.read_body())
     }
@@ -115,6 +238,7 @@ impl Server {
     where
         <Out as Archive>::Archived: Deserialize<Out, Strategy<(), Failure>>,
     {
+        self.prepare_caches(&opcode);
         self.remote.shared_memory.write_header(opcode as u32);
         self.remote.shared_memory.write_body(&data);
         unsafe { SignalObjectAndWait(*self.remote.event, *self.local.event, INFINITE, false) };
@@ -131,7 +255,10 @@ impl Server {
         }
         match NonZeroU32::new(return_value) {
             None => Ok(()),
-            Some(code) => Err(CUerror(code)),
+            Some(code) => {
+                self.invalidate_caches();
+                Err(CUerror(code))
+            }
         }?;
         self.local.shared_memory.deserialize_body()
     }
