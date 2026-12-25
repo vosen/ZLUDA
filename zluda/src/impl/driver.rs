@@ -262,6 +262,9 @@ impl ::dark_api::cuda::CudaDarkApi for DarkApi {
         value: *mut c_void,
         dtor_cb: Option<extern "system" fn(CUcontext, *mut c_void, *mut c_void)>,
     ) -> CUresult {
+        if !crate::initialized() {
+            return Err(CUerror::DEINITIALIZED);
+        }
         let ctx = if cu_ctx.0 != ptr::null_mut() {
             cu_ctx
         } else {
@@ -288,6 +291,9 @@ impl ::dark_api::cuda::CudaDarkApi for DarkApi {
         cu_ctx: CUcontext,
         key: *mut c_void,
     ) -> CUresult {
+        if !crate::initialized() {
+            return Err(CUerror::DEINITIALIZED);
+        }
         let ctx = if cu_ctx.0 != ptr::null_mut() {
             cu_ctx
         } else {
@@ -308,6 +314,9 @@ impl ::dark_api::cuda::CudaDarkApi for DarkApi {
         cu_ctx: CUcontext,
         key: *mut c_void,
     ) -> CUresult {
+        if !crate::initialized() {
+            return Err(CUerror::DEINITIALIZED);
+        }
         let mut _ctx: CUcontext;
         if cu_ctx.0 == ptr::null_mut() {
             _ctx = context::get_current_context()?;
