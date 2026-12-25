@@ -135,6 +135,12 @@ macro_rules! from_cuda_nop {
                     Ok(unsafe { x.as_mut() })
                 }
             }
+
+            impl<'a, E: CudaErrorType> FromCuda<'a, *const $type_, E> for Option<&'a $type_> {
+                fn from_cuda(x: &'a *const $type_) -> Result<Self, E> {
+                    Ok(unsafe { x.as_ref() })
+                }
+            }
         )*
     };
 }
@@ -265,6 +271,8 @@ from_cuda_nop!(
     CUresult,
     CUfunction_attribute,
     CUgraphExecUpdateResultInfo,
+    CUgraphEdgeData,
+    CUDA_MEM_ALLOC_NODE_PARAMS,
     *mut *const cuda_types::cuda::CUgraphEdgeData,
     *mut cudnn9::cudnnHandle_t,
     cudnn9::cudnnHandle_t,
