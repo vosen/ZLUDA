@@ -802,6 +802,193 @@ pub(crate) unsafe fn get_error_string(
     Ok(())
 }
 
+const HIP_STREAM_PER_THREAD: hipStream_t = hipStream_t(2usize as *mut _);
+
+fn normalize_ptsz_stream(stream: hipStream_t) -> hipStream_t {
+    if stream.0.is_null() {
+        HIP_STREAM_PER_THREAD
+    } else {
+        stream
+    }
+}
+
+pub(crate) unsafe fn import_external_semaphore(
+    ext_sem_out: *mut hipExternalSemaphore_t,
+    sem_handle_desc: &CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC,
+) -> CUresult {
+    if ext_sem_out.is_null() {
+        return CUresult::ERROR_INVALID_VALUE;
+    }
+    let hip_type = match sem_handle_desc.type_ {
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueFd
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32 => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueWin32
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueWin32Kmt
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeD3D12Fence
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeD3D11Fence
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_NVSCISYNC => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeNvSciSync
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_KEYED_MUTEX => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeKeyedMutex
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_KEYED_MUTEX_KMT => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeKeyedMutexKmt
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeTimelineSemaphoreFd
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32 => {
+            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeTimelineSemaphoreWin32
+        }
+        _ => return CUresult::ERROR_NOT_SUPPORTED,
+    };
+    let mut hip_desc: hipExternalSemaphoreHandleDesc = mem::zeroed();
+    hip_desc.type_ = hip_type;
+    match sem_handle_desc.type_ {
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD
+        | CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD => {
+            hip_desc.handle.fd = sem_handle_desc.handle.fd;
+        }
+        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_NVSCISYNC => {
+            hip_desc.handle.NvSciSyncObj = sem_handle_desc.handle.nvSciSyncObj;
+        }
+        _ => {
+            hip_desc.handle.win32.handle = sem_handle_desc.handle.win32.handle;
+            hip_desc.handle.win32.name = sem_handle_desc.handle.win32.name;
+        }
+    }
+    hip_desc.flags = sem_handle_desc.flags;
+    hipImportExternalSemaphore(ext_sem_out, &hip_desc)?;
+    Ok(())
+}
+
+unsafe fn signal_external_semaphores_async_impl(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    if num_ext_sems == 0 {
+        return Ok(());
+    }
+    if ext_sem_array.is_null() {
+        return CUresult::ERROR_INVALID_VALUE;
+    }
+    let hip_params: Vec<hipExternalSemaphoreSignalParams> = if params_array.is_null() {
+        vec![mem::zeroed(); num_ext_sems as usize]
+    } else {
+        std::slice::from_raw_parts(params_array, num_ext_sems as usize)
+            .iter()
+            .map(|p| {
+                let mut hp: hipExternalSemaphoreSignalParams = mem::zeroed();
+                hp.params.fence.value = p.params.fence.value;
+                hp.params.nvSciSync.fence = p.params.nvSciSync.fence;
+                hp.params.keyedMutex.key = p.params.keyedMutex.key;
+                hp.flags = p.flags;
+                hp
+            })
+            .collect()
+    };
+    hipSignalExternalSemaphoresAsync(ext_sem_array, hip_params.as_ptr(), num_ext_sems, stream)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn signal_external_semaphores_async(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    signal_external_semaphores_async_impl(ext_sem_array, params_array, num_ext_sems, stream)
+}
+
+pub(crate) unsafe fn signal_external_semaphores_async_ptsz(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    signal_external_semaphores_async_impl(
+        ext_sem_array,
+        params_array,
+        num_ext_sems,
+        normalize_ptsz_stream(stream),
+    )
+}
+
+unsafe fn wait_external_semaphores_async_impl(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    if num_ext_sems == 0 {
+        return Ok(());
+    }
+    if ext_sem_array.is_null() {
+        return CUresult::ERROR_INVALID_VALUE;
+    }
+    let hip_params: Vec<hipExternalSemaphoreWaitParams> = if params_array.is_null() {
+        vec![mem::zeroed(); num_ext_sems as usize]
+    } else {
+        std::slice::from_raw_parts(params_array, num_ext_sems as usize)
+            .iter()
+            .map(|p| {
+                let mut hp: hipExternalSemaphoreWaitParams = mem::zeroed();
+                hp.params.fence.value = p.params.fence.value;
+                hp.params.nvSciSync.fence = p.params.nvSciSync.fence;
+                hp.params.keyedMutex.key = p.params.keyedMutex.key;
+                hp.params.keyedMutex.timeoutMs = p.params.keyedMutex.timeoutMs;
+                hp.flags = p.flags;
+                hp
+            })
+            .collect()
+    };
+    hipWaitExternalSemaphoresAsync(ext_sem_array, hip_params.as_ptr(), num_ext_sems, stream)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn wait_external_semaphores_async(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    wait_external_semaphores_async_impl(ext_sem_array, params_array, num_ext_sems, stream)
+}
+
+pub(crate) unsafe fn wait_external_semaphores_async_ptsz(
+    ext_sem_array: *const hipExternalSemaphore_t,
+    params_array: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
+    num_ext_sems: ::core::ffi::c_uint,
+    stream: hipStream_t,
+) -> CUresult {
+    wait_external_semaphores_async_impl(
+        ext_sem_array,
+        params_array,
+        num_ext_sems,
+        normalize_ptsz_stream(stream),
+    )
+}
+
+pub(crate) unsafe fn destroy_external_semaphore(ext_sem: hipExternalSemaphore_t) -> CUresult {
+    if ext_sem.is_null() {
+        return CUresult::ERROR_INVALID_HANDLE;
+    }
+    hipDestroyExternalSemaphore(ext_sem)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::r#impl::driver::AllocationInfo;
@@ -895,5 +1082,67 @@ mod tests {
         api.cuDevicePrimaryCtxGetState(0, &mut flags, &mut active);
         assert_eq!(flags, 0);
         assert_eq!(active, 0);
+    }
+
+    #[test_cuda]
+    unsafe fn external_semaphore_validation_and_zero_count(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = std::mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut stream = std::mem::zeroed();
+        api.cuStreamCreate(&mut stream, 0);
+
+        assert!(matches!(
+            api.cuDestroyExternalSemaphore_unchecked(std::ptr::null_mut()),
+            CUresult::ERROR_INVALID_HANDLE | CUresult::ERROR_INVALID_VALUE
+        ));
+
+        let mut ext_sem = std::mem::zeroed();
+        let mut handle_desc: CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = std::mem::zeroed();
+        handle_desc.type_ =
+            CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD;
+        handle_desc.handle.fd = -1;
+        assert!(api
+            .cuImportExternalSemaphore_unchecked(&mut ext_sem, &handle_desc)
+            .is_err());
+
+        // Zero-count signal/wait calls succeed as no-ops on both legacy and _ptsz entry points.
+        api.cuSignalExternalSemaphoresAsync(std::ptr::null(), std::ptr::null(), 0, stream);
+        api.cuSignalExternalSemaphoresAsync_ptsz(
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CUstream(std::ptr::null_mut()),
+        );
+        api.cuWaitExternalSemaphoresAsync(std::ptr::null(), std::ptr::null(), 0, stream);
+        api.cuWaitExternalSemaphoresAsync_ptsz(
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CUstream(std::ptr::null_mut()),
+        );
+
+        assert_eq!(
+            api.cuSignalExternalSemaphoresAsync_unchecked(
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                stream,
+            ),
+            CUresult::ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            api.cuWaitExternalSemaphoresAsync_unchecked(
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                stream,
+            ),
+            CUresult::ERROR_INVALID_VALUE
+        );
+
+        api.cuStreamDestroy_v2(stream);
+        api.cuCtxDestroy_v2(ctx);
     }
 }
