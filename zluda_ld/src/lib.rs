@@ -19,7 +19,7 @@ struct DlPhdrInfo {
     dlpi_phnum: u16,
 }
 
-static FILES_FOR_REDIRECT: [&'static str; 23] = [
+static FILES_FOR_REDIRECT: [&'static str; 27] = [
     "libcublas.so.13",
     "libcublas.so.12",
     "libcublas.so.11",
@@ -37,6 +37,10 @@ static FILES_FOR_REDIRECT: [&'static str; 23] = [
     "libcufft.so.11",
     "libcufft.so.10",
     "libcufft.so",
+    "libcusolver.so.12",
+    "libcusolver.so.11",
+    "libcusolver.so.10",
+    "libcusolver.so",
     "libcusparse.so.13",
     "libcusparse.so.12",
     "libcusparse.so.11",

@@ -737,7 +737,9 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *const T {
                     && fn_name.starts_with("cu")
                     && fn_name.as_bytes()[2].is_ascii_lowercase()
                     && (TypeId::of::<T>() == TypeId::of::<f32>()
-                        || TypeId::of::<T>() == TypeId::of::<f64>())
+                        || TypeId::of::<T>() == TypeId::of::<f64>()
+                        // cusolver csr indices are i32
+                        || TypeId::of::<T>() == TypeId::of::<i32>())
                     {
                         CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
                     } else {
