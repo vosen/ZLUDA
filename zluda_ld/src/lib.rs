@@ -78,7 +78,7 @@ fn get_self_path() -> Option<&'static Path> {
     type IteratorResult = &'static Path;
     fn get_self_path(info: *mut DlPhdrInfo) -> Option<IteratorResult> {
         let info = unsafe { info.as_ref() }?;
-        if info.dlpi_addr > la_version as usize {
+        if info.dlpi_addr > la_version as *const () as usize {
             return None;
         }
         let path = Path::new(unsafe { CStr::from_ptr(info.dlpi_name) }.to_str().ok()?);

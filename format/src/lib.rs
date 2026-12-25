@@ -62,6 +62,17 @@ impl CudaDisplay for bool {
     }
 }
 
+impl CudaDisplay for i8 {
+    fn write(
+        &self,
+        _fn_name: &'static str,
+        _index: usize,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        write!(writer, "{}", *self as u8 as char)
+    }
+}
+
 impl CudaDisplay for u8 {
     fn write(
         &self,
@@ -200,21 +211,6 @@ impl CudaDisplay for Option<unsafe extern "C" fn(*const i8)> {
     }
 }
 
-impl CudaDisplay for Option<unsafe extern "C" fn(i32, *const i8, *const i8)> {
-    fn write(
-        &self,
-        _fn_name: &'static str,
-        _index: usize,
-        writer: &mut (impl std::io::Write + ?Sized),
-    ) -> std::io::Result<()> {
-        if let Some(fn_ptr) = self {
-            write!(writer, "{:p}", *fn_ptr)
-        } else {
-            writer.write_all(b"NULL")
-        }
-    }
-}
-
 pub fn write_handle<T: LowerHex>(
     this: &[T; 64],
     writer: &mut (impl std::io::Write + ?Sized),
@@ -289,25 +285,6 @@ impl CudaDisplay for *const c_void {
     }
 }
 
-impl CudaDisplay for *const i8 {
-    fn write(
-        &self,
-        _fn_name: &'static str,
-        _index: usize,
-        writer: &mut (impl std::io::Write + ?Sized),
-    ) -> std::io::Result<()> {
-        if self.is_null() {
-            writer.write_all(b"NULL")
-        } else {
-            write!(
-                writer,
-                "\"{}\"",
-                unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
-            )
-        }
-    }
-}
-
 impl CudaDisplay for *mut cuda_types::FILE {
     fn write(
         &self,
@@ -328,27 +305,6 @@ impl CudaDisplay for *mut cuda_types::FILE {
 struct Luid {
     low_part: u32,
     high_part: u32,
-}
-
-impl CudaDisplay for *mut i8 {
-    fn write(
-        &self,
-        fn_name: &'static str,
-        index: usize,
-        writer: &mut (impl std::io::Write + ?Sized),
-    ) -> std::io::Result<()> {
-        if fn_name == "cuDeviceGetLuid" && index == 0 {
-            let luid_ptr = *self as *mut Luid;
-            let luid = unsafe { *luid_ptr };
-            write!(writer, "{{{:08X}-{:08X}}}", luid.low_part, luid.high_part)
-        } else {
-            write!(
-                writer,
-                "\"{}\"",
-                unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
-            )
-        }
-    }
 }
 
 impl CudaDisplay for CUstreamBatchMemOpParams {
@@ -738,7 +694,21 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *mut T {
         index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
-        CudaDisplay::write(&self.cast_const(), fn_name, index, writer)
+        if TypeId::of::<T>() == TypeId::of::<i8>() {
+            if fn_name == "cuDeviceGetLuid" && index == 0 {
+                let luid_ptr = *self as *mut Luid;
+                let luid = unsafe { *luid_ptr };
+                write!(writer, "{{{:08X}-{:08X}}}", luid.low_part, luid.high_part)
+            } else {
+                write!(
+                    writer,
+                    "\"{}\"",
+                    unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
+                )
+            }
+        } else {
+            CudaDisplay::write(&self.cast_const(), fn_name, index, writer)
+        }
     }
 }
 
@@ -749,58 +719,63 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *const T {
         index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
-        match unsafe { self.as_ref() } {
-            None => writer.write_all(b"NULL"),
-            Some(this) => {
-                if fn_name.len() > 2
-                && fn_name.starts_with("cu")
-                && fn_name.as_bytes()[2].is_ascii_lowercase()
-                && (TypeId::of::<T>() == TypeId::of::<f32>()
-                    || TypeId::of::<T>() == TypeId::of::<f64>())
-                {
-                    CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
-                } else {
-                    this.write(fn_name, index, writer)
+        if TypeId::of::<T>() == TypeId::of::<i8>() {
+            if self.is_null() {
+                writer.write_all(b"NULL")
+            } else {
+                write!(
+                    writer,
+                    "\"{}\"",
+                    unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
+                )
+            }
+        } else {
+            match unsafe { self.as_ref() } {
+                None => writer.write_all(b"NULL"),
+                Some(this) => {
+                    if fn_name.len() > 2
+                    && fn_name.starts_with("cu")
+                    && fn_name.as_bytes()[2].is_ascii_lowercase()
+                    && (TypeId::of::<T>() == TypeId::of::<f32>()
+                        || TypeId::of::<T>() == TypeId::of::<f64>())
+                    {
+                        CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
+                    } else {
+                        this.write(fn_name, index, writer)
+                    }
                 }
             }
         }
     }
 }
 
-impl<T: CudaDisplay, const N: usize> CudaDisplay for [T; N] {
-    fn write(
-        &self,
-        _fn_name: &'static str,
-        _index: usize,
-        writer: &mut (impl std::io::Write + ?Sized),
-    ) -> std::io::Result<()> {
-        writer.write_all(b"[")?;
-        for i in 0..N {
-            CudaDisplay::write(&self[i], "", 0, writer)?;
-            if i != N - 1 {
-                writer.write_all(b", ")?;
-            }
-        }
-        writer.write_all(b"]")
-    }
-}
-
-impl<const N: usize> CudaDisplay for [i8; N] {
+impl<T: CudaDisplay + 'static, const N: usize> CudaDisplay for [T; N] {
     fn write(
         &self,
         fn_name: &'static str,
         index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
-        let slice = unsafe { std::slice::from_raw_parts(self.as_ptr().cast::<u8>(), N) };
-        match CStr::from_bytes_until_nul(slice) {
-            Ok(cstr) => writer.write_all(cstr.to_bytes()),
-            Err(_) => CudaDisplay::write(
-                slice,
-                fn_name,
-                index,
-                writer,
-            ),
+        if TypeId::of::<T>() == TypeId::of::<i8>() {
+            let slice = unsafe { std::slice::from_raw_parts(self.as_ptr().cast::<u8>(), N) };
+            match CStr::from_bytes_until_nul(slice) {
+                Ok(cstr) => writer.write_all(cstr.to_bytes()),
+                Err(_) => CudaDisplay::write(
+                    slice,
+                    fn_name,
+                    index,
+                    writer,
+                ),
+            }
+        } else {
+            writer.write_all(b"[")?;
+            for i in 0..N {
+                CudaDisplay::write(&self[i], "", 0, writer)?;
+                if i != N - 1 {
+                    writer.write_all(b", ")?;
+                }
+            }
+            writer.write_all(b"]")
         }
     }
 }
@@ -1590,3 +1565,5 @@ mod format_generated_nvml;
 pub use format_generated_nvml::*;
 mod format_generated_sparse;
 pub use format_generated_sparse::*;
+mod format_generated_solver;
+pub use format_generated_solver::*;
