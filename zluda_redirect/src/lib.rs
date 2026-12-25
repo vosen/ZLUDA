@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map;
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
-use std::{ffi::c_void, mem, ptr, slice, usize};
+use std::{ffi::c_void, mem, ptr, slice};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
