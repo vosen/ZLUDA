@@ -802,6 +802,53 @@ pub(crate) unsafe fn get_error_string(
     Ok(())
 }
 
+struct HostFnTrampoline {
+    cb: unsafe extern "system" fn(*mut ::core::ffi::c_void),
+    user_data: *mut ::core::ffi::c_void,
+}
+
+unsafe extern "C" fn host_fn_trampoline(arg: *mut ::core::ffi::c_void) {
+    let boxed = Box::from_raw(arg.cast::<HostFnTrampoline>());
+    (boxed.cb)(boxed.user_data);
+}
+
+unsafe fn launch_host_function_impl(
+    stream: hipStream_t,
+    fn_: cuda_types::cuda::CUhostFn,
+    user_data: *mut ::core::ffi::c_void,
+    hip_launch: unsafe extern "C" fn(
+        hipStream_t,
+        hipHostFn_t,
+        *mut ::core::ffi::c_void,
+    ) -> hipError_t,
+) -> CUresult {
+    let Some(cb) = fn_ else {
+        return CUresult::ERROR_INVALID_VALUE;
+    };
+    let arg = Box::into_raw(Box::new(HostFnTrampoline { cb, user_data }));
+    if let Err(err) = hip_launch(stream, Some(host_fn_trampoline), arg.cast()) {
+        drop(Box::from_raw(arg));
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn launch_host_function(
+    stream: hipStream_t,
+    fn_: cuda_types::cuda::CUhostFn,
+    user_data: *mut ::core::ffi::c_void,
+) -> CUresult {
+    launch_host_function_impl(stream, fn_, user_data, hipLaunchHostFunc)
+}
+
+pub(crate) unsafe fn launch_host_func_ptsz(
+    stream: hipStream_t,
+    fn_: cuda_types::cuda::CUhostFn,
+    user_data: *mut ::core::ffi::c_void,
+) -> CUresult {
+    launch_host_function_impl(stream, fn_, user_data, hipLaunchHostFunc_spt)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::r#impl::driver::AllocationInfo;
@@ -895,5 +942,47 @@ mod tests {
         api.cuDevicePrimaryCtxGetState(0, &mut flags, &mut active);
         assert_eq!(flags, 0);
         assert_eq!(active, 0);
+    }
+
+    #[test_cuda]
+    unsafe fn launch_host_func_ordered_and_ptsz(api: impl CudaApi) {
+        use std::sync::Mutex;
+
+        struct CallbackState<'a> {
+            log: &'a Mutex<Vec<u32>>,
+            tag: u32,
+        }
+
+        unsafe extern "system" fn record_tag(arg: *mut ::core::ffi::c_void) {
+            let state = &*arg.cast::<CallbackState<'_>>();
+            state.log.lock().unwrap().push(state.tag);
+        }
+
+        api.cuInit(0);
+        let mut ctx = std::mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut stream = std::mem::zeroed();
+        api.cuStreamCreate(&mut stream, 0);
+
+        assert_eq!(
+            api.cuLaunchHostFunc_unchecked(stream, None, std::ptr::null_mut()),
+            CUresult::ERROR_INVALID_VALUE
+        );
+
+        let log = Mutex::new(Vec::new());
+        let mut s1 = CallbackState { log: &log, tag: 1 };
+        let mut s2 = CallbackState { log: &log, tag: 2 };
+        let mut s3 = CallbackState { log: &log, tag: 3 };
+
+        api.cuLaunchHostFunc(stream, Some(record_tag), std::ptr::from_mut(&mut s1).cast());
+        api.cuLaunchHostFunc(stream, Some(record_tag), std::ptr::from_mut(&mut s2).cast());
+        api.cuLaunchHostFunc_ptsz(stream, Some(record_tag), std::ptr::from_mut(&mut s3).cast());
+        api.cuStreamSynchronize(stream);
+
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
+
+        api.cuStreamDestroy_v2(stream);
+        api.cuCtxDestroy_v2(ctx);
     }
 }
