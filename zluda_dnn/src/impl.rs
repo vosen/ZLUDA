@@ -361,6 +361,19 @@ impl Drop for BetaBuffer {
     }
 }
 
+std::thread_local! {
+    static LAST_ERROR_STRING: std::cell::RefCell<&'static str> = const { std::cell::RefCell::new("") };
+}
+
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn set_last_error_string(msg: &'static str) {
+    let _ = LAST_ERROR_STRING.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = msg;
+        }
+    });
+}
+
 #[cfg(debug_assertions)]
 pub(crate) fn unimplemented() -> cudnnStatus_t {
     unimplemented!()
@@ -368,17 +381,25 @@ pub(crate) fn unimplemented() -> cudnnStatus_t {
 
 #[cfg(not(debug_assertions))]
 pub(crate) fn unimplemented() -> cudnnStatus_t {
+    set_last_error_string("ZLUDA: cuDNN function is not implemented");
     cudnnStatus_t::ERROR_NOT_SUPPORTED
 }
 
-pub(crate) fn get_max_device_version() -> usize {
-    todo!()
-}
 pub(crate) fn get_cudart_version() -> usize {
-    todo!()
+    cuda_types::cuda::CUDA_VERSION as usize
 }
-pub(crate) fn get_last_error_string(_message: *mut ::core::ffi::c_char, _max_size: usize) -> () {
-    todo!()
+
+pub(crate) unsafe fn get_last_error_string(message: *mut ::core::ffi::c_char, max_size: usize) {
+    if message.is_null() || max_size == 0 {
+        return;
+    }
+    let last_error = LAST_ERROR_STRING
+        .try_with(|slot| slot.try_borrow().map(|s| *s).unwrap_or(""))
+        .unwrap_or("");
+    let bytes = last_error.as_bytes();
+    let copy_len = bytes.len().min(max_size - 1);
+    ptr::copy_nonoverlapping(bytes.as_ptr(), message.cast::<u8>(), copy_len);
+    *message.add(copy_len) = 0;
 }
 
 pub(crate) unsafe fn create(handle: &mut cudnnHandle_t) -> miopenStatus_t {
@@ -1392,6 +1413,10 @@ pub mod dnn8 {
         return cuda_types::cudnn8::CUDNN_VERSION as usize;
     }
 
+    pub(crate) fn get_max_device_version() -> usize {
+        cuda_types::cudnn8::CUDNN_MAX_DEVICE_VERSION as usize
+    }
+
     pub(crate) unsafe fn get_property(
         property_type: libraryPropertyType,
         value: *mut i32,
@@ -1556,6 +1581,10 @@ pub mod dnn9 {
 
     pub(crate) fn get_version() -> usize {
         return cuda_types::cudnn9::CUDNN_VERSION as usize;
+    }
+
+    pub(crate) fn get_max_device_version() -> usize {
+        cuda_types::cudnn9::CUDNN_MAX_DEVICE_VERSION as usize
     }
 
     pub(crate) unsafe fn get_property(
@@ -1747,5 +1776,78 @@ pub mod dnn9 {
             FromCuda::<_, cudnnError_t>::from_cuda(&perf_results)?,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn cudnn_version_helpers_do_not_panic() {
+        assert_eq!(
+            get_cudart_version(),
+            cuda_types::cuda::CUDA_VERSION as usize
+        );
+        assert_eq!(
+            dnn8::get_max_device_version(),
+            cuda_types::cudnn8::CUDNN_MAX_DEVICE_VERSION as usize
+        );
+        assert_eq!(
+            dnn9::get_max_device_version(),
+            cuda_types::cudnn9::CUDNN_MAX_DEVICE_VERSION as usize
+        );
+    }
+
+    #[test]
+    fn get_last_error_string_handles_null_empty_truncation_and_full_buffer() {
+        unsafe {
+            // Null pointer and zero max_size must be safe no-ops.
+            get_last_error_string(ptr::null_mut(), 0);
+            get_last_error_string(ptr::null_mut(), 64);
+
+            let mut buf = [b'X' as ::core::ffi::c_char; 8];
+            get_last_error_string(buf.as_mut_ptr(), 0);
+            assert_eq!(buf[0], b'X' as ::core::ffi::c_char);
+
+            // Empty default message writes a NUL terminator.
+            set_last_error_string("");
+            get_last_error_string(buf.as_mut_ptr(), buf.len());
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), "");
+
+            // Non-empty message truncates cleanly to max_size - 1 + NUL.
+            set_last_error_string("ZLUDA: cuDNN function is not implemented");
+            get_last_error_string(buf.as_mut_ptr(), 1);
+            assert_eq!(buf[0], 0);
+
+            get_last_error_string(buf.as_mut_ptr(), buf.len());
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), "ZLUDA: ");
+
+            let mut full = [0 as ::core::ffi::c_char; 128];
+            get_last_error_string(full.as_mut_ptr(), full.len());
+            assert_eq!(
+                CStr::from_ptr(full.as_ptr()).to_str().unwrap(),
+                "ZLUDA: cuDNN function is not implemented"
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn backend_create_descriptor_then_get_last_error_string_does_not_abort() {
+        unsafe {
+            let status = crate::dnn9::cudnnBackendCreateDescriptor(
+                cudnnBackendDescriptorType_t::CUDNN_BACKEND_TENSOR_DESCRIPTOR,
+                ptr::null_mut(),
+            );
+            assert_eq!(status, cudnnStatus_t::ERROR_NOT_SUPPORTED);
+            let mut buf = [0 as ::core::ffi::c_char; 128];
+            crate::dnn9::cudnnGetLastErrorString(buf.as_mut_ptr(), buf.len());
+            assert_eq!(
+                CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
+                "ZLUDA: cuDNN function is not implemented"
+            );
+        }
     }
 }

@@ -84,11 +84,11 @@ dual_function_declarations! {
         cudnnGetConvolutionBackwardFilterAlgorithm_v7,
         cudnnGetConvolutionForwardAlgorithm_v7,
         cudnnGetErrorString,
+        cudnnGetMaxDeviceVersion,
         cudnnGetProperty,
         cudnnGetVersion
     ],
     implemented_no_conversion <= [
-        cudnnGetMaxDeviceVersion,
         cudnnGetCudartVersion,
         cudnnGetLastErrorString
     ],
