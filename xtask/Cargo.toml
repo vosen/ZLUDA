@@ -17,3 +17,4 @@ tar = "0.4.44"
 [target.'cfg(windows)'.dependencies]
 zip = { version = "4.2.0", features = ["deflate", "time"], default-features = false }
 time = "0.3.41"
+pathdiff = "0.2.3"
