@@ -206,7 +206,7 @@ pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> CUresult {
     Ok(hip_result?)
 }
 
-fn add_allocation(
+pub(crate) fn add_allocation(
     dptr: *mut ::core::ffi::c_void,
     bytesize: usize,
     context: cuda_types::cuda::CUcontext,

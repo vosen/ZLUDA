@@ -802,6 +802,239 @@ pub(crate) unsafe fn get_error_string(
     Ok(())
 }
 
+fn channel_format_desc_from_array3d(
+    desc: &CUDA_ARRAY3D_DESCRIPTOR,
+) -> Result<hipChannelFormatDesc, CUerror> {
+    let (bits, kind, forced_channels): (i32, hipChannelFormatKind, Option<u32>) = match desc.Format
+    {
+        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT8 => {
+            (8, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT16 => {
+            (16, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT32 => {
+            (32, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_SIGNED_INT8 => {
+            (8, hipChannelFormatKind::hipChannelFormatKindSigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_SIGNED_INT16 => {
+            (16, hipChannelFormatKind::hipChannelFormatKindSigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_SIGNED_INT32 => {
+            (32, hipChannelFormatKind::hipChannelFormatKindSigned, None)
+        }
+        CUarray_format::CU_AD_FORMAT_HALF => {
+            (16, hipChannelFormatKind::hipChannelFormatKindFloat, None)
+        }
+        CUarray_format::CU_AD_FORMAT_FLOAT => {
+            (32, hipChannelFormatKind::hipChannelFormatKindFloat, None)
+        }
+        CUarray_format::CU_AD_FORMAT_UNORM_INT8X1 => (
+            8,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(1),
+        ),
+        CUarray_format::CU_AD_FORMAT_UNORM_INT8X2 => (
+            8,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(2),
+        ),
+        CUarray_format::CU_AD_FORMAT_UNORM_INT8X4 => (
+            8,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(4),
+        ),
+        CUarray_format::CU_AD_FORMAT_UNORM_INT16X1 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(1),
+        ),
+        CUarray_format::CU_AD_FORMAT_UNORM_INT16X2 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(2),
+        ),
+        CUarray_format::CU_AD_FORMAT_UNORM_INT16X4 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindUnsigned,
+            Some(4),
+        ),
+        CUarray_format::CU_AD_FORMAT_SNORM_INT8X1 => {
+            (8, hipChannelFormatKind::hipChannelFormatKindSigned, Some(1))
+        }
+        CUarray_format::CU_AD_FORMAT_SNORM_INT8X2 => {
+            (8, hipChannelFormatKind::hipChannelFormatKindSigned, Some(2))
+        }
+        CUarray_format::CU_AD_FORMAT_SNORM_INT8X4 => {
+            (8, hipChannelFormatKind::hipChannelFormatKindSigned, Some(4))
+        }
+        CUarray_format::CU_AD_FORMAT_SNORM_INT16X1 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindSigned,
+            Some(1),
+        ),
+        CUarray_format::CU_AD_FORMAT_SNORM_INT16X2 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindSigned,
+            Some(2),
+        ),
+        CUarray_format::CU_AD_FORMAT_SNORM_INT16X4 => (
+            16,
+            hipChannelFormatKind::hipChannelFormatKindSigned,
+            Some(4),
+        ),
+        _ => return Err(CUerror::NOT_SUPPORTED),
+    };
+    let channels = forced_channels.unwrap_or(desc.NumChannels);
+    let (x, y, z, w) = match channels {
+        1 => (bits, 0, 0, 0),
+        2 => (bits, bits, 0, 0),
+        3 => (bits, bits, bits, 0),
+        4 => (bits, bits, bits, bits),
+        _ => return Err(CUerror::INVALID_VALUE),
+    };
+    Ok(hipChannelFormatDesc {
+        x,
+        y,
+        z,
+        w,
+        f: kind,
+    })
+}
+
+pub(crate) unsafe fn import_external_memory(
+    ext_mem_out: *mut hipExternalMemory_t,
+    mem_handle_desc: &CUDA_EXTERNAL_MEMORY_HANDLE_DESC,
+) -> CUresult {
+    if ext_mem_out.is_null() {
+        return CUresult::ERROR_INVALID_VALUE;
+    }
+    let hip_type = match mem_handle_desc.type_ {
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueFd
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32 => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueWin32
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueWin32Kmt
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D12Heap
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D12Resource
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D11Resource
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE_KMT => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D11ResourceKmt
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_NVSCIBUF => {
+            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeNvSciBuf
+        }
+        _ => return CUresult::ERROR_NOT_SUPPORTED,
+    };
+    let mut hip_desc: hipExternalMemoryHandleDesc = mem::zeroed();
+    hip_desc.type_ = hip_type;
+    match mem_handle_desc.type_ {
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD => {
+            hip_desc.handle.fd = mem_handle_desc.handle.fd;
+        }
+        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_NVSCIBUF => {
+            hip_desc.handle.nvSciBufObject = mem_handle_desc.handle.nvSciBufObject;
+        }
+        _ => {
+            hip_desc.handle.win32.handle = mem_handle_desc.handle.win32.handle;
+            hip_desc.handle.win32.name = mem_handle_desc.handle.win32.name;
+        }
+    }
+    hip_desc.size = mem_handle_desc.size;
+    hip_desc.flags = mem_handle_desc.flags;
+    hipImportExternalMemory(ext_mem_out, &hip_desc)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn external_memory_get_mapped_buffer(
+    dev_ptr: &mut hipDeviceptr_t,
+    ext_mem: hipExternalMemory_t,
+    buffer_desc: &CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
+) -> CUresult {
+    if ext_mem.is_null() {
+        return CUresult::ERROR_INVALID_HANDLE;
+    }
+    let hip_desc = hipExternalMemoryBufferDesc {
+        offset: buffer_desc.offset,
+        size: buffer_desc.size,
+        flags: buffer_desc.flags,
+        reserved: [0; 16],
+    };
+    hipExternalMemoryGetMappedBuffer(ptr::from_mut(dev_ptr).cast(), ext_mem, &hip_desc)?;
+    if let Ok(cu_context) = context::get_current_context() {
+        let _ =
+            crate::r#impl::memory::add_allocation(dev_ptr.0, buffer_desc.size as usize, cu_context);
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn external_memory_get_mapped_mipmapped_array(
+    mipmap: *mut hipMipmappedArray_t,
+    ext_mem: hipExternalMemory_t,
+    mipmap_desc: &CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC,
+) -> CUresult {
+    if mipmap.is_null() {
+        return CUresult::ERROR_INVALID_VALUE;
+    }
+    if ext_mem.is_null() {
+        return CUresult::ERROR_INVALID_HANDLE;
+    }
+    let format_desc = channel_format_desc_from_array3d(&mipmap_desc.arrayDesc)?;
+    let hip_desc = hipExternalMemoryMipmappedArrayDesc {
+        offset: mipmap_desc.offset,
+        formatDesc: format_desc,
+        extent: hipExtent {
+            width: mipmap_desc.arrayDesc.Width,
+            height: mipmap_desc.arrayDesc.Height,
+            depth: mipmap_desc.arrayDesc.Depth,
+        },
+        flags: mipmap_desc.arrayDesc.Flags,
+        numLevels: mipmap_desc.numLevels,
+    };
+    hipExternalMemoryGetMappedMipmappedArray(mipmap, ext_mem, &hip_desc)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn destroy_external_memory(ext_mem: hipExternalMemory_t) -> CUresult {
+    if ext_mem.is_null() {
+        return CUresult::ERROR_INVALID_HANDLE;
+    }
+    hipDestroyExternalMemory(ext_mem)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn mipmapped_array_create(
+    handle: *mut hipMipmappedArray_t,
+    desc: *const HIP_ARRAY3D_DESCRIPTOR,
+    num_mipmap_levels: ::core::ffi::c_uint,
+) -> hipError_t {
+    hipMipmappedArrayCreate(handle, desc.cast_mut(), num_mipmap_levels)
+}
+
+pub(crate) unsafe fn mipmapped_array_get_level(
+    level_array: *mut hipArray_t,
+    mipmapped_array: hipMipmappedArray_t,
+    level: ::core::ffi::c_uint,
+) -> hipError_t {
+    hipMipmappedArrayGetLevel(level_array, mipmapped_array, level)
+}
+
+pub(crate) unsafe fn mipmapped_array_destroy(mipmapped_array: hipMipmappedArray_t) -> hipError_t {
+    hipMipmappedArrayDestroy(mipmapped_array)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::r#impl::driver::AllocationInfo;
@@ -895,5 +1128,143 @@ mod tests {
         api.cuDevicePrimaryCtxGetState(0, &mut flags, &mut active);
         assert_eq!(flags, 0);
         assert_eq!(active, 0);
+    }
+
+    #[test_cuda]
+    unsafe fn mipmapped_array_create_get_level_copy_and_destroy(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = std::mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let width = 32usize;
+        let height = 32usize;
+        let num_levels = 3u32;
+        let desc = CUDA_ARRAY3D_DESCRIPTOR {
+            Width: width,
+            Height: height,
+            Depth: 0,
+            Format: CUarray_format::CU_AD_FORMAT_UNSIGNED_INT8,
+            NumChannels: 4,
+            Flags: 0,
+        };
+        let mut mipmap = std::mem::zeroed();
+        api.cuMipmappedArrayCreate(&mut mipmap, &desc, num_levels);
+        assert!(!mipmap.is_null());
+
+        let mut levels = [std::mem::zeroed::<CUarray>(); 3];
+        for level in 0..num_levels {
+            api.cuMipmappedArrayGetLevel(&mut levels[level as usize], mipmap, level);
+            assert!(!levels[level as usize].is_null());
+        }
+        assert_ne!(levels[0], levels[1]);
+        assert_ne!(levels[1], levels[2]);
+
+        let mut oob_level = std::mem::zeroed();
+        assert!(api
+            .cuMipmappedArrayGetLevel_unchecked(&mut oob_level, mipmap, num_levels)
+            .is_err());
+
+        let row_bytes = width * 4;
+        let src: Vec<u8> = (0..(row_bytes * height))
+            .map(|i| ((i * 37 + 13) & 0xff) as u8)
+            .collect();
+        let mut dst: Vec<u8> = vec![0; src.len()];
+
+        let mut h2a: CUDA_MEMCPY2D = std::mem::zeroed();
+        h2a.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        h2a.srcHost = src.as_ptr().cast();
+        h2a.srcPitch = row_bytes;
+        h2a.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_ARRAY;
+        h2a.dstArray = levels[0];
+        h2a.WidthInBytes = row_bytes;
+        h2a.Height = height;
+        api.cuMemcpy2D_v2(&h2a);
+
+        let mut a2h: CUDA_MEMCPY2D = std::mem::zeroed();
+        a2h.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_ARRAY;
+        a2h.srcArray = levels[0];
+        a2h.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        a2h.dstHost = dst.as_mut_ptr().cast();
+        a2h.dstPitch = row_bytes;
+        a2h.WidthInBytes = row_bytes;
+        a2h.Height = height;
+        api.cuMemcpy2D_v2(&a2h);
+        assert_eq!(src, dst);
+
+        api.cuMipmappedArrayDestroy(mipmap);
+        api.cuCtxDestroy_v2(ctx);
+    }
+
+    #[test_cuda]
+    unsafe fn external_memory_attribute_and_validation(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = std::mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut fd_supported = -1;
+        api.cuDeviceGetAttribute(
+            &mut fd_supported,
+            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
+            0,
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_supported, 1);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(fd_supported, 0);
+
+        let mut dev_ptr = std::mem::zeroed();
+        let buf_desc = CUDA_EXTERNAL_MEMORY_BUFFER_DESC {
+            offset: 0,
+            size: 4096,
+            flags: 0,
+            reserved: [0; 16],
+        };
+        assert!(matches!(
+            api.cuExternalMemoryGetMappedBuffer_unchecked(
+                &mut dev_ptr,
+                std::ptr::null_mut(),
+                &buf_desc,
+            ),
+            CUresult::ERROR_INVALID_HANDLE | CUresult::ERROR_INVALID_VALUE
+        ));
+
+        let mut mipmap = std::mem::zeroed();
+        let mip_desc = CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC {
+            offset: 0,
+            arrayDesc: CUDA_ARRAY3D_DESCRIPTOR {
+                Width: 16,
+                Height: 16,
+                Depth: 0,
+                Format: CUarray_format::CU_AD_FORMAT_UNSIGNED_INT8,
+                NumChannels: 4,
+                Flags: 0,
+            },
+            numLevels: 1,
+            reserved: [0; 16],
+        };
+        assert!(matches!(
+            api.cuExternalMemoryGetMappedMipmappedArray_unchecked(
+                &mut mipmap,
+                std::ptr::null_mut(),
+                &mip_desc,
+            ),
+            CUresult::ERROR_INVALID_HANDLE | CUresult::ERROR_INVALID_VALUE
+        ));
+
+        assert!(matches!(
+            api.cuDestroyExternalMemory_unchecked(std::ptr::null_mut()),
+            CUresult::ERROR_INVALID_HANDLE | CUresult::ERROR_INVALID_VALUE
+        ));
+
+        let mut ext_mem = std::mem::zeroed();
+        let mut handle_desc: CUDA_EXTERNAL_MEMORY_HANDLE_DESC = std::mem::zeroed();
+        handle_desc.type_ = CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+        handle_desc.handle.fd = -1;
+        handle_desc.size = 4096;
+        assert!(api
+            .cuImportExternalMemory_unchecked(&mut ext_mem, &handle_desc)
+            .is_err());
+
+        api.cuCtxDestroy_v2(ctx);
     }
 }
