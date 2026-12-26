@@ -33,17 +33,20 @@ macro_rules! forward {
             #[allow(unused_variables)]
             pub unsafe extern "system-unwind" fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
                 let mut error_code = windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND;
+                let mut fn_ptr = None;
                 {
                     if let Ok(mutex) = FACADE.get_or_try_init(|| Ok::<_, libloading::Error>(std::sync::Mutex::new(Facade::new()?))) {
                         if let Ok(mut facade) = mutex.lock() {
                             match facade.$fn_name {
-                                Some(fnptr) => return fnptr($($arg_id),*),
+                                Some(fnptr) => {
+                                    fn_ptr = Some(*fnptr);
+                                },
                                 None => {
                                     if let Ok(fnptr) = facade.library.get::<unsafe extern $abi fn ( $($arg_type),* ) -> $ret_type>(
                                         concat!(stringify!($fn_name), "\0").as_bytes()
                                     ) {
                                         facade.$fn_name = Some(*fnptr);
-                                        return (facade.$fn_name.unwrap_unchecked())($($arg_id),*);
+                                        fn_ptr = Some(*fnptr);
                                     } else {
                                         error_code = windows_sys::Win32::Foundation::ERROR_PROC_NOT_FOUND;
                                     }
@@ -51,6 +54,9 @@ macro_rules! forward {
                             }
                         }
                     }
+                }
+                if let Some(fn_ptr) = fn_ptr {
+                    return fn_ptr($($arg_id),*);
                 }
                 let exception_code = vcpp_exception(windows_sys::Win32::System::SystemServices::ERROR_SEVERITY_ERROR, error_code);
                 windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
