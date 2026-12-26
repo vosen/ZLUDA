@@ -32,7 +32,7 @@ static mut DETOUR_PATHS: Option<DetourPaths> = None;
 #[cfg(target_pointer_width = "32")]
 static LIBRARIES: &[zluda_windows::LibraryInfo; 2] = &zluda_windows::LIBRARIES32;
 #[cfg(target_pointer_width = "64")]
-static LIBRARIES: &[zluda_windows::LibraryInfo; 10] = &zluda_windows::LIBRARIES64;
+static LIBRARIES: &[zluda_windows::LibraryInfo; 11] = &zluda_windows::LIBRARIES64;
 
 type DllLookup = zluda_windows::DllLookup<{ LIBRARIES.len() }>;
 

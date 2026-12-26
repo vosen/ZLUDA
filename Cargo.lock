@@ -5263,6 +5263,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zluda_facade_cusolver"
+version = "0.0.0"
+dependencies = [
+ "cuda_macros",
+ "cuda_types",
+ "libloading 0.9.1",
+ "once_cell",
+ "windows-sys 0.61.2",
+ "zluda_common",
+ "zluda_facade_common",
+]
+
+[[package]]
 name = "zluda_facade_cusparse"
 version = "0.0.0"
 dependencies = [

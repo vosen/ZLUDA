@@ -28,6 +28,7 @@ members = [
     "windows_facade/zluda_facade_cublas",
     "windows_facade/zluda_facade_cublaslt",
     "windows_facade/zluda_facade_cufft",
+    "windows_facade/zluda_facade_cusolver",
     "windows_facade/zluda_facade_cusparse",
     "xtask",
     "zluda_bindgen",

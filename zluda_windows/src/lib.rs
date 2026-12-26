@@ -44,8 +44,8 @@ pub mod detours;
 
 pub static LIBRARIES32: [LibraryInfo; 2] = [NVCUDA32, NVAPI32];
 
-pub static LIBRARIES64: [LibraryInfo; 10] = [
-    NVCUDA, NVML, DNN8, DNN9, BLAS, BLASLT, SPARSE, FFT, NVAPI, NVRTC,
+pub static LIBRARIES64: [LibraryInfo; 11] = [
+    NVCUDA, NVML, DNN8, DNN9, BLAS, BLASLT, SPARSE, FFT, SOLVER, NVAPI, NVRTC,
 ];
 
 pub const NVCUDA: LibraryInfo = LibraryInfo {
@@ -180,6 +180,24 @@ pub const FFT: LibraryInfo = LibraryInfo {
             "cufft64_11.dll",
             "cufft64_10.dll",
             "cufft64_9.dll",
+        ],
+    }),
+    in_system32: false,
+};
+
+pub const SOLVER: LibraryInfo = LibraryInfo {
+    short_name: "cusolver",
+    name: u16str!("cusolver64_"),
+    name_kind: LibraryNameKind::Versioned,
+    detour: Some(LibraryDetourInfo {
+        redirect_name: "cusolver.dll",
+        redirect_name_utf16: u16str!("cusolver.dll"),
+        trace_env_var: "ZLUDA_SOLVER_LIB",
+        inject_name: &[
+            "cusolver64_12.dll",
+            "cusolver64_11.dll",
+            "cusolver64_10.dll",
+            "cusolver64_9.dll",
         ],
     }),
     in_system32: false,
