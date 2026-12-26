@@ -39,7 +39,7 @@ macro_rules! forward {
                         if let Ok(mut facade) = mutex.lock() {
                             match facade.$fn_name {
                                 Some(fnptr) => {
-                                    fn_ptr = Some(*fnptr);
+                                    fn_ptr = Some(fnptr);
                                 },
                                 None => {
                                     if let Ok(fnptr) = facade.library.get::<unsafe extern $abi fn ( $($arg_type),* ) -> $ret_type>(
