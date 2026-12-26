@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 cuda_types = { path = "../cuda_types" }
+# Only for the layout of textureReference, no HIP function is called
+hip_runtime-sys = { path = "../ext/hip_runtime-sys" }
 cuda_macros = { path = "../cuda_macros" }
 zluda_server_common = { path = "../zluda_server_common" }
 dark_api = { path = "../dark_api" }

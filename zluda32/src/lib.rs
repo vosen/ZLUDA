@@ -502,43 +502,27 @@ pub(crate) fn cu_launch_kernel(
     kernel_params: *mut *mut ::core::ffi::c_void,
     extra: *mut *mut ::core::ffi::c_void,
 ) -> Result<(), CUerror> {
-    if !kernel_params.is_null() || extra.is_null() {
-        return Err(CUerror::NOT_SUPPORTED);
-    }
     let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
     let args = state.function_args.get(&f).ok_or(CUerror::INVALID_VALUE)?;
-    let extra_slice = unsafe { std::slice::from_raw_parts(extra, 5) };
-    if extra_slice[0] != CU_LAUNCH_PARAM_BUFFER_POINTER_AS_INT as _ {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if extra_slice[2] != CU_LAUNCH_PARAM_BUFFER_SIZE_AS_INT as _ {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if extra_slice[4] != CU_LAUNCH_PARAM_END_AS_INT as _ {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let arg_ptr = extra_slice[1];
-    let arg_size = unsafe { *extra_slice[3].cast::<usize>() };
-    let mut total_size = 0;
-    let kernel_params = args
-        .iter()
-        .scan(
-            unsafe { Layout::from_size_align_unchecked(0, 1) },
-            |layout, arg_info| {
-                let (new_layout, offset) = layout.extend(arg_info.to_layout().unwrap()).unwrap();
-                total_size = offset + arg_info.size as usize;
-                *layout = new_layout;
-                let start = arg_ptr.wrapping_byte_add(offset as usize).cast::<u8>();
-                Some(Ok(unsafe {
-                    std::slice::from_raw_parts(start, arg_info.size as usize)
+    let kernel_params = match (kernel_params.is_null(), extra.is_null()) {
+        // One pointer per argument, each pointing at that argument's value
+        (false, true) => args
+            .iter()
+            .enumerate()
+            .map(|(index, arg_info)| {
+                let value = unsafe { *kernel_params.add(index) };
+                if value.is_null() {
+                    return Err(CUerror::INVALID_VALUE);
                 }
-                .to_vec()))
-            },
-        )
-        .collect::<Result<Vec<_>, CUerror>>()?;
-    if total_size as usize != arg_size {
-        return Err(CUerror::INVALID_VALUE);
-    }
+                Ok(unsafe {
+                    std::slice::from_raw_parts(value.cast::<u8>(), arg_info.size as usize)
+                }
+                .to_vec())
+            })
+            .collect::<Result<Vec<_>, CUerror>>()?,
+        (true, false) => unsafe { split_packed_arguments(args, extra) }?,
+        _ => return Err(CUerror::INVALID_VALUE),
+    };
     state.server.remote_call_framed_in::<cuLaunchKernelOut>(
         Opcode::cuLaunchKernel,
         cuLaunchKernelIn {
@@ -555,6 +539,41 @@ pub(crate) fn cu_launch_kernel(
         },
     )?;
     Ok(())
+}
+
+/// Splits the packed parameter buffer of a launch through `extra` into the
+/// kernel's arguments, placed by their sizes and alignments
+unsafe fn split_packed_arguments(
+    args: &[FunctionArgInfo],
+    extra: *mut *mut ::core::ffi::c_void,
+) -> Result<Vec<Vec<u8>>, CUerror> {
+    let extra_slice = std::slice::from_raw_parts(extra, 5);
+    if extra_slice[0] != CU_LAUNCH_PARAM_BUFFER_POINTER_AS_INT as _ {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    if extra_slice[2] != CU_LAUNCH_PARAM_BUFFER_SIZE_AS_INT as _ {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    if extra_slice[4] != CU_LAUNCH_PARAM_END_AS_INT as _ {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    let arg_ptr = extra_slice[1];
+    let arg_size = *extra_slice[3].cast::<usize>();
+    let mut total_size = 0;
+    let kernel_params = args
+        .iter()
+        .scan(Layout::from_size_align_unchecked(0, 1), |layout, arg_info| {
+            let (new_layout, offset) = layout.extend(arg_info.to_layout().unwrap()).unwrap();
+            total_size = offset + arg_info.size as usize;
+            *layout = new_layout;
+            let start = arg_ptr.wrapping_byte_add(offset as usize).cast::<u8>();
+            Some(std::slice::from_raw_parts(start, arg_info.size as usize).to_vec())
+        })
+        .collect::<Vec<_>>();
+    if total_size as usize != arg_size {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    Ok(kernel_params)
 }
 
 pub(crate) fn cu_mem_alloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> Result<(), CUerror> {
