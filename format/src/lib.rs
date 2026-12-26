@@ -694,6 +694,9 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *mut T {
         index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
+        if self.is_null() {
+            return writer.write_all(b"NULL");
+        }
         if TypeId::of::<T>() == TypeId::of::<i8>() {
             if fn_name == "cuDeviceGetLuid" && index == 0 {
                 let luid_ptr = *self as *mut Luid;
@@ -707,12 +710,19 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *mut T {
                 )
             }
         } else {
-            match unsafe { self.as_ref() } {
-                None => writer.write_all(b"NULL"),
-                Some(this) => this.write(fn_name, index, writer),
-            }
+            CudaDisplay::write(&self.cast_const(), fn_name, index, writer)
         }
     }
+}
+
+fn is_perf_library(fn_name: &str) -> bool {
+    fn_name.starts_with("cu") && fn_name.as_bytes()[2].is_ascii_lowercase()
+}
+
+fn is_blas_sparse_solver_non_get(fn_name: &str) -> bool {
+    (fn_name.starts_with("cusolver") && !fn_name.starts_with("cusolverGet"))
+    || (fn_name.starts_with("cusparse") && !fn_name.starts_with("cusparseGet"))
+    || (fn_name.starts_with("cublas") && !fn_name.starts_with("cublasGet") && !fn_name.starts_with("cublasLtGet"))
 }
 
 impl<T: CudaDisplay + 'static> CudaDisplay for *const T {
@@ -722,34 +732,29 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *const T {
         index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
+        if self.is_null() {
+            return writer.write_all(b"NULL");
+        }
         if TypeId::of::<T>() == TypeId::of::<i8>() {
-            if self.is_null() {
-                writer.write_all(b"NULL")
-            } else {
-                write!(
-                    writer,
-                    "\"{}\"",
-                    unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
-                )
-            }
+            write!(
+                writer,
+                "\"{}\"",
+                unsafe { CStr::from_ptr(*self as _) }.to_string_lossy()
+            )
+        } else if is_perf_library(fn_name)
+            && (TypeId::of::<T>() == TypeId::of::<f32>()
+                || TypeId::of::<T>() == TypeId::of::<f64>()
+                || TypeId::of::<T>() == TypeId::of::<cuComplex>()
+                || TypeId::of::<T>() == TypeId::of::<cuDoubleComplex>())
+        {
+            CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
+        } else if is_blas_sparse_solver_non_get(fn_name)
+            && (TypeId::of::<T>() == TypeId::of::<i32>()
+                || TypeId::of::<T>() == TypeId::of::<i64>())
+        {
+            CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
         } else {
-            match unsafe { self.as_ref() } {
-                None => writer.write_all(b"NULL"),
-                Some(this) => {
-                    if fn_name.len() > 2
-                    && fn_name.starts_with("cu")
-                    && fn_name.as_bytes()[2].is_ascii_lowercase()
-                    && (TypeId::of::<T>() == TypeId::of::<f32>()
-                        || TypeId::of::<T>() == TypeId::of::<f64>()
-                        // cusolver csr indices are i32
-                        || TypeId::of::<T>() == TypeId::of::<i32>())
-                    {
-                        CudaDisplay::write(&self.cast::<c_void>(), fn_name, index, writer)
-                    } else {
-                        this.write(fn_name, index, writer)
-                    }
-                }
-            }
+            <T as CudaDisplay>::write(unsafe { &**self }, fn_name, index, writer)
         }
     }
 }
@@ -765,12 +770,7 @@ impl<T: CudaDisplay + 'static, const N: usize> CudaDisplay for [T; N] {
             let slice = unsafe { std::slice::from_raw_parts(self.as_ptr().cast::<u8>(), N) };
             match CStr::from_bytes_until_nul(slice) {
                 Ok(cstr) => writer.write_all(cstr.to_bytes()),
-                Err(_) => CudaDisplay::write(
-                    slice,
-                    fn_name,
-                    index,
-                    writer,
-                ),
+                Err(_) => CudaDisplay::write(slice, fn_name, index, writer),
             }
         } else {
             writer.write_all(b"[")?;
@@ -897,12 +897,7 @@ pub fn write_cuPointerGetAttributes(
     let mut arg_idx = 0usize;
     writer.write_all(b"(")?;
     writer.write_all(concat!(stringify!(numAttributes), ": ").as_bytes())?;
-    crate::CudaDisplay::write(
-        &numAttributes,
-        "cuPointerGetAttributes",
-        arg_idx,
-        writer,
-    )?;
+    crate::CudaDisplay::write(&numAttributes, "cuPointerGetAttributes", arg_idx, writer)?;
     arg_idx += 1;
     writer.write_all(b", ")?;
     writer.write_all(concat!(stringify!(attributes), ": ").as_bytes())?;
@@ -930,23 +925,46 @@ pub fn write_cuPointerGetAttributes(
 fn write_attribute(
     writer: &mut (impl std::io::Write + ?Sized),
     attribute: cuda_types::cuda::CUpointer_attribute,
-    data:  *mut ::core::ffi::c_void,
+    data: *mut ::core::ffi::c_void,
 ) -> std::io::Result<()> {
     match attribute {
-        cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT => {
-            CudaDisplay::write(unsafe { &*(data as *const cuda_types::cuda::CUcontext) }, "", 0, writer)
-        }
+        cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT => CudaDisplay::write(
+            unsafe { &*(data as *const cuda_types::cuda::CUcontext) },
+            "",
+            0,
+            writer,
+        ),
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMORY_TYPE => {
-            CudaDisplay::write(unsafe { &*(data as *const cuda_types::cuda::CUmemorytype) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const cuda_types::cuda::CUmemorytype) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_DEVICE_POINTER => {
-            CudaDisplay::write(unsafe { &*(data as *const cuda_types::cuda::CUdeviceptr) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const cuda_types::cuda::CUdeviceptr) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_HOST_POINTER => {
-            CudaDisplay::write(unsafe { &*(data as *const *mut ::core::ffi::c_void) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const *mut ::core::ffi::c_void) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_P2P_TOKENS => {
-            CudaDisplay::write(unsafe { &*(data as *const cuda_types::cuda::CUDA_POINTER_ATTRIBUTE_P2P_TOKENS) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const cuda_types::cuda::CUDA_POINTER_ATTRIBUTE_P2P_TOKENS) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_SYNC_MEMOPS => {
             CudaDisplay::write(unsafe { &*(data as *const bool) }, "", 0, writer)
@@ -973,13 +991,23 @@ fn write_attribute(
             CudaDisplay::write(unsafe { &*(data as *const bool) }, "", 0, writer)
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES => {
-            CudaDisplay::write(unsafe { &*(data as *const CUmemAllocationHandleType) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const CUmemAllocationHandleType) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE => {
             CudaDisplay::write(unsafe { &*(data as *const bool) }, "", 0, writer)
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_ACCESS_FLAGS => {
-            CudaDisplay::write(unsafe { &*(data as *const CUDA_POINTER_ATTRIBUTE_ACCESS_FLAGS) }, "", 0, writer)
+            CudaDisplay::write(
+                unsafe { &*(data as *const CUDA_POINTER_ATTRIBUTE_ACCESS_FLAGS) },
+                "",
+                0,
+                writer,
+            )
         }
         cuda_types::cuda::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE => {
             CudaDisplay::write(unsafe { &*(data as *const CUmemoryPool) }, "", 0, writer)
@@ -1187,8 +1215,7 @@ pub fn write_cuModuleLoadDataEx(
     if numOptions == 0 {
         write!(writer, "{:p}", optionValues)?;
     } else {
-        let optionValues =
-            unsafe { std::slice::from_raw_parts(optionValues, numOptions as usize) };
+        let optionValues = unsafe { std::slice::from_raw_parts(optionValues, numOptions as usize) };
         crate::CudaDisplay::write(optionValues, "cuModuleLoadDataEx", arg_idx, writer)?;
     }
     writer.write_all(b")")
@@ -1197,10 +1224,11 @@ pub fn write_cuModuleLoadDataEx(
 fn write_nvml_value(
     writer: &mut (impl std::io::Write + ?Sized),
     type_: Option<cuda_types::nvml::nvmlValueType_t>,
-    value: cuda_types::nvml::nvmlValue_t) -> std::io::Result<()> {
+    value: cuda_types::nvml::nvmlValue_t,
+) -> std::io::Result<()> {
     match type_ {
         Some(cuda_types::nvml::nvmlValueType_t::NVML_VALUE_TYPE_DOUBLE) => {
-            writer.write_fmt(format_args!("{}", unsafe { value.dVal } ))
+            writer.write_fmt(format_args!("{}", unsafe { value.dVal }))
         }
         Some(cuda_types::nvml::nvmlValueType_t::NVML_VALUE_TYPE_UNSIGNED_INT) => {
             writer.write_fmt(format_args!("{}", unsafe { value.uiVal }))
@@ -1220,9 +1248,12 @@ fn write_nvml_value(
         Some(cuda_types::nvml::nvmlValueType_t::NVML_VALUE_TYPE_UNSIGNED_SHORT) => {
             writer.write_fmt(format_args!("{}", unsafe { value.usVal }))
         }
-        Some(_) | None => {
-            CudaDisplay::write(&unsafe { mem::transmute::<_, [u8;8]>(value) }, "", 0, writer)
-        },
+        Some(_) | None => CudaDisplay::write(
+            &unsafe { mem::transmute::<_, [u8; 8]>(value) },
+            "",
+            0,
+            writer,
+        ),
     }
 }
 
@@ -1329,9 +1360,19 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerSetState_st {
         crate::CudaDisplay::write(&self.enableARRMode, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
         if self.enableARRMode != 0 {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(b" }")
     }
@@ -1350,10 +1391,21 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerLog_st {
         crate::CudaDisplay::write(&self.schedulerPolicy, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(arrMode), ": ").as_bytes())?;
         crate::CudaDisplay::write(&self.arrMode, "", 0, writer)?;
-        writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;        if self.arrMode != 0 {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+        writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
+        if self.arrMode != 0 {
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(concat!(", ", stringify!(entriesCount), ": ").as_bytes())?;
         crate::CudaDisplay::write(&self.entriesCount, "", 0, writer)?;
@@ -1376,9 +1428,19 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerGetState_st {
         crate::CudaDisplay::write(&self.arrMode, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
         if self.arrMode != 0 {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(b" }")
     }
@@ -1396,12 +1458,24 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlUUID_v1_t {
         writer.write_all(concat!(", ", stringify!(type_), ": ").as_bytes())?;
         crate::CudaDisplay::write(&self.type_, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(value), ": ").as_bytes())?;
-        if self.type_ == cuda_types::nvml::nvmlUUIDType_t::NVML_UUID_TYPE_ASCII.0  {
-            writer.write_all(&unsafe { mem::transmute::<_, [u8;41]>( self.value.str_ )}[..])?
+        if self.type_ == cuda_types::nvml::nvmlUUIDType_t::NVML_UUID_TYPE_ASCII.0 {
+            writer.write_all(&unsafe { mem::transmute::<_, [u8; 41]>(self.value.str_) }[..])?
         } else if self.type_ == cuda_types::nvml::nvmlUUIDType_t::NVML_UUID_TYPE_BINARY.0 {
-            crate::CudaDisplay::write(& cuda_types::cuda::CUuuid { bytes: unsafe { self.value.bytes } }, "", 0, writer)?
+            crate::CudaDisplay::write(
+                &cuda_types::cuda::CUuuid {
+                    bytes: unsafe { self.value.bytes },
+                },
+                "",
+                0,
+                writer,
+            )?
         } else {
-            crate::CudaDisplay::write(&unsafe { mem::transmute::<_, [u8; 41]>(self.value) }, "", 0, writer)?
+            crate::CudaDisplay::write(
+                &unsafe { mem::transmute::<_, [u8; 41]>(self.value) },
+                "",
+                0,
+                writer,
+            )?
         }
         writer.write_all(b" }")
     }
@@ -1424,9 +1498,19 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerLogInfo_v1_t {
         crate::CudaDisplay::write(&self.arrMode, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
         if self.arrMode == cuda_types::nvml::NVML_VGPU_SCHEDULER_ARR_DISABLE {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(concat!(", ", stringify!(entriesCount), ": ").as_bytes())?;
         crate::CudaDisplay::write(&self.entriesCount, "", 0, writer)?;
@@ -1453,9 +1537,19 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerState_v1_t {
         crate::CudaDisplay::write(&self.enableARRMode, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
         if self.enableARRMode == 0 {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(b" }")
     }
@@ -1478,9 +1572,19 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlVgpuSchedulerStateInfo_v1_t {
         crate::CudaDisplay::write(&self.arrMode, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(schedulerParams), ": ").as_bytes())?;
         if self.arrMode == cuda_types::nvml::NVML_VGPU_SCHEDULER_ARR_DISABLE {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedData } , "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedData },
+                "",
+                0,
+                writer,
+            )?;
         } else {
-            crate::CudaDisplay::write(&unsafe { self.schedulerParams.vgpuSchedDataWithARR }, "", 0, writer)?;
+            crate::CudaDisplay::write(
+                &unsafe { self.schedulerParams.vgpuSchedDataWithARR },
+                "",
+                0,
+                writer,
+            )?;
         }
         writer.write_all(b" }")
     }
@@ -1498,7 +1602,12 @@ impl crate::CudaDisplay for cuda_types::nvml::nvmlPRMTLV_v1_t {
         writer.write_all(concat!(", ", stringify!(status), ": ").as_bytes())?;
         crate::CudaDisplay::write(&self.status, "", 0, writer)?;
         writer.write_all(concat!(", ", stringify!(__bindgen_anon_1), ": ").as_bytes())?;
-        crate::CudaDisplay::write(&unsafe { mem::transmute::<_, [u8; 496]>(self.__bindgen_anon_1) }[..], "", 0, writer)?;
+        crate::CudaDisplay::write(
+            &unsafe { mem::transmute::<_, [u8; 496]>(self.__bindgen_anon_1) }[..],
+            "",
+            0,
+            writer,
+        )?;
         writer.write_all(b" }")
     }
 }
@@ -1510,7 +1619,12 @@ impl crate::CudaDisplay for cuda_types::cudnn8::cudnnAlgorithmUnionStruct_Algori
         _index: usize,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
-        crate::CudaDisplay::write(&unsafe { mem::transmute::<_, [u8; 4]>(*self) }, "", 0, writer)
+        crate::CudaDisplay::write(
+            &unsafe { mem::transmute::<_, [u8; 4]>(*self) },
+            "",
+            0,
+            writer,
+        )
     }
 }
 

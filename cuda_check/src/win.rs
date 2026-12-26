@@ -144,12 +144,14 @@ unsafe fn check_cufft(library: libloading::Library) -> Result<Option<OsString>, 
 }
 
 unsafe fn check_cusolver(library: libloading::Library) -> Result<Option<OsString>, Error> {
-    let cusolver_create = library.get::<extern "system" fn(
-        handle: *mut cuda_types::cusolver::cusolverDnHandle_t,
-    ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnCreate\0")?;
-    let cusolver_destroy = library.get::<extern "system" fn(
-        handle: cuda_types::cusolver::cusolverDnHandle_t,
-    ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnDestroy\0")?;
+    let cusolver_create =
+        library.get::<extern "system" fn(
+            handle: *mut cuda_types::cusolver::cusolverDnHandle_t,
+        ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnCreate\0")?;
+    let cusolver_destroy =
+        library.get::<extern "system" fn(
+            handle: cuda_types::cusolver::cusolverDnHandle_t,
+        ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnDestroy\0")?;
     let mut handle = mem::zeroed();
     match cusolver_create(&mut handle) {
         Ok(()) => {}
