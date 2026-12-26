@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map;
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
-use std::{ffi::c_void, mem, ptr, slice, usize};
+use std::{ffi::c_void, mem, ptr, slice};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -32,7 +32,7 @@ static mut DETOUR_PATHS: Option<DetourPaths> = None;
 #[cfg(target_pointer_width = "32")]
 static LIBRARIES: &[zluda_windows::LibraryInfo; 2] = &zluda_windows::LIBRARIES32;
 #[cfg(target_pointer_width = "64")]
-static LIBRARIES: &[zluda_windows::LibraryInfo; 10] = &zluda_windows::LIBRARIES64;
+static LIBRARIES: &[zluda_windows::LibraryInfo; 11] = &zluda_windows::LIBRARIES64;
 
 type DllLookup = zluda_windows::DllLookup<{ LIBRARIES.len() }>;
 

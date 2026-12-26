@@ -408,7 +408,7 @@ checksum = "ffebf6faae95d4dc0903c2edb945003e6bcaef789c505b48494d0405aec8f7e2"
 dependencies = [
  "itertools 0.10.5",
  "lazy_static",
- "proc-macro-crate 3.3.0",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 1.0.109",
@@ -577,7 +577,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f05ed201484967dc70de77a8f7a02b29aaa8e6c81cbea2e75492ee0c8d97766b"
 dependencies = [
- "proc-macro-crate 3.3.0",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -870,17 +870,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
-name = "derivative"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcc3dd5e9e9c0b295d6e1e4d811fb6f157d5ffd784b8d202fc62eac8035a770b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "derive_arbitrary"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1116,7 +1105,7 @@ dependencies = [
  "cc",
  "memchr",
  "rustc_version",
- "toml 0.9.5",
+ "toml",
  "vswhom",
  "winreg",
 ]
@@ -2895,7 +2884,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bda1634d70d5bd53553cf15dca9842a396e8c799982a3ad22998dc44d961f24"
 dependencies = [
  "serde",
- "toml 0.9.5",
+ "toml",
 ]
 
 [[package]]
@@ -3025,28 +3014,6 @@ checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
 dependencies = [
  "hermit-abi",
  "libc",
-]
-
-[[package]]
-name = "num_enum"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca565a7df06f3d4b485494f25ba05da1435950f4dc263440eda7a6fa9b8e36e4"
-dependencies = [
- "derivative",
- "num_enum_derive",
-]
-
-[[package]]
-name = "num_enum_derive"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffa5a33ddddfee04c0283a7653987d634e880347e96b5b2ed64de07efb59db9d"
-dependencies = [
- "proc-macro-crate 0.1.5",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -3327,15 +3294,6 @@ dependencies = [
 
 [[package]]
 name = "proc-macro-crate"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d6ea3c4595b96363c13943497db34af4460fb474a95c43f4446ad341b8c9785"
-dependencies = [
- "toml 0.5.11",
-]
-
-[[package]]
-name = "proc-macro-crate"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edce586971a4dfaa28950c6f18ed55e0406c1ab88bbce2c6f6293a7aaba73d35"
@@ -3488,9 +3446,6 @@ name = "ptxas"
 version = "0.0.0"
 dependencies = [
  "bpaf",
- "hip_runtime-sys",
- "ptx",
- "ptx_parser",
 ]
 
 [[package]]
@@ -4304,15 +4259,6 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "toml"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4f7f0dd8d50a853a531c426359045b1998f04219d88799810762cd4ad314234"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75129e1dc5000bfbaa9fee9d1b21f974f9fbad9daec557a521ee6e080825f6e8"
@@ -5096,12 +5042,10 @@ dependencies = [
  "half",
  "hip_runtime-sys",
  "kernel_metadata",
- "lazy_static",
  "libc",
  "libloading 0.9.1",
  "llvm_zluda",
  "lz4-sys",
- "num_enum",
  "opencl3",
  "paste",
  "ptx",
@@ -5319,6 +5263,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zluda_facade_cusolver"
+version = "0.0.0"
+dependencies = [
+ "cuda_macros",
+ "cuda_types",
+ "libloading 0.9.1",
+ "once_cell",
+ "windows-sys 0.61.2",
+ "zluda_common",
+ "zluda_facade_common",
+]
+
+[[package]]
 name = "zluda_facade_cusparse"
 version = "0.0.0"
 dependencies = [
@@ -5343,7 +5300,6 @@ dependencies = [
  "libloading 0.9.1",
  "paste",
  "rustc-hash 2.1.2",
- "unwrap_or",
  "zluda_common",
  "zluda_windows",
 ]
@@ -5407,7 +5363,6 @@ dependencies = [
  "indicatif",
  "libloading 0.9.1",
  "rayon",
- "unwrap_or",
  "walkdir",
 ]
 
@@ -5440,6 +5395,15 @@ dependencies = [
  "strum_macros",
  "stumpalo",
  "windows",
+]
+
+[[package]]
+name = "zluda_solver"
+version = "0.0.0"
+dependencies = [
+ "cuda_macros",
+ "cuda_types",
+ "embed-resource",
 ]
 
 [[package]]
@@ -5572,6 +5536,21 @@ dependencies = [
 
 [[package]]
 name = "zluda_trace_ml"
+version = "0.0.0"
+dependencies = [
+ "cglue",
+ "cuda_macros",
+ "cuda_types",
+ "dark_api",
+ "format",
+ "libloading 0.9.1",
+ "paste",
+ "unwrap_or",
+ "zluda_trace_common",
+]
+
+[[package]]
+name = "zluda_trace_solver"
 version = "0.0.0"
 dependencies = [
  "cglue",

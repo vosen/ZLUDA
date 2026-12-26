@@ -21,6 +21,7 @@ const CUFFT_RS: &'static str = include_str! {"cufft.rs"};
 const CUSPARSE_RS: &'static str = include_str! {"cusparse.rs"};
 const CUDNN8_RS: &'static str = include_str! {"cudnn8.rs"};
 const CUDNN9_RS: &'static str = include_str! {"cudnn9.rs"};
+const CUSOLVER_RS: &'static str = include_str! {"cusolver.rs"};
 const ROCBLAS_RS: &'static str = include_str! {"../../ext/rocblas-sys/src/lib.rs"};
 const ROCSPARSE_RS: &'static str = include_str! {"../../ext/rocsparse-sys/src/lib.rs"};
 const HIPBLASLT_RS: &'static str = include_str! {"../../ext/hipblaslt-sys/src/lib.rs"};
@@ -69,6 +70,11 @@ pub fn cufft_function_declarations(tokens: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn cusparse_function_declarations(tokens: TokenStream) -> TokenStream {
     function_declarations(tokens, CUSPARSE_RS, false)
+}
+
+#[proc_macro]
+pub fn cusolver_function_declarations(tokens: TokenStream) -> TokenStream {
+    function_declarations(tokens, CUSOLVER_RS, false)
 }
 
 #[proc_macro]
