@@ -8,7 +8,9 @@ RUN DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteracti
     python3 \
     ripgrep \
     git \
-    ltrace
+    ltrace \
+    libclang-dev \
+    gdb
 
 # Feel free to change to a newer version if you have a newer verison on your host
 ARG CUDA_PKG_VERSION=13-1
@@ -33,7 +35,8 @@ RUN DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteracti
     libcudnn9-static-cuda-13=9.29.0.40-1 \
     libcufft-dev-${CUDA_PKG_VERSION} \
     libcublas-dev-${CUDA_PKG_VERSION} \
-    libcusparse-dev-${CUDA_PKG_VERSION}
+    libcusparse-dev-${CUDA_PKG_VERSION} \
+    libcusolver-dev-${CUDA_PKG_VERSION}
 
 ARG ROCM_VERSION=6.4.4
 RUN mkdir --parents --mode=0755 /etc/apt/keyrings && \

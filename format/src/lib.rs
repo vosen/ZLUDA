@@ -707,7 +707,10 @@ impl<T: CudaDisplay + 'static> CudaDisplay for *mut T {
                 )
             }
         } else {
-            CudaDisplay::write(&self.cast_const(), fn_name, index, writer)
+            match unsafe { self.as_ref() } {
+                None => writer.write_all(b"NULL"),
+                Some(this) => this.write(fn_name, index, writer),
+            }
         }
     }
 }

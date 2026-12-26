@@ -1,0 +1,22 @@
+[package]
+name = "zluda_solver"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+name = "cusolver"
+
+[dependencies]
+cuda_macros = { path = "../cuda_macros" }
+cuda_types = { path = "../cuda_types" }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[package.metadata.zluda]
+linux_symlinks = [
+    "libcusolver.so.10",
+    "libcusolver.so.11",
+    "libcusolver.so.12"
+]

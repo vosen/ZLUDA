@@ -5385,6 +5385,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zluda_solver"
+version = "0.0.0"
+dependencies = [
+ "cuda_macros",
+ "cuda_types",
+ "embed-resource",
+]
+
+[[package]]
 name = "zluda_sparse"
 version = "0.0.0"
 dependencies = [
