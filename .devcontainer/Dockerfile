@@ -1,4 +1,4 @@
-FROM nvidia/cuda:13.0.1-base-ubuntu24.04
+FROM nvidia/cuda:13.1.2-base-ubuntu24.04
 
 RUN DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends \
     wget \
@@ -9,16 +9,11 @@ RUN DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteracti
     ripgrep \
     git \
     ltrace \
-    # required by llvm 17
-    lsb-release software-properties-common gnupg
-
-ARG LLVM_VERSION=17
-RUN wget https://apt.llvm.org/llvm.sh && \
-    chmod +x llvm.sh && \
-    ./llvm.sh ${LLVM_VERSION}
+    libclang-dev \
+    gdb
 
 # Feel free to change to a newer version if you have a newer verison on your host
-ARG CUDA_PKG_VERSION=13-0
+ARG CUDA_PKG_VERSION=13-1
 # Docker <-> host  driver version compatiblity is newer host <-> older docker
 # Driver 580+ is required for CUDA 13
 ARG CUDA_DRIVER=580
@@ -34,10 +29,14 @@ RUN DEBIAN_FRONTEND=noninteractive apt update -y && DEBIAN_FRONTEND=noninteracti
     cuda-cudart-${CUDA_PKG_VERSION} \
     cuda-profiler-api-${CUDA_PKG_VERSION} \
     cuda-nvcc-${CUDA_PKG_VERSION} \
-    cudnn9-cuda-${CUDA_PKG_VERSION} \
+    #cudnn9-cuda-${CUDA_PKG_VERSION} \
+    libcudnn9-cuda-13=9.29.0.40-1 \
+    libcudnn9-dev-cuda-13=9.29.0.40-1 \
+    libcudnn9-static-cuda-13=9.29.0.40-1 \
     libcufft-dev-${CUDA_PKG_VERSION} \
     libcublas-dev-${CUDA_PKG_VERSION} \
-    libcusparse-dev-${CUDA_PKG_VERSION}
+    libcusparse-dev-${CUDA_PKG_VERSION} \
+    libcusolver-dev-${CUDA_PKG_VERSION}
 
 ARG ROCM_VERSION=6.4.4
 RUN mkdir --parents --mode=0755 /etc/apt/keyrings && \

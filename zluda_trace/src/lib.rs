@@ -10,7 +10,7 @@ use std::ffi::{c_void, CStr};
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 use std::{env, error::Error, fs, path::PathBuf, sync::Mutex};
-use std::{io, mem, ptr, usize};
+use std::{io, mem, ptr};
 
 extern crate cuda_types;
 

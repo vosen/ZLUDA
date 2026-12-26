@@ -3,6 +3,7 @@ use cuda_types::{
     cuda::{CUerror, CUresult, CUresultConsts, CUuuid},
     cudnn9::cudnnStatus_tConsts,
     cufft::cufftResultConsts,
+    cusolver::cusolverStatus_tConsts,
     cusparse::cusparseStatus_tConsts,
     nvml::nvmlReturn_tConsts,
 };
@@ -465,6 +466,32 @@ impl ReprUsize for cuda_types::nvml::nvmlReturn_t {
     }
 
     const INTERNAL_ERROR: usize = cuda_types::nvml::nvmlError_t::UNKNOWN.0.get() as usize;
+
+    extern "C" fn format_status(x: usize) -> ByteVecFfi {
+        let mut writer = Vec::new();
+        format::CudaDisplay::write(&Self::from_usize(x), "", 0, &mut writer).ok();
+        ByteVecFfi::new(writer)
+    }
+}
+
+impl ReprUsize for cuda_types::cusolver::cusolverStatus_t {
+    fn to_usize(self) -> usize {
+        match self {
+            cuda_types::cusolver::cusolverStatus_t::SUCCESS => 0,
+            Err(err) => err.0.get() as usize,
+        }
+    }
+
+    fn from_usize(x: usize) -> Self {
+        match NonZero::new(x as u32) {
+            None => Ok(()),
+            Some(err) => Err(cuda_types::cusolver::cusolverError_t(err)),
+        }
+    }
+
+    const INTERNAL_ERROR: usize = cuda_types::cusolver::cusolverError_t::INTERNAL_ERROR
+        .0
+        .get() as usize;
 
     extern "C" fn format_status(x: usize) -> ByteVecFfi {
         let mut writer = Vec::new();

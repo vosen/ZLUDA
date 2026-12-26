@@ -82,6 +82,7 @@ unsafe fn try_load_library(lib: &LibraryInfo) -> Result<Option<OsString>, Error>
         "cublaslt" => ("cublaslt64_13.dll", check_cublaslt as _),
         "cusparse" => ("cusparse64_12.dll", check_cusparse as _),
         "cufft" => ("cufft64_12.dll", check_cufft as _),
+        "cusolver" => ("cusolver64_12.dll", check_cusolver as _),
         "nvrtc" => ("nvrtc64_130_0.dll", check_nvrtc as _),
         _ => {
             return Err(Error::Initialization(
@@ -140,6 +141,34 @@ unsafe fn check_cufft(library: libloading::Library) -> Result<Option<OsString>, 
     cufft_destroy(handle)
         .map_err(|err| Error::Initialization("cufftDestroy".to_string(), err.0.get() as usize))?;
     Ok(result)
+}
+
+unsafe fn check_cusolver(library: libloading::Library) -> Result<Option<OsString>, Error> {
+    let cusolver_create =
+        library.get::<extern "system" fn(
+            handle: *mut cuda_types::cusolver::cusolverDnHandle_t,
+        ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnCreate\0")?;
+    let cusolver_destroy =
+        library.get::<extern "system" fn(
+            handle: cuda_types::cusolver::cusolverDnHandle_t,
+        ) -> cuda_types::cusolver::cusolverStatus_t>(b"cusolverDnDestroy\0")?;
+    let mut handle = mem::zeroed();
+    match cusolver_create(&mut handle) {
+        Ok(()) => {}
+        Err(cuda_types::cusolver::cusolverError_t::NOT_SUPPORTED) => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(Error::Initialization(
+                "cusolverDnCreate".to_string(),
+                err.0.get() as usize,
+            ));
+        }
+    }
+    cusolver_destroy(handle).map_err(|err| {
+        Error::Initialization("cusolverDnDestroy".to_string(), err.0.get() as usize)
+    })?;
+    Ok(None)
 }
 
 unsafe fn check_cublas(library: libloading::Library) -> Result<Option<OsString>, Error> {
