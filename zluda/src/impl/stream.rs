@@ -90,3 +90,47 @@ pub(crate) fn wait_event(
 pub(crate) fn query(stream: hipStream_t) -> hipError_t {
     unsafe { hipStreamQuery(stream) }
 }
+
+pub(crate) unsafe fn update_capture_dependencies(
+    stream: hipStream_t,
+    dependencies: *mut hipGraphNode_t,
+    num_dependencies: usize,
+    flags: ::core::ffi::c_uint,
+) -> hipError_t {
+    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
+}
+
+pub(crate) unsafe fn update_capture_dependencies_ptsz(
+    stream: hipStream_t,
+    dependencies: *mut hipGraphNode_t,
+    num_dependencies: usize,
+    flags: ::core::ffi::c_uint,
+) -> hipError_t {
+    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
+}
+
+pub(crate) unsafe fn update_capture_dependencies_v2(
+    stream: hipStream_t,
+    dependencies: *mut hipGraphNode_t,
+    dependency_data: Option<&cuda_types::cuda::CUgraphEdgeData>,
+    num_dependencies: usize,
+    flags: ::core::ffi::c_uint,
+) -> hipError_t {
+    if dependency_data.is_some() {
+        return hipError_t::ErrorNotSupported;
+    }
+    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
+}
+
+pub(crate) unsafe fn update_capture_dependencies_v2_ptsz(
+    stream: hipStream_t,
+    dependencies: *mut hipGraphNode_t,
+    dependency_data: Option<&cuda_types::cuda::CUgraphEdgeData>,
+    num_dependencies: usize,
+    flags: ::core::ffi::c_uint,
+) -> hipError_t {
+    if dependency_data.is_some() {
+        return hipError_t::ErrorNotSupported;
+    }
+    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
+}
