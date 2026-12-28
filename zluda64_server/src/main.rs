@@ -27,6 +27,177 @@ struct State {
     handles: HandlePool,
     devmemory: Allocator,
     modules: ModuleLaunchData,
+    /// What each texture reference was last set to, by handle
+    texrefs: FxHashMap<u32, TexrefState>,
+    /// A texture object for every texture binding used, see `write_texref`
+    texobjects: FxHashMap<TexObjectKey, CUtexObject>,
+    /// False when nothing was queued on the GPU since the last wait
+    gpu_busy: bool,
+    /// Pinned memory for asynchronous uploads, allocated on first use (null
+    /// if that failed), and how many bytes of it queued uploads still read
+    staging: Option<*mut u8>,
+    staging_used: usize,
+    /// Set up on the first download (None inside if that failed)
+    readback: Option<Option<Readback>>,
+}
+
+/// Uploads from pageable memory take ~75 us each on an RX 9070 XT, because
+/// the driver waits for the copy to finish. From pinned memory they take ~8 us
+const STAGING_SIZE: usize = 16 * 1024 * 1024;
+
+/// HIP on Windows keeps launches in a software queue and hands them to the GPU
+/// only when something waits. A download with `cuMemcpyDtoHAsync` followed by
+/// a wait costs ~75 us or more on an RX 9070 XT. PhysX downloads ~500 times a
+/// second. Instead, a small kernel queued after the work writes the data and
+/// then a flag into mapped host memory, and the server spins on the flag
+struct Readback {
+    host: *mut u8,
+    device: CUdeviceptr,
+    kernel: CUfunction,
+    seq: u32,
+}
+
+const READBACK_SIZE: usize = 1024 * 1024;
+/// The data starts after the flag, on its own cache lines
+const READBACK_DATA: usize = 256;
+
+const READBACK_PTX: &str = "
+.version 6.5
+.target sm_30
+.address_size 64
+.visible .entry zluda_readback(.param .u64 host, .param .u64 src, .param .u32 len, .param .u32 seq)
+{
+    .reg .u64 %rh; .reg .u64 %rs; .reg .u64 %a; .reg .u64 %b; .reg .u64 %x;
+    .reg .u32 %i; .reg .u32 %n; .reg .u32 %len; .reg .u32 %s; .reg .u32 %v; .reg .u16 %h; .reg .pred %p;
+    ld.param.u64 %rh, [host]; ld.param.u64 %rs, [src]; ld.param.u32 %len, [len]; ld.param.u32 %s, [seq];
+    add.u64 %rh, %rh, 256;
+    mov.u32 %i, %tid.x;
+    cvt.u64.u32 %x, %len; or.b64 %x, %x, %rs; and.b64 %x, %x, 3;
+    setp.ne.u64 %p, %x, 0; @%p bra BYTES;
+    shr.u32 %n, %len, 2;
+WORDS:
+    setp.ge.u32 %p, %i, %n; @%p bra DONE;
+    mul.wide.u32 %a, %i, 4; add.u64 %b, %rs, %a; ld.global.u32 %v, [%b];
+    add.u64 %b, %rh, %a; st.global.u32 [%b], %v;
+    add.u32 %i, %i, 1024; bra WORDS;
+BYTES:
+    setp.ge.u32 %p, %i, %len; @%p bra DONE;
+    cvt.u64.u32 %a, %i; add.u64 %b, %rs, %a; ld.global.u8 %h, [%b];
+    add.u64 %b, %rh, %a; st.global.u8 [%b], %h;
+    add.u32 %i, %i, 1024; bra BYTES;
+DONE:
+    membar.sys;
+    bar.sync 0;
+    mov.u32 %i, %tid.x; setp.ne.u32 %p, %i, 0; @%p bra END;
+    sub.u64 %rh, %rh, 256;
+    st.volatile.global.u32 [%rh], %s;
+END:
+    ret;
+}
+\0";
+
+impl Readback {
+    fn new() -> Result<Self, CUerror> {
+        let mut host = ptr::null_mut();
+        // CU_MEMHOSTALLOC_DEVICEMAP
+        unsafe { cuMemHostAlloc(&mut host, READBACK_DATA + READBACK_SIZE, 2) }?;
+        let mut device = unsafe { mem::zeroed() };
+        unsafe { cuMemHostGetDevicePointer_v2(&mut device, host, 0) }?;
+        let mut module = unsafe { mem::zeroed() };
+        unsafe { cuModuleLoadData(&mut module, READBACK_PTX.as_ptr().cast()) }?;
+        let mut kernel = unsafe { mem::zeroed() };
+        unsafe { cuModuleGetFunction(&mut kernel, module, c"zluda_readback".as_ptr()) }?;
+        unsafe { ptr::write_volatile(host.cast::<u32>(), 0) };
+        Ok(Readback {
+            host: host.cast(),
+            device,
+            kernel,
+            seq: 0,
+        })
+    }
+
+    /// Copies `out.len()` bytes at `src` into `out` once the work queued on
+    /// `stream` before it is done
+    fn read(
+        &mut self,
+        stream: CUstream,
+        src: CUdeviceptr_v2,
+        out: &mut [u8],
+    ) -> Result<(), CUerror> {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let mut host = self.device.0 as u64;
+        let mut src = src.0 as u64;
+        let mut len = out.len() as u32;
+        let mut seq = self.seq;
+        let mut params = [
+            ptr::from_mut(&mut host).cast::<c_void>(),
+            ptr::from_mut(&mut src).cast(),
+            ptr::from_mut(&mut len).cast(),
+            ptr::from_mut(&mut seq).cast(),
+        ];
+        unsafe {
+            cuLaunchKernel(
+                self.kernel,
+                1,
+                1,
+                1,
+                1024,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        }?;
+        // Hands the queued work to the GPU, the answer (not ready) is ignored
+        let _ = unsafe { cuStreamQuery(stream) };
+        let flag = self.host.cast::<u32>();
+        let start = std::time::Instant::now();
+        while unsafe { ptr::read_volatile(flag) } != self.seq {
+            std::hint::spin_loop();
+            if start.elapsed().as_secs() >= 2 {
+                // Something failed on the GPU: let the driver say what
+                unsafe { cuStreamSynchronize(stream) }?;
+                if unsafe { ptr::read_volatile(flag) } != self.seq {
+                    return Err(CUerror::UNKNOWN);
+                }
+                break;
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        unsafe {
+            ptr::copy_nonoverlapping(self.host.add(READBACK_DATA), out.as_mut_ptr(), out.len())
+        };
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct TexrefState {
+    /// Address, size and byte offset of the binding
+    address: Option<(u32, u32, u32)>,
+    format: Option<(u32, i32)>,
+    flags: Option<u32>,
+    /// Address of the texture reference's `textureReference` in GPU memory
+    global: Option<CUdeviceptr_v2>,
+    /// The texture object whose handle was last written there
+    written: Option<CUtexObject>,
+}
+
+/// Kernels compiled by ZLUDA read a texture reference through the
+/// `textureObject` field of the `textureReference` global named after it
+/// (see `ptx/lib/zluda_ptx_impl.cpp`), the same field `zluda/src/impl/surf.rs`
+/// writes for surface references
+const TEXREF_OBJECT_OFFSET: u64 =
+    mem::offset_of!(hip_runtime_sys::textureReference, textureObject) as u64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexObjectKey {
+    address: u64,
+    bytes: u32,
+    format: (u32, i32),
+    flags: u32,
 }
 
 struct HandlePool {
@@ -272,7 +443,162 @@ impl State {
             handles: HandlePool::new(),
             devmemory: Allocator::new(),
             modules: ModuleLaunchData::new()?,
+            texrefs: FxHashMap::default(),
+            texobjects: FxHashMap::default(),
+            gpu_busy: true,
+            staging: None,
+            staging_used: 0,
+            readback: None,
         })
+    }
+
+    /// Waits for all queued GPU work, unless nothing was queued since the
+    /// last wait
+    fn wait_for_gpu(&mut self) -> Result<(), CUerror> {
+        if self.gpu_busy {
+            unsafe { cuCtxSynchronize() }?;
+        }
+        self.gpu_idle();
+        Ok(())
+    }
+
+    /// Called when all queued GPU work is known to be done
+    fn gpu_idle(&mut self) {
+        self.gpu_busy = false;
+        self.staging_used = 0;
+        self.trim_texobjects();
+    }
+
+    /// Queues a copy of `data` to `dst`, through pinned memory when it fits
+    fn queue_upload(
+        &mut self,
+        dst: CUdeviceptr_v2,
+        data: &[u8],
+        stream: CUstream,
+    ) -> Result<(), CUerror> {
+        let len = data.len();
+        let mut source = data.as_ptr();
+        if len <= STAGING_SIZE / 16 {
+            let base = *self.staging.get_or_insert_with(|| {
+                let mut pinned = ptr::null_mut();
+                match unsafe { cuMemHostAlloc(&mut pinned, STAGING_SIZE, 0) } {
+                    Ok(()) => pinned.cast(),
+                    Err(_) => ptr::null_mut(),
+                }
+            });
+            if !base.is_null() {
+                // Every earlier upload has finished once the GPU is idle
+                if self.staging_used + len > STAGING_SIZE {
+                    self.wait_for_gpu()?;
+                }
+                let at = unsafe { base.add(self.staging_used) };
+                unsafe { ptr::copy_nonoverlapping(source, at, len) };
+                source = at;
+                self.staging_used += len.next_multiple_of(256);
+            }
+        }
+        unsafe { cuMemcpyHtoDAsync_v2(dst, source.cast(), len, stream) }?;
+        Ok(())
+    }
+
+    /// Destroys the cached texture objects no texture reference points at,
+    /// once there are many. PhysX binds sizes that follow the particle count,
+    /// thousands of distinct bindings in a few minutes. Only called when the
+    /// GPU is idle, so no queued launch still uses them
+    fn trim_texobjects(&mut self) {
+        const LIMIT: usize = 1024;
+        if self.texobjects.len() <= LIMIT {
+            return;
+        }
+        let in_use = self
+            .texrefs
+            .values()
+            .filter_map(|t| t.written)
+            .collect::<rustc_hash::FxHashSet<_>>();
+        self.texobjects.retain(|_, object| {
+            if in_use.contains(object) {
+                return true;
+            }
+            let _ = unsafe { cuTexObjectDestroy(*object) };
+            false
+        });
+    }
+
+    /// Binds a texture without `cuTexRefSetAddress`, which waits for all
+    /// queued GPU work (~75 us or more, PhysX binds ~3000 times a second).
+    /// Creates a texture object for the binding once and writes its handle
+    /// into the texture reference's `textureReference` with a queued upload,
+    /// so every launch sees the binding it was queued with. False if that
+    /// can't be done here and the driver has to bind it
+    fn write_texref(&mut self, id: u32) -> Result<bool, CUerror> {
+        let Some(texref) = self.texrefs.get(&id) else {
+            return Ok(false);
+        };
+        let (Some(global), Some((address, bytes, _)), Some(format)) =
+            (texref.global, texref.address, texref.format)
+        else {
+            return Ok(false);
+        };
+        let key = TexObjectKey {
+            address: self.devmemory.translate(address)? as u64,
+            bytes,
+            format,
+            flags: texref.flags.unwrap_or(0),
+        };
+        let object = match self.texobjects.get(&key) {
+            Some(object) => *object,
+            None => {
+                let mut resource: CUDA_RESOURCE_DESC = unsafe { mem::zeroed() };
+                resource.resType = CUresourcetype::CU_RESOURCE_TYPE_LINEAR;
+                resource.res.linear.devPtr = CUdeviceptr_v2(key.address as *mut c_void);
+                resource.res.linear.format = CUarray_format(format.0);
+                resource.res.linear.numChannels = format.1 as u32;
+                resource.res.linear.sizeInBytes = bytes as usize;
+                let mut texture: CUDA_TEXTURE_DESC = unsafe { mem::zeroed() };
+                texture.flags = key.flags;
+                let mut object = 0;
+                if unsafe { cuTexObjectCreate(&mut object, &resource, &texture, ptr::null()) }
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                self.texobjects.insert(key, object);
+                object
+            }
+        };
+        if texref.written != Some(object) {
+            let target = CUdeviceptr_v2((global.0 as u64 + TEXREF_OBJECT_OFFSET) as *mut c_void);
+            self.queue_upload(target, &object.to_le_bytes(), CUstream(ptr::null_mut()))?;
+            self.texrefs.get_mut(&id).unwrap().written = Some(object);
+        }
+        Ok(true)
+    }
+
+    /// Downloads `out.len()` bytes at `src` once the work queued on `stream`
+    /// before it is done
+    fn download(
+        &mut self,
+        stream: CUstream,
+        src: CUdeviceptr_v2,
+        out: &mut [u8],
+    ) -> Result<(), CUerror> {
+        if out.len() <= READBACK_SIZE {
+            let readback = self.readback.get_or_insert_with(|| Readback::new().ok());
+            if let Some(readback) = readback {
+                readback.read(stream, src, out)?;
+                if stream.0.is_null() {
+                    // The null stream waits for all earlier work
+                    self.gpu_idle();
+                }
+                return Ok(());
+            }
+        }
+        // Without this wait cloth and debris explode in Batman: Arkham Origins
+        // on an RX 9070 XT, for reasons not yet understood
+        self.wait_for_gpu()?;
+        unsafe { cuMemcpyDtoHAsync_v2(out.as_mut_ptr().cast(), src, out.len(), stream) }?;
+        unsafe { cuStreamSynchronize(stream) }?;
+        Ok(())
     }
 }
 
@@ -301,6 +627,24 @@ fn main() -> std::io::Result<()> {
     unsafe { WaitForSingleObject(*local.event, INFINITE) };
     loop {
         let opcode = local.shared_memory.read_header();
+        // Anything but a texture reference or a query may queue GPU work
+        if !matches!(
+            Opcode::from_repr(opcode),
+            Some(
+                Opcode::cuTexRefSetAddress_v2
+                    | Opcode::cuTexRefSetFlags
+                    | Opcode::cuTexRefSetFormat
+                    | Opcode::cuEventQuery
+                    | Opcode::cuStreamQuery
+                    | Opcode::cuEventSynchronize
+                    | Opcode::cuEventElapsedTime
+                    | Opcode::cuCtxSynchronize
+                    | Opcode::cuMemGetAddressRange_v2
+                    | Opcode::cuFuncGetAttribute
+            )
+        ) {
+            state.gpu_busy = true;
+        }
         if opcode == u32::MAX {
             let new_shmem_name =
                 unsafe { String::from_utf8_unchecked(local.shared_memory.read_buffer().to_vec()) };
@@ -423,7 +767,7 @@ fn main() -> std::io::Result<()> {
                 handle_cuda_function::<cuCtxSynchronizeIn, cuCtxSynchronizeOut>(
                     &mut local,
                     &mut remote,
-                    cu_ctx_synchronize,
+                    |input| cu_ctx_synchronize(&mut state, input),
                 );
             }
             Some(Opcode::cuMemcpyDtoHAsync_v2) => {
@@ -617,7 +961,15 @@ fn cu_module_unload(
     input: &ArchivedcuModuleUnloadIn,
 ) -> Result<cuModuleUnloadOut, CUerror> {
     let hmod = CUmodule(state.handles.remove(input.hmod.to_native())?);
+    // The globals' ranges go back to the allocator, see cu_mem_free_v2
+    state.wait_for_gpu()?;
     if let Some(module) = state.modules.modules.remove(&hmod) {
+        // The functions are freed together with the module. A function loaded
+        // later can get the same address and must not inherit these globals
+        state
+            .modules
+            .functions
+            .retain(|_, function| !Rc::ptr_eq(&function.globals, &module.globals));
         for global in module.globals.iter() {
             state
                 .devmemory
@@ -625,6 +977,7 @@ fn cu_module_unload(
                 .free_range(global.allocation.clone());
         }
         for texref in module.texrefs.values() {
+            state.texrefs.remove(texref);
             state.handles.remove::<CUtexref>(*texref)?;
         }
     }
@@ -826,22 +1179,55 @@ fn cu_mem_free_v2(
     input: &ArchivedcuMemFree_v2In,
 ) -> Result<cuMemFree_v2Out, CUerror> {
     let dptr = input.dptr.to_native();
+    // cuMemFree waits for the device to go idle. Freeing only returns the
+    // range to our allocator, so without the wait the next allocation could
+    // reuse memory that queued kernels still read and write
+    state.wait_for_gpu()?;
     state.devmemory.free(dptr)?;
     Ok(cuMemFree_v2Out {})
 }
 
+/// After the driver changed a texture reference (and wrote its own texture
+/// object into it), puts back the binding `State::write_texref` made
+fn rewrite_texref(state: &mut State, id: u32) -> Result<(), CUerror> {
+    let Some(texref) = state.texrefs.get_mut(&id) else {
+        return Ok(());
+    };
+    texref.written = None;
+    if let Some((address, bytes, _)) = texref.address {
+        if !state.write_texref(id)? {
+            // The driver's own binding is stale now: bind through the driver
+            let mut byte_offset = 0;
+            let dptr = CUdeviceptr_v2(state.devmemory.translate(address)?);
+            unsafe {
+                cuTexRefSetAddress_v2(
+                    &mut byte_offset,
+                    state.handles.get(id)?,
+                    dptr,
+                    bytes as usize,
+                )
+            }?;
+        }
+    }
+    Ok(())
+}
+
+// PhysX unbinds every texture after use and sets the same binding, format and
+// flags again before the next launch. Repeated settings are left out
 fn cu_tex_ref_set_format(
     state: &mut State,
     input: &ArchivedcuTexRefSetFormatIn,
 ) -> Result<cuTexRefSetFormatOut, CUerror> {
-    let tex_ref = state.handles.get(input.hTexRef.to_native())?;
-    unsafe {
-        cuTexRefSetFormat(
-            tex_ref,
-            CUarray_format(input.fmt.to_native()),
-            input.NumPackedComponents.to_native(),
-        )
-    }?;
+    let id = input.hTexRef.to_native();
+    let format = (input.fmt.to_native(), input.NumPackedComponents.to_native());
+    if state.texrefs.get(&id).and_then(|t| t.format) == Some(format) {
+        return Ok(cuTexRefSetFormatOut {});
+    }
+    let tex_ref = state.handles.get(id)?;
+    let result = unsafe { cuTexRefSetFormat(tex_ref, CUarray_format(format.0), format.1) };
+    state.texrefs.entry(id).or_default().format = result.is_ok().then_some(format);
+    result?;
+    rewrite_texref(state, id)?;
     Ok(cuTexRefSetFormatOut {})
 }
 
@@ -849,8 +1235,16 @@ fn cu_tex_ref_set_flags(
     state: &mut State,
     input: &ArchivedcuTexRefSetFlagsIn,
 ) -> Result<cuTexRefSetFlagsOut, CUerror> {
-    let tex_ref = state.handles.get(input.hTexRef.to_native())?;
-    unsafe { cuTexRefSetFlags(tex_ref, input.Flags.to_native()) }?;
+    let id = input.hTexRef.to_native();
+    let flags = input.Flags.to_native();
+    if state.texrefs.get(&id).and_then(|t| t.flags) == Some(flags) {
+        return Ok(cuTexRefSetFlagsOut {});
+    }
+    let tex_ref = state.handles.get(id)?;
+    let result = unsafe { cuTexRefSetFlags(tex_ref, flags) };
+    state.texrefs.entry(id).or_default().flags = result.is_ok().then_some(flags);
+    result?;
+    rewrite_texref(state, id)?;
     Ok(cuTexRefSetFlagsOut {})
 }
 
@@ -858,17 +1252,48 @@ fn cu_tex_ref_set_address_v2(
     state: &mut State,
     input: &ArchivedcuTexRefSetAddress_v2In,
 ) -> Result<cuTexRefSetAddress_v2Out, CUerror> {
+    let id = input.hTexRef.to_native();
+    let address = input.dptr.to_native();
+    let bytes = input.bytes.to_native();
+    // Kernels never read an unbound texture, so unbinding is left out
+    if address == 0 {
+        state.handles.get::<CUtexref>(id)?;
+        return Ok(cuTexRefSetAddress_v2Out {
+            ByteOffset: 0.into(),
+        });
+    }
+    if let Some((bound, bound_bytes, offset)) = state.texrefs.get(&id).and_then(|t| t.address) {
+        if (bound, bound_bytes) == (address, bytes) {
+            return Ok(cuTexRefSetAddress_v2Out {
+                ByteOffset: offset.into(),
+            });
+        }
+    }
+    let texref = state.texrefs.entry(id).or_default();
+    let previous = texref.address.replace((address, bytes, 0));
+    if state.write_texref(id)? {
+        return Ok(cuTexRefSetAddress_v2Out {
+            ByteOffset: 0.into(),
+        });
+    }
+    state.texrefs.get_mut(&id).unwrap().address = previous;
     let mut byte_offset = 0;
-    let dptr = input.dptr.to_native();
-    let dptr = CUdeviceptr_v2(state.devmemory.translate(dptr)?);
-    unsafe {
+    let dptr = CUdeviceptr_v2(state.devmemory.translate(address)?);
+    let result = unsafe {
         cuTexRefSetAddress_v2(
             &mut byte_offset,
-            state.handles.get(input.hTexRef.to_native())?,
+            state.handles.get(id)?,
             dptr,
-            input.bytes.to_native() as usize,
+            bytes as usize,
         )
-    }?;
+    };
+    let texref = state.texrefs.entry(id).or_default();
+    texref.written = None;
+    // After a failure the driver's binding is unknown
+    texref.address = result
+        .is_ok()
+        .then_some((address, bytes, byte_offset as u32));
+    result?;
     Ok(cuTexRefSetAddress_v2Out {
         ByteOffset: (byte_offset as u32).into(),
     })
@@ -896,20 +1321,16 @@ fn cu_memcpy_dtoh_async_v2(
     let stream = input.stream.to_native();
     let stream = CUstream(state.handles.get(stream)?);
     let mut dst_host = vec![0u8; input.byte_count.to_native() as usize];
-    unsafe {
-        cuMemcpyDtoHAsync_v2(
-            dst_host.as_mut_ptr().cast(),
-            CUdeviceptr_v2(devptr),
-            input.byte_count.to_native() as usize,
-            stream,
-        )
-    }?;
-    unsafe { cuStreamSynchronize(stream) }?;
+    state.download(stream, CUdeviceptr_v2(devptr), &mut dst_host)?;
     Ok(cuMemcpyDtoHAsync_v2Out { dst_host })
 }
 
-fn cu_ctx_synchronize(_input: &ArchivedcuCtxSynchronizeIn) -> Result<cuCtxSynchronizeOut, CUerror> {
+fn cu_ctx_synchronize(
+    state: &mut State,
+    _input: &ArchivedcuCtxSynchronizeIn,
+) -> Result<cuCtxSynchronizeOut, CUerror> {
     unsafe { cuCtxSynchronize() }?;
+    state.gpu_idle();
     Ok(cuCtxSynchronizeOut {})
 }
 
@@ -999,6 +1420,14 @@ fn cu_module_get_tex_ref(
             let mut texref = unsafe { mem::zeroed() };
             unsafe { cuModuleGetTexRef(&mut texref, CUmodule(hmod), name.as_ptr().cast()) }?;
             let handle = state.handles.insert(texref);
+            let mut global = unsafe { mem::zeroed() };
+            let mut size = 0;
+            let found = unsafe {
+                cuModuleGetGlobal_v2(&mut global, &mut size, CUmodule(hmod), name.as_ptr().cast())
+            };
+            if found.is_ok() && size as u64 >= TEXREF_OBJECT_OFFSET + 8 {
+                state.texrefs.entry(handle).or_default().global = Some(global);
+            }
             *entry.insert(handle)
         }
     };
@@ -1013,14 +1442,7 @@ fn cu_memcpy_hto_d_async_v2(
 ) -> Result<cuMemcpyHtoDAsync_v2Out, CUerror> {
     let devptr = state.devmemory.translate(input.dst_device.to_native())?;
     let stream = CUstream(state.handles.get(input.stream.to_native())?);
-    unsafe {
-        cuMemcpyHtoDAsync_v2(
-            CUdeviceptr_v2(devptr),
-            input.src_host.as_ptr().cast(),
-            input.src_host.len(),
-            stream,
-        )
-    }?;
+    state.queue_upload(CUdeviceptr_v2(devptr), &input.src_host, stream)?;
     Ok(cuMemcpyHtoDAsync_v2Out {})
 }
 
@@ -1309,7 +1731,8 @@ cuda_function_declarations! {
         // cuMemFreeHost,
         // cuMemFree_v2,
         // cuMemGetAddressRange_v2,
-        // cuMemHostAlloc,
+        cuMemHostAlloc,
+        cuMemHostGetDevicePointer_v2,
         cuMemcpyDtoD_v2,
         cuMemcpyDtoDAsync_v2,
         cuMemcpyDtoHAsync_v2,
@@ -1317,7 +1740,9 @@ cuda_function_declarations! {
         cuMemcpyHtoDAsync_v2,
         cuMemsetD8_v2,
         cuModuleGetFunction,
-        // cuModuleGetGlobal_v2,
+        cuModuleGetGlobal_v2,
+        cuTexObjectCreate,
+        cuTexObjectDestroy,
         cuModuleGetTexRef,
         cuModuleLoadData,
         cuModuleUnload,

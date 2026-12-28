@@ -193,7 +193,9 @@ fn run_method<'input>(
             .map(|arg| {
                 let layout = arg.info.v_type.layout().unwrap();
                 let size = layout.size() as u32;
-                let align = layout.align() as u32;
+                // `.param .align 4 .b8 x[12]` is a byte array aligned to 4:
+                // the explicit alignment places it in the parameter buffer
+                let align = (layout.align() as u32).max(arg.info.align.unwrap_or(0));
                 (size, align)
             })
             .collect();

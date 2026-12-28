@@ -64,8 +64,9 @@ ZLUDA has been tested with:
 * Mirror's Edge
 * Alice: Madness Returns
 * Mafia II (Classic)
+* Batman: Arkham Origins with PhysX set to High
 
 Games with known issues:
-* Batman: Arkham Origins with PhysX set to High can lead to geometry explosions
+* Batman: Arkham Origins with PhysX set to Normal can lead to geometry explosions
 
 Most games should work. If your game does not work, see the [Troubleshooting](#troubleshooting) section above. If that does not help, contact us on Discord or GitHub.

@@ -73,3 +73,38 @@ fn vectorAdd_11_ptx() -> Result<(), TranslateError> {
     let vector_add = include_str!("vectorAdd_11.ptx");
     compile_and_assert(vector_add)
 }
+
+// A 32 bit kernel's parameter buffer is split with these sizes and alignments,
+// a `.b8` array with `.align` must not be placed at its natural alignment of 1.
+// From PhysX's IOFX_makeSortKeys, which got garbage camera vectors otherwise.
+#[test]
+fn explicit_args_size_align_32bit_respects_align() -> Result<(), TranslateError> {
+    let ptx = "
+.version 4.1
+.target sm_50
+.address_size 32
+
+.visible .entry kernel(
+    .param .u32 kernel_param_0,
+    .param .u16 kernel_param_1,
+    .param .u8 kernel_param_2,
+    .param .align 4 .b8 kernel_param_3[12],
+    .param .align 8 .b8 kernel_param_4[16],
+    .param .f32 kernel_param_5
+)
+{
+    ret;
+}
+";
+    let ast = ast::parse_module_checked(ptx).unwrap();
+    let attributes = pass::Attributes {
+        clock_rate: 2124000,
+    };
+    let module = crate::to_llvm_module(ast, attributes, |_| {})?;
+    let metadata32 = module.metadata32.unwrap();
+    assert_eq!(metadata32.explicit_args_size_align.len(), 1);
+    let (name, args) = &metadata32.explicit_args_size_align[0];
+    assert_eq!(name, "kernel");
+    assert_eq!(args, &[(4, 4), (2, 2), (1, 1), (12, 4), (16, 8), (4, 4)]);
+    Ok(())
+}
