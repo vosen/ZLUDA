@@ -84,6 +84,9 @@ pub(crate) fn wait_event(
     event: hipEvent_t,
     flags: ::core::ffi::c_uint,
 ) -> hipError_t {
+    if flags == hipEventWaitExternal {
+        return unsafe { crate::r#impl::event::add_external_graph_node(stream, event, false) };
+    }
     unsafe { hipStreamWaitEvent(stream, event, flags) }
 }
 
