@@ -282,10 +282,15 @@ from_cuda_nop!(
     cufftHandle,
     cuda_types::cuda::libraryPropertyType,
     CUgraphicsResource,
-    CUsharedconfig
+    CUsharedconfig,
+    CUDA_EXTERNAL_MEMORY_HANDLE_DESC,
+    CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
+    CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC
 );
 from_cuda_transmute!(
     CUuuid => hipUUID,
+    CUexternalMemory => hipExternalMemory_t,
+    CUmipmappedArray => hipMipmappedArray_t,
     CUstream => hipStream_t,
     CUpointer_attribute => hipPointer_attribute,
     CUdeviceptr_v2 => hipDeviceptr_t,
