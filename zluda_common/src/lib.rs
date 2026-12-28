@@ -282,7 +282,8 @@ from_cuda_nop!(
     cufftHandle,
     cuda_types::cuda::libraryPropertyType,
     CUgraphicsResource,
-    CUsharedconfig
+    CUsharedconfig,
+    CUhostFn
 );
 from_cuda_transmute!(
     CUuuid => hipUUID,

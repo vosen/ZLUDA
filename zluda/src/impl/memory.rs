@@ -317,6 +317,23 @@ pub(crate) unsafe fn copy_2d_v2(memcpy: hip_Memcpy2D) -> CUresult {
     Ok(())
 }
 
+pub(crate) unsafe fn copy_2d_async_v2(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
+    hipMemcpyParam2DAsync(&memcpy, stream)?;
+    Ok(())
+}
+
+const HIP_STREAM_PER_THREAD: hipStream_t = hipStream_t(2usize as *mut _);
+
+pub(crate) unsafe fn copy_2d_async_v2_ptsz(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
+    let stream = if stream.0.is_null() {
+        HIP_STREAM_PER_THREAD
+    } else {
+        stream
+    };
+    hipMemcpyParam2DAsync(&memcpy, stream)?;
+    Ok(())
+}
+
 pub(crate) unsafe fn copy_2d_unaligned_v2(memcpy: hip_Memcpy2D) -> CUresult {
     hipDrvMemcpy2DUnaligned(&memcpy)?;
     Ok(())
@@ -371,6 +388,22 @@ pub(crate) unsafe fn copy_dto_d_v2(
 
 pub(crate) unsafe fn copy_3d_v2(memcpy: HIP_MEMCPY3D) -> hipError_t {
     hipDrvMemcpy3D(&memcpy)
+}
+
+pub(crate) unsafe fn copy_3d_async_v2(memcpy: HIP_MEMCPY3D, stream: hipStream_t) -> hipError_t {
+    hipDrvMemcpy3DAsync(&memcpy, stream)
+}
+
+pub(crate) unsafe fn copy_3d_async_v2_ptsz(
+    memcpy: HIP_MEMCPY3D,
+    stream: hipStream_t,
+) -> hipError_t {
+    let stream = if stream.0.is_null() {
+        HIP_STREAM_PER_THREAD
+    } else {
+        stream
+    };
+    hipDrvMemcpy3DAsync(&memcpy, stream)
 }
 
 pub(crate) unsafe fn alloc_host_v2(
@@ -442,6 +475,117 @@ mod tests {
         assert!(!dev_ptr.0.is_null());
 
         api.cuMemHostUnregister(host_ptr);
+        api.cuCtxDestroy_v2(ctx);
+    }
+
+    #[test_cuda]
+    pub unsafe fn memcpy_2d_and_3d_async_roundtrip(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut ctx = mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut stream = mem::zeroed();
+        api.cuStreamCreate(&mut stream, 0);
+
+        // 2D pitched async roundtrip (cuMemcpy2DAsync_v2 + cuMemcpy2DAsync_v2_ptsz)
+        let width_elems = 16usize;
+        let height = 8usize;
+        let width_bytes = width_elems * mem::size_of::<u32>();
+        let src_2d: Vec<u32> = (0..(width_elems * height) as u32)
+            .map(|i| i.wrapping_mul(1664525).wrapping_add(1013904223))
+            .collect();
+        let mut dst_2d: Vec<u32> = vec![0; src_2d.len()];
+
+        let mut dev_2d = mem::zeroed();
+        let mut dev_pitch = 0usize;
+        api.cuMemAllocPitch_v2(
+            &mut dev_2d,
+            &mut dev_pitch,
+            width_bytes,
+            height,
+            mem::size_of::<u32>() as u32,
+        );
+        assert!(dev_pitch >= width_bytes);
+
+        let mut h2d_2d: CUDA_MEMCPY2D = mem::zeroed();
+        h2d_2d.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        h2d_2d.srcHost = src_2d.as_ptr().cast();
+        h2d_2d.srcPitch = width_bytes;
+        h2d_2d.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        h2d_2d.dstDevice = dev_2d;
+        h2d_2d.dstPitch = dev_pitch;
+        h2d_2d.WidthInBytes = width_bytes;
+        h2d_2d.Height = height;
+        api.cuMemcpy2DAsync_v2(&h2d_2d, stream);
+
+        let mut d2h_2d: CUDA_MEMCPY2D = mem::zeroed();
+        d2h_2d.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        d2h_2d.srcDevice = dev_2d;
+        d2h_2d.srcPitch = dev_pitch;
+        d2h_2d.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        d2h_2d.dstHost = dst_2d.as_mut_ptr().cast();
+        d2h_2d.dstPitch = width_bytes;
+        d2h_2d.WidthInBytes = width_bytes;
+        d2h_2d.Height = height;
+        api.cuMemcpy2DAsync_v2_ptsz(&d2h_2d, stream);
+        api.cuStreamSynchronize(stream);
+        assert_eq!(src_2d, dst_2d);
+
+        // Also exercise per-thread default stream (NULL -> hipStreamPerThread)
+        dst_2d.fill(0);
+        api.cuMemcpy2DAsync_v2_ptsz(&d2h_2d, CUstream(ptr::null_mut()));
+        api.cuCtxSynchronize();
+        assert_eq!(src_2d, dst_2d);
+        api.cuMemFree_v2(dev_2d);
+
+        // 3D async roundtrip (cuMemcpy3DAsync_v2 + cuMemcpy3DAsync_v2_ptsz)
+        let (w3, h3, d3) = (8usize, 4usize, 3usize);
+        let row_bytes = w3 * mem::size_of::<u32>();
+        let src_3d: Vec<u32> = (0..(w3 * h3 * d3) as u32)
+            .map(|i| i.wrapping_mul(2246822519).wrapping_add(3266489917))
+            .collect();
+        let mut dst_3d: Vec<u32> = vec![0; src_3d.len()];
+
+        let mut dev_3d = mem::zeroed();
+        api.cuMemAlloc_v2(&mut dev_3d, src_3d.len() * mem::size_of::<u32>());
+
+        let mut h2d_3d: CUDA_MEMCPY3D = mem::zeroed();
+        h2d_3d.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        h2d_3d.srcHost = src_3d.as_ptr().cast();
+        h2d_3d.srcPitch = row_bytes;
+        h2d_3d.srcHeight = h3;
+        h2d_3d.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        h2d_3d.dstDevice = dev_3d;
+        h2d_3d.dstPitch = row_bytes;
+        h2d_3d.dstHeight = h3;
+        h2d_3d.WidthInBytes = row_bytes;
+        h2d_3d.Height = h3;
+        h2d_3d.Depth = d3;
+        api.cuMemcpy3DAsync_v2(&h2d_3d, stream);
+
+        let mut d2h_3d: CUDA_MEMCPY3D = mem::zeroed();
+        d2h_3d.srcMemoryType = CUmemorytype::CU_MEMORYTYPE_DEVICE;
+        d2h_3d.srcDevice = dev_3d;
+        d2h_3d.srcPitch = row_bytes;
+        d2h_3d.srcHeight = h3;
+        d2h_3d.dstMemoryType = CUmemorytype::CU_MEMORYTYPE_HOST;
+        d2h_3d.dstHost = dst_3d.as_mut_ptr().cast();
+        d2h_3d.dstPitch = row_bytes;
+        d2h_3d.dstHeight = h3;
+        d2h_3d.WidthInBytes = row_bytes;
+        d2h_3d.Height = h3;
+        d2h_3d.Depth = d3;
+        api.cuMemcpy3DAsync_v2_ptsz(&d2h_3d, stream);
+        api.cuStreamSynchronize(stream);
+        assert_eq!(src_3d, dst_3d);
+
+        dst_3d.fill(0);
+        api.cuMemcpy3DAsync_v2_ptsz(&d2h_3d, CUstream(ptr::null_mut()));
+        api.cuCtxSynchronize();
+        assert_eq!(src_3d, dst_3d);
+
+        api.cuMemFree_v2(dev_3d);
+        api.cuStreamDestroy_v2(stream);
         api.cuCtxDestroy_v2(ctx);
     }
 }
