@@ -282,10 +282,14 @@ from_cuda_nop!(
     cufftHandle,
     cuda_types::cuda::libraryPropertyType,
     CUgraphicsResource,
-    CUsharedconfig
+    CUsharedconfig,
+    CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC,
+    *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+    *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS
 );
 from_cuda_transmute!(
     CUuuid => hipUUID,
+    CUexternalSemaphore => hipExternalSemaphore_t,
     CUstream => hipStream_t,
     CUpointer_attribute => hipPointer_attribute,
     CUdeviceptr_v2 => hipDeviceptr_t,
