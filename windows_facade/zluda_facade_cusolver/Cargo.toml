@@ -23,9 +23,11 @@ windows-sys = { version = "0.61.2", features = [
 [package.metadata.zluda]
 windows_only = true
 windows_paths = [
+    "cusolver64_9.dll",
     "cusolver64_10.dll",
     "cusolver64_11.dll",
     "cusolver64_12.dll",
+    "trace/cusolver64_9.dll",
     "trace/cusolver64_10.dll",
     "trace/cusolver64_11.dll",
     "trace/cusolver64_12.dll",
