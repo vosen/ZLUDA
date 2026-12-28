@@ -91,8 +91,17 @@ pub(crate) fn get_attribute(
             *pi = 32;
             return Ok(());
         }
+        CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => {
+            unsafe {
+                hipDeviceGetAttribute(
+                    pi,
+                    hipDeviceAttribute_t::hipDeviceAttributeMemoryPoolsSupported,
+                    dev_idx,
+                )?;
+            }
+            return Ok(());
+        }
         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_TCC_DRIVER
-        | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED
         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMPOOL_SUPPORTED_HANDLE_TYPES
         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_NUMA_CONFIG
@@ -566,6 +575,21 @@ pub(crate) unsafe fn get_p_c_i_bus_id(
     dev: hipDevice_t,
 ) -> hipError_t {
     hipDeviceGetPCIBusId(pci_bus_id, len, dev)
+}
+
+pub(crate) unsafe fn get_default_memory_pool(
+    pool_out: *mut hipMemPool_t,
+    dev: hipDevice_t,
+) -> hipError_t {
+    hipDeviceGetDefaultMemPool(pool_out, dev)
+}
+
+pub(crate) unsafe fn get_memory_pool(pool: *mut hipMemPool_t, dev: hipDevice_t) -> hipError_t {
+    hipDeviceGetMemPool(pool, dev)
+}
+
+pub(crate) unsafe fn set_memory_pool(dev: hipDevice_t, pool: hipMemPool_t) -> hipError_t {
+    hipDeviceSetMemPool(dev, pool)
 }
 
 #[cfg(test)]

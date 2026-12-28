@@ -380,6 +380,76 @@ pub(crate) unsafe fn alloc_host_v2(
     hipHostMalloc(pp, bytesize, 0)
 }
 
+pub(crate) unsafe fn alloc_async(
+    dptr: &mut hipDeviceptr_t,
+    bytesize: usize,
+    stream: hipStream_t,
+) -> CUresult {
+    let context = context::get_current_context()?;
+    hipMallocAsync(ptr::from_mut(dptr).cast(), bytesize, stream)?;
+    add_allocation(dptr.0, bytesize, context)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn alloc_async_ptsz(
+    dptr: &mut hipDeviceptr_t,
+    bytesize: usize,
+    stream: hipStream_t,
+) -> CUresult {
+    alloc_async(dptr, bytesize, stream)
+}
+
+pub(crate) unsafe fn alloc_from_pool_async(
+    dptr: &mut hipDeviceptr_t,
+    bytesize: usize,
+    pool: hipMemPool_t,
+    stream: hipStream_t,
+) -> CUresult {
+    let context = context::get_current_context()?;
+    hipMallocFromPoolAsync(ptr::from_mut(dptr).cast(), bytesize, pool, stream)?;
+    add_allocation(dptr.0, bytesize, context)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn alloc_from_pool_async_ptsz(
+    dptr: &mut hipDeviceptr_t,
+    bytesize: usize,
+    pool: hipMemPool_t,
+    stream: hipStream_t,
+) -> CUresult {
+    alloc_from_pool_async(dptr, bytesize, pool, stream)
+}
+
+pub(crate) unsafe fn free_async(dptr: hipDeviceptr_t, stream: hipStream_t) -> CUresult {
+    let hip_result = hipFreeAsync(dptr.0, stream);
+    remove_allocation(dptr.0)?;
+    Ok(hip_result?)
+}
+
+pub(crate) unsafe fn free_async_ptsz(dptr: hipDeviceptr_t, stream: hipStream_t) -> CUresult {
+    free_async(dptr, stream)
+}
+
+pub(crate) unsafe fn pool_trim_to(pool: hipMemPool_t, min_bytes_to_keep: usize) -> hipError_t {
+    hipMemPoolTrimTo(pool, min_bytes_to_keep)
+}
+
+pub(crate) unsafe fn pool_set_attribute(
+    pool: hipMemPool_t,
+    attr: hipMemPoolAttr,
+    value: *mut ::core::ffi::c_void,
+) -> hipError_t {
+    hipMemPoolSetAttribute(pool, attr, value)
+}
+
+pub(crate) unsafe fn pool_get_attribute(
+    pool: hipMemPool_t,
+    attr: hipMemPoolAttr,
+    value: *mut ::core::ffi::c_void,
+) -> hipError_t {
+    hipMemPoolGetAttribute(pool, attr, value)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tests::CudaApi;
@@ -442,6 +512,52 @@ mod tests {
         assert!(!dev_ptr.0.is_null());
 
         api.cuMemHostUnregister(host_ptr);
+        api.cuCtxDestroy_v2(ctx);
+    }
+
+    #[test_cuda]
+    pub unsafe fn mempool_alloc_and_free_async(api: impl CudaApi) {
+        api.cuInit(0);
+        let mut supported = 0i32;
+        api.cuDeviceGetAttribute(
+            &mut supported,
+            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED,
+            0,
+        );
+        assert_eq!(supported, 1);
+
+        let mut ctx = mem::zeroed();
+        api.cuCtxCreate_v2(&mut ctx, 0, 0);
+
+        let mut pool = mem::zeroed::<CUmemoryPool>();
+        api.cuDeviceGetDefaultMemPool(&mut pool, 0);
+        assert!(!pool.is_null());
+
+        let mut stream = mem::zeroed();
+        api.cuStreamCreate(&mut stream, 0);
+
+        let len = 256usize;
+        let mut dev_ptr = mem::zeroed();
+        api.cuMemAllocAsync(&mut dev_ptr, len, stream);
+        assert!(!dev_ptr.0.is_null());
+
+        let mut queried_ctx = mem::zeroed::<CUcontext>();
+        api.cuPointerGetAttribute(
+            ptr::from_mut(&mut queried_ctx).cast(),
+            CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
+            dev_ptr,
+        );
+        assert_eq!(queried_ctx, ctx);
+
+        api.cuMemsetD8Async(dev_ptr, 0x3C, len, stream);
+        let mut host = vec![0u8; len];
+        api.cuMemcpyDtoHAsync_v2(host.as_mut_ptr().cast(), dev_ptr, len, stream);
+        api.cuMemFreeAsync(dev_ptr, stream);
+        api.cuStreamSynchronize(stream);
+        assert!(host.iter().all(|&b| b == 0x3C));
+
+        api.cuMemPoolTrimTo(pool, 0);
+        api.cuStreamDestroy_v2(stream);
         api.cuCtxDestroy_v2(ctx);
     }
 }
