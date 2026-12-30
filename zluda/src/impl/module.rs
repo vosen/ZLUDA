@@ -1,12 +1,13 @@
 use super::driver;
 use crate::r#impl::tex::TexrefLazyData;
 use crate::r#impl::{driver::GlobalState, function::Function};
-use crate::r#impl::{function, surf, tex};
+use crate::r#impl::{function, surf, tex, SendPtr};
 use cuda_types::{cuda::*, dark_api::FatbinFileHeader};
 use dark_api::FunctionArgInfo;
 use hip_runtime_sys::*;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::{
     borrow::Cow,
@@ -19,19 +20,21 @@ use zluda_common::{CodeLibraryRef, CodeModuleRef, ZludaObject};
 pub(crate) struct Module {
     pub(crate) base: hipModule_t,
     pub(crate) sm_version: u32,
+    pub(crate) has_texref: bool,
     pub(crate) bit32: Option<Metadata32Bit>,
     pub(crate) mutable: Mutex<ModuleMutable>,
 }
 
-struct ModuleMutable {
+pub(crate) struct ModuleMutable {
     functions: FxHashMap<CString, Box<Function>>,
-    surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
-    texrefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
+    pub(crate) surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
+    pub(crate) texrefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
 }
 
 impl ModuleMutable {
     pub(crate) fn get_function(
         &mut self,
+        owner: Option<SendPtr<Module>>,
         module: hipModule_t,
         sm_version: u32,
         name: CString,
@@ -45,6 +48,7 @@ impl ModuleMutable {
                 let func = Box::new(Function {
                     base: func_handle,
                     sm_version,
+                    texrefs: owner,
                     explicit_args_size_align,
                 });
                 &*entry.insert(func)
@@ -141,10 +145,15 @@ pub(crate) struct Global32Bit {
 }
 
 impl Module {
-    pub(crate) fn new(base: hipModule_t, sm_version: u32, bit32: Option<Metadata32Bit>) -> Self {
+    pub(crate) fn new(
+        base: hipModule_t,
+        (sm_version, has_texref): (u32, bool),
+        bit32: Option<Metadata32Bit>,
+    ) -> Self {
         Self {
             base,
             sm_version,
+            has_texref,
             mutable: Mutex::new(ModuleMutable {
                 functions: FxHashMap::default(),
                 surfrefs: FxHashMap::default(),
@@ -161,8 +170,19 @@ impl Module {
                 .get(name.to_str().ok()?)
                 .map(Vec::clone)
         });
+        let owner = if self.has_texref {
+            unsafe { SendPtr::new(self as *const _ as *mut _) }
+        } else {
+            None
+        };
         mutable
-            .get_function(self.base, self.sm_version, name.to_owned(), explicit_args)
+            .get_function(
+                owner,
+                self.base,
+                self.sm_version,
+                name.to_owned(),
+                explicit_args,
+            )
             .map(|f| unsafe { (f as *const Function).as_ref().unwrap() })
     }
 
@@ -174,7 +194,7 @@ impl Module {
 fn get_best_ptx_and_compile(
     global_state: &GlobalState,
     image: CodeLibraryRef<'_>,
-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
+) -> Result<(hipModule_t, (u32, bool), Option<Metadata32Bit>), CUerror> {
     let mut ptx_modules = Vec::new();
     unsafe {
         CodeLibraryRef::iterate_modules(image, |_, module| match module {
@@ -262,12 +282,12 @@ fn get_best_ptx_and_compile(
         _ => None,
     };
     let cached_binary = load_cached_binary(&mut cache_with_key);
-    let (elf_module, sm_version, zluda32) = cached_binary
+    let (elf_module, (sm_version, has_texrefs), zluda32) = cached_binary
         .ok_or(CUerror::UNKNOWN)
         .or_else(|_| compile_and_cache(gcn_arch, attributes, module, &mut cache_with_key))?;
     let mut hip_module = unsafe { mem::zeroed() };
     unsafe { hipModuleLoadData(&mut hip_module, elf_module.as_ptr().cast()) }?;
-    Ok((hip_module, sm_version, zluda32))
+    Ok((hip_module, (sm_version, has_texrefs), zluda32))
 }
 
 fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
@@ -279,7 +299,7 @@ fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
 
 pub(crate) fn load_hip_module(
     library: CodeLibraryRef,
-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
+) -> Result<(hipModule_t, (u32, bool), Option<Metadata32Bit>), CUerror> {
     let global_state = driver::global_state()?;
     get_best_ptx_and_compile(global_state, library)
 }
@@ -325,16 +345,18 @@ fn get_cache_key<'a, 'b>(
 
 fn load_cached_binary(
     cache_with_key: &mut Option<(zluda_cache::ModuleCache, zluda_cache::ModuleKey)>,
-) -> Option<(Vec<u8>, u32, Option<Metadata32Bit>)> {
+) -> Option<(Vec<u8>, (u32, bool), Option<Metadata32Bit>)> {
     let binary = cache_with_key
         .as_mut()
         .and_then(|(c, key)| c.get_module_binary(key))?;
-    let sm_version = kernel_metadata::ModuleMetadataV1::read_object(&binary)?
-        .sm_version
-        .to_native();
+    let archived_metadata = kernel_metadata::ModuleMetadataV2::read_object(&binary)?;
+    let metadata = (
+        archived_metadata.sm_version.to_native(),
+        archived_metadata.has_texrefs,
+    );
     let zluda32 = kernel_metadata::ModuleMetadata32Bit::read_object(&binary)
         .map(Metadata32Bit::from_archived);
-    Some((binary, sm_version, zluda32))
+    Some((binary, metadata, zluda32))
 }
 
 fn compile_and_cache(
@@ -342,7 +364,7 @@ fn compile_and_cache(
     attributes: ExtraCacheAttributes,
     ast: ptx_parser::Module,
     cache_with_key: &mut Option<(zluda_cache::ModuleCache, zluda_cache::ModuleKey)>,
-) -> Result<(Vec<u8>, u32, Option<Metadata32Bit>), CUerror> {
+) -> Result<(Vec<u8>, (u32, bool), Option<Metadata32Bit>), CUerror> {
     let llvm_module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
@@ -353,6 +375,7 @@ fn compile_and_cache(
     .map_err(|_| CUerror::UNKNOWN)?;
     let ptx_impl = llvm_module.linked_bitcode();
     let sm_version = llvm_module.metadata.sm_version;
+    let has_texrefs = llvm_module.metadata.has_texrefs;
     let metadata32 = llvm_module.metadata32.as_ref().map(Metadata32Bit::new);
     let elf_module = llvm_zluda::compile(
         &llvm_module.context,
@@ -369,7 +392,7 @@ fn compile_and_cache(
         key.last_access = zluda_cache::ModuleCache::time_now();
         cache.insert_module(key, &elf_module);
     }
-    Ok((elf_module, sm_version, metadata32))
+    Ok((elf_module, (sm_version, has_texrefs), metadata32))
 }
 
 pub(crate) fn load(module: &mut CUmodule, fname: &CStr) -> CUresult {
@@ -387,8 +410,8 @@ pub(crate) fn load(module: &mut CUmodule, fname: &CStr) -> CUresult {
 pub(crate) fn load_data(module: &mut CUmodule, image: &std::ffi::c_void) -> CUresult {
     let library =
         unsafe { CodeLibraryRef::try_load(image) }.map_err(|_| CUerror::NO_BINARY_FOR_GPU)?;
-    let (hip_module, sm_version, meta32) = load_hip_module(library)?;
-    *module = Module::new(hip_module, sm_version, meta32).wrap();
+    let (hip_module, metadata, meta32) = load_hip_module(library)?;
+    *module = Module::new(hip_module, metadata, meta32).wrap();
     Ok(())
 }
 
@@ -434,7 +457,7 @@ pub(crate) fn load_fat_binary(module: &mut CUmodule, image: &std::ffi::c_void) -
 }
 
 pub(crate) unsafe fn get_tex_ref(
-    result: &mut *const TexrefLazyData,
+    result: *mut CUtexref,
     hmod: &Module,
     name: *const ::core::ffi::c_char,
 ) -> hipError_t {
@@ -459,7 +482,8 @@ pub(crate) unsafe fn get_tex_ref(
             }
         }
     };
-    *result = texref;
+    //*result = texref;
+    todo!();
     Ok(())
 }
 

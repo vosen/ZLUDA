@@ -1,4 +1,5 @@
 use cuda_types::cuda::*;
+use std::ptr::NonNull;
 use zluda_common::from_cuda_object;
 
 pub(super) mod array;
@@ -31,5 +32,16 @@ pub(crate) fn unimplemented() -> CUerror {
 pub(crate) fn unimplemented() -> CUerror {
     CUerror::NOT_SUPPORTED
 }
+
+pub(crate) struct SendPtr<T: Sync>(NonNull<T>);
+
+impl<T: Sync> SendPtr<T> {
+    pub(crate) unsafe fn new(ptr: *const T) -> Option<Self> {
+        NonNull::new(ptr as *mut T).map(SendPtr)
+    }
+}
+
+unsafe impl<T: Sync> Send for SendPtr<T> {}
+unsafe impl<T: Sync> Sync for SendPtr<T> {}
 
 from_cuda_object!(module::Module, context::Context, library::Library);

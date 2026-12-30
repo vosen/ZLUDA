@@ -1,3 +1,4 @@
+use crate::pass::Directive2::Variable;
 use ptx_parser as ast;
 use quick_error::quick_error;
 use rustc_hash::FxHashMap;
@@ -118,6 +119,7 @@ pub fn to_llvm_module<'input>(
     on_pass_end("hoist_globals");
     let fp_mode = get_fp_mode(&directives[..]);
     on_pass_end("get_fp_mode");
+    let has_texrefs = has_texrefs(&directives);
     let context = llvm_zluda::utils::Context::new();
     let llvm_ir = llvm::emit::run(&context, flat_resolver, directives, fp_mode)?;
     let attributes_ir = llvm::attributes::run(&context, attributes)?;
@@ -126,9 +128,26 @@ pub fn to_llvm_module<'input>(
         llvm_ir,
         attributes_ir,
         context,
-        metadata: kernel_metadata::ModuleMetadataV1::new(sm_version),
+        metadata: kernel_metadata::ModuleMetadataV2::new(sm_version, has_texrefs),
         metadata32,
         constrained_fp: fp_mode == llvm::emit::FloatingPointMode::Constrained,
+    })
+}
+
+fn has_texrefs(directives: &[Directive2<ast::Instruction<SpirvWord>, SpirvWord>]) -> bool {
+    directives.iter().any(|d| match d {
+        Directive2::Variable(
+            _,
+            ast::Variable {
+                info:
+                    ast::VariableInfo {
+                        v_type: ast::Type::Texref | ast::Type::Surfref,
+                        ..
+                    },
+                ..
+            },
+        ) => true,
+        _ => false,
     })
 }
 
@@ -151,7 +170,7 @@ pub struct Module {
     pub llvm_ir: llvm_zluda::utils::Module,
     pub attributes_ir: llvm_zluda::utils::Module,
     pub context: llvm_zluda::utils::Context,
-    pub metadata: kernel_metadata::ModuleMetadataV1,
+    pub metadata: kernel_metadata::ModuleMetadataV2,
     pub metadata32: Option<kernel_metadata::ModuleMetadata32Bit>,
     pub constrained_fp: bool,
 }

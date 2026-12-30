@@ -143,7 +143,7 @@ struct LLVMArtifacts {
     context: llvm_zluda::utils::Context,
     linked_bitcode: &'static [u8],
     llvm_ir: Vec<u8>,
-    metadata: kernel_metadata::ModuleMetadataV1,
+    metadata: kernel_metadata::ModuleMetadataV2,
     metadata32: Option<kernel_metadata::ModuleMetadata32Bit>,
 }
 

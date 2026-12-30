@@ -1,12 +1,13 @@
+use crate::r#impl::SendPtr;
 use crate::r#impl::{driver, module::Module};
 use cuda_types::cuda::{CUerror, CUfunction, CUfunction_attribute, CUkernel};
 use dark_api::FunctionArgInfo;
 use hip_runtime_sys::*;
-use std::mem;
+use std::{mem, ptr::NonNull};
 
 pub(crate) struct Function {
     pub(crate) base: hipFunction_t,
-    pub(crate) texrefs: Option<&'static Module>,
+    pub(crate) texrefs: Option<SendPtr<Module>>,
     pub(crate) sm_version: u32,
     pub(crate) explicit_args_size_align: Option<Vec<FunctionArgInfo>>,
 }
@@ -94,8 +95,8 @@ pub(crate) unsafe fn launch_kernel(
     kernel_params: *mut *mut ::core::ffi::c_void,
     extra: *mut *mut ::core::ffi::c_void,
 ) -> hipError_t {
-    if let Some(owner) = f.texrefs {
-        owner.flush_texrefs();
+    if let Some(owner) = f.texrefs.as_ref() {
+        owner.0.as_ref().flush_texrefs();
     }
     if let Some(extra) = extra.cast::<[usize; 5]>().as_ref() {
         match extra {

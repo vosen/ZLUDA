@@ -257,6 +257,8 @@ pub(crate) unsafe fn ref_set_array(
     array: hipArray_t,
     mut flags: ::core::ffi::c_uint,
 ) -> Result<(), CUerror> {
+    todo!()
+    /*
     flags |= hipfix::HIP_TRSA_OVERRIDE_FORMAT;
     super::tex::ref_set_array(surf_ref.base, array, flags)?;
     if let Some(texref) = surf_ref.base.as_ref() {
@@ -281,4 +283,5 @@ pub(crate) unsafe fn ref_set_array(
         }
     }
     Ok(())
+     */
 }

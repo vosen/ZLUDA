@@ -9,26 +9,27 @@ use static_assertions::assert_eq_align;
 use std::{io, mem};
 
 #[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
-pub struct ModuleMetadataV1 {
+pub struct ModuleMetadataV2 {
     pub sm_version: u32,
+    pub has_texrefs: bool,
 }
 
 // If the alignment is larger than u64, then we need different padding
-assert_eq_align!(ArchivedModuleMetadataV1, u32);
+assert_eq_align!(ArchivedModuleMetadataV2, u32);
 
-impl ModuleMetadataV1 {
-    pub fn new(sm_version: u32) -> Self {
-        Self { sm_version }
+impl ModuleMetadataV2 {
+    pub fn new(sm_version: u32, has_texrefs: bool) -> Self {
+        Self { sm_version, has_texrefs }
     }
 
     const SECTION: &'static str = "zluda";
-    const VERSION: u64 = 1;
+    const VERSION: u64 = 2;
 
     pub fn write_object(&self, main_elf: &[u8], writer: &mut impl io::Write) -> io::Result<()> {
         write_object(self, Self::SECTION, Self::VERSION, main_elf, writer)
     }
 
-    pub fn read_object<'a>(elf_bytes: &'a [u8]) -> Option<&'a ArchivedModuleMetadataV1> {
+    pub fn read_object<'a>(elf_bytes: &'a [u8]) -> Option<&'a ArchivedModuleMetadataV2> {
         read_object(elf_bytes, Self::SECTION, Self::VERSION)
     }
 }

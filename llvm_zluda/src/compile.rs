@@ -93,7 +93,7 @@ pub fn compile(
     main: Module,
     ptx_impl: &[u8],
     attributes: Module,
-    metadata: kernel_metadata::ModuleMetadataV1,
+    metadata: kernel_metadata::ModuleMetadataV2,
     metadata32: Option<kernel_metadata::ModuleMetadata32Bit>,
     compiler_hook: Option<&dyn Fn(&Vec<u8>, String)>,
 ) -> Result<Vec<u8>, String> {
