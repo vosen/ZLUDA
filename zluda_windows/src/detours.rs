@@ -173,10 +173,10 @@ pub(crate) mod parser {
 
         #[test]
         fn parses_empty_payload() {
-            let payload = build_payload(&[""; 2], &[""; 10], &[], &[]);
+            let payload = build_payload(&[""; 2], &[""; crate::LIBRARIES64.len()], &[], &[]);
             let (paths32, paths64, injects32, injects64) = parse(&payload).unwrap();
             assert_eq!(paths32, [None, None]);
-            assert_eq!(paths64, [None; 10]);
+            assert_eq!(paths64, [None; crate::LIBRARIES64.len()]);
             assert!(injects32.is_empty());
             assert!(injects64.is_empty());
         }
@@ -210,14 +210,14 @@ pub(crate) mod parser {
 
         #[test]
         fn parses_non_ascii_redirect() {
-            let payload = build_payload(&["C:\\ZŁUDA\\nvcuda.dll", ""], &[""; 10], &[], &[]);
+            let payload = build_payload(&["C:\\ZŁUDA\\nvcuda.dll", ""], &[""; crate::LIBRARIES64.len()], &[], &[]);
             let (paths32, _, _, _) = parse(&payload).unwrap();
             assert_eq!(paths32[0], Some(&wide("C:\\ZŁUDA\\nvcuda.dll")[..]));
         }
 
         #[test]
         fn parses_injects() {
-            let payload = build_payload(&[""; 2], &[""; 10], &["a.dll", "b.dll"], &["c.dll"]);
+            let payload = build_payload(&[""; 2], &[""; crate::LIBRARIES64.len()], &["a.dll", "b.dll"], &["c.dll"]);
             let (_, _, injects32, injects64) = parse(&payload).unwrap();
             assert_eq!(injects32.len(), 2);
             assert_eq!(injects64.len(), 1);
@@ -228,7 +228,7 @@ pub(crate) mod parser {
 
         #[test]
         fn parses_empty_inject_strings() {
-            let payload = build_payload(&[""; 2], &[""; 10], &[""], &["", ""]);
+            let payload = build_payload(&[""; 2], &[""; crate::LIBRARIES64.len()], &[""], &["", ""]);
             let (_, _, injects32, injects64) = parse(&payload).unwrap();
             assert_eq!(injects32.len(), 1);
             assert_eq!(injects64.len(), 2);
@@ -239,7 +239,7 @@ pub(crate) mod parser {
 
         #[test]
         fn rejects_truncated_redirects() {
-            let payload = redirects(&[""; 1], &[""; 10]);
+            let payload = redirects(&[""; 1], &[""; crate::LIBRARIES64.len()]);
             assert!(parse(&payload).is_none());
         }
 
@@ -251,7 +251,7 @@ pub(crate) mod parser {
 
         #[test]
         fn rejects_truncated_injects() {
-            let mut payload = redirects(&[""; 2], &[""; 10]);
+            let mut payload = redirects(&[""; 2], &[""; crate::LIBRARIES64.len()]);
             payload.extend_from_slice(&2u16.to_le_bytes());
             payload.extend_from_slice(&utf8_cstr("a.dll"));
             assert!(parse(&payload).is_none());
@@ -259,7 +259,7 @@ pub(crate) mod parser {
 
         #[test]
         fn rejects_missing_injects64() {
-            let mut payload = redirects(&[""; 2], &[""; 10]);
+            let mut payload = redirects(&[""; 2], &[""; crate::LIBRARIES64.len()]);
             push_injects(&mut payload, &["a.dll"]);
             assert!(parse(&payload).is_none());
         }

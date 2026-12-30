@@ -40,6 +40,7 @@ enum Project {
     CuFft,
     CuSparse,
     CuDnn,
+    CuSolver,
 }
 
 static PROJECTS: &[(&str, Project, &str)] = &[
@@ -101,6 +102,11 @@ static PROJECTS: &[(&str, Project, &str)] = &[
         "Generate bindings for cusparse-sys",
     ),
     ("cudnn", Project::CuDnn, "Generate bindings for cudnn-sys"),
+    (
+        "cusolver",
+        Project::CuSolver,
+        "Generate bindings for cusolver-sys",
+    ),
 ];
 
 fn projects() -> impl Parser<Vec<Project>> {
@@ -171,6 +177,7 @@ fn main() {
             Project::CuFft => generate_cufft(&crate_root),
             Project::CuSparse => generate_cusparse(&crate_root),
             Project::CuDnn => generate_cudnn(&crate_root),
+            Project::CuSolver => generate_cusolver(&crate_root),
         }
     }
 }
@@ -713,6 +720,67 @@ fn generate_cudnn(crate_root: &PathBuf) {
         &["..", "format", "src", "format_generated_dnn9.rs"],
         &["cuda_types", "cudnn9"],
         &cudnn9_module,
+    );
+}
+
+fn generate_cusolver(crate_root: &PathBuf) {
+    let cusolver_header = new_builder()
+        .header_contents(
+            "cusolver_wrapper.h",
+            include_str!("../build/cusolver_wrapper.h"),
+        )
+        .allowlist_type("^cusolver.*")
+        .allowlist_type("^csr.*")
+        .allowlist_type("^syevjInfo.*")
+        .allowlist_type("^gesvdjInfo.*")
+        .allowlist_function("^cusolver.*")
+        .allowlist_var("^CUSOLVER_.*")
+        .must_use_type("cusolverStatus_t")
+        .constified_enum("cusolverStatus_t")
+        .new_type_alias("^cusolverDnHandle_t$")
+        .allowlist_recursively(false)
+        .clang_args(["-I/usr/local/cuda/include"])
+        .generate()
+        .unwrap()
+        .to_string();
+    let module: syn::File = syn::parse_str(&cusolver_header).unwrap();
+    generate_functions(
+        &crate_root,
+        "cusolver",
+        &["..", "cuda_macros", "src", "cusolver.rs"],
+        &module,
+    );
+    let result_options = ConvertIntoRustResultOptions {
+        type_: "cusolverStatus_t",
+        underlying_type: "cusolverStatus_t",
+        new_error_type: "cusolverError_t",
+        error_prefix: ("CUSOLVER_STATUS_", "ERROR_"),
+        success: ("CUSOLVER_STATUS_SUCCESS", "SUCCESS"),
+        hip_types: vec![],
+    };
+    let suffix = "
+        pub use super::cuda::cudaEmulationStrategy_t;
+        pub use super::cublas::cublasFillMode_t;
+        pub use super::cublas::cublasDiagType_t;
+        pub use super::cublas::cublasOperation_t;
+        pub use super::cublas::cublasSideMode_t;
+        pub use super::cusparse::cusparseMatDescr_t;
+    ";
+    generate_types_library(
+        Some(&result_options),
+        None,
+        &crate_root,
+        &["..", "cuda_types", "src", "cusolver.rs"],
+        &module,
+        Some(suffix),
+    );
+    generate_display_perflib(
+        Some(&result_options),
+        &crate_root,
+        None,
+        &["..", "format", "src", "format_generated_solver.rs"],
+        &["cuda_types", "cusolver"],
+        &module,
     );
 }
 
@@ -2124,12 +2192,11 @@ fn generate_display_perflib(
         items,
     });
     let text = match override_ {
-        None => text,
+        None | Some(LibraryOverride::CuFft) => text,
         Some(LibraryOverride::CuBlasLt) => text.replace(
             "cuda_types::cublaslt::cublasComputeType_t",
             "cuda_types::cublas::cublasComputeType_t",
         ),
-        Some(LibraryOverride::CuFft) => text,
     };
     write_rust_to_file(output, &text);
 }

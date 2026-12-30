@@ -9,6 +9,12 @@ thread_local! {
     pub(crate) static STACK: RefCell<Vec<(CUcontext, hipDevice_t)>> = RefCell::new(Vec::new());
 }
 
+fn with_stack<T>(
+    f: impl FnOnce(&RefCell<Vec<(CUcontext, hipDevice_t)>>) -> T,
+) -> Result<T, CUerror> {
+    STACK.try_with(f).map_err(|_| CUerror::DEINITIALIZED)
+}
+
 pub(crate) struct Context {
     pub(crate) device: hipDevice_t,
     pub(crate) alloc_stream: hipStream_t,
@@ -128,7 +134,7 @@ impl<'a>
 }
 
 pub(crate) fn get_current_device() -> Result<hipDevice_t, CUerror> {
-    STACK.with(|stack| {
+    with_stack(|stack| {
         stack
             .try_borrow()
             .map_err(|_| CUerror::UNKNOWN)
@@ -137,14 +143,12 @@ pub(crate) fn get_current_device() -> Result<hipDevice_t, CUerror> {
                     .ok_or(CUerror::INVALID_CONTEXT)
                     .map(|(_, dev)| *dev)
             })
-    })
+    })?
 }
 
 pub(crate) fn get_current_context() -> Result<CUcontext, CUerror> {
-    if let Some(ctx) = STACK.with(|stack| stack.borrow().last().copied().map(|(ctx, _)| ctx)) {
-        return Ok(ctx);
-    }
-    Err(CUerror::INVALID_CONTEXT)
+    with_stack(|stack| stack.borrow().last().copied().map(|(ctx, _)| ctx))?
+        .ok_or(CUerror::INVALID_CONTEXT)
 }
 
 pub(crate) unsafe fn get_limit(pvalue: *mut usize, limit: hipLimit_t) -> hipError_t {
@@ -192,7 +196,7 @@ impl Drop for SetDeviceOnDrop {
 
 pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
     let new_device = if raw_ctx.0 == ptr::null_mut() {
-        STACK.with(|stack| {
+        with_stack(|stack| {
             let mut stack = stack.borrow_mut();
             if let Some((_, old_device)) = stack.pop() {
                 if let Some((_, new_device)) = stack.last() {
@@ -202,11 +206,11 @@ pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
                 }
             }
             None
-        })
+        })?
     } else {
         let ctx: &Context = FromCuda::<_, CUerror>::from_cuda(&raw_ctx)?;
         let device = ctx.device;
-        STACK.with(move |stack| {
+        with_stack(move |stack| {
             let mut stack = stack.borrow_mut();
             let last_device = stack.last().map(|(_, dev)| *dev);
             stack.push((raw_ctx, device));
@@ -215,7 +219,7 @@ pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
                 Some(last_device) if last_device != device => Some(device),
                 _ => None,
             }
-        })
+        })?
     };
     if let Some(dev) = new_device {
         unsafe { hipSetDevice(dev)? };
@@ -226,7 +230,8 @@ pub(crate) fn set_current(raw_ctx: CUcontext) -> CUresult {
 pub(crate) fn get_current(pctx: &mut CUcontext) -> CUresult {
     match get_current_context() {
         Ok(ctx) => *pctx = ctx,
-        Err(_) => *pctx = CUcontext(ptr::null_mut()),
+        Err(CUerror::INVALID_CONTEXT) => *pctx = CUcontext(ptr::null_mut()),
+        Err(err) => return Err(err),
     }
     CUresult::SUCCESS
 }
@@ -260,12 +265,12 @@ pub(crate) unsafe fn push_current_v2(ctx: CUcontext) -> CUresult {
 }
 
 pub(crate) unsafe fn pop_current(result: Option<&mut CUcontext>) -> CUresult {
-    let old_ctx_and_new_device = STACK.with(|stack| {
+    let old_ctx_and_new_device = with_stack(|stack| {
         let mut stack = stack.borrow_mut();
         stack
             .pop()
             .map(|(ctx, _)| (ctx, stack.last().map(|(_, dev)| *dev)))
-    });
+    })?;
     let ctx = match old_ctx_and_new_device {
         Some((old_ctx, new_device)) => {
             if let Some(new_device) = new_device {

@@ -19,7 +19,7 @@ struct DlPhdrInfo {
     dlpi_phnum: u16,
 }
 
-static FILES_FOR_REDIRECT: [&'static str; 23] = [
+static FILES_FOR_REDIRECT: [&'static str; 27] = [
     "libcublas.so.13",
     "libcublas.so.12",
     "libcublas.so.11",
@@ -37,6 +37,10 @@ static FILES_FOR_REDIRECT: [&'static str; 23] = [
     "libcufft.so.11",
     "libcufft.so.10",
     "libcufft.so",
+    "libcusolver.so.12",
+    "libcusolver.so.11",
+    "libcusolver.so.10",
+    "libcusolver.so",
     "libcusparse.so.13",
     "libcusparse.so.12",
     "libcusparse.so.11",
@@ -78,7 +82,7 @@ fn get_self_path() -> Option<&'static Path> {
     type IteratorResult = &'static Path;
     fn get_self_path(info: *mut DlPhdrInfo) -> Option<IteratorResult> {
         let info = unsafe { info.as_ref() }?;
-        if info.dlpi_addr > la_version as usize {
+        if info.dlpi_addr > la_version as *const () as usize {
             return None;
         }
         let path = Path::new(unsafe { CStr::from_ptr(info.dlpi_name) }.to_str().ok()?);
