@@ -560,14 +560,21 @@ fn version<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(u8, u8)> 
 }
 
 fn target<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(u32, Option<char>)> {
+    // NVIDIA's JIT executes f64 at full precision with this option (observed sm_61).
     preceded(
         Token::DotTarget,
         (
             ident.and_then(shader_model),
-            opt((Token::Comma, ident_literal("debug"))),
+            repeat(
+                0..,
+                preceded(
+                    Token::Comma,
+                    alt((ident_literal("debug"), ident_literal("map_f64_to_f32"))),
+                ),
+            ),
         ),
     )
-    .map(|((target, arch_variant), _debug)| (target, arch_variant))
+    .map(|(target, _options): (_, Vec<()>)| target)
     .parse_next(stream)
 }
 
@@ -612,7 +619,7 @@ fn directive<'a, 'input>(
             // methods
             | Token::DotFunc | Token::DotEntry
             // module variables
-            | Token::DotGlobal | Token::DotConst | Token::DotShared
+            | Token::DotGlobal | Token::DotConst | Token::DotShared | Token::DotTex
             // other sections
             | Token::DotFile | Token::DotSection => true,
             _ => false,
@@ -1038,6 +1045,7 @@ fn texref_or_surfref<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<
         "texref_or_surfref",
         alt((
             Token::DotTexref.map(|_| ParsedType::Texref),
+            (Token::DotTex, Token::DotU32).map(|_| ParsedType::Texref),
             Token::DotSurfref.map(|_| ParsedType::Surfref),
         )),
     )
@@ -1339,6 +1347,7 @@ where
 fn global_space<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<StateSpace> {
     alt((
         Token::DotGlobal.value(StateSpace::Global),
+        peek(Token::DotTex).value(StateSpace::Global),
         Token::DotConst.value(StateSpace::Const),
         Token::DotShared.value(StateSpace::Shared),
     ))
@@ -1855,6 +1864,23 @@ fn vshr<'a, 'input>(
 
 type ParsedOperandStr<'input> = ast::ParsedOperand<&'input str>;
 
+// Legacy tex coordinates may use four lanes for any geometry; unused lanes are ignored.
+// https://docs.nvidia.com/cuda/parallel-thread-execution/#texture-instructions-tex
+fn tex_coord_pack<'input>(
+    errors: &mut Vec<PtxError<'_>>,
+    mut operand: ParsedOperandStr<'input>,
+    width: usize,
+) -> ParsedOperandStr<'input> {
+    if let ParsedOperand::VecPack(elements) = &mut operand {
+        if elements.len() == width || elements.len() == 4 {
+            elements.truncate(width);
+        } else {
+            errors.push(PtxError::WrongVectorElement);
+        }
+    }
+    operand
+}
+
 #[derive(Clone, PartialEq, Default, Debug, Display)]
 #[display("({}:{})", _0.start, _0.end)]
 pub struct TokenError(std::ops::Range<usize>);
@@ -2061,6 +2087,8 @@ derive_parser!(
         DotPtr,
         #[token(".noreturn")]
         DotNoreturn,
+        #[token(".tex")]
+        DotTex,
         #[token(".texref")]
         DotTexref,
         #[token(".surfref")]
@@ -3512,6 +3540,18 @@ derive_parser!(
     }
     ScalarType =        { .f32, .f64 };
 
+    // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#comparison-and-selection-instructions-slct
+    slct.type.s32 d, a, b, c => {
+        ast::Instruction::Slct {
+            data: type_,
+            arguments: SlctArgs { dst: d, src1: a, src2: b, src3: c }
+        }
+    }
+    .type: ScalarType = { .b16, .b32, .b64,
+                          .u16, .u32, .u64,
+                          .s16, .s32, .s64,
+                          .f32, .f64 };
+
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#comparison-and-selection-instructions-selp
     selp.type d, a, b, c => {
         ast::Instruction::Selp {
@@ -4524,6 +4564,7 @@ derive_parser!(
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#texture-instructions-tex
     tex.1d.v4.dtype.ctype  d, [a, c] => {
+        let c = tex_coord_pack(&mut state.errors, c, 1);
         Instruction::Tex {
             data: TexData {
                 dtype,
@@ -4535,6 +4576,7 @@ derive_parser!(
         }
     }
     tex.2d.v4.dtype.ctype  d, [a, c] => {
+        let c = tex_coord_pack(&mut state.errors, c, 2);
         Instruction::Tex {
             data: TexData {
                 dtype,
@@ -4671,6 +4713,10 @@ mod tests {
     use crate::parse_module_checked;
     use crate::section;
     use crate::PtxError;
+    use crate::{
+        ArithDetails, CvtMode, Directive, Instruction, MultiVariable, RoundingMode, ScalarType,
+        StateSpace, Statement, Type,
+    };
 
     use super::target;
     use super::PtxParserState;
@@ -4678,6 +4724,245 @@ mod tests {
     use logos::Logos;
     use logos::Span;
     use winnow::prelude::*;
+
+    #[test]
+    fn legacy_tex1d_coordinates_ignore_padding() {
+        for (coordinates, packed) in [("{%x}", true), ("{%x, %y, %z, %w}", true), ("%x", false)] {
+            let source = format!(
+                ".version 1.4\n.target sm_10\n.tex .u32 image;\n.entry k() {{ tex.1d.v4.f32.s32 {{%a,%b,%c,%d}}, [image, {coordinates}]; ret; }}"
+            );
+            let module = parse_module_checked(&source).unwrap();
+            let method = module
+                .directives
+                .iter()
+                .find_map(|directive| match directive {
+                    Directive::Method(_, method) => Some(method),
+                    _ => None,
+                })
+                .unwrap();
+            let Statement::Instruction(_, Instruction::Tex { arguments, .. }) =
+                &method.body.as_ref().unwrap()[0]
+            else {
+                panic!()
+            };
+            let crate::ParsedOperand::VecPack(destination) = &arguments.dst else {
+                panic!()
+            };
+            assert_eq!(destination.len(), 4);
+            if packed {
+                let crate::ParsedOperand::VecPack(coordinates) = &arguments.src_coord else {
+                    panic!()
+                };
+                assert_eq!(coordinates.len(), 1);
+                assert!(matches!(
+                    coordinates[0].as_ref(),
+                    Some(crate::RegOrImmediate::Reg(name)) if *name == "%x"
+                ));
+            } else {
+                assert!(matches!(
+                    &arguments.src_coord,
+                    crate::ParsedOperand::Reg(name) if *name == "%x"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_tex1d_coordinates_reject_other_pack_widths() {
+        for coordinates in ["{%x, %y}", "{%x, %y, %z}"] {
+            let source = format!(
+                ".version 1.4\n.target sm_10\n.tex .u32 image;\n.entry k() {{ tex.1d.v4.f32.s32 {{%a,%b,%c,%d}}, [image, {coordinates}]; ret; }}"
+            );
+            let errors = parse_module_checked(&source).err().unwrap();
+            assert!(errors.contains(&PtxError::WrongVectorElement));
+        }
+    }
+
+    #[test]
+    fn legacy_tex2d_coordinates_ignore_padding() {
+        for (geometry, coordinates, width) in [
+            ("2d", "{%x, %y}", 2),
+            ("2d", "{%x, %y, %z, %w}", 2),
+            ("3d", "{%x, %y, %z, %w}", 4),
+        ] {
+            let source = format!(
+                ".version 1.4\n.target sm_10\n.tex .u32 image;\n.entry k() {{ tex.{geometry}.v4.u32.f32 {{%a,%b,%c,%d}}, [image, {coordinates}]; ret; }}"
+            );
+            let module = parse_module_checked(&source).unwrap();
+            let method = module
+                .directives
+                .iter()
+                .find_map(|directive| match directive {
+                    Directive::Method(_, method) => Some(method),
+                    _ => None,
+                })
+                .unwrap();
+            let Statement::Instruction(_, Instruction::Tex { arguments, .. }) =
+                &method.body.as_ref().unwrap()[0]
+            else {
+                panic!()
+            };
+            let crate::ParsedOperand::VecPack(destination) = &arguments.dst else {
+                panic!()
+            };
+            assert_eq!(destination.len(), 4);
+            let crate::ParsedOperand::VecPack(coordinates) = &arguments.src_coord else {
+                panic!()
+            };
+            assert_eq!(coordinates.len(), width);
+            for (coordinate, expected) in coordinates.iter().zip(["%x", "%y", "%z", "%w"]) {
+                assert!(
+                    matches!(coordinate, Some(crate::RegOrImmediate::Reg(name)) if *name == expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_tex2d_coordinates_reject_other_pack_widths() {
+        for (geometry, coordinates) in [("2d", "{%x}"), ("2d", "{%x, %y, %z}")] {
+            let source = format!(
+                ".version 1.4\n.target sm_10\n.tex .u32 image;\n.entry k() {{ tex.{geometry}.v4.u32.f32 {{%a,%b,%c,%d}}, [image, {coordinates}]; ret; }}"
+            );
+            let errors = parse_module_checked(&source).err().unwrap();
+            assert!(errors.contains(&PtxError::WrongVectorElement));
+        }
+    }
+
+    #[test]
+    fn legacy_typed_globals32() {
+        let text = ".version 1.4\n.target sm_10\n.global .align 16 .f32 initialized = 0f3fc00000;\n.global .f32 zero;\n.global .f32 values[2] = {0f40200000, 0fc0600000};\n.entry k() { ret; }";
+        let module = parse_module_checked(text).unwrap();
+        assert_eq!(module.address_size, 32);
+        let globals: Vec<_> = module
+            .directives
+            .iter()
+            .filter_map(|directive| match directive {
+                Directive::Variable(_, variable) => Some(variable),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(globals.len(), 3);
+        assert!(matches!(
+            globals[0].info.v_type,
+            Type::Scalar(ScalarType::F32)
+        ));
+        assert!(matches!(
+            globals[1].info.v_type,
+            Type::Scalar(ScalarType::F32)
+        ));
+        assert_eq!(globals[0].info.align, Some(16));
+        assert!(globals
+            .iter()
+            .all(|global| global.info.state_space == StateSpace::Global));
+    }
+
+    #[test]
+    fn legacy_sreg16_reads() {
+        let text = ".version 1.4\n.target sm_10\n.entry k() { .reg .u16 x; .reg .u32 r; mov.u16 x,%tid.x; mov.u16 x,%ntid.x; mov.u16 x,%ctaid.x; mov.u16 x,%nctaid.x; cvt.u32.u16 r,x; cvt.u32.u16 r,x; cvt.u32.u16 r,x; cvt.u32.u16 r,x; cvt.u32.u16 r,%tid.x; cvt.u32.u16 r,%ntid.x; cvt.u32.u16 r,%ctaid.x; cvt.u32.u16 r,%nctaid.x; ret; }";
+        let module = parse_module_checked(text).unwrap();
+        assert_eq!(module.address_size, 32);
+        let Directive::Method(_, method) = &module.directives[0] else {
+            panic!()
+        };
+        let conversions = method
+            .body
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|statement| {
+                matches!(statement, Statement::Instruction(_, Instruction::Cvt { data, .. })
+                if data.from == ScalarType::U16 && data.to == ScalarType::U32)
+            })
+            .count();
+        assert_eq!(conversions, 8);
+    }
+
+    #[test]
+    fn target_keeps_double_instructions_and_eight_byte_storage() {
+        let text = ".version 1.4\n.target sm_10, map_f64_to_f32\n.global .f64 g[2];\n.entry k() { .reg .f64 a; mov.f64 a, 0d3ff0000000000000; add.f64 a, a, a; ret; }";
+        let module = parse_module_checked(text).unwrap();
+        assert_eq!(module.address_size, 32);
+        let Directive::Variable(_, global) = &module.directives[0] else {
+            panic!()
+        };
+        assert_eq!(global.info.v_type.layout().unwrap().size(), 16);
+        let Directive::Method(_, method) = &module.directives[1] else {
+            panic!()
+        };
+        let body = method.body.as_ref().unwrap();
+        let Statement::Variable(MultiVariable::Names { info, .. }) = &body[0] else {
+            panic!()
+        };
+        assert_eq!(info.v_type.layout().unwrap().size(), 8);
+        let Statement::Instruction(_, Instruction::Mov { data, .. }) = &body[1] else {
+            panic!()
+        };
+        assert!(matches!(data.typ, Type::Scalar(ScalarType::F64)));
+        let Statement::Instruction(
+            _,
+            Instruction::Add {
+                data: ArithDetails::Float(data),
+                ..
+            },
+        ) = &body[2]
+        else {
+            panic!()
+        };
+        assert!(data.type_ == ScalarType::F64);
+        assert!(parse_module_checked(".version 1.4\n.target sm_10, unknown\n").is_err());
+    }
+
+    #[test]
+    fn cvt_keeps_double_precision_rounding_modes() {
+        let text = ".version 1.4\n.target sm_10, map_f64_to_f32\n.entry k() { .reg .f64 a; .reg .f32 b; .reg .s32 i; cvt.f64.f32 a,b; cvt.rn.f32.f64 b,a; cvt.rzi.s32.f64 i,a; ret; }";
+        let module = parse_module_checked(text).unwrap();
+        let Directive::Method(_, method) = &module.directives[0] else {
+            panic!()
+        };
+        let conversions: Vec<_> = method
+            .body
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Instruction(_, Instruction::Cvt { data, .. }) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conversions.len(), 3);
+        assert!(conversions[0].from == ScalarType::F32 && conversions[0].to == ScalarType::F64);
+        assert!(matches!(conversions[0].mode, CvtMode::FPExtend { .. }));
+        assert!(conversions[1].from == ScalarType::F64 && conversions[1].to == ScalarType::F32);
+        assert!(matches!(
+            conversions[1].mode,
+            CvtMode::FPTruncate {
+                rounding: RoundingMode::NearestEven,
+                is_integer_rounding: false,
+                ..
+            }
+        ));
+        assert!(conversions[2].from == ScalarType::F64 && conversions[2].to == ScalarType::S32);
+        assert!(matches!(conversions[2].mode, CvtMode::SignedFromFP { .. }));
+    }
+
+    #[test]
+    fn legacy_texture_declaration_and_signed_selection() {
+        let text = ".version 1.4\n.target sm_10, map_f64_to_f32\n.tex .u32 image;\n.entry k() { .reg .f32 a,b,d; .reg .s32 sign; slct.f32.s32 d,a,b,sign; ret; }";
+        let module = parse_module_checked(text).unwrap();
+        let Directive::Variable(_, variable) = &module.directives[0] else {
+            panic!()
+        };
+        assert!(variable.info.state_space == StateSpace::Global);
+        assert!(matches!(variable.info.v_type, Type::Texref));
+        for type_ in [
+            "b16", "b32", "b64", "u16", "u32", "u64", "s16", "s32", "s64", "f32", "f64",
+        ] {
+            let source = format!(".version 1.4\n.target sm_13\n.entry k() {{ .reg .{type_} a,b,d; .reg .s32 c; slct.{type_}.s32 d,a,b,c; ret; }}");
+            parse_module_checked(&source).unwrap();
+        }
+        assert!(parse_module_checked(".version 1.4\n.target sm_10\n.tex .f64 invalid;\n").is_err());
+    }
 
     #[test]
     fn sink_is_not_an_identifier() {
