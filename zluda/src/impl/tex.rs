@@ -1,12 +1,10 @@
+use crate::r#impl::module::Module;
 use cuda_types::cuda::{
-    CUerror, CUtexref, CU_TRSA_OVERRIDE_FORMAT, CU_TRSF_NORMALIZED_COORDINATES,
-    CU_TRSF_READ_AS_INTEGER, CU_TRSF_SRGB,
+    CUtexref, CU_TRSA_OVERRIDE_FORMAT, CU_TRSF_NORMALIZED_COORDINATES, CU_TRSF_READ_AS_INTEGER,
+    CU_TRSF_SRGB,
 };
 use hip_runtime_sys::*;
 use std::{mem, ptr};
-use zluda_common::FromCuda;
-
-use crate::r#impl::{module::Module, stream};
 
 pub(crate) unsafe fn object_create(
     p_tex_object: *mut hipTextureObject_t,
@@ -43,39 +41,16 @@ impl TexrefLazyData {
             module_ptr,
             hip: OwnedTexobj(ptr::null_mut()),
             implicit_array: None,
-            commited_state: TexrefState {
-                ptr: ptr::null_mut(),
-                linear_bytes: 0,
-                linear_memory: false,
-                flags: TexrefFlags::empty(),
-                address_mode: [0; 3],
-                format: 0,
-                num_components: 0,
-                filter_linear: false,
-            },
-            pending_state: TexrefState {
-                ptr: ptr::null_mut(),
-                linear_bytes: 0,
-                linear_memory: false,
-                flags: TexrefFlags::empty(),
-                address_mode: [0; 3],
-                format: 0,
-                num_components: 0,
-                filter_linear: false,
-            },
+            commited_state: TexrefState::new(),
+            pending_state: TexrefState::new(),
         }
     }
 
-    fn commit(&mut self, alloc_stream: &mut impl FnMut() -> hipStream_t) -> Result<(), CUerror> {
+    pub(crate) fn commit(&mut self, stream: hipStream_t) -> Result<bool, hipErrorCode_t> {
         if self.pending_state == self.commited_state {
-            Ok(())
+            Ok(false)
         } else {
-            let cu_ctx = super::context::get_current_context()?;
-            let ctx: &super::context::Context = FromCuda::<_, CUerror>::from_cuda(&cu_ctx)?;
-            let mut texobj = unsafe { mem::zeroed() };
-            unsafe { hipTexObjectCreate(&mut texobj, todo!(), todo!(), todo!()) }?;
-            let texobj = OwnedTexobj(texobj);
-            let stream = alloc_stream();
+            let mut texobj = unsafe { self.pending_state.create_texobj()? };
             unsafe {
                 hipMemcpyHtoDAsync(
                     self.module_ptr,
@@ -84,10 +59,9 @@ impl TexrefLazyData {
                     stream,
                 )
             }?;
-            unsafe { hipStreamSynchronize(stream) }?;
             self.hip = texobj;
             self.commited_state = self.pending_state;
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -115,7 +89,7 @@ impl<'a, E: zluda_common::CudaErrorType> zluda_common::FromCuda<'a, CUtexref, E>
 }
 
 // we are storing it in a compact form because equality checks are on the hot path
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct TexrefState {
     ptr: *mut std::ffi::c_void,
     linear_bytes: usize,
@@ -124,18 +98,68 @@ struct TexrefState {
     address_mode: [u8; 3],
     format: u8,
     num_components: u8,
-    filter_linear: bool,
 }
 
-struct OwnedEvent(hipEvent_t);
-
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                hipEventDestroy(self.0).ok();
-            }
+impl TexrefState {
+    fn new() -> TexrefState {
+        TexrefState {
+            ptr: ptr::null_mut(),
+            linear_bytes: 0,
+            linear_memory: false,
+            flags: TexrefFlags::empty(),
+            address_mode: [0; 3],
+            format: hipArray_Format::HIP_AD_FORMAT_FLOAT.0 as u8,
+            num_components: 1,
         }
+    }
+
+    unsafe fn create_texobj(&self) -> Result<OwnedTexobj, hipErrorCode_t> {
+        if self.ptr.is_null() {
+            return Err(hipErrorCode_t::InvalidValue);
+        }
+        let mut res_desc: HIP_RESOURCE_DESC = mem::zeroed();
+        if self.linear_memory {
+            res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_LINEAR;
+            res_desc.res.linear = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_3 {
+                devPtr: hipDeviceptr_t(self.ptr),
+                format: hipArray_Format(self.format as u32),
+                numChannels: self.num_components as u32,
+                sizeInBytes: self.linear_bytes,
+            };
+        } else {
+            res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_ARRAY;
+            res_desc.res.array = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_1 {
+                hArray: self.ptr.cast(),
+            };
+        }
+
+        let mut tex_desc: HIP_TEXTURE_DESC = mem::zeroed();
+        for (i, mode) in self.address_mode.iter().enumerate() {
+            tex_desc.addressMode[i] = HIPaddress_mode(*mode as u32);
+        }
+        tex_desc.filterMode = if self.flags.contains(TexrefFlags::FILTER_LINEAR) {
+            HIPfilter_mode::HIP_TR_FILTER_MODE_LINEAR
+        } else {
+            HIPfilter_mode::HIP_TR_FILTER_MODE_POINT
+        };
+        const HIP_TRSF_READ_AS_INTEGER: u32 = 0x01;
+        const HIP_TRSF_NORMALIZED_COORDINATES: u32 = 0x02;
+        const HIP_TRSF_SRGB: u32 = 0x10;
+        let mut flags = 0;
+        if self.flags.contains(TexrefFlags::READ_AS_INTEGER) {
+            flags |= HIP_TRSF_READ_AS_INTEGER;
+        }
+        if self.flags.contains(TexrefFlags::NORMALIZED_COORDINATES) {
+            flags |= HIP_TRSF_NORMALIZED_COORDINATES;
+        }
+        if self.flags.contains(TexrefFlags::SRGB) {
+            flags |= HIP_TRSF_SRGB;
+        }
+        tex_desc.flags = flags;
+
+        let mut texobj = ptr::null_mut();
+        hipTexObjectCreate(&mut texobj, &res_desc, &tex_desc, ptr::null())?;
+        Ok(OwnedTexobj(texobj))
     }
 }
 
@@ -166,10 +190,10 @@ impl Drop for OwnedTexobj {
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct TexrefFlags: u8 {
-        const OVERRIDE_FORMAT = 0b0001;
-        const NORMALIZED_COORDINATES = 0b0010;
-        const READ_AS_INTEGER = 0b0100;
-        const SRGB = 0b1000;
+        const NORMALIZED_COORDINATES = 0b1;
+        const READ_AS_INTEGER = 0b10;
+        const SRGB = 0b100;
+        const FILTER_LINEAR = 0b1000;
 
         // const _ = !0;
     }
@@ -186,10 +210,12 @@ pub(crate) unsafe fn ref_set_array(
     texref.pending_state.ptr = array.cast();
     texref.pending_state.linear_bytes = 0;
     texref.pending_state.linear_memory = false;
-    texref.pending_state.flags.set(
-        TexrefFlags::OVERRIDE_FORMAT,
-        flags == CU_TRSA_OVERRIDE_FORMAT,
-    );
+    if flags == CU_TRSA_OVERRIDE_FORMAT {
+        let mut desc = mem::zeroed();
+        hipArray3DGetDescriptor(&mut desc, array)?;
+        texref.pending_state.format = desc.Format.0 as u8;
+        texref.pending_state.num_components = desc.NumChannels as u8;
+    }
     Ok(())
 }
 
@@ -222,7 +248,10 @@ pub(crate) unsafe fn ref_set_filter_mode(
     if filter_mode.0 > 1 {
         return hipError_t::ErrorInvalidValue;
     }
-    texref.pending_state.filter_linear = filter_mode == hipTextureFilterMode::hipFilterModeLinear;
+    texref.pending_state.flags.set(
+        TexrefFlags::FILTER_LINEAR,
+        filter_mode == hipTextureFilterMode::hipFilterModeLinear,
+    );
     Ok(())
 }
 

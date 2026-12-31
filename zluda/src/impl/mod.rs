@@ -33,6 +33,7 @@ pub(crate) fn unimplemented() -> CUerror {
     CUerror::NOT_SUPPORTED
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct SendPtr<T: Sync>(NonNull<T>);
 
 impl<T: Sync> SendPtr<T> {

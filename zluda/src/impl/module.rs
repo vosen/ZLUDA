@@ -7,7 +7,7 @@ use dark_api::FunctionArgInfo;
 use hip_runtime_sys::*;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
-use std::ptr::NonNull;
+use std::ptr;
 use std::sync::Mutex;
 use std::{
     borrow::Cow,
@@ -29,6 +29,8 @@ pub(crate) struct ModuleMutable {
     functions: FxHashMap<CString, Box<Function>>,
     pub(crate) surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
     pub(crate) texrefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
+    pub(crate) texref_stream: Option<hipStream_t>,
+    pub(crate) texref_event: OwnedEvent,
 }
 
 impl ModuleMutable {
@@ -66,6 +68,21 @@ impl ZludaObject for Module {
     fn drop_checked(&mut self) -> CUresult {
         unsafe { hipModuleUnload(self.base) }?;
         Ok(())
+    }
+}
+
+struct OwnedEvent(hipEvent_t);
+
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                hipEventDestroy(self.0).ok();
+            }
+        }
     }
 }
 
@@ -158,6 +175,8 @@ impl Module {
                 functions: FxHashMap::default(),
                 surfrefs: FxHashMap::default(),
                 texrefs: FxHashMap::default(),
+                texref_stream: None,
+                texref_event: OwnedEvent(ptr::null_mut()),
             }),
             bit32,
         }
@@ -186,8 +205,34 @@ impl Module {
             .map(|f| unsafe { (f as *const Function).as_ref().unwrap() })
     }
 
-    pub(crate) fn flush_texrefs(&self) {
-        todo!()
+    pub(crate) fn flush_texrefs(&self, stream: hipStream_t) -> hipError_t {
+        let mut updated_texobj = false;
+        {
+            let mut mutable_module = self.mutable.lock().map_err(|_| hipErrorCode_t::Unknown)?;
+            if let Some(old_stream) = mutable_module.texref_stream {
+                if old_stream.0 != stream.0 && !mutable_module.texref_event.0.is_null() {
+                    unsafe { hipStreamWaitEvent(stream, mutable_module.texref_event.0, 0) }?;
+                }
+            }
+            for (_, texref) in mutable_module.texrefs.iter_mut() {
+                if texref.commit(stream)? {
+                    updated_texobj = true;
+                }
+            }
+            if updated_texobj {
+                let mut event = ptr::null_mut();
+                unsafe {
+                    hipEventCreateWithFlags(
+                        &mut event,
+                        hipEventDisableTiming | hipEventDisableSystemFence,
+                    )
+                }?;
+                unsafe { hipEventRecord(event, stream) }?;
+                mutable_module.texref_event = OwnedEvent(event);
+            }
+            mutable_module.texref_stream = Some(stream);
+        }
+        Ok(())
     }
 }
 
@@ -464,6 +509,9 @@ pub(crate) unsafe fn get_tex_ref(
     if name.is_null() {
         return Err(hipErrorCode_t::InvalidValue);
     }
+    let Some(result) = result.as_mut() else {
+        return Err(hipErrorCode_t::InvalidValue);
+    };
     let texref = {
         let mut mutable = hmod.mutable.lock().map_err(|_| hipErrorCode_t::Unknown)?;
         let name = CStr::from_ptr(name);
@@ -474,7 +522,7 @@ pub(crate) unsafe fn get_tex_ref(
                 let mut bytes = mem::zeroed();
                 hipModuleGetGlobal(&mut devptr, &mut bytes, hmod.base, entry.key().as_ptr())?;
                 if devptr.0.is_null() || bytes != mem::size_of::<hipTextureObject_t>() {
-                    return Err(hipErrorCode_t::Unknown);
+                    return Err(hipErrorCode_t::InvalidValue);
                 }
                 entry
                     .insert(Box::new(TexrefLazyData::new(hmod, devptr)))
@@ -482,8 +530,7 @@ pub(crate) unsafe fn get_tex_ref(
             }
         }
     };
-    //*result = texref;
-    todo!();
+    *result = texref.cast_mut().cast();
     Ok(())
 }
 

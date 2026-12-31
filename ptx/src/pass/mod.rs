@@ -1,4 +1,3 @@
-use crate::pass::Directive2::Variable;
 use ptx_parser as ast;
 use quick_error::quick_error;
 use rustc_hash::FxHashMap;

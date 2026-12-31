@@ -1216,9 +1216,9 @@ extern "C"
         auto result = sample_1D(i, s, coord.x);                                                                                                                                         \
         return v4##RETURN_TYPE{std::bit_cast<RETURN_TYPE>(result.x), std::bit_cast<RETURN_TYPE>(result.y), std::bit_cast<RETURN_TYPE>(result.z), std::bit_cast<RETURN_TYPE>(result.w)}; \
     }                                                                                                                                                                                   \
-    v4##RETURN_TYPE FUNC(texref_1d_v4_##RETURN_TYPE##_f32)(struct textureReference GLOBAL_SPACE * texref, v1f32 coord)                                                                  \
+    v4##RETURN_TYPE FUNC(texref_1d_v4_##RETURN_TYPE##_f32)(uint64_t GLOBAL_SPACE * texref, v1f32 coord)                                                                  \
     {                                                                                                                                                                                   \
-        return FUNC_CALL(texobj_1d_v4_##RETURN_TYPE##_f32)(uint64_t(texref->textureObject), coord);                                                                                     \
+        return FUNC_CALL(texobj_1d_v4_##RETURN_TYPE##_f32)(*texref, coord);                                                                                     \
     }
 #define tex_1db(RETURN_TYPE)                                                                                                                                                            \
     v4##RETURN_TYPE FUNC(texobj_1d_v4_##RETURN_TYPE##_s32)(uint64_t texobj, v1s32 coord)                                                                                                \
@@ -1227,9 +1227,9 @@ extern "C"
         auto result = sample_1Db(i, coord.x);                                                                                                                                           \
         return v4##RETURN_TYPE{std::bit_cast<RETURN_TYPE>(result.x), std::bit_cast<RETURN_TYPE>(result.y), std::bit_cast<RETURN_TYPE>(result.z), std::bit_cast<RETURN_TYPE>(result.w)}; \
     }                                                                                                                                                                                   \
-    v4##RETURN_TYPE FUNC(texref_1d_v4_##RETURN_TYPE##_s32)(struct textureReference GLOBAL_SPACE * texref, v1s32 coord)                                                                  \
+    v4##RETURN_TYPE FUNC(texref_1d_v4_##RETURN_TYPE##_s32)(uint64_t GLOBAL_SPACE * texref, v1s32 coord)                                                                  \
     {                                                                                                                                                                                   \
-        return FUNC_CALL(texobj_1d_v4_##RETURN_TYPE##_s32)(uint64_t(texref->textureObject), coord);                                                                                     \
+        return FUNC_CALL(texobj_1d_v4_##RETURN_TYPE##_s32)(*texref, coord);                                                                                     \
     }
 
     tex_1d(f32);
@@ -1251,9 +1251,9 @@ extern "C"
         auto result = sample_2D(i, s, v2f32{float(coord.x), float(coord.y)});                                                                                                           \
         return v4##RETURN_TYPE{std::bit_cast<RETURN_TYPE>(result.x), std::bit_cast<RETURN_TYPE>(result.y), std::bit_cast<RETURN_TYPE>(result.z), std::bit_cast<RETURN_TYPE>(result.w)}; \
     }                                                                                                                                                                                   \
-    v4##RETURN_TYPE FUNC(texref_2d_v4_##RETURN_TYPE##_##COORD_TYPE)(struct textureReference GLOBAL_SPACE * texref, v2##COORD_TYPE coord)                                                \
+    v4##RETURN_TYPE FUNC(texref_2d_v4_##RETURN_TYPE##_##COORD_TYPE)(uint64_t GLOBAL_SPACE * texref, v2##COORD_TYPE coord)                                                \
     {                                                                                                                                                                                   \
-        return FUNC_CALL(texobj_2d_v4_##RETURN_TYPE##_##COORD_TYPE)(uint64_t(texref->textureObject), coord);                                                                            \
+        return FUNC_CALL(texobj_2d_v4_##RETURN_TYPE##_##COORD_TYPE)(*texref, coord);                                                                            \
     }
 
     tex_2d(f32, f32);
@@ -1275,9 +1275,9 @@ extern "C"
         auto result = sample_3D(i, s, v4f32{float(coord.x), float(coord.y), float(coord.z), float(coord.w)});                                                                           \
         return v4##RETURN_TYPE{std::bit_cast<RETURN_TYPE>(result.x), std::bit_cast<RETURN_TYPE>(result.y), std::bit_cast<RETURN_TYPE>(result.z), std::bit_cast<RETURN_TYPE>(result.w)}; \
     }                                                                                                                                                                                   \
-    v4##RETURN_TYPE FUNC(texref_3d_v4_##RETURN_TYPE##_##COORD_TYPE)(struct textureReference GLOBAL_SPACE * texref, v4##COORD_TYPE coord)                                                \
+    v4##RETURN_TYPE FUNC(texref_3d_v4_##RETURN_TYPE##_##COORD_TYPE)(uint64_t GLOBAL_SPACE * texref, v4##COORD_TYPE coord)                                                \
     {                                                                                                                                                                                   \
-        return FUNC_CALL(texobj_3d_v4_##RETURN_TYPE##_##COORD_TYPE)(uint64_t(texref->textureObject), coord);                                                                            \
+        return FUNC_CALL(texobj_3d_v4_##RETURN_TYPE##_##COORD_TYPE)(*texref, coord);                                                                            \
     }
 
     tex_3d(f32, f32);
