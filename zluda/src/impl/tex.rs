@@ -26,7 +26,6 @@ pub(crate) struct TexrefLazyData {
     owner: &'static Module,
     module_ptr: hipDeviceptr_t,
     hip: OwnedTexobj,
-    implicit_array: Option<OwnedArray>,
     commited_state: TexrefState,
     pending_state: TexrefState,
 }
@@ -40,7 +39,6 @@ impl TexrefLazyData {
             owner: unsafe { std::mem::transmute(owner) },
             module_ptr,
             hip: OwnedTexobj(ptr::null_mut()),
-            implicit_array: None,
             commited_state: TexrefState::new(),
             pending_state: TexrefState::new(),
         }
@@ -206,18 +204,6 @@ fn resource_view_format(
         (hipArray_Format::HIP_AD_FORMAT_FLOAT, 4) => F::HIP_RES_VIEW_FORMAT_FLOAT_4X32,
         _ => return None,
     })
-}
-
-struct OwnedArray(hipArray_t);
-
-impl Drop for OwnedArray {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                hipArrayDestroy(self.0).ok();
-            }
-        }
-    }
 }
 
 struct OwnedTexobj(hipTextureObject_t);

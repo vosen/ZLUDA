@@ -29,8 +29,8 @@ pub(crate) struct ModuleMutable {
     functions: FxHashMap<CString, Box<Function>>,
     pub(crate) surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
     pub(crate) texrefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
-    pub(crate) texref_stream: Option<hipStream_t>,
-    pub(crate) texref_event: OwnedEvent,
+    texref_stream: Option<hipStream_t>,
+    texref_event: OwnedEvent,
 }
 
 impl ModuleMutable {
