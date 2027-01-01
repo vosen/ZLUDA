@@ -118,7 +118,8 @@ impl TexrefState {
             return Err(hipErrorCode_t::InvalidValue);
         }
         let mut res_desc: HIP_RESOURCE_DESC = mem::zeroed();
-        if self.linear_memory {
+        let mut res_view_desc: HIP_RESOURCE_VIEW_DESC = mem::zeroed();
+        let res_view_desc_ptr = if self.linear_memory {
             res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_LINEAR;
             res_desc.res.linear = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_3 {
                 devPtr: hipDeviceptr_t(self.ptr),
@@ -126,12 +127,22 @@ impl TexrefState {
                 numChannels: self.num_components as u32,
                 sizeInBytes: self.linear_bytes,
             };
+            ptr::null()
         } else {
             res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_ARRAY;
             res_desc.res.array = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_1 {
                 hArray: self.ptr.cast(),
             };
-        }
+            let mut array_desc: HIP_ARRAY3D_DESCRIPTOR = mem::zeroed();
+            hipArray3DGetDescriptor(&mut array_desc, self.ptr.cast())?;
+            res_view_desc.format =
+                resource_view_format(hipArray_Format(self.format as u32), self.num_components)
+                    .ok_or(hipErrorCode_t::InvalidValue)?;
+            res_view_desc.width = array_desc.Width;
+            res_view_desc.height = array_desc.Height;
+            res_view_desc.depth = array_desc.Depth;
+            &res_view_desc
+        };
 
         let mut tex_desc: HIP_TEXTURE_DESC = mem::zeroed();
         for (i, mode) in self.address_mode.iter().enumerate() {
@@ -158,9 +169,43 @@ impl TexrefState {
         tex_desc.flags = flags;
 
         let mut texobj = ptr::null_mut();
-        hipTexObjectCreate(&mut texobj, &res_desc, &tex_desc, ptr::null())?;
+        hipTexObjectCreate(&mut texobj, &res_desc, &tex_desc, res_view_desc_ptr)?;
         Ok(OwnedTexobj(texobj))
     }
+}
+
+fn resource_view_format(
+    format: hipArray_Format,
+    num_components: u8,
+) -> Option<HIPresourceViewFormat> {
+    type F = HIPresourceViewFormat;
+    Some(match (format, num_components) {
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X8,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X8,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X8,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X8,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X8,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X8,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X16,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X16,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X16,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X16,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X16,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X16,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X32,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X32,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X32,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X32,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X32,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X32,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 1) => F::HIP_RES_VIEW_FORMAT_FLOAT_1X16,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 2) => F::HIP_RES_VIEW_FORMAT_FLOAT_2X16,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 4) => F::HIP_RES_VIEW_FORMAT_FLOAT_4X16,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 1) => F::HIP_RES_VIEW_FORMAT_FLOAT_1X32,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 2) => F::HIP_RES_VIEW_FORMAT_FLOAT_2X32,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 4) => F::HIP_RES_VIEW_FORMAT_FLOAT_4X32,
+        _ => return None,
+    })
 }
 
 struct OwnedArray(hipArray_t);
