@@ -17,3 +17,17 @@ pub(crate) unsafe fn _3d_create_v2(
 ) -> hipError_t {
     hipArray3DCreate(handle, desc)
 }
+
+pub(crate) unsafe fn get_descriptor_v2(
+    desc: *mut HIP_ARRAY_DESCRIPTOR,
+    array: hipArray_t,
+) -> hipError_t {
+    hipArrayGetDescriptor(desc, array)
+}
+
+pub(crate) unsafe fn _3d_get_descriptor_v2(
+    desc: *mut HIP_ARRAY3D_DESCRIPTOR,
+    array: hipArray_t,
+) -> hipError_t {
+    hipArray3DGetDescriptor(desc, array)
+}
