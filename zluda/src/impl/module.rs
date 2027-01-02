@@ -5,7 +5,7 @@ use cuda_types::{cuda::*, dark_api::FatbinFileHeader};
 use dark_api::FunctionArgInfo;
 use hip_runtime_sys::*;
 use rustc_hash::FxHashMap;
-use std::collections::hash_map;
+use std::collections::{hash_map, BTreeMap};
 use std::sync::Mutex;
 use std::{
     borrow::Cow,
@@ -15,11 +15,19 @@ use std::{
 };
 use zluda_common::{CodeLibraryRef, CodeModuleRef, ZludaObject};
 
+/// What a program loads with cuModuleLoadData or cuLibraryLoadData.
+///
+/// The CUDA 13 runtime loads all the .cu files of a program as a single library, with one fatbin for
+/// each file. Each of them becomes a `ModulePart`. Earlier versions load each file on its own.
 pub(crate) struct Module {
-    pub(crate) base: hipModule_t,
-    pub(crate) sm_version: u32,
-    pub(crate) bit32: Option<Metadata32Bit>,
+    parts: Vec<ModulePart>,
     mutable: Mutex<ModuleMutable>,
+}
+
+pub(crate) struct ModulePart {
+    pub(crate) base: hipModule_t,
+    sm_version: u32,
+    bit32: Option<Metadata32Bit>,
 }
 
 struct ModuleMutable {
@@ -30,19 +38,24 @@ struct ModuleMutable {
 impl ModuleMutable {
     pub(crate) fn get_function(
         &mut self,
-        module: hipModule_t,
-        sm_version: u32,
+        module: &ModulePart,
         name: CString,
-        explicit_args_size_align: Option<Vec<FunctionArgInfo>>,
-    ) -> Result<&Function, CUerror> {
+    ) -> Result<&Function, hipErrorCode_t> {
         Ok(match self.functions.entry(name) {
             hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 let mut func_handle = unsafe { std::mem::zeroed() };
-                unsafe { hipModuleGetFunction(&mut func_handle, module, entry.key().as_ptr()) }?;
+                unsafe {
+                    hipModuleGetFunction(&mut func_handle, module.base, entry.key().as_ptr())
+                }?;
+                let explicit_args_size_align = module.bit32.as_ref().and_then(|meta| {
+                    meta.explicit_args_size_align
+                        .get(entry.key().to_str().ok()?)
+                        .cloned()
+                });
                 let func = Box::new(Function {
                     base: func_handle,
-                    sm_version,
+                    sm_version: module.sm_version,
                     explicit_args_size_align,
                 });
                 &*entry.insert(func)
@@ -58,7 +71,15 @@ impl ZludaObject for Module {
     type CudaHandle = CUmodule;
 
     fn drop_checked(&mut self) -> CUresult {
-        unsafe { hipModuleUnload(self.base) }?;
+        // Unload every part, even after a failure
+        let results = self
+            .parts
+            .iter()
+            .map(|part| unsafe { hipModuleUnload(part.base) })
+            .collect::<Vec<_>>();
+        for result in results {
+            result?;
+        }
         Ok(())
     }
 }
@@ -139,54 +160,82 @@ pub(crate) struct Global32Bit {
 }
 
 impl Module {
-    pub(crate) fn new(base: hipModule_t, sm_version: u32, bit32: Option<Metadata32Bit>) -> Self {
+    pub(crate) fn new(parts: Vec<ModulePart>) -> Self {
         Self {
-            base,
-            sm_version,
+            parts,
             mutable: Mutex::new(ModuleMutable {
                 functions: FxHashMap::default(),
                 surfrefs: FxHashMap::default(),
             }),
-            bit32,
         }
+    }
+
+    pub(crate) fn bit32(&self) -> Option<&Metadata32Bit> {
+        self.parts.iter().find_map(|part| part.bit32.as_ref())
+    }
+
+    /// Looks for a symbol in each part, until one of them has it.
+    pub(crate) fn find<T>(
+        &self,
+        mut get: impl FnMut(&ModulePart) -> Result<T, hipErrorCode_t>,
+    ) -> Result<T, hipErrorCode_t> {
+        for part in &self.parts {
+            match get(part) {
+                Err(hipErrorCode_t::NotFound) => {}
+                result => return result,
+            }
+        }
+        Err(hipErrorCode_t::NotFound)
     }
 
     pub(crate) fn get_function<'a>(&'a self, name: &CStr) -> Result<&'static Function, CUerror> {
         let mut mutable = self.mutable.lock().map_err(|_| CUerror::UNKNOWN)?;
-        let explicit_args = self.bit32.as_ref().and_then(|meta| {
-            meta.explicit_args_size_align
-                .get(name.to_str().ok()?)
-                .map(Vec::clone)
-        });
-        mutable
-            .get_function(self.base, self.sm_version, name.to_owned(), explicit_args)
-            .map(|f| unsafe { (f as *const Function).as_ref().unwrap() })
+        let function = self.find(|part| {
+            mutable
+                .get_function(part, name.to_owned())
+                .map(std::ptr::from_ref)
+        })?;
+        Ok(unsafe { &*function })
     }
+}
+
+/// Collects the PTX of a library, grouped by source file of the program. Inside a group, there is one
+/// PTX for each architecture the program was compiled for: only one of them must be kept.
+fn get_ptx_by_source_file(image: CodeLibraryRef<'_>) -> Vec<Vec<Cow<'_, str>>> {
+    let mut groups = BTreeMap::<usize, Vec<Cow<'_, str>>>::new();
+    unsafe {
+        CodeLibraryRef::iterate_modules(image, |index, module| {
+            let text = match module {
+                Ok(CodeModuleRef::Text(ptx)) => Cow::Borrowed(ptx),
+                Ok(CodeModuleRef::File(file)) => {
+                    if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
+                        return;
+                    }
+                    match file
+                        .get_or_decompress_content(true)
+                        .ok()
+                        .and_then(cow_bytes_to_str)
+                    {
+                        Some(text) => text,
+                        None => return,
+                    }
+                }
+                _ => return,
+            };
+            let source_file = match index {
+                Some((fatbin, Some(_))) => fatbin,
+                _ => 0,
+            };
+            groups.entry(source_file).or_default().push(text);
+        })
+    };
+    groups.into_values().collect()
 }
 
 fn get_best_ptx_and_compile(
     global_state: &GlobalState,
-    image: CodeLibraryRef<'_>,
-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
-    let mut ptx_modules = Vec::new();
-    unsafe {
-        CodeLibraryRef::iterate_modules(image, |_, module| match module {
-            Ok(CodeModuleRef::Text(ptx)) => {
-                ptx_modules.push(Cow::Borrowed(ptx));
-            }
-            Ok(CodeModuleRef::File(file)) => {
-                if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
-                    return;
-                }
-                if let Ok(text) = file.get_or_decompress_content(true) {
-                    if let Some(text) = cow_bytes_to_str(text) {
-                        ptx_modules.push(text);
-                    }
-                }
-            }
-            _ => {}
-        })
-    };
+    ptx_modules: &[Cow<'_, str>],
+) -> Result<ModulePart, CUerror> {
     let maybe_module = ptx_modules
         .iter()
         .rev() // TODO: actually sort by SM
@@ -260,7 +309,11 @@ fn get_best_ptx_and_compile(
         .or_else(|_| compile_and_cache(gcn_arch, attributes, module, &mut cache_with_key))?;
     let mut hip_module = unsafe { mem::zeroed() };
     unsafe { hipModuleLoadData(&mut hip_module, elf_module.as_ptr().cast()) }?;
-    Ok((hip_module, sm_version, zluda32))
+    Ok(ModulePart {
+        base: hip_module,
+        sm_version,
+        bit32: zluda32,
+    })
 }
 
 fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
@@ -270,11 +323,27 @@ fn cow_bytes_to_str<'a>(data: Cow<'a, [u8]>) -> Option<Cow<'a, str>> {
     }
 }
 
-pub(crate) fn load_hip_module(
-    library: CodeLibraryRef,
-) -> Result<(hipModule_t, u32, Option<Metadata32Bit>), CUerror> {
+pub(crate) fn load_hip_modules(library: CodeLibraryRef) -> Result<Vec<ModulePart>, CUerror> {
     let global_state = driver::global_state()?;
-    get_best_ptx_and_compile(global_state, library)
+    let source_files = get_ptx_by_source_file(library);
+    if source_files.len() < 2 {
+        let ptx_modules = source_files.first().map_or(&[][..], Vec::as_slice);
+        return Ok(vec![get_best_ptx_and_compile(global_state, ptx_modules)?]);
+    }
+    // A source file that does not compile must not prevent the use of the others
+    let mut first_error = None;
+    let parts = source_files
+        .iter()
+        .filter_map(|ptx_modules| {
+            get_best_ptx_and_compile(global_state, ptx_modules)
+                .map_err(|err| first_error.get_or_insert(err).clone())
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    match first_error {
+        Some(err) if parts.is_empty() => Err(err),
+        _ => Ok(parts),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -372,16 +441,14 @@ pub(crate) fn load(module: &mut CUmodule, fname: &CStr) -> CUresult {
     image.push(0);
     let library = unsafe { CodeLibraryRef::try_load(image.as_ptr() as *const std::ffi::c_void) }
         .map_err(|_| CUerror::NO_BINARY_FOR_GPU)?;
-    let (hip_module, sm_version, meta32) = load_hip_module(library)?;
-    *module = Module::new(hip_module, sm_version, meta32).wrap();
+    *module = Module::new(load_hip_modules(library)?).wrap();
     Ok(())
 }
 
 pub(crate) fn load_data(module: &mut CUmodule, image: &std::ffi::c_void) -> CUresult {
     let library =
         unsafe { CodeLibraryRef::try_load(image) }.map_err(|_| CUerror::NO_BINARY_FOR_GPU)?;
-    let (hip_module, sm_version, meta32) = load_hip_module(library)?;
-    *module = Module::new(hip_module, sm_version, meta32).wrap();
+    *module = Module::new(load_hip_modules(library)?).wrap();
     Ok(())
 }
 
@@ -414,7 +481,7 @@ pub(crate) fn get_global_v2(
     hmod: &Module,
     name: *const ::core::ffi::c_char,
 ) -> hipError_t {
-    unsafe { hipModuleGetGlobal(dptr, bytes, hmod.base, name) }
+    hmod.find(|part| unsafe { hipModuleGetGlobal(dptr, bytes, part.base, name) })
 }
 
 pub(crate) fn get_loading_mode(mode: &mut cuda_types::cuda::CUmoduleLoadingMode) -> CUresult {
@@ -431,7 +498,7 @@ pub(crate) unsafe fn get_tex_ref(
     hmod: &Module,
     name: *const ::core::ffi::c_char,
 ) -> hipError_t {
-    hipModuleGetTexRef(texref, hmod.base, name)
+    hmod.find(|part| hipModuleGetTexRef(texref, part.base, name))
 }
 
 pub(crate) unsafe fn get_surf_ref(
@@ -449,10 +516,12 @@ pub(crate) unsafe fn get_surf_ref(
             hash_map::Entry::Occupied(entry) => std::ptr::from_ref(entry.get().as_ref()),
             hash_map::Entry::Vacant(entry) => {
                 let mut texref = std::ptr::null_mut();
-                hipModuleGetTexRef(&mut texref, hmod.base, entry.key().as_ptr())?;
                 let mut devptr = mem::zeroed();
                 let mut bytes = mem::zeroed();
-                hipModuleGetGlobal(&mut devptr, &mut bytes, hmod.base, entry.key().as_ptr())?;
+                hmod.find(|part| {
+                    hipModuleGetTexRef(&mut texref, part.base, entry.key().as_ptr())?;
+                    hipModuleGetGlobal(&mut devptr, &mut bytes, part.base, entry.key().as_ptr())
+                })?;
                 std::ptr::from_ref(entry.insert(Box::new(surf::SurfRefData {
                     base: texref,
                     devptr,

@@ -1214,6 +1214,8 @@ impl<'a> CodeLibraryRef<'a> {
         })
     }
 
+    /// Calls `fn_` for every file. The index is `(fatbin, Some(file))` in a library made of several
+    /// fatbins, one for each source file of the program, and `(file, None)` in the other libraries.
     pub unsafe fn iterate_modules(
         self,
         mut fn_: impl FnMut(Option<(usize, Option<usize>)>, Result<CodeModuleRef<'a>, FatbinError>),
@@ -1224,9 +1226,9 @@ impl<'a> CodeLibraryRef<'a> {
                 match module_iter {
                     Ok(mut iter) => {
                         let mut module_index = if iter.multi_module() {
-                            None
-                        } else {
                             Some(0usize)
+                        } else {
+                            None
                         };
                         while let Some(maybe_submodule) = iter.next() {
                             match maybe_submodule {

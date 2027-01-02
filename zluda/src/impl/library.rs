@@ -20,10 +20,7 @@ impl Library {
     pub(crate) fn get_module_for_device(&self, device: usize) -> Result<CUmodule, CUerror> {
         let module_lock = self.modules.get(device).ok_or(CUerror::INVALID_DEVICE)?;
         *module_lock.get_or_init(|| match self.data {
-            LibraryData::Lazy(lib) => {
-                let (module, sm_version, meta32) = module::load_hip_module(lib)?;
-                Ok(Module::new(module, sm_version, meta32).wrap())
-            }
+            LibraryData::Lazy(lib) => Ok(Module::new(module::load_hip_modules(lib)?).wrap()),
             LibraryData::Eager(()) => Err(CUerror::NOT_SUPPORTED),
         })
     }
@@ -147,7 +144,7 @@ pub(crate) unsafe fn get_global(
     let module: &Module = zluda_common::as_ref(&module)
         .ok_or(CUerror::UNKNOWN)?
         .as_result()?;
-    hipModuleGetGlobal(dptr, bytes, module.base, name)?;
+    module.find(|part| hipModuleGetGlobal(dptr, bytes, part.base, name))?;
     Ok(())
 }
 
