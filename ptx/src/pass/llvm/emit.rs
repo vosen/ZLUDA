@@ -765,6 +765,21 @@ impl<'a> MethodEmitContext<'a> {
         let src = self.resolver.value(arguments.src)?;
         let load = unsafe { LLVMBuildLoad2(builder, op_type, src, LLVM_UNNAMED.as_ptr()) };
         apply_qualifier(load, data.qualifier)?;
+        // ld.cg and ld.cv read past the L1 cache. CUB uses ld.cg in a loop to wait for another
+        // thread block. The first levels of cache are not coherent between compute units, so an
+        // ordinary load can return the same old value for ever. A volatile load bypasses them.
+        if matches!(data.qualifier, ast::LdStQualifier::Weak)
+            && matches!(
+                data.caching,
+                ast::LdCacheOperator::L2Only | ast::LdCacheOperator::Uncached
+            )
+            && matches!(
+                data.state_space,
+                ast::StateSpace::Global | ast::StateSpace::Generic
+            )
+        {
+            unsafe { LLVMSetVolatile(load, 1) };
+        }
         unsafe {
             LLVMSetAlignment(
                 load,

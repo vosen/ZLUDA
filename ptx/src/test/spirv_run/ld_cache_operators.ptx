@@ -1,0 +1,26 @@
+.version 6.5
+.target sm_30
+.address_size 64
+
+.visible .entry ld_cache_operators(
+    .param .u64 input,
+    .param .u64 output
+)
+{
+    .reg .u64 in_addr;
+    .reg .u64 out_addr;
+    .reg .u32 cached;
+    .reg .u32 l2_only;
+    .reg .u32 uncached;
+
+    ld.param.u64 in_addr, [input];
+    ld.param.u64 out_addr, [output];
+
+    ld.global.ca.u32 cached, [in_addr];
+    ld.global.cg.u32 l2_only, [in_addr+4];
+    ld.cv.u32 uncached, [in_addr+8];
+    st.global.u32 [out_addr], cached;
+    st.global.u32 [out_addr+4], l2_only;
+    st.global.u32 [out_addr+8], uncached;
+    ret;
+}
