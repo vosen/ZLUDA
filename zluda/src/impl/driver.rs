@@ -741,9 +741,10 @@ pub(crate) unsafe fn launch_kernel_ex(
     extra: *mut *mut ::core::ffi::c_void,
 ) -> CUresult {
     let attrs = std::slice::from_raw_parts(config.attrs, config.numAttrs as usize);
+    // PROGRAMMATIC_STREAM_SERIALIZATION allows the kernel to start before the end of the previous one.
+    // HIP cannot do it, but starting later is always correct. CUB sets it, for example to sort.
     if attrs.iter().any(|&attr| {
-        !(attr.id == CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
-            && attr.value.programmaticStreamSerializationAllowed == 0)
+        attr.id != CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     }) {
         return CUresult::ERROR_NOT_SUPPORTED;
     }
