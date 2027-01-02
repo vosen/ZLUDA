@@ -34,8 +34,12 @@ impl ModuleCache {
 
     pub fn open(file_path: &str) -> Option<Self> {
         let mut conn = SqliteConnection::establish(file_path).ok()?;
-        conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-            .ok()?;
+        // Without a timeout, SQLite fails at once when another thread or program writes, and the
+        // binary is lost. This must be the first command: the next one needs the lock too.
+        conn.batch_execute(
+            "PRAGMA busy_timeout = 30000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )
+        .ok()?;
         conn.run_pending_migrations(MIGRATIONS).ok()?;
         Some(Self(conn))
     }
@@ -84,7 +88,7 @@ mod tests {
         ModuleCache,
     };
     use arrayvec::ArrayString;
-    use diesel::prelude::*;
+    use diesel::{connection::SimpleConnection, prelude::*};
 
     #[derive(Queryable, Selectable)]
     #[diesel(table_name = crate::schema::modules)]
@@ -228,5 +232,37 @@ mod tests {
         let all_globals = globals.select(Global::as_select()).load(&mut db.0).unwrap();
         assert_eq!(all_globals[0].key, "total_size");
         assert_eq!(all_globals[0].value, 5);
+    }
+
+    fn key(hash_: &str, version: &'static str) -> super::ModuleKey<'static> {
+        super::ModuleKey {
+            hash: ArrayString::from(hash_).unwrap(),
+            compiler_version: "1.0.0",
+            zluda_version: version,
+            device: "test_device",
+            backend_key: "{}".to_string(),
+            last_access: 123,
+        }
+    }
+
+    #[test]
+    fn waits_for_another_writer() {
+        let path = std::env::temp_dir().join(format!("zluda_cache_{}.db", std::process::id()));
+        let path = path.to_str().unwrap();
+        let mut first = ModuleCache::open(path).unwrap();
+        let mut second = ModuleCache::open(path).unwrap();
+        first.0.batch_execute("BEGIN IMMEDIATE").unwrap();
+        let writer = std::thread::spawn(move || {
+            second.insert_module(&key("a", "1"), &[1, 2, 3]);
+            second.get_module_binary(&key("a", "1"))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        first.0.batch_execute("COMMIT").unwrap();
+        let found = writer.join().unwrap();
+        drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        assert_eq!(found, Some(vec![1, 2, 3]));
     }
 }
