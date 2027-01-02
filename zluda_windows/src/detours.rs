@@ -1,4 +1,16 @@
-use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::PathBuf};
+use std::{
+    ffi::{CStr, CString, OsStr, OsString},
+    iter,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+use windows::{
+    core::{BOOL, PCWSTR},
+    Win32::{
+        Globalization::{GetACP, WideCharToMultiByte, CP_ACP, CP_UTF8, WC_NO_BEST_FIT_CHARS},
+        Storage::FileSystem::GetShortPathNameW,
+    },
+};
 
 pub const GUID: windows::core::GUID =
     windows::core::GUID::from_u128(0x2f32c748f0f2045f42a9c63ef71c3d27);
@@ -7,9 +19,9 @@ pub const GUID: windows::core::GUID =
 // * null-terminated UTF-16 strings for 32bit redirects (known length)
 // * null-terminated UTF-16 strings for 64bit redirects (known length)
 // * 16bit length in elements for 32bit injects
-// * null-terminated UTF-8 strings for 32bit injects
+// * null-terminated strings for 32bit injects, as returned by inject_path
 // * 16bit length in elements for 64bit injects
-// * null-terminated UTF-8 strings for 64bit injects
+// * null-terminated strings for 64bit injects, as returned by inject_path
 
 pub fn unpack(
     payload: &[u8],
@@ -25,8 +37,8 @@ pub fn unpack(
 pub fn pack<'a>(
     paths_32: impl Iterator<Item = Option<&'a OsStr>>,
     paths_64: impl Iterator<Item = Option<&'a OsStr>>,
-    injects_32: impl ExactSizeIterator<Item = &'a PathBuf>,
-    injects_64: impl ExactSizeIterator<Item = &'a PathBuf>,
+    injects_32: impl ExactSizeIterator<Item = &'a CStr>,
+    injects_64: impl ExactSizeIterator<Item = &'a CStr>,
 ) -> Vec<u8> {
     let mut result = Vec::new();
     for path in paths_32.chain(paths_64) {
@@ -42,11 +54,157 @@ pub fn pack<'a>(
     result
 }
 
-fn pack_injects<'a>(result: &mut Vec<u8>, paths: impl ExactSizeIterator<Item = &'a PathBuf>) {
+fn pack_injects<'a>(result: &mut Vec<u8>, paths: impl ExactSizeIterator<Item = &'a CStr>) {
     result.extend_from_slice(&(paths.len() as u16).to_le_bytes());
     for path in paths {
-        result.extend_from_slice(path.to_string_lossy().as_bytes());
-        result.push(0);
+        result.extend_from_slice(path.to_bytes_with_nul());
+    }
+}
+
+/// Converts the path of a DLL to the bytes that Detours writes in the import table of the new
+/// process.
+///
+/// Windows reads this table in the ANSI code page of the process, not in UTF-8. ASCII is the same
+/// in every code page, so the short (8.3) name of the directory is used when the path is not
+/// ASCII. Some volumes have no short names: the path is then converted to the ANSI code page.
+///
+/// The name of the file is never shortened, ZLUDA recognizes its libraries by their names.
+pub fn inject_path(path: &Path) -> Result<CString, String> {
+    if let Some(path) = ascii(path) {
+        return Ok(path);
+    }
+    if let Some(path) = with_short_directory(path).as_deref().and_then(ascii) {
+        return Ok(path);
+    }
+    ansi(path).ok_or_else(|| {
+        format!(
+            "Windows cannot load {}: some characters of its path are not in the ANSI code page. Move ZLUDA to a directory with an ASCII name.",
+            path.display()
+        )
+    })
+}
+
+fn ascii(path: &Path) -> Option<CString> {
+    let path = path.to_str().filter(|path| path.is_ascii())?;
+    CString::new(path).ok()
+}
+
+// Starts from the closest directory that exists: the 32-bit libraries are optional
+fn with_short_directory(path: &Path) -> Option<PathBuf> {
+    path.parent()?.ancestors().find_map(|directory| {
+        let rest = path.strip_prefix(directory).ok()?;
+        Some(short_path(directory)?.join(rest))
+    })
+}
+
+fn short_path(path: &Path) -> Option<PathBuf> {
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect::<Vec<_>>();
+    let path = PCWSTR(path.as_ptr());
+    let size = unsafe { GetShortPathNameW(path, None) };
+    let mut short = vec![0u16; size as usize];
+    let length = unsafe { GetShortPathNameW(path, Some(&mut short)) } as usize;
+    if length == 0 || length >= short.len() {
+        return None;
+    }
+    Some(OsString::from_wide(&short[..length]).into())
+}
+
+fn ansi(path: &Path) -> Option<CString> {
+    let path = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    // At most two bytes per UTF-16 unit in a legacy code page and three in UTF-8
+    let mut result = vec![0u8; path.len() * 3];
+    let mut replaced = BOOL(0);
+    // UTF-8 can be the ANSI code page. WideCharToMultiByte then refuses these two parameters
+    let (flags, replaced_ptr) = if unsafe { GetACP() } == CP_UTF8 {
+        (0, None)
+    } else {
+        (WC_NO_BEST_FIT_CHARS, Some(&raw mut replaced))
+    };
+    let length =
+        unsafe { WideCharToMultiByte(CP_ACP, flags, &path, Some(&mut result), None, replaced_ptr) };
+    if length <= 0 || replaced.as_bool() {
+        return None;
+    }
+    result.truncate(length as usize);
+    CString::new(result).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    // What Windows does with the bytes of the import table
+    fn read_as_ansi(path: &CStr) -> PathBuf {
+        use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+        let mut wide = vec![0u16; path.count_bytes()];
+        let length = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                path.to_bytes(),
+                Some(&mut wide),
+            )
+        };
+        OsString::from_wide(&wide[..length as usize]).into()
+    }
+
+    fn finds_the_file(directory: &str) {
+        let name = format!("{directory} {}", std::process::id());
+        let directory = std::env::temp_dir().join(&name);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("zluda_redirect.dll");
+        fs::write(&file, &name).unwrap();
+        match inject_path(&file) {
+            Ok(path) => {
+                let path = read_as_ansi(&path);
+                assert_eq!(path.file_name().unwrap(), "zluda_redirect.dll");
+                assert_eq!(fs::read_to_string(&path).unwrap(), name);
+            }
+            // The volume has no short names
+            Err(_) => assert_eq!(ansi(&file), None),
+        }
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn ascii_path_is_unchanged() {
+        let path = Path::new("C:\\Program Files\\zluda\\zluda_redirect.dll");
+        assert_eq!(
+            inject_path(path).unwrap().as_c_str(),
+            c"C:\\Program Files\\zluda\\zluda_redirect.dll"
+        );
+    }
+
+    #[test]
+    fn accented_directory() {
+        finds_the_file("dossier préféré");
+    }
+
+    #[test]
+    fn directory_outside_of_the_code_page() {
+        finds_the_file("папка 漢字");
+    }
+
+    #[test]
+    fn missing_subdirectory() {
+        let root = std::env::temp_dir().join(format!("zluda_élève_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = inject_path(&root.join("32").join("zluda_redirect.dll")).unwrap();
+        assert!(read_as_ansi(&path).ends_with("32\\zluda_redirect.dll"));
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn ansi_refuses_to_replace_characters() {
+        if unsafe { GetACP() } == 1252 {
+            assert_eq!(ansi(Path::new("C:\\é")).unwrap().to_bytes(), b"C:\\\xe9");
+            assert_eq!(ansi(Path::new("C:\\漢")), None);
+        }
     }
 }
 
