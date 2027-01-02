@@ -1551,9 +1551,9 @@ extern "C"
         return surface_load<RETURN_VEC##_##RETURN_TYPE>(surfobj, coord);                                                                                       \
     }                                                                                                                                                          \
                                                                                                                                                                \
-    RETURN_VEC##_##RETURN_TYPE FUNC(suldref_b_##COORD##_##RETURN_VEC##_##RETURN_TYPE)(struct textureReference GLOBAL_SPACE * texref, SULD_COORD_##COORD coord) \
+    RETURN_VEC##_##RETURN_TYPE FUNC(suldref_b_##COORD##_##RETURN_VEC##_##RETURN_TYPE)(uint64_t GLOBAL_SPACE * texref, SULD_COORD_##COORD coord)               \
     {                                                                                                                                                          \
-        return surface_load<RETURN_VEC##_##RETURN_TYPE>(uint64_t(texref->textureObject), coord);                                                               \
+        return surface_load<RETURN_VEC##_##RETURN_TYPE>(*texref, coord);                                                                                       \
     }
 
     suld(v1, b8, 1d);
@@ -1599,9 +1599,9 @@ extern "C"
         surface_store(surfobj, coord, value);                                                                                                                              \
     }                                                                                                                                                                      \
                                                                                                                                                                            \
-    void FUNC(sustref_b_##COORD##_##RETURN_VEC##_##RETURN_TYPE)(struct textureReference GLOBAL_SPACE * texref, SULD_COORD_##COORD coord, RETURN_VEC##_##RETURN_TYPE value) \
+    void FUNC(sustref_b_##COORD##_##RETURN_VEC##_##RETURN_TYPE)(uint64_t GLOBAL_SPACE * texref, SULD_COORD_##COORD coord, RETURN_VEC##_##RETURN_TYPE value) \
     {                                                                                                                                                                      \
-        surface_store(uint64_t(texref->textureObject), coord, value);                                                                                                      \
+        surface_store(*texref, coord, value);                                                                                                                              \
     }
 
     sust(v1, b8, 1d);

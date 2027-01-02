@@ -1,7 +1,7 @@
 use super::driver;
 use crate::r#impl::tex::TexrefLazyData;
 use crate::r#impl::{driver::GlobalState, function::Function};
-use crate::r#impl::{function, surf, tex, SendPtr};
+use crate::r#impl::{function, tex, SendPtr};
 use cuda_types::{cuda::*, dark_api::FatbinFileHeader};
 use dark_api::FunctionArgInfo;
 use hip_runtime_sys::*;
@@ -27,8 +27,7 @@ pub(crate) struct Module {
 
 pub(crate) struct ModuleMutable {
     functions: FxHashMap<CString, Box<Function>>,
-    pub(crate) surfrefs: FxHashMap<CString, Box<surf::SurfRefData>>,
-    pub(crate) texrefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
+    pub(crate) imagerefs: FxHashMap<CString, Box<tex::TexrefLazyData>>,
     texref_stream: Option<hipStream_t>,
     texref_event: OwnedEvent,
 }
@@ -173,8 +172,7 @@ impl Module {
             has_texref,
             mutable: Mutex::new(ModuleMutable {
                 functions: FxHashMap::default(),
-                surfrefs: FxHashMap::default(),
-                texrefs: FxHashMap::default(),
+                imagerefs: FxHashMap::default(),
                 texref_stream: None,
                 texref_event: OwnedEvent(ptr::null_mut()),
             }),
@@ -214,8 +212,8 @@ impl Module {
                     unsafe { hipStreamWaitEvent(stream, mutable_module.texref_event.0, 0) }?;
                 }
             }
-            for (_, texref) in mutable_module.texrefs.iter_mut() {
-                if texref.commit(stream)? {
+            for (_, imageref) in mutable_module.imagerefs.iter_mut() {
+                if imageref.commit(stream)? {
                     updated_texobj = true;
                 }
             }
@@ -501,10 +499,11 @@ pub(crate) fn load_fat_binary(module: &mut CUmodule, image: &std::ffi::c_void) -
     load_data(module, image)
 }
 
-pub(crate) unsafe fn get_tex_ref(
+unsafe fn get_image_ref(
     result: *mut CUtexref,
     hmod: &Module,
     name: *const ::core::ffi::c_char,
+    ctor: fn(&Module, hipDeviceptr_t) -> TexrefLazyData,
 ) -> hipError_t {
     if name.is_null() {
         return Err(hipErrorCode_t::InvalidValue);
@@ -515,7 +514,7 @@ pub(crate) unsafe fn get_tex_ref(
     let texref = {
         let mut mutable = hmod.mutable.lock().map_err(|_| hipErrorCode_t::Unknown)?;
         let name = CStr::from_ptr(name);
-        match mutable.texrefs.entry(name.to_owned()) {
+        match mutable.imagerefs.entry(name.to_owned()) {
             hash_map::Entry::Occupied(entry) => entry.get().as_ref() as *const TexrefLazyData,
             hash_map::Entry::Vacant(entry) => {
                 let mut devptr = mem::zeroed();
@@ -524,9 +523,7 @@ pub(crate) unsafe fn get_tex_ref(
                 if devptr.0.is_null() || bytes != mem::size_of::<hipTextureObject_t>() {
                     return Err(hipErrorCode_t::InvalidValue);
                 }
-                entry
-                    .insert(Box::new(TexrefLazyData::new(hmod, devptr)))
-                    .as_ref() as *const TexrefLazyData
+                entry.insert(Box::new(ctor(hmod, devptr))).as_ref() as *const TexrefLazyData
             }
         }
     };
@@ -534,32 +531,18 @@ pub(crate) unsafe fn get_tex_ref(
     Ok(())
 }
 
-pub(crate) unsafe fn get_surf_ref(
-    surfref: &mut &surf::SurfRefData,
+pub(crate) unsafe fn get_tex_ref(
+    result: *mut CUtexref,
     hmod: &Module,
     name: *const ::core::ffi::c_char,
 ) -> hipError_t {
-    if name.is_null() {
-        return Err(hipErrorCode_t::InvalidValue);
-    }
-    let name = CStr::from_ptr(name).to_owned();
-    let result: *const surf::SurfRefData = {
-        let mut module_mutable = hmod.mutable.lock().map_err(|_| hipErrorCode_t::Unknown)?;
-        match module_mutable.surfrefs.entry(name) {
-            hash_map::Entry::Occupied(entry) => std::ptr::from_ref(entry.get().as_ref()),
-            hash_map::Entry::Vacant(entry) => {
-                let mut texref = std::ptr::null_mut();
-                hipModuleGetTexRef(&mut texref, hmod.base, entry.key().as_ptr())?;
-                let mut devptr = mem::zeroed();
-                let mut bytes = mem::zeroed();
-                hipModuleGetGlobal(&mut devptr, &mut bytes, hmod.base, entry.key().as_ptr())?;
-                std::ptr::from_ref(entry.insert(Box::new(surf::SurfRefData {
-                    base: texref,
-                    devptr,
-                })))
-            }
-        }
-    };
-    *surfref = &*result;
-    Ok(())
+    get_image_ref(result, hmod, name, TexrefLazyData::new_texture)
+}
+
+pub(crate) unsafe fn get_surf_ref(
+    result: *mut CUsurfref,
+    hmod: &Module,
+    name: *const ::core::ffi::c_char,
+) -> hipError_t {
+    get_image_ref(result.cast(), hmod, name, TexrefLazyData::new_surface)
 }

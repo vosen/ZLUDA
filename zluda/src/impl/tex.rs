@@ -1,7 +1,7 @@
 use crate::r#impl::module::Module;
 use cuda_types::cuda::{
-    CUtexref, CU_TRSA_OVERRIDE_FORMAT, CU_TRSF_NORMALIZED_COORDINATES, CU_TRSF_READ_AS_INTEGER,
-    CU_TRSF_SRGB,
+    CUsurfref, CUtexref, CU_TRSA_OVERRIDE_FORMAT, CU_TRSF_NORMALIZED_COORDINATES,
+    CU_TRSF_READ_AS_INTEGER, CU_TRSF_SRGB,
 };
 use hip_runtime_sys::*;
 use std::{mem, ptr};
@@ -23,9 +23,9 @@ pub(crate) unsafe fn object_destroy(tex_object: hipTextureObject_t) -> hipError_
 
 pub(crate) struct TexrefLazyData {
     // owner is not actually static, but it has longer lifetime than this struct
-    owner: &'static Module,
+    pub(crate) owner: &'static Module,
     module_ptr: hipDeviceptr_t,
-    hip: OwnedTexobj,
+    hip: OwnedImageobj,
     commited_state: TexrefState,
     pending_state: TexrefState,
 }
@@ -34,13 +34,29 @@ unsafe impl Send for TexrefLazyData {}
 unsafe impl Sync for TexrefLazyData {}
 
 impl TexrefLazyData {
-    pub(crate) fn new(owner: &Module, module_ptr: hipDeviceptr_t) -> Self {
+    pub(crate) fn new_texture(owner: &Module, module_ptr: hipDeviceptr_t) -> Self {
         Self {
             owner: unsafe { std::mem::transmute(owner) },
             module_ptr,
-            hip: OwnedTexobj(ptr::null_mut()),
+            hip: OwnedImageobj::Texture(ptr::null_mut()),
             commited_state: TexrefState::new(),
             pending_state: TexrefState::new(),
+        }
+    }
+
+    pub(crate) fn new_surface(owner: &Module, module_ptr: hipDeviceptr_t) -> Self {
+        Self {
+            owner: unsafe { std::mem::transmute(owner) },
+            module_ptr,
+            hip: OwnedImageobj::Surface(ptr::null_mut()),
+            commited_state: TexrefState {
+                flags: TexrefFlags::READ_AS_INTEGER,
+                ..TexrefState::new()
+            },
+            pending_state: TexrefState {
+                flags: TexrefFlags::READ_AS_INTEGER,
+                ..TexrefState::new()
+            },
         }
     }
 
@@ -48,11 +64,24 @@ impl TexrefLazyData {
         if self.pending_state == self.commited_state {
             Ok(false)
         } else {
-            let mut texobj = unsafe { self.pending_state.create_texobj()? };
+            let texobj = unsafe {
+                self.pending_state
+                    .create_imageobj(matches!(self.hip, OwnedImageobj::Surface(_)))?
+            };
+            let mut adjusted_texobj = match texobj {
+                OwnedImageobj::Surface(surfobj) => {
+                    let pixel_size = super::surf::pixel_size_from_format_channels(
+                        hipArray_Format(self.pending_state.format as u32),
+                        self.pending_state.num_components as u32,
+                    )?;
+                    super::surf::to_cuda(surfobj, pixel_size)? as usize
+                }
+                OwnedImageobj::Texture(texobj) => texobj as usize,
+            };
             unsafe {
                 hipMemcpyHtoDAsync(
                     self.module_ptr,
-                    ptr::from_mut::<hipTextureObject_t>(&mut texobj.0).cast(),
+                    ptr::from_mut(&mut adjusted_texobj).cast(),
                     mem::size_of::<hipTextureObject_t>(),
                     stream,
                 )
@@ -86,6 +115,17 @@ impl<'a, E: zluda_common::CudaErrorType> zluda_common::FromCuda<'a, CUtexref, E>
     }
 }
 
+impl<'a, E: zluda_common::CudaErrorType> zluda_common::FromCuda<'a, CUsurfref, E>
+    for &'a mut TexrefLazyData
+{
+    fn from_cuda(tex_ref: &'a CUsurfref) -> Result<Self, E> {
+        let tex_ref =
+            unsafe { tex_ref.cast::<TexrefLazyData>().as_mut() }.ok_or(E::INVALID_VALUE)?;
+        let _lock = tex_ref.owner.mutable.lock().map_err(|_| E::NOT_SUPPORTED)?;
+        Ok(tex_ref)
+    }
+}
+
 // we are storing it in a compact form because equality checks are on the hot path
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TexrefState {
@@ -111,25 +151,25 @@ impl TexrefState {
         }
     }
 
-    unsafe fn create_texobj(&self) -> Result<OwnedTexobj, hipErrorCode_t> {
+    unsafe fn create_imageobj(&self, is_surface: bool) -> Result<OwnedImageobj, hipErrorCode_t> {
         if self.ptr.is_null() {
             return Err(hipErrorCode_t::InvalidValue);
         }
-        let mut res_desc: HIP_RESOURCE_DESC = mem::zeroed();
-        let mut res_view_desc: HIP_RESOURCE_VIEW_DESC = mem::zeroed();
-        let res_view_desc_ptr = if self.linear_memory {
-            res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_LINEAR;
-            res_desc.res.linear = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_3 {
-                devPtr: hipDeviceptr_t(self.ptr),
-                format: hipArray_Format(self.format as u32),
-                numChannels: self.num_components as u32,
+        let mut res_desc: hipResourceDesc = mem::zeroed();
+        let mut res_view_desc: hipResourceViewDesc = mem::zeroed();
+        let res_view_desc_ptr: *const hipResourceViewDesc = if self.linear_memory {
+            res_desc.resType = hipResourceType::hipResourceTypeLinear;
+            res_desc.res.linear = hipResourceDesc__bindgen_ty_1__bindgen_ty_3 {
+                devPtr: self.ptr,
+                desc: channel_format_desc(hipArray_Format(self.format as u32), self.num_components)
+                    .ok_or(hipErrorCode_t::InvalidValue)?,
                 sizeInBytes: self.linear_bytes,
             };
             ptr::null()
         } else {
-            res_desc.resType = HIPresourcetype::HIP_RESOURCE_TYPE_ARRAY;
-            res_desc.res.array = HIP_RESOURCE_DESC_st__bindgen_ty_1__bindgen_ty_1 {
-                hArray: self.ptr.cast(),
+            res_desc.resType = hipResourceType::hipResourceTypeArray;
+            res_desc.res.array = hipResourceDesc__bindgen_ty_1__bindgen_ty_1 {
+                array: self.ptr.cast(),
             };
             let mut array_desc: HIP_ARRAY3D_DESCRIPTOR = mem::zeroed();
             hipArray3DGetDescriptor(&mut array_desc, self.ptr.cast())?;
@@ -142,77 +182,131 @@ impl TexrefState {
             &res_view_desc
         };
 
-        let mut tex_desc: HIP_TEXTURE_DESC = mem::zeroed();
+        let mut tex_desc: hipTextureDesc = mem::zeroed();
         for (i, mode) in self.address_mode.iter().enumerate() {
-            tex_desc.addressMode[i] = HIPaddress_mode(*mode as u32);
+            tex_desc.addressMode[i] = hipTextureAddressMode(*mode as u32);
         }
         tex_desc.filterMode = if self.flags.contains(TexrefFlags::FILTER_LINEAR) {
-            HIPfilter_mode::HIP_TR_FILTER_MODE_LINEAR
+            hipTextureFilterMode::hipFilterModeLinear
         } else {
-            HIPfilter_mode::HIP_TR_FILTER_MODE_POINT
+            hipTextureFilterMode::hipFilterModePoint
         };
-        const HIP_TRSF_READ_AS_INTEGER: u32 = 0x01;
-        const HIP_TRSF_NORMALIZED_COORDINATES: u32 = 0x02;
-        const HIP_TRSF_SRGB: u32 = 0x10;
-        let mut flags = 0;
         if self.flags.contains(TexrefFlags::READ_AS_INTEGER) {
-            flags |= HIP_TRSF_READ_AS_INTEGER;
+            tex_desc.readMode = hipTextureReadMode::hipReadModeElementType;
+        } else {
+            tex_desc.readMode = hipTextureReadMode::hipReadModeNormalizedFloat;
         }
         if self.flags.contains(TexrefFlags::NORMALIZED_COORDINATES) {
-            flags |= HIP_TRSF_NORMALIZED_COORDINATES;
+            tex_desc.normalizedCoords = 1;
         }
         if self.flags.contains(TexrefFlags::SRGB) {
-            flags |= HIP_TRSF_SRGB;
+            tex_desc.sRGB = 1;
         }
-        tex_desc.flags = flags;
-
-        let mut texobj = ptr::null_mut();
-        hipTexObjectCreate(&mut texobj, &res_desc, &tex_desc, res_view_desc_ptr)?;
-        Ok(OwnedTexobj(texobj))
+        if is_surface {
+            let mut surfobj = ptr::null_mut();
+            hipCreateSurfaceObject(&mut surfobj, &res_desc)?;
+            Ok(OwnedImageobj::Surface(surfobj))
+        } else {
+            let mut texobj = ptr::null_mut();
+            hipCreateTextureObject(&mut texobj, &res_desc, &tex_desc, res_view_desc_ptr)?;
+            Ok(OwnedImageobj::Texture(texobj))
+        }
     }
+}
+
+fn channel_format_desc(
+    format: hipArray_Format,
+    num_components: u8,
+) -> Option<hipChannelFormatDesc> {
+    let format_kind = match format {
+        hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8
+        | hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16
+        | hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32 => {
+            hipChannelFormatKind::hipChannelFormatKindUnsigned
+        }
+        hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8
+        | hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16
+        | hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32 => {
+            hipChannelFormatKind::hipChannelFormatKindSigned
+        }
+        hipArray_Format::HIP_AD_FORMAT_HALF | hipArray_Format::HIP_AD_FORMAT_FLOAT => {
+            hipChannelFormatKind::hipChannelFormatKindFloat
+        }
+        _ => return None,
+    };
+    let channel_bits = match format {
+        hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8
+        | hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8 => 8,
+        hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16
+        | hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16
+        | hipArray_Format::HIP_AD_FORMAT_HALF => 16,
+        hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32
+        | hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32
+        | hipArray_Format::HIP_AD_FORMAT_FLOAT => 32,
+        _ => return None,
+    };
+    Some(hipChannelFormatDesc {
+        x: channel_bits,
+        y: if num_components > 1 { channel_bits } else { 0 },
+        z: if num_components > 2 { channel_bits } else { 0 },
+        w: if num_components > 3 { channel_bits } else { 0 },
+        f: format_kind,
+    })
 }
 
 fn resource_view_format(
     format: hipArray_Format,
     num_components: u8,
-) -> Option<HIPresourceViewFormat> {
-    type F = HIPresourceViewFormat;
+) -> Option<hipResourceViewFormat> {
+    type F = hipResourceViewFormat;
     Some(match (format, num_components) {
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X8,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X8,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X8,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X8,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X8,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X8,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X16,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X16,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X16,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X16,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X16,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X16,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 1) => F::HIP_RES_VIEW_FORMAT_UINT_1X32,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 2) => F::HIP_RES_VIEW_FORMAT_UINT_2X32,
-        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 4) => F::HIP_RES_VIEW_FORMAT_UINT_4X32,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 1) => F::HIP_RES_VIEW_FORMAT_SINT_1X32,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 2) => F::HIP_RES_VIEW_FORMAT_SINT_2X32,
-        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 4) => F::HIP_RES_VIEW_FORMAT_SINT_4X32,
-        (hipArray_Format::HIP_AD_FORMAT_HALF, 1) => F::HIP_RES_VIEW_FORMAT_FLOAT_1X16,
-        (hipArray_Format::HIP_AD_FORMAT_HALF, 2) => F::HIP_RES_VIEW_FORMAT_FLOAT_2X16,
-        (hipArray_Format::HIP_AD_FORMAT_HALF, 4) => F::HIP_RES_VIEW_FORMAT_FLOAT_4X16,
-        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 1) => F::HIP_RES_VIEW_FORMAT_FLOAT_1X32,
-        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 2) => F::HIP_RES_VIEW_FORMAT_FLOAT_2X32,
-        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 4) => F::HIP_RES_VIEW_FORMAT_FLOAT_4X32,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 1) => F::hipResViewFormatUnsignedChar1,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 2) => F::hipResViewFormatUnsignedChar2,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT8, 4) => F::hipResViewFormatUnsignedChar4,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 1) => F::hipResViewFormatSignedChar1,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 2) => F::hipResViewFormatSignedChar2,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT8, 4) => F::hipResViewFormatSignedChar4,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 1) => F::hipResViewFormatUnsignedShort1,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 2) => F::hipResViewFormatUnsignedShort2,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT16, 4) => F::hipResViewFormatUnsignedShort4,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 1) => F::hipResViewFormatSignedShort1,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 2) => F::hipResViewFormatSignedShort2,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT16, 4) => F::hipResViewFormatSignedShort4,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 1) => F::hipResViewFormatUnsignedInt1,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 2) => F::hipResViewFormatUnsignedInt2,
+        (hipArray_Format::HIP_AD_FORMAT_UNSIGNED_INT32, 4) => F::hipResViewFormatUnsignedInt4,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 1) => F::hipResViewFormatSignedInt1,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 2) => F::hipResViewFormatSignedInt2,
+        (hipArray_Format::HIP_AD_FORMAT_SIGNED_INT32, 4) => F::hipResViewFormatSignedInt4,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 1) => F::hipResViewFormatHalf1,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 2) => F::hipResViewFormatHalf2,
+        (hipArray_Format::HIP_AD_FORMAT_HALF, 4) => F::hipResViewFormatHalf4,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 1) => F::hipResViewFormatFloat1,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 2) => F::hipResViewFormatFloat2,
+        (hipArray_Format::HIP_AD_FORMAT_FLOAT, 4) => F::hipResViewFormatFloat4,
         _ => return None,
     })
 }
 
-struct OwnedTexobj(hipTextureObject_t);
+enum OwnedImageobj {
+    Texture(hipTextureObject_t),
+    Surface(hipSurfaceObject_t),
+}
 
-impl Drop for OwnedTexobj {
+impl Drop for OwnedImageobj {
     fn drop(&mut self) {
         unsafe {
-            if !self.0.is_null() {
-                hipDestroyTextureObject(self.0).ok();
+            match self {
+                OwnedImageobj::Texture(tex) => {
+                    if !tex.is_null() {
+                        hipDestroyTextureObject(*tex).ok();
+                    }
+                }
+                OwnedImageobj::Surface(surf) => {
+                    if !surf.is_null() {
+                        hipDestroySurfaceObject(*surf).ok();
+                    }
+                }
             }
         }
     }

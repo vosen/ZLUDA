@@ -283,7 +283,8 @@ from_cuda_nop!(
     cuda_types::cuda::libraryPropertyType,
     CUgraphicsResource,
     CUsharedconfig,
-    *mut CUtexref
+    *mut CUtexref,
+    *mut CUsurfref
 );
 from_cuda_transmute!(
     CUuuid => hipUUID,
@@ -321,7 +322,6 @@ from_cuda_transmute!(
     CUarray => hipArray_t,
     CUDA_ARRAY_DESCRIPTOR => HIP_ARRAY_DESCRIPTOR,
     CUDA_ARRAY3D_DESCRIPTOR => HIP_ARRAY3D_DESCRIPTOR,
-    CUtexref => *mut textureReference,
     CUarray_format => hipArray_Format,
     CUaddress_mode => hipTextureAddressMode,
     CUfilter_mode => hipTextureFilterMode,
