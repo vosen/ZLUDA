@@ -530,7 +530,7 @@ impl ::dark_api::zluda32::CudaDarkApi for Zluda32DarkApi {
         module: cuda_types::cuda::CUmodule,
     ) -> cuda_types::cuda::CUresult {
         let module: &module::Module = FromCuda::<_, CUerror>::from_cuda(&module)?;
-        let zluda32 = module.bit32.as_ref().ok_or(CUerror::NOT_FOUND)?;
+        let zluda32 = module.bit32().ok_or(CUerror::NOT_FOUND)?;
         if let Some(c) = count.as_mut() {
             *c = zluda32.globals.len() as u32;
         }
