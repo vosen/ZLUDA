@@ -183,29 +183,17 @@ pub(crate) mod parser {
 
         #[test]
         fn parses_redirects() {
-            let payload = build_payload(
-                &["C:\\zluda\\nvcuda.dll", ""],
-                &[
-                    "",
-                    "C:\\zluda\\nvml.dll",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "C:\\zluda\\nvrtc.dll",
-                ],
-                &[],
-                &[],
-            );
+            const LAST: usize = crate::LIBRARIES64.len() - 1;
+            let mut redirects64 = [""; crate::LIBRARIES64.len()];
+            redirects64[1] = "C:\\zluda\\nvml.dll";
+            redirects64[LAST] = "C:\\zluda\\nvrtc.dll";
+            let payload = build_payload(&["C:\\zluda\\nvcuda.dll", ""], &redirects64, &[], &[]);
             let (paths32, paths64, _, _) = parse(&payload).unwrap();
             assert_eq!(paths32[0], Some(&wide("C:\\zluda\\nvcuda.dll")[..]));
             assert_eq!(paths32[1], None);
             assert_eq!(paths64[0], None);
             assert_eq!(paths64[1], Some(&wide("C:\\zluda\\nvml.dll")[..]));
-            assert_eq!(paths64[9], Some(&wide("C:\\zluda\\nvrtc.dll")[..]));
+            assert_eq!(paths64[LAST], Some(&wide("C:\\zluda\\nvrtc.dll")[..]));
         }
 
         #[test]
