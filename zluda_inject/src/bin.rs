@@ -117,16 +117,6 @@ pub fn main_impl(args: args::Arguments, detached: bool) -> Result<(), Box<dyn Er
     let mut proc_info = PROCESS_INFORMATION::default();
     let mut env_vars_block = injection_env.get_env_variables_block()?;
     let (inject_paths32, inject_paths64) = injection_env.get_inject_paths()?;
-    let inject_paths32 = inject_paths32
-        .into_iter()
-        .map(|path| CString::new(&*path.to_string_lossy()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("Failed to convert path to CString: {}", e))?;
-    let inject_paths64 = inject_paths64
-        .into_iter()
-        .map(|path| CString::new(&*path.to_string_lossy()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("Failed to convert path to CString: {}", e))?;
     os_call! {
         create_process_with_dlls_w(
             None,
@@ -146,7 +136,7 @@ pub fn main_impl(args: args::Arguments, detached: bool) -> Result<(), Box<dyn Er
         |x: bool| !x
     };
     zluda_windows::kill_child_on_process_exit(proc_info.hProcess)?;
-    injection_env.copy_payloads_to_process(proc_info.hProcess)?;
+    injection_env.copy_payloads_to_process(proc_info.hProcess, &inject_paths32, &inject_paths64)?;
     os_call! { ResumeThread(proc_info.hThread), |x| x == -1i32 as u32 };
     os_call! { WaitForSingleObject(proc_info.hProcess, Threading::INFINITE), |x| x == WAIT_FAILED };
     let mut child_exit_code: u32 = 0;
@@ -309,8 +299,12 @@ impl InjectionConfig {
             .collect()
     }
 
-    fn copy_payloads_to_process(self, h_process: HANDLE) -> Result<(), Box<dyn Error>> {
-        let (inject32, inject64) = self.get_inject_paths()?;
+    fn copy_payloads_to_process(
+        self,
+        h_process: HANDLE,
+        inject32: &[CString],
+        inject64: &[CString],
+    ) -> Result<(), Box<dyn Error>> {
         let mut detours_block = zluda_windows::detours::pack(
             self.dll_paths32
                 .iter()
@@ -318,8 +312,8 @@ impl InjectionConfig {
             self.dll_paths64
                 .iter()
                 .map(|library| Some(library.as_ref()?.redirect_path.as_os_str())),
-            inject32.collect::<Vec<_>>().into_iter(),
-            inject64.collect::<Vec<_>>().into_iter(),
+            inject32.iter().map(CString::as_c_str),
+            inject64.iter().map(CString::as_c_str),
         );
         let detours_block = bytemuck::cast_slice_mut::<_, u8>(&mut detours_block[..]);
         os_call! {
@@ -333,15 +327,7 @@ impl InjectionConfig {
         Ok(())
     }
 
-    fn get_inject_paths(
-        &self,
-    ) -> Result<
-        (
-            impl Iterator<Item = &PathBuf>,
-            impl Iterator<Item = &PathBuf>,
-        ),
-        Box<dyn Error + 'static>,
-    > {
+    fn get_inject_paths(&self) -> Result<(Vec<CString>, Vec<CString>), Box<dyn Error>> {
         let inject32 = std::iter::once(&self.redirect_dlls.0).chain(
             self.dll_paths32
                 .iter()
@@ -352,7 +338,11 @@ impl InjectionConfig {
                 .iter()
                 .flat_map(|library| library.iter().flat_map(|path| path.injections_paths.iter())),
         );
-        Ok((inject32, inject64))
+        let convert = |path: &PathBuf| zluda_windows::detours::inject_path(path);
+        Ok((
+            inject32.map(convert).collect::<Result<_, _>>()?,
+            inject64.map(convert).collect::<Result<_, _>>()?,
+        ))
     }
 
     fn get_env_variables_block(&self) -> Result<Vec<u16>, Box<dyn Error>> {
