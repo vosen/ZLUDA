@@ -1,10 +1,10 @@
 #![cfg(target_os = "windows")]
 
 use detours_sys::{
-    DetourAttach, DetourCopyPayloadToProcess, DetourDetach, DetourIsHelperProcess,
-    DetourProcessViaHelperDllsW, DetourRestoreAfterWith, DetourTransactionAbort,
-    DetourTransactionBegin, DetourTransactionCommit, DetourUpdateProcessWithDll,
-    DetourUpdateThread, LPCWSTR,
+    DetourAttach, DetourCopyPayloadToProcess, DetourDetach, DetourEnumerateModules,
+    DetourIsHelperProcess, DetourProcessViaHelperDllsW, DetourRestoreAfterWith,
+    DetourTransactionAbort, DetourTransactionBegin, DetourTransactionCommit,
+    DetourUpdateProcessWithDll, DetourUpdateThread, LPCWSTR,
 };
 use ntapi::ntapi_base::CLIENT_ID;
 use ntapi::ntpsapi::{NtResumeThread, THREAD_CREATE_FLAGS_CREATE_SUSPENDED};
@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 };
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::Foundation::NO_ERROR;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress};
 
 static mut DETOUR_DROP: Option<DetourDetachGuard> = None;
 static mut DETOUR_PATHS: Option<DetourPaths> = None;
@@ -340,6 +340,24 @@ fn nvrtc_detours() -> &'static Mutex<FxHashMap<usize, usize>> {
     NVRTC_DETOURS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
+// A program that imports NVRTC loads it before we detour LdrLoadDll, so that detour never sees it
+unsafe fn detour_loaded_nvrtc() {
+    let mut module = ptr::null_mut();
+    loop {
+        module = DetourEnumerateModules(module);
+        if module.is_null() {
+            break;
+        }
+        let mut path = [0u16; 1024];
+        let length = GetModuleFileNameW(module.cast(), path.as_mut_ptr(), path.len() as u32);
+        #[allow(static_mut_refs)]
+        let override_ = DetourPaths::get_override(&DETOUR_PATHS, &path[..length as usize]);
+        if matches!(override_, Some(PathOverride::Nvrtc)) {
+            detour_nvrtc(module.cast());
+        }
+    }
+}
+
 unsafe fn detour_nvrtc(handle: *mut c_void) -> Option<()> {
     let mut nvrtc_detours = nvrtc_detours().lock().ok()?;
     let nvrtc_entry = match nvrtc_detours.entry(handle as usize) {
@@ -582,6 +600,7 @@ unsafe extern "system" fn DllMain(
             Some(g) => {
                 DETOUR_DROP = Some(g);
                 DETOUR_PATHS = DetourPaths::new();
+                detour_loaded_nvrtc();
                 TRUE
             }
             None => FALSE,
