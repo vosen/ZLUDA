@@ -39,7 +39,7 @@ impl TexrefLazyData {
             owner: unsafe { std::mem::transmute(owner) },
             module_ptr,
             hip: OwnedImageobj::Texture(ptr::null_mut()),
-            commited_state: TexrefState::new(),
+            commited_state: TexrefState::impossible(),
             pending_state: TexrefState::new(),
         }
     }
@@ -51,7 +51,7 @@ impl TexrefLazyData {
             hip: OwnedImageobj::Surface(ptr::null_mut()),
             commited_state: TexrefState {
                 flags: TexrefFlags::READ_AS_INTEGER,
-                ..TexrefState::new()
+                ..TexrefState::impossible()
             },
             pending_state: TexrefState {
                 flags: TexrefFlags::READ_AS_INTEGER,
@@ -139,6 +139,18 @@ struct TexrefState {
 }
 
 impl TexrefState {
+    fn impossible() -> TexrefState {
+        TexrefState {
+            ptr: ptr::null_mut(),
+            linear_bytes: usize::MAX,
+            linear_memory: false,
+            flags: TexrefFlags::empty(),
+            address_mode: [u8::MAX; 3],
+            format: u8::MAX,
+            num_components: u8::MAX,
+        }
+    }
+
     fn new() -> TexrefState {
         TexrefState {
             ptr: ptr::null_mut(),
