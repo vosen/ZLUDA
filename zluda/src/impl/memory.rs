@@ -322,6 +322,76 @@ pub(crate) unsafe fn copy_2d_unaligned_v2(memcpy: hip_Memcpy2D) -> CUresult {
     Ok(())
 }
 
+pub(crate) unsafe fn set_d2d8_v2(
+    dst_device: hipDeviceptr_t,
+    dst_pitch: usize,
+    value: ::core::ffi::c_uchar,
+    width: usize,
+    height: usize,
+) -> hipError_t {
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        None,
+    )
+}
+
+pub(crate) unsafe fn set_d2d8_async(
+    dst_device: hipDeviceptr_t,
+    dst_pitch: usize,
+    value: ::core::ffi::c_uchar,
+    width: usize,
+    height: usize,
+    stream: hipStream_t,
+) -> hipError_t {
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        Some(stream),
+    )
+}
+
+pub(crate) unsafe fn set_d2d16_v2(
+    dst_device: hipDeviceptr_t,
+    dst_pitch: usize,
+    value: ::core::ffi::c_ushort,
+    width: usize,
+    height: usize,
+) -> hipError_t {
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        None,
+    )
+}
+
+pub(crate) unsafe fn set_d2d16_async(
+    dst_device: hipDeviceptr_t,
+    dst_pitch: usize,
+    value: ::core::ffi::c_ushort,
+    width: usize,
+    height: usize,
+    stream: hipStream_t,
+) -> hipError_t {
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        Some(stream),
+    )
+}
+
 pub(crate) unsafe fn set_d2d32_v2(
     dst_device: hipDeviceptr_t,
     dst_pitch: usize,
@@ -329,7 +399,14 @@ pub(crate) unsafe fn set_d2d32_v2(
     width: usize,
     height: usize,
 ) -> hipError_t {
-    hipMemset2D(dst_device.0, dst_pitch, value as _, width, height)
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        None,
+    )
 }
 
 pub(crate) unsafe fn set_d2d32_async(
@@ -340,7 +417,50 @@ pub(crate) unsafe fn set_d2d32_async(
     height: usize,
     stream: hipStream_t,
 ) -> hipError_t {
-    hipMemset2DAsync(dst_device.0, dst_pitch, value as _, width, height, stream)
+    set_2d(
+        dst_device,
+        dst_pitch,
+        &value.to_ne_bytes(),
+        width,
+        height,
+        Some(stream),
+    )
+}
+
+/// `value` holds the bytes of one element, `width` is in elements.
+///
+/// HIP 7 has hipMemsetD2D16 and hipMemsetD2D32, but HIP 6 does not.
+unsafe fn set_2d(
+    dst: hipDeviceptr_t,
+    pitch: usize,
+    value: &[u8],
+    width: usize,
+    height: usize,
+    stream: Option<hipStream_t>,
+) -> hipError_t {
+    // hipMemset2D works in bytes: enough for 8 bits, and for values such as 0
+    if value.iter().all(|byte| *byte == value[0]) {
+        let (byte, row) = (value[0] as i32, width * value.len());
+        return match stream {
+            Some(stream) => hipMemset2DAsync(dst.0, pitch, byte, row, height, stream),
+            None => hipMemset2D(dst.0, pitch, byte, row, height),
+        };
+    }
+    for row in 0..height {
+        let dst = hipDeviceptr_t(dst.0.byte_add(row * pitch));
+        match (value, stream) {
+            (&[a, b], Some(stream)) => {
+                hipMemsetD16Async(dst, u16::from_ne_bytes([a, b]), width, stream)
+            }
+            (&[a, b], None) => hipMemsetD16(dst, u16::from_ne_bytes([a, b]), width),
+            (&[a, b, c, d], Some(stream)) => {
+                hipMemsetD32Async(dst, i32::from_ne_bytes([a, b, c, d]), width, stream)
+            }
+            (&[a, b, c, d], None) => hipMemsetD32(dst, i32::from_ne_bytes([a, b, c, d]), width),
+            _ => hipError_t::ErrorInvalidValue,
+        }?;
+    }
+    Ok(())
 }
 
 pub(crate) unsafe fn copy_hto_a_v2(
