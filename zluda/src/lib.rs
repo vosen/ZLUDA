@@ -83,8 +83,10 @@ cuda_macros::cuda_function_declarations!(
     implemented
         <= [
             cuArray3DCreate_v2,
+            cuArray3DGetDescriptor_v2,
             cuArrayCreate_v2,
             cuArrayDestroy,
+            cuArrayGetDescriptor_v2,
             cuCtxCreate_v2,
             cuCtxCreate_v4,
             cuCtxDestroy_v2,
