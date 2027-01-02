@@ -134,6 +134,30 @@ fn check_if_elf_and_enqueue(context: &Context, entry: DirEntry) -> bool {
     false
 }
 
+/// The fatbins of a section. Each range ends with the section, because the header has the size.
+fn fatbins(section: &[u8]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0usize;
+    std::iter::from_fn(move || {
+        // The Microsoft linker aligns each fatbin to 16 bytes, with zeros in between
+        while section.get(start..start + 8)? == [0; 8] {
+            start += 8;
+        }
+        let fatbin = &section[start..];
+        if fatbin.len() < mem::size_of::<FatbinHeader>() {
+            return None;
+        }
+        let header = unsafe { fatbin.as_ptr().cast::<FatbinHeader>().read_unaligned() };
+        if header.magic.to_le_bytes() != FatbinHeader::MAGIC {
+            return None;
+        }
+        let range = start..section.len();
+        start = start
+            .saturating_add(header.header_size as usize)
+            .saturating_add(header.files_size as usize);
+        Some(range)
+    })
+}
+
 fn pe_find_fatbin_section(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
     let pe_header = goblin::pe::PE::parse_with_opts(
         bytes,
@@ -197,46 +221,28 @@ fn extract_from_binary(
     let buffer = &mut Arc::get_mut(&mut compilation).unwrap().buffer;
     buffer.extend_from_slice(&header);
     file.read_to_end(buffer).ok()?;
-    let mut fatbin_range = get_fatbin_section(&compilation.buffer)?;
-    loop {
-        if fatbin_range.len() < mem::size_of::<FatbinHeader>() {
-            break;
-        }
-        let header = unsafe {
-            compilation.buffer[fatbin_range.clone()]
-                .as_ptr()
-                .cast::<FatbinHeader>()
-                .read_unaligned()
-        };
-        if header.magic.to_le_bytes() != FatbinHeader::MAGIC {
-            break;
-        }
-        {
-            let compilation = compilation.clone();
-            let fatbin_range = fatbin_range.clone();
-            let context = context.clone();
-            scope.spawn(move |_| {
-                (|| {
-                    unsafe { (context.cuda.cuCtxSetCurrent)(context.cu_ctx) }.ok()?;
-                    let mut module = CUmodule(ptr::null_mut());
-                    if unsafe {
-                        (context.cuda.cuModuleLoadData)(
-                            &mut module,
-                            compilation.buffer[fatbin_range].as_ptr().cast(),
-                        )
-                    }
-                    .is_ok()
-                    {
-                        unsafe { (context.cuda.cuModuleUnload)(module) }.ok()?;
-                    }
-                    Some(())
-                })();
-            });
-        }
-        fatbin_range.start = fatbin_range
-            .start
-            .saturating_add(header.header_size as usize)
-            .saturating_add(header.files_size as usize);
+    let section = get_fatbin_section(&compilation.buffer)?;
+    for range in fatbins(&compilation.buffer[section.clone()]) {
+        let fatbin_range = section.start + range.start..section.end;
+        let compilation = compilation.clone();
+        let context = context.clone();
+        scope.spawn(move |_| {
+            (|| {
+                unsafe { (context.cuda.cuCtxSetCurrent)(context.cu_ctx) }.ok()?;
+                let mut module = CUmodule(ptr::null_mut());
+                if unsafe {
+                    (context.cuda.cuModuleLoadData)(
+                        &mut module,
+                        compilation.buffer[fatbin_range].as_ptr().cast(),
+                    )
+                }
+                .is_ok()
+                {
+                    unsafe { (context.cuda.cuModuleUnload)(module) }.ok()?;
+                }
+                Some(())
+            })();
+        });
     }
     Some(())
 }
@@ -294,5 +300,34 @@ struct CompilationContext {
 impl Drop for CompilationContext {
     fn drop(&mut self) {
         self.progress.inc(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fatbin(files: &[u8]) -> Vec<u8> {
+        let mut bytes = FatbinHeader::MAGIC.to_vec();
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend((mem::size_of::<FatbinHeader>() as u16).to_le_bytes());
+        bytes.extend((files.len() as u64).to_le_bytes());
+        bytes.extend(files);
+        bytes
+    }
+
+    #[test]
+    fn finds_fatbins_after_padding() {
+        let (a, b) = (fatbin(&[1; 8]), fatbin(&[2; 16]));
+        let section = [&a[..], &b, &[0; 8], &a, &[0; 24]].concat();
+        let starts = fatbins(&section).map(|r| r.start).collect::<Vec<_>>();
+        assert_eq!(starts, [0, a.len(), a.len() + b.len() + 8]);
+    }
+
+    #[test]
+    fn stops_at_unknown_data() {
+        let section = [&fatbin(&[1; 8])[..], &[7; 32]].concat();
+        assert_eq!(fatbins(&section).count(), 1);
+        assert_eq!(fatbins(&[0; 7]).count(), 0);
     }
 }
